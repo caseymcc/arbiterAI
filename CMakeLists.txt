@@ -47,6 +47,19 @@ configure_file(
     @ONLY
 )
 
+# Build identity (commits since the release tag, commit, dirty state),
+# refreshed on every build so test builds can be told apart.
+set(ARBITERAI_BUILD_INFO_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/arbiterAI/buildInfo.h")
+add_custom_target(arbiterai_build_info
+    COMMAND "${CMAKE_COMMAND}"
+        -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+        -DOUTPUT=${ARBITERAI_BUILD_INFO_HEADER}
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/buildInfo.cmake"
+    BYPRODUCTS "${ARBITERAI_BUILD_INFO_HEADER}"
+    COMMENT "Updating build info"
+    VERBATIM
+)
+
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
 
@@ -160,6 +173,7 @@ set(arbiterai_src
     ./src/arbiterAI/telemetryCollector.cpp
     ./src/arbiterAI/storageManager.h
     ./src/arbiterAI/storageManager.cpp
+    ./src/arbiterAI/versionInfo.cpp
     ./src/arbiterAI/computeGate.h
     ./src/arbiterAI/computeGate.cpp
     ./src/arbiterAI/hostLockWatcher.h
@@ -252,6 +266,7 @@ endif()
 add_library(arbiterai
     ${arbiterai_src}
 )
+add_dependencies(arbiterai arbiterai_build_info)
 
 # Set PIC for this library
 set_property(TARGET arbiterai PROPERTY POSITION_INDEPENDENT_CODE ON)

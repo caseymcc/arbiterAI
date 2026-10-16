@@ -166,4 +166,23 @@ TEST_F(ArbiterAIMultimodalTest, DispatchRecordsModalityTelemetry)
     EXPECT_EQ(snap.imagesGenerated, 2);
 }
 
+TEST(VersionInfoTest, ReleaseBuildIsPlainVersion)
+{
+    VersionInfo version{0, 1, 15, "b1", "", ""};
+    EXPECT_EQ(version.toString(), "0.1.15");
+}
+
+TEST(VersionInfoTest, TestBuildCarriesBuildId)
+{
+    VersionInfo version{0, 1, 15, "b1", "22.9149379.dirty", "2026-10-16T17:50:49Z"};
+    EXPECT_EQ(version.toString(), "0.1.15+22.9149379.dirty");
+}
+
+TEST(VersionInfoTest, CompiledVersionHasBuildTime)
+{
+    VersionInfo version=getVersion();
+    EXPECT_FALSE(version.buildTime.empty());
+    EXPECT_EQ(version.toString().rfind(std::to_string(version.major)+".", 0), 0u);
+}
+
 } // namespace arbiterAI

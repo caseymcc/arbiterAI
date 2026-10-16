@@ -1858,18 +1858,38 @@ async function saveStartupModelEntry(index)
 
 // ── End New Startup Models Functions ──────────────────────────
 
+function versionBadgeText(data)
+{
+    let text="v"+data.version;
+    if(data.build&&data.buildTime)
+    {
+        const built=new Date(data.buildTime);
+        if(!isNaN(built))
+            text+=" \u00b7 built "+built.toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
+    }
+    return text;
+}
+
+function setVersionBadge(data)
+{
+    const badge=document.getElementById("versionBadge");
+    badge.textContent=versionBadgeText(data);
+    badge.title=data.buildTime?"Built "+data.buildTime:"";
+}
+
 async function loadVersion()
 {
     const data=await fetchJson('/api/version');
     if(data)
     {
-        document.getElementById('versionBadge').textContent='v'+data.version;
+        setVersionBadge(data);
     }
 }
 
 async function initializePage()
 {
     await loadVersion();
+    setInterval(loadVersion, 15000);
     loadGpuOverrides();
     await loadAvailableGpus();
 

@@ -1744,12 +1744,31 @@ async function refresh()
     refreshDownloads();
 }
 
+function versionBadgeText(data)
+{
+    let text="v"+data.version;
+    if(data.build&&data.buildTime)
+    {
+        const built=new Date(data.buildTime);
+        if(!isNaN(built))
+            text+=" \u00b7 built "+built.toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
+    }
+    return text;
+}
+
+function setVersionBadge(data)
+{
+    const badge=document.getElementById("versionBadge");
+    badge.textContent=versionBadgeText(data);
+    badge.title=data.buildTime?"Built "+data.buildTime:"";
+}
+
 async function loadVersion()
 {
     const data=await fetchJson("/api/version");
     if(data)
     {
-        document.getElementById("versionBadge").textContent="v"+data.version;
+        setVersionBadge(data);
         if(data.llamaCppBuild)
         {
             document.getElementById("llamaBadge").textContent="llama.cpp "+data.llamaCppBuild;
@@ -1758,6 +1777,7 @@ async function loadVersion()
 }
 
 loadVersion();
+setInterval(loadVersion, 15000);
 refresh();
 refreshLogs();
 setInterval(refresh, POLL_INTERVAL);
@@ -2286,16 +2306,36 @@ async function refreshStorage()
     }
 }
 
+function versionBadgeText(data)
+{
+    let text="v"+data.version;
+    if(data.build&&data.buildTime)
+    {
+        const built=new Date(data.buildTime);
+        if(!isNaN(built))
+            text+=" \u00b7 built "+built.toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
+    }
+    return text;
+}
+
+function setVersionBadge(data)
+{
+    const badge=document.getElementById("versionBadge");
+    badge.textContent=versionBadgeText(data);
+    badge.title=data.buildTime?"Built "+data.buildTime:"";
+}
+
 async function loadVersion()
 {
     const data=await fetchJson("/api/version");
     if(data)
     {
-        document.getElementById("versionBadge").textContent="v"+data.version;
+        setVersionBadge(data);
     }
 }
 
 loadVersion();
+setInterval(loadVersion, 15000);
 refreshStorage();
 setInterval(refreshStorage, POLL_INTERVAL);
 </script>

@@ -598,6 +598,8 @@ int main(int argc, char *argv[])
     std::signal(SIGABRT, crashHandler);
     std::signal(SIGSEGV, crashHandler);
 
+    arbiterAI::VersionInfo version=arbiterAI::getVersion();
+    spdlog::info("arbiterAI-server {} (built {})", version.toString(), version.buildTime);
     spdlog::info("Loaded config from: {}", configPath);
 
     if(!logDir.empty())

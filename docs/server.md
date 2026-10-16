@@ -1255,12 +1255,22 @@ Library version.
 
 ```json
 {
-  "version": "0.2.5",
+  "version": "0.2.5+22.9149379.dirty",
   "major": 0,
   "minor": 2,
-  "patch": 5
+  "patch": 5,
+  "build": "22.9149379.dirty",
+  "buildTime": "2026-10-16T17:50:49Z",
+  "llamaCppBuild": "b9204"
 }
 ```
+
+`build` identifies builds made after the release tag: `<commits since the tag>.<commit>`, plus `.dirty`
+for uncommitted changes. It is empty for a clean build of the tag itself, so a release reports just
+`0.2.5`. `version` (here and in `/health`) carries it as `+build`. `buildTime` is when the build's
+identity last changed (a new commit or new uncommitted edits), so successive test builds of a dirty tree
+are told apart. The dashboard version badge shows the build and its time, and refreshes every 15 seconds
+so an open page notices a redeploy.
 
 ---
 

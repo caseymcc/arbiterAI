@@ -50,17 +50,6 @@ namespace arbiterAI
 
 // ========== Version ==========
 
-std::string VersionInfo::toString() const
-{
-    return std::to_string(major)+"."+std::to_string(minor)+"."+std::to_string(patch);
-}
-
-VersionInfo getVersion()
-{
-    return {ARBITERAI_VERSION_MAJOR, ARBITERAI_VERSION_MINOR, ARBITERAI_VERSION_PATCH,
-        "b" ARBITERAI_LLAMACPP_BUILD};
-}
-
 VersionInfo ArbiterAI::getVersion()
 {
     return arbiterAI::getVersion();

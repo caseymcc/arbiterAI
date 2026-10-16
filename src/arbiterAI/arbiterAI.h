@@ -47,8 +47,12 @@ struct VersionInfo {
     int minor;
     int patch;
     std::string llamaCppBuild; ///< llama.cpp build number (e.g. "b8573")
+    /// Empty for a release build (clean, on its tag); otherwise
+    /// "<commits since tag>.<commit>[.dirty]", e.g. "22.9149379".
+    std::string build;
+    std::string buildTime;     ///< UTC, ISO 8601: when this build's identity last changed
 
-    /// Returns the version as "major.minor.patch".
+    /// "major.minor.patch", plus "+build" for builds after the release tag.
     std::string toString() const;
 };
 

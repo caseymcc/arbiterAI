@@ -3163,6 +3163,8 @@ void handleGetVersion(const httplib::Request &, httplib::Response &res)
         {"major", ver.major},
         {"minor", ver.minor},
         {"patch", ver.patch},
+        {"build", ver.build},
+        {"buildTime", ver.buildTime},
         {"llamaCppBuild", ver.llamaCppBuild}
     };
     res.set_content(j.dump(), "application/json");
