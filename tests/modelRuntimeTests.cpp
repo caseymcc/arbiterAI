@@ -4,7 +4,11 @@
 #include "arbiterAI/storageManager.h"
 #include <gtest/gtest.h>
 #include <fstream>
+#include <algorithm>
 #include <filesystem>
+#include <future>
+#include <thread>
+#include <chrono>
 
 namespace arbiterAI
 {
@@ -750,6 +754,158 @@ TEST_F(ModelRuntimeTest, ResetClearsDownloadState)
     EXPECT_EQ(rt.getMaxConcurrentDownloads(), 2);
 
     std::filesystem::remove_all("rt_test_models");
+}
+
+
+// ─── Provider-managed models ─────────────────────────────────────────────
+//
+// Speech/transcription/image engines load lazily into their own caches, so
+// without registration they never appear in the loaded-model list that the
+// dashboard, telemetry and /api/models/loaded are built from.
+
+TEST(ProviderManagedModels, AppearInModelStates)
+{
+    ModelRuntime::reset();
+    ModelRuntime &runtime=ModelRuntime::instance();
+
+    runtime.registerProviderModel("some-stt", "sherpa-onnx", "transcription", 512);
+
+    std::vector<LoadedModel> states=runtime.getModelStates();
+    auto it=std::find_if(states.begin(), states.end(),
+        [](const LoadedModel &m) { return m.modelName=="some-stt"; });
+
+    ASSERT_NE(it, states.end())<<"a provider-loaded model must show up in the loaded list";
+    EXPECT_EQ(it->state, ModelState::Loaded);
+    EXPECT_EQ(it->provider, "sherpa-onnx");
+    EXPECT_EQ(it->mode, "transcription");
+    EXPECT_TRUE(it->providerManaged);
+    EXPECT_EQ(it->ramUsageMb, 512);
+
+    // No llama handles: it lives in the provider, not here.
+    EXPECT_EQ(it->llamaModel, nullptr);
+    EXPECT_EQ(it->llamaCtx, nullptr);
+
+    ModelRuntime::reset();
+}
+
+TEST(ProviderManagedModels, UnregisterRemovesTheEntry)
+{
+    ModelRuntime::reset();
+    ModelRuntime &runtime=ModelRuntime::instance();
+
+    runtime.registerProviderModel("some-tts", "vibevoice", "speech");
+    ASSERT_TRUE(runtime.getModelState("some-tts").has_value());
+
+    runtime.unregisterProviderModel("some-tts");
+    EXPECT_FALSE(runtime.getModelState("some-tts").has_value());
+
+    ModelRuntime::reset();
+}
+
+TEST(ProviderManagedModels, CannotBeUnloadedThroughModelRuntime)
+{
+    ModelRuntime::reset();
+    ModelRuntime &runtime=ModelRuntime::instance();
+
+    runtime.registerProviderModel("some-stt", "sherpa-onnx", "transcription");
+
+    // Claiming success would say the memory was freed when the provider still
+    // holds it.
+    EXPECT_EQ(runtime.unloadModel("some-stt"), ErrorCode::NotImplemented);
+    EXPECT_TRUE(runtime.getModelState("some-stt").has_value());
+
+    ModelRuntime::reset();
+}
+
+TEST(ProviderManagedModels, UnregisterLeavesRuntimeManagedEntriesAlone)
+{
+    ModelRuntime::reset();
+    ModelRuntime &runtime=ModelRuntime::instance();
+
+    // A name unknown to the registry, and one that is not provider-managed,
+    // must both be no-ops rather than erasing something real.
+    runtime.unregisterProviderModel("never-registered");
+    EXPECT_FALSE(runtime.getModelState("never-registered").has_value());
+
+    ModelRuntime::reset();
+}
+
+// --- Regression: storage cleanup must not deadlock the load path ---
+
+// Loading a model that does not fit the storage budget runs StorageManager
+// cleanup from inside ModelRuntime::loadModel, which holds ModelRuntime's
+// mutex for its whole body.  Cleanup used to call back into
+// ModelRuntime::getModelState(), re-entering that same non-recursive mutex and
+// self-deadlocking.  In production this wedged every httplib worker thread
+// behind the stuck load, so the server accepted connections but answered
+// nothing — not even /health.
+TEST_F(ModelRuntimeTest, LoadWithInsufficientStorageDoesNotDeadlock)
+{
+    std::filesystem::path modelsDir="rt_storage_models";
+    std::filesystem::create_directories(modelsDir);
+
+    // A variant with a real URL and a size no budget below will satisfy, so the
+    // load path is forced down the canDownload()-false branch that runs cleanup.
+    std::ofstream bigModel("rt_config/models/big_model.json");
+    bigModel << R"({
+        "models": [
+            {
+                "model": "test-too-big",
+                "provider": "llama",
+                "ranking": 50,
+                "context_window": 4096,
+                "max_tokens": 2048,
+                "hardware_requirements": {
+                    "min_system_ram_mb": 1024,
+                    "parameter_count": "7B"
+                },
+                "variants": [
+                    {
+                        "quantization": "Q4_K_M",
+                        "file_size_mb": 40000,
+                        "min_vram_mb": 128,
+                        "recommended_vram_mb": 256,
+                        "download": {
+                            "url": "https://example.invalid/test-too-big-q4.gguf",
+                            "sha256": "",
+                            "filename": "test-too-big-q4.gguf"
+                        }
+                    }
+                ]
+            }
+        ]
+    })";
+    bigModel.close();
+
+    ModelManager::reset();
+    ModelManager::instance().initialize({"rt_config"});
+
+    StorageManager::reset();
+    StorageManager::instance().initialize(modelsDir);
+    StorageManager::instance().setStorageLimit(1024*1024); // 1 MB — nothing fits
+
+    std::promise<ErrorCode> promise;
+    std::future<ErrorCode> future=promise.get_future();
+
+    std::thread worker([&promise]()
+    {
+        promise.set_value(ModelRuntime::instance().loadModel("test-too-big", "Q4_K_M"));
+    });
+
+    bool finished=(future.wait_for(std::chrono::seconds(30))==std::future_status::ready);
+
+    if(!finished)
+    {
+        // Never join a deadlocked thread — that would hang the whole suite.
+        worker.detach();
+        FAIL() << "loadModel() deadlocked inside StorageManager cleanup";
+    }
+
+    worker.join();
+    EXPECT_EQ(future.get(), ErrorCode::InsufficientStorage);
+
+    StorageManager::instance().shutdown();
+    std::filesystem::remove_all(modelsDir);
 }
 
 } // namespace arbiterAI

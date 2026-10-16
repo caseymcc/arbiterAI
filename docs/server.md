@@ -134,6 +134,23 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 | `rotate_hour` | `int` | `0` | Hour of day (0–23) to rotate log files |
 | `retain_days` | `int` | `7` | Number of daily log files to keep |
 
+**`mastermind_quiet` object** (optional, off by default):
+
+Holds local compute while a [master-mind](https://github.com/caseymcc/master-mind) worker on the same host
+is in quiet mode (perf runs). The server polls the worker's host lock socket (`lock_status`) and watches only
+resources of kind `quiet`; the other locks (`gpu`, `mem_gb`, ...) are ignored. While quiet mode is held (or
+requested, see `pause_on_pending`), local inference waits: queued requests stay queued, a running generation
+pauses between tokens with its KV cache intact, and loaded models stay resident. Cloud providers are not held.
+Streaming clients receive `: status: paused - ...` keepalive comments while held. If the socket can't be
+read, nothing is held.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `enabled` | `bool` | `false` | Watch the master-mind quiet lock |
+| `socket` | `string` | `"/run/mastermind/locks.sock"` | Worker host lock socket (worker.yaml `host_lock_socket`); mount it into the container |
+| `poll_interval_ms` | `int` | `1000` | How often to poll the socket |
+| `pause_on_pending` | `bool` | `true` | Pause as soon as quiet mode is requested, so the host is already idle when it is granted (master-mind only drains its own agent locks, not arbiterAI) |
+
 ### Examples
 
 ```bash
@@ -236,6 +253,54 @@ data: [DONE]
 
 If `stream_options.include_usage` is `true`, a final chunk with usage statistics is included before `[DONE]`.
 
+**Image input (vision models):**
+
+`content` may be an array of content parts. Text parts are concatenated; image parts are passed to the
+model's vision encoder:
+
+```json
+{
+  "model": "Qwen3-VL-32B-Thinking",
+  "messages": [
+    {"role": "user", "content": [
+      {"type": "text", "text": "What is in this image?"},
+      {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}}
+    ]}
+  ],
+  "max_tokens": 256
+}
+```
+
+- Both `{"type": "image_url", "image_url": {"url": "..."}}` and the Responses-API spelling
+  `{"type": "input_image", "image_url": "..."}` are accepted. `detail` is accepted and ignored.
+- Only `data:` URIs are decoded. Remote `http(s)` image URLs are **not** fetched (server-side fetching
+  of client-supplied URLs is an SSRF surface) and return `400 invalid_request_error`.
+- Maximum decoded size per image is 20 MB.
+- Sending an image to a model that does not declare `"image"` in `input_modalities` returns
+  `400 invalid_request_error` with code `unsupported_content`.
+- Image tokens count toward `usage.prompt_tokens`. A single image can be well over a thousand tokens on
+  models with dynamic resolution (e.g. Qwen3-VL).
+- Prompt-prefix KV reuse (`cache_prompt`) is disabled for requests carrying images; those prompts are
+  always prefilled from scratch.
+- `runtime_options.image_min_tokens` / `image_max_tokens` bound how many tokens an image expands to.
+  llama.cpp recommends a floor of 1024 for Qwen-VL grounding accuracy; raising the floor raises both
+  accuracy and prompt cost.
+
+**Reasoning models:**
+
+Models configured with `api_format: "think_tags"` (Qwen3 Thinking, DeepSeek-R1 distills) wrap their
+chain-of-thought in `<think>…</think>`. The server splits it out so `content` holds only the answer:
+
+```json
+{"message": {"role": "assistant",
+             "content": "The image has red on the left and blue on the right.",
+             "reasoning_content": "So, let's look at the image. It's split into..."}}
+```
+
+When streaming, reasoning arrives as `delta.reasoning_content` and the answer as `delta.content`, so a
+client can render or hide the thinking as it comes in. `api_format: "harmony"` (gpt-oss) splits its
+analysis channel the same way.
+
 **Notes:**
 
 - `max_tokens` and `max_completion_tokens` are both accepted (OpenAI compatibility).
@@ -256,11 +321,17 @@ List all available models.
       "id": "gpt-4",
       "object": "model",
       "created": 1711000000,
-      "owned_by": "openai"
+      "owned_by": "openai",
+      "input_modalities": ["text"],
+      "capabilities": {"vision": false}
     }
   ]
 }
 ```
+
+`input_modalities` and `capabilities.vision` come from the model config's `input_modalities` field and
+let clients decide whether to offer image attachment. Models that don't declare it are advertised as
+`["text"]`.
 
 #### `GET /v1/models/:id`
 
@@ -273,7 +344,9 @@ Get information about a specific model.
   "id": "gpt-4",
   "object": "model",
   "created": 1711000000,
-  "owned_by": "openai"
+  "owned_by": "openai",
+  "input_modalities": ["text"],
+  "capabilities": {"vision": false}
 }
 ```
 
@@ -473,13 +546,37 @@ Unpin a model, allowing LRU eviction.
 
 #### `POST /api/models/:name/download`
 
-Initiate a model download. Query parameter `variant` selects the quantization variant.
+Initiate a model download. The quantization variant may be given as a query parameter
+(`?variant=Q4_K_M`) or in a JSON body (`{"variant": "Q4_K_M"}`); omitting it auto-selects the best
+fitting variant.
+
+Files of 64 MB or more are fetched over up to 8 ranged connections in parallel when the host supports
+range requests — hosts commonly throttle per connection, so this is several times faster than a single
+stream. The transfer falls back to one stream when ranges aren't supported.
 
 **Response (200):** `{"status": "already_available", "model": "..."}` — already downloaded.
 
 **Response (202):** `{"status": "downloading", "model": "..."}` — download started.
 
 **Response (507):** Insufficient storage. Same format as the load endpoint.
+
+#### `DELETE /api/models/:name/download`
+
+Cancel an in-flight download. The transfer aborts, the partial file is removed, and the model returns to
+`Unloaded`.
+
+**Response (200):**
+
+```json
+{"status": "cancelled", "model": "Qwen3-VL-32B-Thinking"}
+```
+
+**Response (404)** — no download is active for that model:
+
+```json
+{"error": {"message": "No active download for model 'x'", "type": "not_found_error",
+           "param": "model", "code": "no_active_download"}}
+```
 
 #### `GET /api/models/:name/download`
 
@@ -1139,6 +1236,9 @@ Health check.
 
 **Response:** `{"status": "ok", "version": "0.2.5"}`
 
+While local compute is held (see `mastermind_quiet`), the response also carries
+`"compute_paused": {"reason": "master-mind quiet mode (perf run)", "since": 1760620000}` (`since` in Unix seconds).
+
 #### `GET /api/version`
 
 Library version.
@@ -1175,6 +1275,14 @@ Returns an HTML page with a live-updating dashboard showing:
 Open in a browser: `http://localhost:8080/dashboard`
 
 ---
+
+### Deploying an ONNX Runtime GenAI build
+
+Most engines link statically, but ONNX Runtime GenAI ships as a shared library (it dlopen's its
+execution providers), so `libonnxruntime-genai.so` must be present on the node or the service will not
+start. `push-server.sh` handles this automatically: it checks whether the binary actually links the
+library (`readelf -d`), and if so installs it to `/usr/local/lib` and runs `ldconfig` before starting
+the service. A build with `ARBITERAI_ENABLE_ONNX_GENAI=OFF` pushes nothing extra.
 
 ## 4. Configuration Persistence
 

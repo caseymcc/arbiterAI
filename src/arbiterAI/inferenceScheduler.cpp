@@ -1,4 +1,5 @@
 #include "arbiterAI/inferenceScheduler.h"
+#include "arbiterAI/computeGate.h"
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/hardwareDetector.h"
@@ -370,6 +371,12 @@ void InferenceScheduler::tokenizerLoop()
             continue;
         }
 
+        if(!ComputeGate::instance().waitOpen([this, &job]() { return job->cancelled.load()||!m_running.load(); }))
+        {
+            finishJob(job, ErrorCode::Cancelled);
+            continue;
+        }
+
         job->stage.store(InferenceStage::Tokenizing);
         job->tokenizeStartTime=std::chrono::steady_clock::now();
 
@@ -402,11 +409,35 @@ void InferenceScheduler::tokenizerLoop()
 
         // Tokenize — this only reads llama_model/vocab (thread-safe, no context needed)
         Llama llamaProvider;
-        ErrorCode tokenizeResult=llamaProvider.tokenizePrompt(
-            llamaModel, job->request, *modelInfo, job->tokens, job->formattedPrompt);
+        ErrorCode tokenizeResult;
+
+        if(hasImageContent(job->request.messages))
+        {
+            mtmd_context *mtmdCtx=runtime.getMtmdContext(job->request.model);
+            if(!mtmdCtx)
+            {
+                spdlog::warn("[scheduler:tokenizer] job {} carries images but model '{}' has no projector loaded",
+                    job->id, job->request.model);
+                job->errorDetail="model '"+job->request.model+"' does not accept image input";
+                finishJob(job, ErrorCode::InvalidRequest);
+                continue;
+            }
+
+            tokenizeResult=llamaProvider.tokenizeMultimodalPrompt(
+                llamaModel, mtmdCtx, job->request, *modelInfo,
+                job->multimodal, job->tokens, job->formattedPrompt,
+                &job->chatPrompt);
+        }
+        else
+        {
+            tokenizeResult=llamaProvider.tokenizePrompt(
+                llamaModel, job->request, *modelInfo, job->tokens, job->formattedPrompt,
+                &job->chatPrompt);
+        }
 
         if(tokenizeResult!=ErrorCode::Success)
         {
+            job->errorDetail=llamaProvider.lastErrorDetail();
             finishJob(job, tokenizeResult);
             continue;
         }
@@ -483,6 +514,14 @@ void InferenceScheduler::acceleratorLoop(AcceleratorQueue &queue)
             continue;
         }
 
+        if(!ComputeGate::instance().waitOpen([&job, &queue]() { return job->cancelled.load()||!queue.running.load(); }))
+        {
+            finishJob(job, ErrorCode::Cancelled);
+            std::lock_guard<std::mutex> lock(queue.mutex);
+            queue.activeJob=nullptr;
+            continue;
+        }
+
         job->stage.store(InferenceStage::Inferring);
         job->inferenceStartTime=std::chrono::steady_clock::now();
         job->queuePosition.store(0);
@@ -543,9 +582,13 @@ void InferenceScheduler::acceleratorLoop(AcceleratorQueue &queue)
             };
         }
 
-        // Abort callback — checks if the job was cancelled by client disconnect
-        auto abortCheck=[&job]() -> bool
+        // Abort callback — checks if the job was cancelled by client disconnect.
+        // Also the pause point: while the compute gate is closed generation
+        // waits here between batches/tokens with the KV cache intact.
+        auto abortCheck=[&job, &queue]() -> bool
         {
+            if(!ComputeGate::instance().waitOpen([&job, &queue]() { return job->cancelled.load()||!queue.running.load(); }))
+                return true;
             return job->cancelled.load();
         };
 
@@ -558,7 +601,9 @@ void InferenceScheduler::acceleratorLoop(AcceleratorQueue &queue)
             job->tokens, job->resultText,
             job->promptTokens, completionTokens,
             job->promptTimeMs, job->generationTimeMs,
-            streamCallback, abortCheck);
+            streamCallback, abortCheck,
+            job->multimodal.valid()?&job->multimodal:nullptr,
+            job->chatPrompt.get());
 
         runtime.endInference(job->request.model);
         job->completionTokens.store(completionTokens);

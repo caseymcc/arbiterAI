@@ -5,11 +5,17 @@
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/modelFitCalculator.h"
 #include "arbiterAI/modelDownloader.h"
+#include "arbiterAI/chatFormat.h"
+// For RuntimeStateMap, the snapshot handed to StorageManager cleanup so the two
+// subsystems never take each other's locks. storageManager.h pulls in no
+// arbiterAI headers, so this direction cannot cycle.
+#include "arbiterAI/storageManager.h"
 
 #include <string>
 #include <vector>
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <mutex>
 #include <atomic>
 #include <queue>
@@ -22,6 +28,7 @@
 // Forward declarations for llama.cpp types
 struct llama_model;
 struct llama_context;
+struct mtmd_context;
 
 namespace arbiterAI
 {
@@ -72,6 +79,15 @@ struct LoadedModel {
     std::string modelName;
     std::string variant;
     ModelState state=ModelState::Unloaded;
+    /// Provider that owns this model ("llama", "sherpa-onnx", "whisper", …).
+    std::string provider;
+    /// Modality from the model config ("chat", "transcription", "speech", …).
+    std::string mode;
+    /// True when the model lives inside a provider's own cache rather than in
+    /// ModelRuntime.  Speech, transcription and image engines load lazily on
+    /// first use and hold their own handles; these entries exist so they are
+    /// visible to the dashboard and telemetry, and carry no llama handles.
+    bool providerManaged=false;
     int vramUsageMb=0;
     int ramUsageMb=0;
     int estimatedVramUsageMb=0;
@@ -86,6 +102,8 @@ struct LoadedModel {
     bool pinned=false;
     llama_model *llamaModel=nullptr;
     llama_context *llamaCtx=nullptr;
+    mtmd_context *mtmdCtx=nullptr; // multimodal projector context (vision models), null otherwise
+    std::shared_ptr<ChatFormat> chatFormat; // response format derived from the model's chat template
     RuntimeOptions activeOptions; // llama.cpp options active for this loaded model
     std::vector<int32_t> kvCacheTokens; // tokens currently in llamaCtx's KV cache (seq 0), for cache_prompt prefix reuse
 };
@@ -119,6 +137,28 @@ public:
     ErrorCode downloadModel(
         const std::string &model,
         const std::string &variant="");
+
+    /// Record that a provider has loaded a model into its own cache.
+    /// Speech/transcription/image engines load lazily on first use, so without
+    /// this they never appear in the loaded-model list the dashboard, the
+    /// telemetry snapshot and /api/models/loaded are built from.
+    /// Ignored when a ModelRuntime-managed entry of the same name is already
+    /// loaded, so it can never mask a real llama entry.
+    /// @param ramMb  Approximate resident size, 0 when unknown.
+    void registerProviderModel(const std::string &model,
+        const std::string &provider,
+        const std::string &mode,
+        int ramMb=0);
+
+    /// Drop a provider-managed entry (its provider has freed the model).
+    /// Does nothing when the entry is not provider-managed.
+    void unregisterProviderModel(const std::string &model);
+
+    /// Cancel an in-flight download for a model.  The transfer aborts, the
+    /// partial file is removed, and the model returns to Unloaded.
+    /// @return Success if a download was cancelled, ModelNotFound if none was
+    ///         active for that model.
+    ErrorCode cancelDownload(const std::string &model);
 
     /// Set the base directory for model files (default: "/models").
     void setModelsDir(const std::string &dir);
@@ -166,6 +206,18 @@ public:
     /// Get a download progress snapshot for a specific model.
     std::optional<DownloadProgressSnapshot> getDownloadSnapshot(const std::string &modelName);
 
+    /// Reason the most recent download attempt failed, if it did.
+    ///
+    /// The downloader records why a transfer died (disk full, transport error,
+    /// bad status) but nothing used to read it back, so the REST layer reported
+    /// a bare state with no reason and callers could not tell a failed download
+    /// apart from a model that was never requested.  A new attempt installs a
+    /// fresh state object, so a stale failure never masks a healthy retry.
+    /// @param modelName Model to query.
+    /// @param error [out] Failure reason; untouched unless this returns true.
+    /// @return true when the last download attempt for this model failed.
+    bool getDownloadFailure(const std::string &modelName, std::string &error);
+
     /// Set the RAM budget for "Ready" tier models (MB).
     void setReadyRamBudget(int mb);
 
@@ -209,6 +261,15 @@ public:
     /// Get the llama_context handle for a loaded local model.
     /// Returns nullptr if not loaded or not a local model.
     llama_context *getLlamaContext(const std::string &model) const;
+
+    /// Get the multimodal (libmtmd) context for a loaded local model.
+    /// Returns nullptr unless the model was loaded with a projector.
+    mtmd_context *getMtmdContext(const std::string &model) const;
+
+    /// Get the chat format derived from a loaded model's chat template.
+    /// Returns nullptr when the model ships no usable template, so callers
+    /// fall back to the built-in prompt/parse path.
+    std::shared_ptr<ChatFormat> getChatFormat(const std::string &model) const;
 
     /// Access the KV-cache token record for a loaded model (nullptr if not
     /// loaded).  Mirrors the tokens decoded into the context's KV cache on
@@ -270,6 +331,8 @@ private:
     /// @param options           Resolved runtime options to apply.
     /// @param backendPriority   Ordered backend preference (e.g. ["vulkan","rocm"]).
     ///                          Empty = use all available backends (default).
+    /// @param mmprojPath        Multimodal projector GGUF to load alongside the
+    ///                          model (empty = text-only model).
     ErrorCode loadLlamaModel(
         const std::string &model,
         const std::string &filePath,
@@ -277,7 +340,8 @@ private:
         const std::vector<int> &gpuIndices,
         int maxHardwareContext=0,
         const RuntimeOptions &options=RuntimeOptions{},
-        const std::vector<std::string> &backendPriority={});
+        const std::vector<std::string> &backendPriority={},
+        const std::string &mmprojPath="");
 
     /// Free llama.cpp resources for a model.
     void freeLlamaModel(LoadedModel &entry);
@@ -293,6 +357,12 @@ private:
         const std::string &sha256,
         const std::string &modelName,
         const std::string &variant);
+
+    /// Snapshot of every model's state, for handing to StorageManager.
+    /// Caller must hold m_mutex; reads m_models directly so it never re-enters
+    /// the mutex — which is exactly what StorageManager cleanup used to do via
+    /// getModelState(), deadlocking loadModel() against itself.
+    RuntimeStateMap snapshotRuntimeStateLocked() const;
 
     std::map<std::string, LoadedModel> m_models;
     mutable std::mutex m_mutex;

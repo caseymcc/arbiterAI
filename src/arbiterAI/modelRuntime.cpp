@@ -5,6 +5,8 @@
 #include "arbiterAI/storageManager.h"
 
 #include <llama.h>
+#include <mtmd.h>
+#include "arbiterAI/chatFormat.h"
 #include <ggml.h>
 #include <ggml-backend.h>
 #include <spdlog/spdlog.h>
@@ -433,6 +435,15 @@ ErrorCode ModelRuntime::loadModel(
     // training context from GGUF metadata" — resolved in loadLlamaModel after
     // loading model weights.  For cloud models, fall back to the config value.
     int resolvedContext=contextSize;
+
+    // A config-declared default_context stands in for an unspecified request,
+    // so a load doesn't silently allocate the largest KV cache that fits.
+    if(resolvedContext<=0&&modelInfo->defaultContext>0)
+    {
+        resolvedContext=modelInfo->defaultContext;
+        spdlog::info("Using configured default context {} for model '{}'", resolvedContext, model);
+    }
+
     bool useNativeContext=(resolvedContext<=0&&modelInfo->provider=="llama");
 
     if(resolvedContext<=0&&!useNativeContext)
@@ -522,14 +533,17 @@ ErrorCode ModelRuntime::loadModel(
                 if(anyMissing)
                 {
                     // Check storage quota for total missing file size
-                    int64_t totalDownloadBytes=static_cast<int64_t>(selectedVar->fileSizeMb)*1024*1024;
+                    int64_t totalDownloadBytes=static_cast<int64_t>(selectedVar->totalFileSizeMb())*1024*1024;
                     if(!StorageManager::instance().canDownload(totalDownloadBytes))
                     {
-                        StorageManager::instance().runCleanup();
+                        // m_mutex is held here, so pass the busy set directly:
+                        // the argument-less runCleanup() would call back into
+                        // ModelRuntime and re-enter this same mutex.
+                        StorageManager::instance().runCleanup(snapshotRuntimeStateLocked());
                         if(!StorageManager::instance().canDownload(totalDownloadBytes))
                         {
                             spdlog::error("Insufficient storage to download '{}' variant '{}' ({} MB)",
-                                model, selectedVariant, selectedVar->fileSizeMb);
+                                model, selectedVariant, selectedVar->totalFileSizeMb());
                             return ErrorCode::InsufficientStorage;
                         }
                     }
@@ -586,8 +600,13 @@ ErrorCode ModelRuntime::loadModel(
                 std::vector<std::string> effectiveBackendPriority=resolveBackendPriority(*modelInfo);
 
                 std::string filePath=m_modelsDir+primaryFilename;
+                std::string mmprojPath;
+                if(selectedVar->hasMmproj())
+                {
+                    mmprojPath=m_modelsDir+selectedVar->getMmprojFilename();
+                }
                 ErrorCode loadResult=loadLlamaModel(model, filePath, entry.contextSize, entry.gpuIndices,
-                    fit.maxContextSize, resolvedOptions, effectiveBackendPriority);
+                    fit.maxContextSize, resolvedOptions, effectiveBackendPriority, mmprojPath);
                 if(loadResult!=ErrorCode::Success)
                 {
                     m_models.erase(model);
@@ -704,14 +723,15 @@ ErrorCode ModelRuntime::downloadModel(
     }
 
     // Check storage quota
-    int64_t totalDownloadBytes=static_cast<int64_t>(selectedVar->fileSizeMb)*1024*1024;
+    int64_t totalDownloadBytes=static_cast<int64_t>(selectedVar->totalFileSizeMb())*1024*1024;
     if(!StorageManager::instance().canDownload(totalDownloadBytes))
     {
-        StorageManager::instance().runCleanup();
+        // m_mutex is held here — see the note in loadModel().
+        StorageManager::instance().runCleanup(snapshotRuntimeStateLocked());
         if(!StorageManager::instance().canDownload(totalDownloadBytes))
         {
             spdlog::error("Insufficient storage to download '{}' variant '{}' ({} MB)",
-                model, selectedVariant, selectedVar->fileSizeMb);
+                model, selectedVariant, selectedVar->totalFileSizeMb());
             return ErrorCode::InsufficientStorage;
         }
     }
@@ -879,6 +899,16 @@ ErrorCode ModelRuntime::unloadModel(const std::string &model)
 
     LoadedModel &entry=it->second;
 
+    if(entry.providerManaged)
+    {
+        // The model lives in its provider's cache, not here, so there is
+        // nothing for ModelRuntime to free.  Reporting success would claim the
+        // memory was released when it was not.
+        spdlog::warn("Model '{}' is held by the '{}' provider and cannot be unloaded through ModelRuntime",
+            model, entry.provider);
+        return ErrorCode::NotImplemented;
+    }
+
     if(entry.state==ModelState::Unloaded)
     {
         return ErrorCode::Success;
@@ -1032,6 +1062,37 @@ std::optional<LoadedModel> ModelRuntime::getModelState(const std::string &model)
     return std::nullopt;
 }
 
+RuntimeStateMap ModelRuntime::snapshotRuntimeStateLocked() const
+{
+    // NOTE: caller must hold m_mutex — deliberately does NOT lock.
+
+    RuntimeStateMap states;
+
+    for(const auto &pair:m_models)
+    {
+        const LoadedModel &m=pair.second;
+
+        RuntimeModelState rs;
+        rs.variant=m.variant;
+
+        switch(m.state)
+        {
+            case ModelState::Loaded:      rs.state="Loaded"; break;
+            case ModelState::Ready:       rs.state="Ready"; break;
+            case ModelState::Downloading: rs.state="Downloading"; break;
+            case ModelState::Unloading:   rs.state="Unloading"; break;
+            default:                      rs.state="Unloaded"; break;
+        }
+
+        rs.busy=(m.state==ModelState::Loaded||m.state==ModelState::Ready
+            ||m.state==ModelState::Downloading);
+
+        states[pair.first]=rs;
+    }
+
+    return states;
+}
+
 std::vector<ModelFit> ModelRuntime::getLocalModelCapabilities() const
 {
     SystemInfo hw=HardwareDetector::instance().getSystemInfo();
@@ -1047,6 +1108,18 @@ std::vector<DownloadProgressSnapshot> ModelRuntime::getActiveDownloadSnapshots()
 std::optional<DownloadProgressSnapshot> ModelRuntime::getDownloadSnapshot(const std::string &modelName)
 {
     return m_downloader.getProgressSnapshot(modelName);
+}
+
+bool ModelRuntime::getDownloadFailure(const std::string &modelName, std::string &error)
+{
+    std::shared_ptr<ActiveDownload> state=m_downloader.getDownloadState(modelName);
+    if(!state||state->status!=DownloadStatus::Failed)
+    {
+        return false;
+    }
+
+    error=state->error;
+    return true;
 }
 
 void ModelRuntime::setReadyRamBudget(int mb)
@@ -1592,7 +1665,8 @@ ErrorCode ModelRuntime::loadLlamaModel(
     const std::vector<int> &gpuIndices,
     int maxHardwareContext,
     const RuntimeOptions &options,
-    const std::vector<std::string> &backendPriority)
+    const std::vector<std::string> &backendPriority,
+    const std::string &mmprojPath)
 {
     // Apply Vulkan environment variable overrides before backend init.
     // These are read by ggml-vulkan.cpp via getenv() during device initialization.
@@ -2057,9 +2131,73 @@ ErrorCode ModelRuntime::loadLlamaModel(
         std::string capturedLog=m_llamaLogCapture.str();
         endLlamaLogCapture();
 
+        // Load the multimodal projector (vision/audio encoder) when the variant
+        // ships one.  A missing or broken projector is fatal for the model: the
+        // config declares image input, so loading it text-only would silently
+        // answer image requests from the text alone.
+        mtmd_context *mtmdCtx=nullptr;
+        if(!mmprojPath.empty())
+        {
+            mtmd_context_params mparamsMtmd=mtmd_context_params_default();
+            mparamsMtmd.use_gpu=options.mmprojUseGpu.value_or(true);
+            mparamsMtmd.n_threads=static_cast<int>(std::thread::hardware_concurrency());
+            mparamsMtmd.print_timings=false;
+
+            // Token budget per image.  Left at the GGUF-provided defaults unless
+            // the config overrides them: Qwen-VL, for instance, needs a floor of
+            // 1024 for reliable grounding/OCR, at proportionally higher cost.
+            if(options.imageMinTokens.has_value())
+            {
+                mparamsMtmd.image_min_tokens=options.imageMinTokens.value();
+            }
+            if(options.imageMaxTokens.has_value())
+            {
+                mparamsMtmd.image_max_tokens=options.imageMaxTokens.value();
+            }
+
+            mtmdCtx=mtmd_init_from_file(mmprojPath.c_str(), llamaModel, mparamsMtmd);
+            if(!mtmdCtx)
+            {
+                m_lastLoadError=LoadErrorDetail{};
+                m_lastLoadError.reason=LoadFailureReason::BackendError;
+                m_lastLoadError.summary="Failed to load multimodal projector: "+mmprojPath;
+                m_lastLoadError.suggestion="Verify the mmproj file downloaded correctly and matches this "
+                    "model. If the GPU backend is unstable for the vision encoder, set "
+                    "runtime_options.mmproj_use_gpu=false to run it on CPU.";
+                m_lastLoadError.action="redownload";
+                m_lastLoadError.recoverable=true;
+
+                spdlog::error("Failed to load multimodal projector for model '{}': {}", model, mmprojPath);
+                llama_free(llamaCtx);
+                llama_model_free(llamaModel);
+                return ErrorCode::ModelLoadError;
+            }
+
+            spdlog::info("Loaded multimodal projector for '{}' ({}, gpu={}, vision={}, audio={})",
+                model, mmprojPath, mparamsMtmd.use_gpu?"on":"off",
+                mtmd_support_vision(mtmdCtx)?"yes":"no",
+                mtmd_support_audio(mtmdCtx)?"yes":"no");
+        }
+
+        // Derive the response format from the model's own chat template.  A
+        // model without a usable template simply gets none, and the caller
+        // falls back to the built-in prompt path.
+        std::shared_ptr<ChatFormat> chatFormat=ChatFormat::create(llamaModel);
+        if(chatFormat)
+        {
+            spdlog::info("Chat format for '{}' derived from its template (source: {})",
+                model, chatFormat->source().substr(0, 60));
+        }
+        else
+        {
+            spdlog::info("Model '{}' has no usable chat template; using the built-in prompt path", model);
+        }
+
         LoadedModel &entry=m_models[model];
         entry.llamaModel=llamaModel;
         entry.llamaCtx=llamaCtx;
+        entry.mtmdCtx=mtmdCtx;
+        entry.chatFormat=std::move(chatFormat);
         entry.maxContextSize=nativeContext;
         entry.contextSize=static_cast<int>(llama_n_ctx(llamaCtx));
 
@@ -2090,6 +2228,14 @@ ErrorCode ModelRuntime::loadLlamaModel(
 
 void ModelRuntime::freeLlamaModel(LoadedModel &entry)
 {
+    // Drop before the model: the templates were built from it.
+    entry.chatFormat.reset();
+
+    if(entry.mtmdCtx)
+    {
+        mtmd_free(entry.mtmdCtx);
+        entry.mtmdCtx=nullptr;
+    }
     if(entry.llamaCtx)
     {
         llama_free(entry.llamaCtx);
@@ -2193,6 +2339,94 @@ llama_context *ModelRuntime::getLlamaContext(const std::string &model) const
     if(it!=m_models.end()&&it->second.state==ModelState::Loaded)
     {
         return it->second.llamaCtx;
+    }
+    return nullptr;
+}
+
+void ModelRuntime::registerProviderModel(const std::string &model,
+    const std::string &provider,
+    const std::string &mode,
+    int ramMb)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it!=m_models.end()&&!it->second.providerManaged)
+    {
+        // A ModelRuntime-managed entry owns this name; never shadow it.
+        return;
+    }
+
+    LoadedModel &entry=m_models[model];
+    entry.modelName=model;
+    entry.provider=provider;
+    entry.mode=mode;
+    entry.providerManaged=true;
+    entry.state=ModelState::Loaded;
+    entry.ramUsageMb=ramMb;
+    entry.lastUsed=std::chrono::steady_clock::now();
+
+    spdlog::info("Provider '{}' loaded model '{}' (mode={}{})",
+        provider, model, mode.empty()?"unknown":mode,
+        ramMb>0?fmt::format(", ~{}MB RAM", ramMb):"");
+}
+
+void ModelRuntime::unregisterProviderModel(const std::string &model)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it==m_models.end()||!it->second.providerManaged)
+    {
+        return;
+    }
+
+    spdlog::info("Provider model '{}' released", model);
+    m_models.erase(it);
+}
+
+ErrorCode ModelRuntime::cancelDownload(const std::string &model)
+{
+    if(!m_downloader.cancelDownload(model))
+    {
+        return ErrorCode::ModelNotFound;
+    }
+
+    // The download thread removes the partial file and releases its slot as it
+    // unwinds; drop the placeholder entry so the model reads as Unloaded again.
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it=m_models.find(model);
+        if(it!=m_models.end()&&it->second.state==ModelState::Downloading)
+        {
+            m_models.erase(it);
+        }
+    }
+
+    spdlog::info("Cancelled download for model '{}'", model);
+    return ErrorCode::Success;
+}
+
+mtmd_context *ModelRuntime::getMtmdContext(const std::string &model) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it!=m_models.end()&&it->second.state==ModelState::Loaded)
+    {
+        return it->second.mtmdCtx;
+    }
+    return nullptr;
+}
+
+std::shared_ptr<ChatFormat> ModelRuntime::getChatFormat(const std::string &model) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it!=m_models.end()&&it->second.state==ModelState::Loaded)
+    {
+        return it->second.chatFormat;
     }
     return nullptr;
 }

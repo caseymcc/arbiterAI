@@ -59,5 +59,12 @@
         "directory": "",
         "rotate_hour": 0,
         "retain_days": 7
+    },
+
+    "mastermind_quiet": {
+        "enabled": false,
+        "socket": "/run/mastermind/locks.sock",
+        "poll_interval_ms": 1000,
+        "pause_on_pending": true
     }
 }

@@ -30,7 +30,7 @@
           "provider": {
             "type": "string",
             "description": "Model provider/service",
-            "enum": ["anthropic", "llama", "openai", "deepseek", "openrouter", "mock", "whisper", "stable-diffusion", "vibevoice", "orpheus", "sherpa-onnx"]
+            "enum": ["anthropic", "llama", "openai", "deepseek", "openrouter", "mock", "whisper", "stable-diffusion", "vibevoice", "orpheus", "sherpa-onnx", "onnx-genai"]
           },
           "ranking": {
             "type": "integer",
@@ -44,6 +44,16 @@
             "description": "Model modality. Routes requests to the matching endpoint/method: chat completions, embeddings, speech-to-text (transcription), text-to-speech (speech), or image generation (image).",
             "enum": ["chat", "embedding", "transcription", "speech", "image"],
             "default": "chat"
+          },
+          "input_modalities": {
+            "type": "array",
+            "description": "Content types this model accepts as input. Chat models default to text only; vision-language models add \"image\". Advertised on /v1/models and used to reject unsupported content.",
+            "items": {
+              "type": "string",
+              "enum": ["text", "image", "audio"]
+            },
+            "uniqueItems": true,
+            "default": ["text"]
           },
           "api_base": {
             "type": "string",
@@ -107,6 +117,11 @@
           "context_window": {
             "type": "integer",
             "description": "Context window size in tokens",
+            "minimum": 0
+          },
+          "default_context": {
+            "type": "integer",
+            "description": "Context size to allocate when a load request doesn't specify one. Without it, a load defaults to the largest context that fits available VRAM (capped by context_scaling.max_context), which can pin far more KV cache than a workload needs. An explicit context_size on the load request still overrides this, up to the hardware/model limit.",
             "minimum": 0
           },
           "max_tokens": {
@@ -260,6 +275,32 @@
                     "required": ["url", "filename"]
                   },
                   "minItems": 1
+                },
+                "mmproj": {
+                  "type": "object",
+                  "description": "Multimodal projector (vision/audio encoder) GGUF paired with this variant. Downloaded alongside the model and loaded by libmtmd; required for models that declare \"image\" in input_modalities. When the projector is GPU-offloaded (runtime_options.mmproj_use_gpu, default true) its size should be included in min_vram_mb.",
+                  "properties": {
+                    "url": {
+                      "type": "string",
+                      "format": "uri",
+                      "description": "Download URL"
+                    },
+                    "sha256": {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{64}$",
+                      "description": "SHA256 checksum"
+                    },
+                    "filename": {
+                      "type": "string",
+                      "description": "Local filename for the downloaded projector"
+                    },
+                    "file_size_mb": {
+                      "type": "integer",
+                      "description": "Projector file size in MB",
+                      "minimum": 0
+                    }
+                  },
+                  "required": ["url", "filename"]
                 }
               }
             }
@@ -303,6 +344,20 @@
               "override_tensor": {
                 "type": "string",
                 "description": "Tensor override pattern (-ot) for routing tensors to CPU/GPU"
+              },
+              "mmproj_use_gpu": {
+                "type": "boolean",
+                "description": "Offload the multimodal projector to the GPU (inverse of --no-mmproj-offload). Set false to run the vision encoder on CPU when the GPU backend is unstable for it."
+              },
+              "image_min_tokens": {
+                "type": "integer",
+                "description": "Minimum tokens an image expands to (--image-min-tokens). Vision models with dynamic resolution read a default from GGUF metadata; Qwen-VL needs at least 1024 for reliable grounding/OCR. Higher = more accurate and more expensive.",
+                "minimum": 1
+              },
+              "image_max_tokens": {
+                "type": "integer",
+                "description": "Maximum tokens an image expands to (--image-max-tokens). Caps prompt cost for large images.",
+                "minimum": 1
               }
             },
             "additionalProperties": false
@@ -318,8 +373,8 @@
           },
           "api_format": {
             "type": "string",
-            "description": "Output format produced by the model. When set (e.g. 'harmony'), the server converts the model's native output to standard OpenAI API format so clients don't need to understand the model's native format.",
-            "enum": ["", "harmony"],
+            "description": "Output format produced by the model. When set, the server converts the model's native output to standard OpenAI API format so clients don't need to understand it. 'harmony' = gpt-oss channel format; 'think_tags' = reasoning wrapped in <think>...</think> (Qwen3 Thinking, DeepSeek-R1 distills), split out into reasoning_content.",
+            "enum": ["", "harmony", "think_tags"],
             "default": ""
           },
           "whisper_options": {
@@ -371,6 +426,26 @@
               }
             },
             "additionalProperties": false
+          },
+          "onnx_options": {
+            "type": "object",
+            "description": "ONNX Runtime GenAI settings (provider: onnx-genai). execution_providers selects the accelerator at runtime — omit it to use whatever the model's genai_config.json specifies.",
+            "properties": {
+              "execution_providers": {
+                "type": "array",
+                "description": "Ordered execution providers, e.g. [\"VitisAI\"] for the Ryzen AI NPU or [\"CPU\"].",
+                "items": { "type": "string" }
+              },
+              "provider_options": {
+                "type": "object",
+                "description": "Per-provider key/value options, keyed by provider name."
+              },
+              "max_length": {
+                "type": "integer",
+                "description": "Hard cap on prompt + generated tokens.",
+                "minimum": 1
+              }
+            }
           },
           "sherpa_options": {
             "type": "object",

@@ -14,11 +14,13 @@ option(ARBITERAI_ENABLE_STABLE_DIFFUSION "Enable local stable-diffusion.cpp imag
 option(ARBITERAI_ENABLE_VIBEVOICE "Enable local vibevoice.cpp text-to-speech support" ON)
 option(ARBITERAI_ENABLE_ORPHEUS "Enable local Orpheus TTS via a dlopen'd chatllm.cpp engine library" OFF)
 option(ARBITERAI_ENABLE_SHERPA "Enable local audio (STT / speaker embedding / audio tagging) via sherpa-onnx" ON)
+option(ARBITERAI_ENABLE_ONNX_GENAI "Enable local inference via ONNX Runtime GenAI (CPU/GPU now, Ryzen AI NPU when its execution provider is available)" OFF)
 
 # Map each enabled engine onto its vcpkg manifest feature (see vcpkg.json).
 # ARBITERAI_ENABLE_LLAMA has no entry: llama-cpp is a base dependency, not a feature.
 foreach(_pair "WHISPER:whisper" "STABLE_DIFFUSION:stable-diffusion"
-              "VIBEVOICE:vibevoice" "ORPHEUS:orpheus" "SHERPA:sherpa-onnx")
+              "VIBEVOICE:vibevoice" "ORPHEUS:orpheus" "SHERPA:sherpa-onnx"
+              "ONNX_GENAI:onnx-genai")
     string(REPLACE ":" ";" _pair "${_pair}")
     list(GET _pair 0 _opt)
     list(GET _pair 1 _feature)
@@ -77,6 +79,15 @@ find_package(nlohmann_json_schema_validator CONFIG REQUIRED)
 find_package(cxxopts CONFIG REQUIRED)
 if(ARBITERAI_ENABLE_LLAMA)
     find_package(llama CONFIG REQUIRED)
+    # libmtmd (multimodal projector) ships with llama.cpp but is not part of the
+    # llama CMake export set, so locate the library and headers directly.
+    find_path(MTMD_INCLUDE_DIR NAMES mtmd.h REQUIRED)
+    find_library(MTMD_LIBRARY NAMES mtmd REQUIRED)
+    # llama.cpp's common utility library, used for chat-template-driven format
+    # detection and response parsing (common_chat_*).  Private to arbiterAI:
+    # these headers must not appear in any public arbiterAI header.
+    find_path(LLAMA_COMMON_INCLUDE_DIR NAMES chat.h PATH_SUFFIXES llama-common REQUIRED)
+    find_library(LLAMA_COMMON_LIBRARY NAMES llama-common REQUIRED)
 endif()
 if(ARBITERAI_ENABLE_WHISPER)
     find_package(whisper CONFIG REQUIRED)
@@ -107,6 +118,12 @@ if(ARBITERAI_ENABLE_SHERPA)
         list(APPEND SHERPA_ONNX_LIBS ${SHERPA_LIB_kissfft-float})
     endif()
 endif()
+if(ARBITERAI_ENABLE_ONNX_GENAI)
+    # Prebuilt release: a header plus one shared library that dlopen's its
+    # execution providers.  It must be deployed alongside the binary.
+    find_path(ONNX_GENAI_INCLUDE_DIR NAMES ort_genai.h REQUIRED)
+    find_library(ONNX_GENAI_LIBRARY NAMES onnxruntime-genai REQUIRED)
+endif()
 find_package(libgit2 CONFIG REQUIRED)
 find_package(Threads REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
@@ -117,6 +134,10 @@ find_package(httplib CONFIG REQUIRED)
 set(arbiterai_src
     ./src/arbiterAI/arbiterAI.h
     ./src/arbiterAI/arbiterAI.cpp
+    ./src/arbiterAI/base64.h
+    ./src/arbiterAI/base64.cpp
+    ./src/arbiterAI/thinkTags.h
+    ./src/arbiterAI/thinkTags.cpp
     ./src/arbiterAI/chatClient.h
     ./src/arbiterAI/chatClient.cpp
     ./src/arbiterAI/cacheManager.h
@@ -139,6 +160,10 @@ set(arbiterai_src
     ./src/arbiterAI/telemetryCollector.cpp
     ./src/arbiterAI/storageManager.h
     ./src/arbiterAI/storageManager.cpp
+    ./src/arbiterAI/computeGate.h
+    ./src/arbiterAI/computeGate.cpp
+    ./src/arbiterAI/hostLockWatcher.h
+    ./src/arbiterAI/hostLockWatcher.cpp
     ./src/arbiterAI/providers/baseProvider.h
     ./src/arbiterAI/providers/baseProvider.cpp
     ./src/arbiterAI/providers/openai.h
@@ -155,6 +180,8 @@ set(arbiterai_src
 
 if(ARBITERAI_ENABLE_LLAMA)
     list(APPEND arbiterai_src
+        ./src/arbiterAI/chatFormat.h
+        ./src/arbiterAI/chatFormat.cpp
         ./src/arbiterAI/modelRuntime.h
         ./src/arbiterAI/modelRuntime.cpp
         ./src/arbiterAI/inferenceScheduler.h
@@ -193,11 +220,30 @@ if(ARBITERAI_ENABLE_ORPHEUS)
     )
 endif()
 
+if(ARBITERAI_ENABLE_ONNX_GENAI)
+    list(APPEND arbiterai_src
+        ./src/arbiterAI/providers/onnxGenai.h
+        ./src/arbiterAI/providers/onnxGenai.cpp
+    )
+endif()
+
 if(ARBITERAI_ENABLE_SHERPA)
     list(APPEND arbiterai_src
         ./src/arbiterAI/providers/sherpaOnnx.h
         ./src/arbiterAI/providers/sherpaOnnx.cpp
     )
+endif()
+
+if(ARBITERAI_ENABLE_LLAMA)
+    # llama.cpp compiles its generated build-info into an OBJECT library, whose
+    # objects never reach the installed libllama-common.a.  Supplying them from
+    # a separate archive keeps the definitions out of libarbiterai.a, which the
+    # linker has already passed by the time it needs them.
+    add_library(arbiterai_llama_buildinfo STATIC ./src/arbiterAI/llamaBuildInfo.cpp)
+    target_include_directories(arbiterai_llama_buildinfo PRIVATE
+        ${LLAMA_COMMON_INCLUDE_DIR}
+        ${CMAKE_CURRENT_BINARY_DIR}/generated)
+    set_property(TARGET arbiterai_llama_buildinfo PROPERTY POSITION_INDEPENDENT_CODE ON)
 endif()
 
 # Add library
@@ -230,6 +276,10 @@ if(ARBITERAI_ENABLE_STABLE_DIFFUSION)
     target_compile_definitions(arbiterai PUBLIC ARBITERAI_ENABLE_STABLE_DIFFUSION=1)
 endif()
 
+if(ARBITERAI_ENABLE_LLAMA)
+    target_include_directories(arbiterai PRIVATE ${MTMD_INCLUDE_DIR} ${LLAMA_COMMON_INCLUDE_DIR})
+endif()
+
 if(ARBITERAI_ENABLE_VIBEVOICE)
     target_include_directories(arbiterai PRIVATE ${VIBEVOICE_INCLUDE_DIR})
     target_compile_definitions(arbiterai PUBLIC ARBITERAI_ENABLE_VIBEVOICE=1)
@@ -244,15 +294,26 @@ if(ARBITERAI_ENABLE_SHERPA)
     target_compile_definitions(arbiterai PUBLIC ARBITERAI_ENABLE_SHERPA=1)
 endif()
 
+if(ARBITERAI_ENABLE_ONNX_GENAI)
+    target_include_directories(arbiterai PRIVATE ${ONNX_GENAI_INCLUDE_DIR})
+    target_compile_definitions(arbiterai PUBLIC ARBITERAI_ENABLE_ONNX_GENAI=1)
+endif()
+
 target_link_libraries(arbiterai
     PUBLIC
         cpr::cpr
         nlohmann_json::nlohmann_json
+        $<$<BOOL:${ARBITERAI_ENABLE_LLAMA}>:${MTMD_LIBRARY}>
+        $<$<BOOL:${ARBITERAI_ENABLE_LLAMA}>:${LLAMA_COMMON_LIBRARY}>
+        # Must follow llama-common: it references these symbols, and a static
+        # archive only resolves against libraries listed after it.
+        $<$<BOOL:${ARBITERAI_ENABLE_LLAMA}>:arbiterai_llama_buildinfo>
         $<$<BOOL:${ARBITERAI_ENABLE_LLAMA}>:llama>
         $<$<BOOL:${ARBITERAI_ENABLE_WHISPER}>:whisper>
         $<$<BOOL:${ARBITERAI_ENABLE_STABLE_DIFFUSION}>:stable-diffusion>
         $<$<BOOL:${ARBITERAI_ENABLE_STABLE_DIFFUSION}>:ZLIB::ZLIB>
         $<$<BOOL:${ARBITERAI_ENABLE_VIBEVOICE}>:${VIBEVOICE_LIBRARY}>
+        $<$<BOOL:${ARBITERAI_ENABLE_ONNX_GENAI}>:${ONNX_GENAI_LIBRARY}>
         libgit2::libgit2package
     PRIVATE
         spdlog::spdlog
@@ -279,6 +340,8 @@ endif()
         tests/modelDownloaderTests.cpp
         tests/configDownloaderTests.cpp
         tests/arbiterAITests.cpp
+        tests/contentPartsTests.cpp
+        tests/thinkTagsTests.cpp
         tests/chatClientTests.cpp
         tests/providerTests.cpp
         tests/mockProviderTests.cpp
@@ -286,12 +349,14 @@ endif()
         tests/telemetryCollectorTests.cpp
         tests/storageManagerTests.cpp
         tests/serverConnectTests.cpp
+        tests/hostLockWatcherTests.cpp
     )
 
     if(ARBITERAI_ENABLE_LLAMA)
         target_sources(arbiterai_tests PRIVATE
             tests/modelRuntimeTests.cpp
             tests/llamaProviderTests.cpp
+            tests/chatFormatTests.cpp
             tests/inferenceSchedulerTests.cpp
         )
     endif()
