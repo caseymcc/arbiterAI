@@ -164,6 +164,8 @@ set(arbiterai_src
     ./src/arbiterAI/computeGate.cpp
     ./src/arbiterAI/hostLockWatcher.h
     ./src/arbiterAI/hostLockWatcher.cpp
+    ./src/arbiterAI/quietMode.h
+    ./src/arbiterAI/quietMode.cpp
     ./src/arbiterAI/providers/baseProvider.h
     ./src/arbiterAI/providers/baseProvider.cpp
     ./src/arbiterAI/providers/openai.h

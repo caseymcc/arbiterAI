@@ -42,6 +42,7 @@ public:
     HostLockWatcher(const HostLockWatcher &)=delete;
     HostLockWatcher &operator=(const HostLockWatcher &)=delete;
 
+    /// Polls once before returning, then keeps polling on a thread.
     void start();
     void stop();
 

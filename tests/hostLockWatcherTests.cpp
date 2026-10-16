@@ -2,6 +2,7 @@
 
 #include "arbiterAI/computeGate.h"
 #include "arbiterAI/hostLockWatcher.h"
+#include "arbiterAI/quietMode.h"
 
 #include <nlohmann/json.hpp>
 
@@ -13,6 +14,7 @@
 #include <atomic>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -330,6 +332,114 @@ TEST(HostLockWatcherTest, LostSocketReopensGate)
     EXPECT_TRUE(waitFor([]() { return !ComputeGate::instance().isClosed(); }));
 
     watcher.stop();
+}
+
+TEST(HostLockWatcherTest, StartReflectsQuietBeforeReturning)
+{
+    FakeLockSocket socket;
+    socket.setResponse({{"id", 1}, {"result", lockStatus(true, false)}});
+
+    HostLockWatcherConfig config;
+    config.socketPath=socket.path();
+    config.pollInterval=std::chrono::milliseconds(60000);
+
+    HostLockWatcher watcher(config);
+    watcher.start();
+    EXPECT_TRUE(ComputeGate::instance().isClosed());
+
+    watcher.stop();
+    EXPECT_FALSE(ComputeGate::instance().isClosed());
+}
+
+namespace
+{
+
+nlohmann::json quietConfig(bool enabled, const std::string &socketPath)
+{
+    return {
+        {"port", 8080},
+        {"mastermind_quiet", {
+            {"enabled", enabled},
+            {"socket", socketPath},
+            {"poll_interval_ms", 50},
+            {"pause_on_pending", true}
+        }}
+    };
+}
+
+void writeConfig(const std::filesystem::path &path, const nlohmann::json &config, int generation)
+{
+    {
+        std::ofstream file(path);
+        file<<config.dump(4);
+    }
+    // Distinct mtimes even on coarse-timestamp filesystems.
+    std::filesystem::last_write_time(path,
+        std::filesystem::file_time_type::clock::now()+std::chrono::seconds(generation));
+}
+
+} // namespace
+
+TEST(QuietModeTest, ParseConfig)
+{
+    HostLockWatcherConfig config;
+    EXPECT_FALSE(QuietMode::parseConfig(nlohmann::json::object(), config));
+    EXPECT_FALSE(QuietMode::parseConfig(quietConfig(false, "/x.sock"), config));
+
+    ASSERT_TRUE(QuietMode::parseConfig(quietConfig(true, "/x.sock"), config));
+    EXPECT_EQ(config.socketPath, "/x.sock");
+    EXPECT_EQ(config.pollInterval, std::chrono::milliseconds(50));
+    EXPECT_TRUE(config.pauseOnPending);
+}
+
+TEST(QuietModeTest, ApplyStartsAndStopsWatcher)
+{
+    FakeLockSocket socket;
+    socket.setResponse({{"id", 1}, {"result", lockStatus(true, false)}});
+
+    QuietMode quiet;
+    quiet.apply(quietConfig(true, socket.path()));
+    EXPECT_TRUE(quiet.isWatching());
+    EXPECT_TRUE(ComputeGate::instance().isClosed());
+
+    quiet.apply(quietConfig(true, socket.path()));
+    EXPECT_TRUE(ComputeGate::instance().isClosed());
+
+    quiet.apply(quietConfig(false, socket.path()));
+    EXPECT_FALSE(quiet.isWatching());
+    EXPECT_FALSE(ComputeGate::instance().isClosed());
+}
+
+TEST(QuietModeTest, FollowsConfigFile)
+{
+    FakeLockSocket socket;
+    socket.setResponse({{"id", 1}, {"result", lockStatus(true, false)}});
+
+    std::filesystem::path path=std::filesystem::temp_directory_path()/
+        ("arbiterai-quiet-config-"+std::to_string(::getpid())+".json");
+    writeConfig(path, nlohmann::json{{"port", 8080}}, 0);
+
+    QuietMode quiet;
+    quiet.apply(nlohmann::json{{"port", 8080}});
+    quiet.watchConfigFile(path.string(), std::chrono::milliseconds(50));
+    EXPECT_FALSE(quiet.isWatching());
+
+    writeConfig(path, quietConfig(true, socket.path()), 1);
+    EXPECT_TRUE(waitFor([&quiet]() { return quiet.isWatching()&&ComputeGate::instance().isClosed(); }));
+
+    {
+        std::ofstream file(path);
+        file<<"{ not json";
+    }
+    std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now()+std::chrono::seconds(2));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_TRUE(quiet.isWatching());
+
+    writeConfig(path, quietConfig(false, socket.path()), 3);
+    EXPECT_TRUE(waitFor([&quiet]() { return !quiet.isWatching()&&!ComputeGate::instance().isClosed(); }));
+
+    quiet.stop();
+    std::filesystem::remove(path);
 }
 
 } // namespace arbiterAI

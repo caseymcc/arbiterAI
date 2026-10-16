@@ -144,6 +144,10 @@ pauses between tokens with its KV cache intact, and loaded models stay resident.
 Streaming clients receive `: status: paused - ...` keepalive comments while held. If the socket can't be
 read, nothing is held.
 
+Startup models are held too: if quiet mode is on when the server starts, it comes up and serves right away
+and loads its startup models once quiet mode ends. The section is re-read whenever the config file changes
+on disk, so enabling, disabling or retuning it takes effect without a restart.
+
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | `bool` | `false` | Watch the master-mind quiet lock |

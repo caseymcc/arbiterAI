@@ -28,15 +28,20 @@ HostLockWatcher::~HostLockWatcher()
 
 void HostLockWatcher::start()
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
 
-    if(m_running)
-        return;
-
-    m_running=true;
-    m_thread=std::thread(&HostLockWatcher::run, this);
+        if(m_running)
+            return;
+        m_running=true;
+    }
     spdlog::info("[host-locks] watching master-mind quiet mode on {} (every {}ms, pause on pending: {})",
         m_config.socketPath, m_config.pollInterval.count(), m_config.pauseOnPending);
+
+    // First poll before returning, so the gate already reflects the host when
+    // the caller goes on (e.g. to load startup models).
+    pollOnce();
+    m_thread=std::thread(&HostLockWatcher::run, this);
 }
 
 void HostLockWatcher::stop()
@@ -60,13 +65,15 @@ void HostLockWatcher::run()
 {
     std::unique_lock<std::mutex> lock(m_mutex);
 
-    while(m_running)
+    while(true)
     {
+        m_cv.wait_for(lock, m_config.pollInterval, [this]() { return !m_running; });
+        if(!m_running)
+            break;
+
         lock.unlock();
         pollOnce();
         lock.lock();
-
-        m_cv.wait_for(lock, m_config.pollInterval, [this]() { return !m_running; });
     }
 }
 

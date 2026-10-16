@@ -7,7 +7,8 @@
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/storageManager.h"
 #include "arbiterAI/inferenceScheduler.h"
-#include "arbiterAI/hostLockWatcher.h"
+#include "arbiterAI/quietMode.h"
+#include "arbiterAI/computeGate.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -18,6 +19,7 @@
 #include <iostream>
 #include <memory>
 #include <chrono>
+#include <atomic>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -312,6 +314,8 @@ void scheduleStartupLoadAfterDownload(
                 selection.model,
                 accelerator.empty()?"legacy startup":accelerator);
 
+            arbiterAI::ComputeGate::instance().waitOpen();
+
             arbiterAI::RuntimeOptions opts=selection.runtimeOptions;
             arbiterAI::ErrorCode loadErr=arbiterAI::ArbiterAI::instance().loadModel(
                 selection.model,
@@ -377,6 +381,8 @@ void scheduleStartupModelLoadAfterDownload(const StartupModelEntry &entry)
             }
 
             spdlog::info("Startup model '{}' finished downloading; loading now", entry.model);
+
+            arbiterAI::ComputeGate::instance().waitOpen();
 
             arbiterAI::RuntimeOptions opts=entry.runtimeOptions;
             arbiterAI::ErrorCode loadErr=arbiterAI::ArbiterAI::instance().loadModel(
@@ -547,14 +553,6 @@ int main(int argc, char *argv[])
     int logRotateHour=logCfg.value("rotate_hour", 0);
     int logRetainDays=logCfg.value("retain_days", 7);
 
-    // master-mind quiet mode (optional): hold local compute while the host must be quiet
-    nlohmann::json quietCfg=cfg.value("mastermind_quiet", nlohmann::json::object());
-    bool quietWatchEnabled=quietCfg.value("enabled", false);
-    arbiterAI::HostLockWatcherConfig quietWatchConfig;
-    quietWatchConfig.socketPath=quietCfg.value("socket", quietWatchConfig.socketPath);
-    quietWatchConfig.pollInterval=std::chrono::milliseconds(quietCfg.value("poll_interval_ms", 1000));
-    quietWatchConfig.pauseOnPending=quietCfg.value("pause_on_pending", true);
-
     if(logRotateHour<0||logRotateHour>23) logRotateHour=0;
     if(logRetainDays<1) logRetainDays=1;
 
@@ -695,97 +693,125 @@ int main(int argc, char *argv[])
         spdlog::info("Max concurrent downloads set to {}", maxDownloads);
     }
 
+    // ── master-mind quiet mode (optional) ────────────────────────
+    // Applied before startup loads so they wait while the host must stay
+    // quiet. The section is re-read whenever the config file changes.
+    arbiterAI::QuietMode quietMode;
+    quietMode.apply(cfg);
+    quietMode.watchConfigFile(configPath);
+
     // ── Load startup models ─────────────────────────────────────
-    arbiterAI::HardwareDetector::instance().refresh();
-    arbiterAI::SystemInfo startupHardware=arbiterAI::HardwareDetector::instance().getSystemInfo();
-
-    // New format: startup_models array (preferred)
-    std::vector<StartupModelEntry> startupModels=parseStartupModels(cfg);
-
-    if(!startupModels.empty())
+    auto loadStartupModels=[&]()
     {
-        for(const StartupModelEntry &entry:startupModels)
+        arbiterAI::HardwareDetector::instance().refresh();
+        arbiterAI::SystemInfo startupHardware=arbiterAI::HardwareDetector::instance().getSystemInfo();
+
+        // New format: startup_models array (preferred)
+        std::vector<StartupModelEntry> startupModels=parseStartupModels(cfg);
+
+        if(!startupModels.empty())
         {
-            std::string devicesStr;
-            if(!entry.devices.empty())
+            for(const StartupModelEntry &entry:startupModels)
             {
-                for(size_t i=0; i<entry.devices.size(); ++i)
+                std::string devicesStr;
+                if(!entry.devices.empty())
                 {
-                    if(i>0) devicesStr+=", ";
-                    devicesStr+=std::to_string(entry.devices[i]);
+                    for(size_t i=0; i<entry.devices.size(); ++i)
+                    {
+                        if(i>0) devicesStr+=", ";
+                        devicesStr+=std::to_string(entry.devices[i]);
+                    }
+                }
+                else
+                {
+                    devicesStr="auto";
+                }
+
+                spdlog::info("Loading startup model: {} (variant: {}, devices: [{}])",
+                    entry.model, entry.variant.empty()?"auto":entry.variant, devicesStr);
+
+                arbiterAI::RuntimeOptions startupOpts=entry.runtimeOptions;
+                arbiterAI::ErrorCode loadErr=ai.loadModel(
+                    entry.model, entry.variant, entry.contextSize, &startupOpts, entry.devices);
+
+                if(loadErr==arbiterAI::ErrorCode::Success)
+                {
+                    spdlog::info("Startup model '{}' loaded successfully", entry.model);
+                }
+                else if(loadErr==arbiterAI::ErrorCode::ModelDownloading)
+                {
+                    spdlog::info("Startup model '{}' is downloading...", entry.model);
+                    scheduleStartupModelLoadAfterDownload(entry);
+                }
+                else
+                {
+                    spdlog::warn("Failed to load startup model '{}' (error={})", entry.model, static_cast<int>(loadErr));
                 }
             }
-            else
-            {
-                devicesStr="auto";
-            }
+        }
+        else
+        {
+            // Legacy format: startup_defaults keyed by accelerator
+            std::string selectedAccelerator;
+            StartupDefaultSelection startupSelection=selectStartupDefault(
+                startupHardware,
+                startupDefaults,
+                defaultBackendPriority,
+                defaultModel,
+                defaultVariant,
+                selectedAccelerator);
 
-            spdlog::info("Loading startup model: {} (variant: {}, devices: [{}])",
-                entry.model, entry.variant.empty()?"auto":entry.variant, devicesStr);
+            if(!startupSelection.model.empty())
+            {
+                if(selectedAccelerator.empty())
+                {
+                    spdlog::info("Loading legacy default model: {} (variant: {})", startupSelection.model, startupSelection.variant.empty()?"auto":startupSelection.variant);
+                }
+                else
+                {
+                    spdlog::info("Loading startup default model for {}: {} (variant: {})", selectedAccelerator, startupSelection.model, startupSelection.variant.empty()?"auto":startupSelection.variant);
+                }
 
-            arbiterAI::RuntimeOptions startupOpts=entry.runtimeOptions;
-            arbiterAI::ErrorCode loadErr=ai.loadModel(
-                entry.model, entry.variant, entry.contextSize, &startupOpts, entry.devices);
+                arbiterAI::RuntimeOptions startupOpts=startupSelection.runtimeOptions;
+                arbiterAI::ErrorCode loadErr=ai.loadModel(
+                    startupSelection.model,
+                    startupSelection.variant,
+                    startupSelection.contextSize,
+                    &startupOpts);
 
-            if(loadErr==arbiterAI::ErrorCode::Success)
-            {
-                spdlog::info("Startup model '{}' loaded successfully", entry.model);
-            }
-            else if(loadErr==arbiterAI::ErrorCode::ModelDownloading)
-            {
-                spdlog::info("Startup model '{}' is downloading...", entry.model);
-                scheduleStartupModelLoadAfterDownload(entry);
-            }
-            else
-            {
-                spdlog::warn("Failed to load startup model '{}' (error={})", entry.model, static_cast<int>(loadErr));
+                if(loadErr==arbiterAI::ErrorCode::Success)
+                {
+                    spdlog::info("Startup default model '{}' loaded successfully", startupSelection.model);
+                }
+                else if(loadErr==arbiterAI::ErrorCode::ModelDownloading)
+                {
+                    spdlog::info("Startup default model '{}' is downloading...", startupSelection.model);
+                    scheduleStartupLoadAfterDownload(startupSelection, selectedAccelerator);
+                }
+                else
+                {
+                    spdlog::warn("Failed to load startup default model '{}' (error={})", startupSelection.model, static_cast<int>(loadErr));
+                }
             }
         }
+    };
+
+    std::atomic<bool> stopping{false};
+    std::thread deferredStartupLoad;
+
+    if(arbiterAI::ComputeGate::instance().isClosed())
+    {
+        spdlog::info("Startup model loads deferred until compute resumes ({})",
+            arbiterAI::ComputeGate::instance().reason());
+        deferredStartupLoad=std::thread([&loadStartupModels, &stopping]()
+        {
+            if(arbiterAI::ComputeGate::instance().waitOpen([&stopping]() { return stopping.load(); }))
+                loadStartupModels();
+        });
     }
     else
     {
-        // Legacy format: startup_defaults keyed by accelerator
-        std::string selectedAccelerator;
-        StartupDefaultSelection startupSelection=selectStartupDefault(
-            startupHardware,
-            startupDefaults,
-            defaultBackendPriority,
-            defaultModel,
-            defaultVariant,
-            selectedAccelerator);
-
-        if(!startupSelection.model.empty())
-        {
-            if(selectedAccelerator.empty())
-            {
-                spdlog::info("Loading legacy default model: {} (variant: {})", startupSelection.model, startupSelection.variant.empty()?"auto":startupSelection.variant);
-            }
-            else
-            {
-                spdlog::info("Loading startup default model for {}: {} (variant: {})", selectedAccelerator, startupSelection.model, startupSelection.variant.empty()?"auto":startupSelection.variant);
-            }
-
-            arbiterAI::RuntimeOptions startupOpts=startupSelection.runtimeOptions;
-            arbiterAI::ErrorCode loadErr=ai.loadModel(
-                startupSelection.model,
-                startupSelection.variant,
-                startupSelection.contextSize,
-                &startupOpts);
-
-            if(loadErr==arbiterAI::ErrorCode::Success)
-            {
-                spdlog::info("Startup default model '{}' loaded successfully", startupSelection.model);
-            }
-            else if(loadErr==arbiterAI::ErrorCode::ModelDownloading)
-            {
-                spdlog::info("Startup default model '{}' is downloading...", startupSelection.model);
-                scheduleStartupLoadAfterDownload(startupSelection, selectedAccelerator);
-            }
-            else
-            {
-                spdlog::warn("Failed to load startup default model '{}' (error={})", startupSelection.model, static_cast<int>(loadErr));
-            }
-        }
+        loadStartupModels();
     }
 
     // ── Inference Scheduler ─────────────────────────────────────────
@@ -799,12 +825,6 @@ int main(int argc, char *argv[])
         arbiterAI::InferenceScheduler::instance().initialize(gpuIndices);
     }
 
-    std::unique_ptr<arbiterAI::HostLockWatcher> quietWatcher;
-    if(quietWatchEnabled)
-    {
-        quietWatcher=std::make_unique<arbiterAI::HostLockWatcher>(quietWatchConfig);
-        quietWatcher->start();
-    }
 
     // ── HTTP server ──────────────────────────────────────────────
     httplib::Server server;
@@ -861,8 +881,10 @@ int main(int argc, char *argv[])
 
     bool listenOk=server.listen(host, port);
 
-    if(quietWatcher)
-        quietWatcher->stop();
+    stopping=true;
+    if(deferredStartupLoad.joinable())
+        deferredStartupLoad.join();
+    quietMode.stop();
 
     // Stop scheduler worker threads before static destruction tears down
     // the singletons (ModelRuntime, TelemetryCollector) they depend on.
