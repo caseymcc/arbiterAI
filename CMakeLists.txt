@@ -160,6 +160,10 @@ set(arbiterai_src
     ./src/arbiterAI/telemetryCollector.cpp
     ./src/arbiterAI/storageManager.h
     ./src/arbiterAI/storageManager.cpp
+    ./src/arbiterAI/computeGate.h
+    ./src/arbiterAI/computeGate.cpp
+    ./src/arbiterAI/hostLockWatcher.h
+    ./src/arbiterAI/hostLockWatcher.cpp
     ./src/arbiterAI/providers/baseProvider.h
     ./src/arbiterAI/providers/baseProvider.cpp
     ./src/arbiterAI/providers/openai.h
@@ -345,6 +349,7 @@ endif()
         tests/telemetryCollectorTests.cpp
         tests/storageManagerTests.cpp
         tests/serverConnectTests.cpp
+        tests/hostLockWatcherTests.cpp
     )
 
     if(ARBITERAI_ENABLE_LLAMA)

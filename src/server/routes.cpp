@@ -12,6 +12,7 @@
 #include "arbiterAI/telemetryCollector.h"
 #include "arbiterAI/storageManager.h"
 #include "arbiterAI/inferenceScheduler.h"
+#include "arbiterAI/computeGate.h"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -1898,7 +1899,11 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                             // Timeout — send keepalive based on current stage
                             InferenceStage stage=job->stage.load();
                             std::string comment;
-                            if(stage==InferenceStage::Queued||stage==InferenceStage::Tokenizing)
+                            if(ComputeGate::instance().isClosed())
+                            {
+                                comment=": status: paused - "+ComputeGate::instance().reason()+"\n\n";
+                            }
+                            else if(stage==InferenceStage::Queued||stage==InferenceStage::Tokenizing)
                             {
                                 comment=": status: tokenizing prompt\n\n";
                             }
@@ -3123,6 +3128,15 @@ void handleHealth(const httplib::Request &, httplib::Response &res)
         {"status", "ok"},
         {"version", ver.toString()}
     };
+
+    ComputeGate &gate=ComputeGate::instance();
+    if(gate.isClosed())
+    {
+        response["compute_paused"]={
+            {"reason", gate.reason()},
+            {"since", std::chrono::duration_cast<std::chrono::seconds>(gate.closedSince().time_since_epoch()).count()}
+        };
+    }
     res.set_content(response.dump(), "application/json");
 }
 

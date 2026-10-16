@@ -1,4 +1,5 @@
 #include "arbiterAI/inferenceScheduler.h"
+#include "arbiterAI/computeGate.h"
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/hardwareDetector.h"
@@ -370,6 +371,12 @@ void InferenceScheduler::tokenizerLoop()
             continue;
         }
 
+        if(!ComputeGate::instance().waitOpen([this, &job]() { return job->cancelled.load()||!m_running.load(); }))
+        {
+            finishJob(job, ErrorCode::Cancelled);
+            continue;
+        }
+
         job->stage.store(InferenceStage::Tokenizing);
         job->tokenizeStartTime=std::chrono::steady_clock::now();
 
@@ -507,6 +514,14 @@ void InferenceScheduler::acceleratorLoop(AcceleratorQueue &queue)
             continue;
         }
 
+        if(!ComputeGate::instance().waitOpen([&job, &queue]() { return job->cancelled.load()||!queue.running.load(); }))
+        {
+            finishJob(job, ErrorCode::Cancelled);
+            std::lock_guard<std::mutex> lock(queue.mutex);
+            queue.activeJob=nullptr;
+            continue;
+        }
+
         job->stage.store(InferenceStage::Inferring);
         job->inferenceStartTime=std::chrono::steady_clock::now();
         job->queuePosition.store(0);
@@ -567,9 +582,13 @@ void InferenceScheduler::acceleratorLoop(AcceleratorQueue &queue)
             };
         }
 
-        // Abort callback — checks if the job was cancelled by client disconnect
-        auto abortCheck=[&job]() -> bool
+        // Abort callback — checks if the job was cancelled by client disconnect.
+        // Also the pause point: while the compute gate is closed generation
+        // waits here between batches/tokens with the KV cache intact.
+        auto abortCheck=[&job, &queue]() -> bool
         {
+            if(!ComputeGate::instance().waitOpen([&job, &queue]() { return job->cancelled.load()||!queue.running.load(); }))
+                return true;
             return job->cancelled.load();
         };
 

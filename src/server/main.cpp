@@ -7,6 +7,7 @@
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/storageManager.h"
 #include "arbiterAI/inferenceScheduler.h"
+#include "arbiterAI/hostLockWatcher.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -15,6 +16,8 @@
 #include <spdlog/sinks/daily_file_sink.h>
 
 #include <iostream>
+#include <memory>
+#include <chrono>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -544,6 +547,14 @@ int main(int argc, char *argv[])
     int logRotateHour=logCfg.value("rotate_hour", 0);
     int logRetainDays=logCfg.value("retain_days", 7);
 
+    // master-mind quiet mode (optional): hold local compute while the host must be quiet
+    nlohmann::json quietCfg=cfg.value("mastermind_quiet", nlohmann::json::object());
+    bool quietWatchEnabled=quietCfg.value("enabled", false);
+    arbiterAI::HostLockWatcherConfig quietWatchConfig;
+    quietWatchConfig.socketPath=quietCfg.value("socket", quietWatchConfig.socketPath);
+    quietWatchConfig.pollInterval=std::chrono::milliseconds(quietCfg.value("poll_interval_ms", 1000));
+    quietWatchConfig.pauseOnPending=quietCfg.value("pause_on_pending", true);
+
     if(logRotateHour<0||logRotateHour>23) logRotateHour=0;
     if(logRetainDays<1) logRetainDays=1;
 
@@ -788,6 +799,13 @@ int main(int argc, char *argv[])
         arbiterAI::InferenceScheduler::instance().initialize(gpuIndices);
     }
 
+    std::unique_ptr<arbiterAI::HostLockWatcher> quietWatcher;
+    if(quietWatchEnabled)
+    {
+        quietWatcher=std::make_unique<arbiterAI::HostLockWatcher>(quietWatchConfig);
+        quietWatcher->start();
+    }
+
     // ── HTTP server ──────────────────────────────────────────────
     httplib::Server server;
 
@@ -842,6 +860,9 @@ int main(int argc, char *argv[])
     spdlog::info("Dashboard: http://{}:{}/dashboard", host=="0.0.0.0"?"localhost":host, port);
 
     bool listenOk=server.listen(host, port);
+
+    if(quietWatcher)
+        quietWatcher->stop();
 
     // Stop scheduler worker threads before static destruction tears down
     // the singletons (ModelRuntime, TelemetryCollector) they depend on.

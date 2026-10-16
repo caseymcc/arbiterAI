@@ -134,6 +134,23 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 | `rotate_hour` | `int` | `0` | Hour of day (0–23) to rotate log files |
 | `retain_days` | `int` | `7` | Number of daily log files to keep |
 
+**`mastermind_quiet` object** (optional, off by default):
+
+Holds local compute while a [master-mind](https://github.com/caseymcc/master-mind) worker on the same host
+is in quiet mode (perf runs). The server polls the worker's host lock socket (`lock_status`) and watches only
+resources of kind `quiet`; the other locks (`gpu`, `mem_gb`, ...) are ignored. While quiet mode is held (or
+requested, see `pause_on_pending`), local inference waits: queued requests stay queued, a running generation
+pauses between tokens with its KV cache intact, and loaded models stay resident. Cloud providers are not held.
+Streaming clients receive `: status: paused - ...` keepalive comments while held. If the socket can't be
+read, nothing is held.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `enabled` | `bool` | `false` | Watch the master-mind quiet lock |
+| `socket` | `string` | `"/run/mastermind/locks.sock"` | Worker host lock socket (worker.yaml `host_lock_socket`); mount it into the container |
+| `poll_interval_ms` | `int` | `1000` | How often to poll the socket |
+| `pause_on_pending` | `bool` | `true` | Pause as soon as quiet mode is requested, so the host is already idle when it is granted (master-mind only drains its own agent locks, not arbiterAI) |
+
 ### Examples
 
 ```bash
@@ -1218,6 +1235,9 @@ The ring buffer holds the most recent 1000 entries. Entries are returned in chro
 Health check.
 
 **Response:** `{"status": "ok", "version": "0.2.5"}`
+
+While local compute is held (see `mastermind_quiet`), the response also carries
+`"compute_paused": {"reason": "master-mind quiet mode (perf run)", "since": 1760620000}` (`since` in Unix seconds).
 
 #### `GET /api/version`
 
