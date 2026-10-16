@@ -65,6 +65,7 @@ void ModelRuntime::reset()
 
     rt.m_downloadThreads.clear();
     rt.m_queuedDownloads.clear();
+    rt.m_activeVariantDownloads.clear();
     rt.m_activeDownloadCount=0;
     rt.m_maxConcurrentDownloads=2;
     rt.m_shuttingDown=false;
@@ -491,7 +492,7 @@ ErrorCode ModelRuntime::loadModelLocked(
             it->second.lastUsed=std::chrono::steady_clock::now();
             return ErrorCode::Success;
         }
-        if(it->second.state==ModelState::Downloading)
+        if(it->second.state==ModelState::Downloading&&(variant.empty()||variant==it->second.variant))
         {
             return ErrorCode::ModelDownloading;
         }
@@ -653,20 +654,13 @@ ErrorCode ModelRuntime::loadModelLocked(
                         }
                     }
 
-                    // Mark as downloading and launch async background download
-                    LoadedModel &dlEntry=m_models[model];
-                    dlEntry.modelName=model;
-                    dlEntry.variant=selectedVariant;
-                    dlEntry.state=ModelState::Downloading;
-                    dlEntry.lastUsed=std::chrono::steady_clock::now();
+                    // Another variant of this model is downloading: queue this one behind it.
+                    if(m_activeVariantDownloads.count(model))
+                        return downloadModelLocked(model, selectedVariant);
 
                     spdlog::info("Model '{}' variant '{}' needs download — launching async download",
                         model, selectedVariant);
-
-                    m_downloadThreads.emplace_back(
-                        &ModelRuntime::runBackgroundDownload, this,
-                        model, selectedVariant, modelInfo.value());
-
+                    launchDownloadLocked(model, selectedVariant, modelInfo.value());
                     return ErrorCode::ModelDownloading;
                 }
             }
@@ -716,7 +710,21 @@ ErrorCode ModelRuntime::loadModelLocked(
                     fit.maxContextSize, resolvedOptions, effectiveBackendPriority, mmprojPath);
                 if(loadResult!=ErrorCode::Success)
                 {
-                    m_models.erase(model);
+                    // Another variant still downloading keeps the model's placeholder.
+                    auto active=m_activeVariantDownloads.find(model);
+                    if(active!=m_activeVariantDownloads.end())
+                    {
+                        LoadedModel placeholder;
+                        placeholder.modelName=model;
+                        placeholder.variant=active->second;
+                        placeholder.state=ModelState::Downloading;
+                        placeholder.lastUsed=std::chrono::steady_clock::now();
+                        m_models[model]=placeholder;
+                    }
+                    else
+                    {
+                        m_models.erase(model);
+                    }
                     return loadResult;
                 }
             }
@@ -784,28 +792,27 @@ ErrorCode ModelRuntime::downloadModelLocked(
     const std::string &model,
     const std::string &variant)
 {
-    // Check if already downloading
-    auto it=m_models.find(model);
-    if(it!=m_models.end())
+    // One variant downloads at a time per model; queue a different one.
+    auto active=m_activeVariantDownloads.find(model);
+    if(active!=m_activeVariantDownloads.end())
     {
-        if(it->second.state==ModelState::Downloading)
+        if(!variant.empty()&&variant!=active->second)
         {
-            // One variant downloads at a time per model; queue a different one.
-            if(!variant.empty()&&variant!=it->second.variant)
+            std::deque<std::string> &queue=m_queuedDownloads[model];
+            if(std::find(queue.begin(), queue.end(), variant)==queue.end())
             {
-                std::deque<std::string> &queue=m_queuedDownloads[model];
-                if(std::find(queue.begin(), queue.end(), variant)==queue.end())
-                {
-                    queue.push_back(variant);
-                    spdlog::info("downloadModel: '{}' variant '{}' queued behind '{}'", model, variant, it->second.variant);
-                }
+                queue.push_back(variant);
+                spdlog::info("downloadModel: '{}' variant '{}' queued behind '{}'", model, variant, active->second);
             }
-            return ErrorCode::ModelDownloading;
         }
-        if(it->second.state==ModelState::Loaded||it->second.state==ModelState::Ready)
-        {
-            return ErrorCode::Success;
-        }
+        return ErrorCode::ModelDownloading;
+    }
+
+    auto it=m_models.find(model);
+    if(it!=m_models.end()&&(it->second.state==ModelState::Loaded||it->second.state==ModelState::Ready)
+        &&(variant.empty()||variant==it->second.variant))
+    {
+        return ErrorCode::Success;
     }
 
     // Look up model info from ModelManager
@@ -878,21 +885,26 @@ ErrorCode ModelRuntime::downloadModelLocked(
         }
     }
 
-    // Mark as downloading and launch async background download
-    LoadedModel &dlEntry=m_models[model];
-    dlEntry.modelName=model;
-    dlEntry.variant=selectedVariant;
-    dlEntry.state=ModelState::Downloading;
-    dlEntry.lastUsed=std::chrono::steady_clock::now();
-
     spdlog::info("downloadModel: launching async download for '{}' variant '{}'",
         model, selectedVariant);
-
-    m_downloadThreads.emplace_back(
-        &ModelRuntime::runBackgroundDownload, this,
-        model, selectedVariant, modelInfo.value());
-
+    launchDownloadLocked(model, selectedVariant, modelInfo.value());
     return ErrorCode::ModelDownloading;
+}
+
+void ModelRuntime::launchDownloadLocked(const std::string &model, const std::string &variant, const ModelInfo &info)
+{
+    m_activeVariantDownloads[model]=variant;
+
+    LoadedModel &entry=m_models[model];
+    if(entry.state!=ModelState::Loaded&&entry.state!=ModelState::Ready)
+    {
+        entry.modelName=model;
+        entry.variant=variant;
+        entry.state=ModelState::Downloading;
+        entry.lastUsed=std::chrono::steady_clock::now();
+    }
+
+    m_downloadThreads.emplace_back(&ModelRuntime::runBackgroundDownload, this, model, variant, info);
 }
 
 void ModelRuntime::runBackgroundDownload(
@@ -910,6 +922,7 @@ void ModelRuntime::runBackgroundDownload(
 
         if(m_shuttingDown)
         {
+            m_activeVariantDownloads.erase(model);
             return;
         }
 
@@ -931,9 +944,13 @@ void ModelRuntime::runBackgroundDownload(
     {
         spdlog::error("runBackgroundDownload: variant '{}' not found for model '{}'", variant, model);
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_models.erase(model);
+        auto entry=m_models.find(model);
+        if(entry!=m_models.end()&&entry->second.state==ModelState::Downloading)
+            m_models.erase(entry);
+        m_activeVariantDownloads.erase(model);
         --m_activeDownloadCount;
         m_downloadCv.notify_one();
+        startQueuedDownloadLocked(model);
         return;
     }
 
@@ -991,10 +1008,14 @@ void ModelRuntime::runBackgroundDownload(
 
     // Update model state under lock
     std::lock_guard<std::mutex> lock(m_mutex);
+    m_activeVariantDownloads.erase(model);
 
     if(!allDownloadsOk)
     {
-        m_models.erase(model);
+        // Only the download placeholder goes; a model loaded meanwhile stays.
+        auto entry=m_models.find(model);
+        if(entry!=m_models.end()&&entry->second.state==ModelState::Downloading)
+            m_models.erase(entry);
         spdlog::error("Download failed for model '{}' variant '{}'", model, variant);
         startQueuedDownloadLocked(model);
         return;
@@ -2541,6 +2562,7 @@ ErrorCode ModelRuntime::cancelDownload(const std::string &model)
     // unwinds; drop the placeholder entry so the model reads as Unloaded again.
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        m_queuedDownloads.erase(model);
         auto it=m_models.find(model);
         if(it!=m_models.end()&&it->second.state==ModelState::Downloading)
         {

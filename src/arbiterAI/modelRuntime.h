@@ -417,6 +417,15 @@ private:
     /// order as each download finishes.
     std::map<std::string, std::deque<std::string>> m_queuedDownloads;
 
+    /// Model → the variant whose download is in flight.  Tracked apart from
+    /// LoadedModel::state so a model can be loaded (with a variant already on
+    /// disk) while another of its variants downloads.
+    std::map<std::string, std::string> m_activeVariantDownloads;
+
+    /// Mark a variant as downloading and start its background download; caller
+    /// holds m_mutex.  A loaded model keeps its state while the download runs.
+    void launchDownloadLocked(const std::string &model, const std::string &variant, const ModelInfo &info);
+
     /// downloadModel() body; caller holds m_mutex.
     ErrorCode downloadModelLocked(const std::string &model, const std::string &variant);
 

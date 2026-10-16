@@ -262,6 +262,76 @@ TEST_F(ModelRuntimeTest, SecondVariantDownloadQueuesBehindFirst)
     std::filesystem::remove_all(modelsDir);
 }
 
+TEST_F(ModelRuntimeTest, OtherVariantsLoadOrQueueWhileOneDownloads)
+{
+    httplib::Server server;
+    std::string payload(256*1024, 'x');
+    server.Get(R"(/([a-z]+)\.gguf)", [&payload](const httplib::Request &req, httplib::Response &res)
+    {
+        if(req.matches[1]=="slow")
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        res.set_content(payload, "application/octet-stream");
+    });
+    int port=server.bind_to_any_port("127.0.0.1");
+    std::thread serverThread([&server]() { server.listen_after_bind(); });
+
+    std::filesystem::path modelsDir=std::filesystem::absolute("rt_variant_models");
+    std::string previousModelsDir=ModelRuntime::instance().getModelsDir();
+    std::filesystem::remove_all(modelsDir);
+    std::filesystem::create_directories(modelsDir/"v");
+    std::ofstream(modelsDir/"v/present.gguf")<<"not a real gguf";
+    StorageManager::reset();
+    StorageManager::instance().initialize(modelsDir);
+    ModelRuntime::instance().setModelsDir(modelsDir.string());
+
+    std::string base="http://127.0.0.1:"+std::to_string(port)+"/";
+    auto variantJson=[&base](const std::string &quant, const std::string &file)
+    {
+        return nlohmann::json{{"quantization", quant}, {"file_size_mb", 1},
+            {"download", {{"url", base+file+".gguf"}, {"sha256", ""}, {"filename", "v/"+file+".gguf"}}}};
+    };
+    nlohmann::json config={
+        {"model", "variant-test"},
+        {"provider", "llama"},
+        {"context_window", 4096},
+        {"variants", {variantJson("Q4_K_M", "present"), variantJson("Q6_K", "slow"), variantJson("Q8_0", "later")}}
+    };
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(config, error))<<error;
+
+    ModelRuntime &rt=ModelRuntime::instance();
+    ASSERT_EQ(rt.downloadModel("variant-test", "Q6_K"), ErrorCode::ModelDownloading);
+
+    // Q4_K_M is on disk: its load is attempted (the file is fake, so it fails), not reported as downloading.
+    EXPECT_NE(rt.loadModel("variant-test", "Q4_K_M"), ErrorCode::ModelDownloading);
+    // The failed load leaves the Q6_K download's placeholder in place.
+    std::optional<LoadedModel> state=rt.getModelState("variant-test");
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->state, ModelState::Downloading);
+    EXPECT_EQ(state->variant, "Q6_K");
+    // Q8_0 is missing: it queues behind the Q6_K download.
+    EXPECT_EQ(rt.loadModel("variant-test", "Q8_0"), ErrorCode::ModelDownloading);
+
+    auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+    while(!(std::filesystem::exists(modelsDir/"v/slow.gguf")&&std::filesystem::exists(modelsDir/"v/later.gguf"))
+        &&std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    EXPECT_TRUE(std::filesystem::exists(modelsDir/"v/slow.gguf"));
+    EXPECT_TRUE(std::filesystem::exists(modelsDir/"v/later.gguf"));
+
+    // Let the last download thread finish its bookkeeping before tearing down.
+    deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while(rt.getActiveDownloadSnapshots().size()>0&&std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    server.stop();
+    serverThread.join();
+    StorageManager::instance().shutdown();
+    ModelRuntime::instance().setModelsDir(previousModelsDir);
+    std::filesystem::remove_all(modelsDir);
+}
+
 TEST_F(ModelRuntimeTest, UnloadModelSucceeds)
 {
     ModelRuntime &rt=ModelRuntime::instance();
