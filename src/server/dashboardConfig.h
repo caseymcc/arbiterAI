@@ -1835,9 +1835,14 @@ async function saveStartupModelEntry(index)
             {
                 showModelStatus(index, 'Model is downloading. It will load automatically when ready.', 'success');
             }
+            else if(data.context_size&&entry.context_size&&data.context_size!==entry.context_size)
+            {
+                showModelStatus(index, 'Model loaded, but its context was limited to '+data.context_size.toLocaleString()
+                    +' (requested '+entry.context_size.toLocaleString()+').', 'error');
+            }
             else
             {
-                showModelStatus(index, 'Model loaded successfully.', 'success');
+                showModelStatus(index, 'Model loaded'+(data.context_size?' with context '+data.context_size.toLocaleString():'')+'.', 'success');
             }
         }
         else

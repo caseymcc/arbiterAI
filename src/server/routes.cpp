@@ -3568,6 +3568,9 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
                 case ErrorCode::UnsupportedProvider:
                     reason="The provider for model '"+modelName+"' is not supported or not enabled in this build.";
                     break;
+                case ErrorCode::ServerOverloaded:
+                    reason=ModelRuntime::instance().getLastLoadError().summary;
+                    break;
                 default:
                     reason="Unexpected error loading model '"+modelName+"': "+errCode;
                     break;
@@ -3615,7 +3618,8 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
                     {"details", details}
                 }}
             };
-            res.status=400;
+            // Busy: the request is valid, the model just can't be reloaded mid-inference.
+            res.status=(err==ErrorCode::ServerOverloaded)?409:400;
             res.set_content(body.dump(), "application/json");
         }
     }

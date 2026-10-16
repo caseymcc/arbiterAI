@@ -474,9 +474,16 @@ Load a model into VRAM for inference.
 | `variant` | Quantization variant (e.g., `Q4_K_M`). Omit to auto-select. |
 | `context` | Context size. Omit for model default. |
 
-**Response (200):** `{"status": "loaded", "model": "qwen2.5-7b-instruct"}`
+If the model is already loaded with the same settings this is a no-op. If the request asks for a
+different variant, context size, runtime options or devices, the model is unloaded and reloaded with them;
+if that reload fails, the previous settings are restored and the error is returned.
+
+**Response (200):** `{"status": "loaded", "model": "qwen2.5-7b-instruct", "context_size": 65536, "max_context_size": 262144}`
+— `context_size` is what was actually allocated, which can be lower than requested when it does not fit.
 
 **Response (202):** `{"status": "downloading", "model": "qwen2.5-7b-instruct"}` — model file is being downloaded.
+
+**Response (409):** The model is running inference and can't be reloaded with new settings until the request finishes.
 
 **Response (400):** Model load failed. The response includes structured error details so callers can programmatically react to the failure.
 

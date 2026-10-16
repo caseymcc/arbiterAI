@@ -105,6 +105,8 @@ struct LoadedModel {
     mtmd_context *mtmdCtx=nullptr; // multimodal projector context (vision models), null otherwise
     std::shared_ptr<ChatFormat> chatFormat; // response format derived from the model's chat template
     RuntimeOptions activeOptions; // llama.cpp options active for this loaded model
+    int requestedContextSize=0;      // context the last load asked for (0 = default), before fit clamping
+    RuntimeOptions requestedOptions; // override the last load asked for, before merging config defaults
     std::vector<int32_t> kvCacheTokens; // tokens currently in llamaCtx's KV cache (seq 0), for cache_prompt prefix reuse
 };
 
@@ -122,7 +124,13 @@ public:
     /// @param contextSize  Context size (0 = use model default).
     /// @param optionsOverride  Optional runtime options to merge on top of model config defaults.
     /// @param targetDevices  Optional GPU indices to target (empty = auto-select).
-    /// @return ErrorCode::Success, ModelDownloading, ModelNotFound, ModelLoadError.
+    ///
+    /// A model that is already loaded is reloaded when the request asks for a
+    /// different variant, context size, runtime options or devices; otherwise
+    /// the call is a no-op.  If the reload fails the previous settings are
+    /// restored (the failure is still returned).  A model mid-inference is not
+    /// reloaded: the call returns ServerOverloaded.
+    /// @return ErrorCode::Success, ModelDownloading, ModelNotFound, ModelLoadError, ServerOverloaded.
     ErrorCode loadModel(
         const std::string &model,
         const std::string &variant="",
@@ -345,6 +353,18 @@ private:
 
     /// Free llama.cpp resources for a model.
     void freeLlamaModel(LoadedModel &entry);
+
+    /// loadModel() body; caller holds m_mutex.  Treats an already-loaded model as done.
+    ErrorCode loadModelLocked(
+        const std::string &model,
+        const std::string &variant,
+        int contextSize,
+        const RuntimeOptions &optionsOverride,
+        const std::vector<int> &targetDevices);
+
+    /// Whether a load request asks for something the loaded entry does not have.
+    static bool loadRequestDiffers(const LoadedModel &entry, const std::string &variant, int contextSize,
+        const RuntimeOptions &optionsOverride, const std::vector<int> &targetDevices);
 
     /// Parse per-device buffer allocations from llama.cpp log output.
     void parseDeviceAllocations(LoadedModel &entry, const std::string &logOutput);

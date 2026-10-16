@@ -137,6 +137,68 @@ TEST_F(ModelRuntimeTest, LoadAlreadyLoadedReturnsSuccess)
     EXPECT_EQ(result, ErrorCode::Success);
 }
 
+TEST_F(ModelRuntimeTest, LoadAlreadyLoadedWithNewContextReloads)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model", "", 4096), ErrorCode::Success);
+    ASSERT_EQ(rt.getModelState("mock-model")->contextSize, 4096);
+
+    EXPECT_EQ(rt.loadModel("mock-model", "", 6144), ErrorCode::Success);
+    auto state=rt.getModelState("mock-model");
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->state, ModelState::Loaded);
+    EXPECT_EQ(state->contextSize, 6144);
+}
+
+TEST_F(ModelRuntimeTest, LoadAlreadyLoadedWithSameSettingsKeepsModel)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model", "", 4096), ErrorCode::Success);
+    EXPECT_EQ(rt.loadModel("mock-model", "", 4096), ErrorCode::Success);
+    EXPECT_EQ(rt.loadModel("mock-model"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("mock-model")->contextSize, 4096);
+}
+
+TEST_F(ModelRuntimeTest, LoadAlreadyLoadedWithNewOptionsReloads)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model", "", 4096), ErrorCode::Success);
+
+    RuntimeOptions options;
+    options.flashAttn=true;
+    EXPECT_EQ(rt.loadModel("mock-model", "", 4096, options), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("mock-model")->requestedOptions, options);
+}
+
+TEST_F(ModelRuntimeTest, ReloadKeepsPin)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model", "", 4096), ErrorCode::Success);
+    ASSERT_EQ(rt.pinModel("mock-model"), ErrorCode::Success);
+    ASSERT_EQ(rt.loadModel("mock-model", "", 6144), ErrorCode::Success);
+    EXPECT_TRUE(rt.getModelState("mock-model")->pinned);
+}
+
+TEST_F(ModelRuntimeTest, ReloadRefusedDuringInference)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model", "", 4096), ErrorCode::Success);
+    rt.beginInference("mock-model");
+
+    EXPECT_EQ(rt.loadModel("mock-model", "", 6144), ErrorCode::ServerOverloaded);
+    EXPECT_EQ(rt.getModelState("mock-model")->contextSize, 4096);
+    EXPECT_FALSE(rt.getLastLoadError().summary.empty());
+
+    rt.endInference("mock-model");
+    EXPECT_EQ(rt.loadModel("mock-model", "", 6144), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("mock-model")->contextSize, 6144);
+}
+
 TEST_F(ModelRuntimeTest, UnloadModelSucceeds)
 {
     ModelRuntime &rt=ModelRuntime::instance();

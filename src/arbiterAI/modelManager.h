@@ -58,6 +58,9 @@ struct RuntimeOptions {
 
     /// Merge another set of options on top of this one (override only non-empty fields).
     void mergeFrom(const RuntimeOptions &other);
+
+    bool operator==(const RuntimeOptions &other) const;
+    bool operator!=(const RuntimeOptions &other) const { return !(*this==other); }
 };
 
 struct ModelVariant {

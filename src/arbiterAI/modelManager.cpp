@@ -110,6 +110,15 @@ void RuntimeOptions::mergeFrom(const RuntimeOptions &other)
     if(other.imageMaxTokens.has_value()) imageMaxTokens=other.imageMaxTokens;
 }
 
+bool RuntimeOptions::operator==(const RuntimeOptions &other) const
+{
+    return flashAttn==other.flashAttn&&kvCacheTypeK==other.kvCacheTypeK&&kvCacheTypeV==other.kvCacheTypeV
+        &&noMmap==other.noMmap&&reasoningBudget==other.reasoningBudget&&swaFull==other.swaFull
+        &&nGpuLayers==other.nGpuLayers&&overrideTensor==other.overrideTensor
+        &&vulkanNoHostVisibleVram==other.vulkanNoHostVisibleVram&&mmprojUseGpu==other.mmprojUseGpu
+        &&imageMinTokens==other.imageMinTokens&&imageMaxTokens==other.imageMaxTokens;
+}
+
 ModelManager &ModelManager::instance()
 {
     static ModelManager instance;

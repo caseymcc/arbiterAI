@@ -365,6 +365,29 @@ std::string ModelRuntime::getModelsDir() const
     return m_modelsDir;
 }
 
+bool ModelRuntime::loadRequestDiffers(const LoadedModel &entry, const std::string &variant, int contextSize,
+    const RuntimeOptions &optionsOverride, const std::vector<int> &targetDevices)
+{
+    if(!variant.empty()&&variant!=entry.variant)
+        return true;
+    // Compared with both the last request and the result, so a request the
+    // fit calculator clamped does not reload again on every repeat.
+    if(contextSize>0&&contextSize!=entry.requestedContextSize&&contextSize!=entry.contextSize)
+        return true;
+    if(optionsOverride!=entry.requestedOptions)
+        return true;
+    if(!targetDevices.empty())
+    {
+        std::vector<int> requested=targetDevices;
+        std::vector<int> current=entry.gpuIndices;
+        std::sort(requested.begin(), requested.end());
+        std::sort(current.begin(), current.end());
+        if(requested!=current)
+            return true;
+    }
+    return false;
+}
+
 ErrorCode ModelRuntime::loadModel(
     const std::string &model,
     const std::string &variant,
@@ -374,6 +397,71 @@ ErrorCode ModelRuntime::loadModel(
 {
     std::lock_guard<std::mutex> lock(m_mutex);
 
+    auto it=m_models.find(model);
+    bool resident=it!=m_models.end()&&!it->second.providerManaged
+        &&(it->second.state==ModelState::Loaded||it->second.state==ModelState::Ready);
+
+    if(!resident||!loadRequestDiffers(it->second, variant, contextSize, optionsOverride, targetDevices))
+        return loadModelLocked(model, variant, contextSize, optionsOverride, targetDevices);
+
+    {
+        std::lock_guard<std::mutex> activeLock(m_activeInferenceMutex);
+        if(m_activeInference.count(model))
+        {
+            m_lastLoadError=LoadErrorDetail{};
+            m_lastLoadError.summary="Model '"+model+"' is running inference; it can be reloaded once the request finishes";
+            m_lastLoadError.recoverable=true;
+            spdlog::warn("Not reloading '{}' with new settings: inference in progress", model);
+            return ErrorCode::ServerOverloaded;
+        }
+    }
+
+    LoadedModel &entry=it->second;
+    std::string previousVariant=entry.variant;
+    int previousContext=entry.requestedContextSize>0?entry.requestedContextSize:entry.contextSize;
+    RuntimeOptions previousOptions=entry.requestedOptions;
+    std::vector<int> previousDevices=entry.gpuIndices;
+    bool pinned=entry.pinned;
+
+    spdlog::info("Reloading model '{}' with new settings (variant '{}' -> '{}', context {} -> {})",
+        model, previousVariant, variant.empty()?previousVariant:variant, entry.contextSize,
+        contextSize>0?std::to_string(contextSize):"default");
+
+    freeLlamaModel(entry);
+    entry.state=ModelState::Unloaded;
+    entry.vramUsageMb=0;
+    entry.ramUsageMb=0;
+    entry.perGpuVramMb.clear();
+    entry.kvCacheTokens.clear();
+    HardwareDetector::instance().refresh();
+
+    ErrorCode result=loadModelLocked(model, variant, contextSize, optionsOverride, targetDevices);
+
+    if(result!=ErrorCode::Success&&result!=ErrorCode::ModelDownloading)
+    {
+        LoadErrorDetail failure=m_lastLoadError;
+        spdlog::warn("Reload of '{}' failed; restoring the previous settings", model);
+
+        HardwareDetector::instance().refresh();
+        if(loadModelLocked(model, previousVariant, previousContext, previousOptions, previousDevices)!=ErrorCode::Success)
+            spdlog::error("Could not restore '{}' with its previous settings; it is unloaded", model);
+        m_lastLoadError=failure;
+    }
+
+    auto reloaded=m_models.find(model);
+    if(reloaded!=m_models.end())
+        reloaded->second.pinned=pinned;
+
+    return result;
+}
+
+ErrorCode ModelRuntime::loadModelLocked(
+    const std::string &model,
+    const std::string &variant,
+    int contextSize,
+    const RuntimeOptions &optionsOverride,
+    const std::vector<int> &targetDevices)
+{
     // Clear previous load error
     m_lastLoadError=LoadErrorDetail{};
 
@@ -570,6 +658,8 @@ ErrorCode ModelRuntime::loadModel(
             LoadedModel &entry=m_models[model];
             entry.modelName=model;
             entry.variant=selectedVariant;
+            entry.requestedContextSize=contextSize;
+            entry.requestedOptions=optionsOverride;
             entry.contextSize=useNativeContext?0:std::min(resolvedContext, fit.maxContextSize);
             entry.estimatedVramUsageMb=fit.estimatedVramUsageMb;
             entry.gpuIndices=fit.gpuIndices;
@@ -640,6 +730,8 @@ ErrorCode ModelRuntime::loadModel(
         entry.modelName=model;
         entry.state=ModelState::Loaded;
         entry.contextSize=resolvedContext;
+        entry.requestedContextSize=contextSize;
+        entry.requestedOptions=optionsOverride;
         entry.lastUsed=std::chrono::steady_clock::now();
     }
 
