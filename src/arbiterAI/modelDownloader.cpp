@@ -1,5 +1,6 @@
 #include "arbiterAI/modelDownloader.h"
 #include "arbiterAI/modelManager.h"
+#include "arbiterAI/huggingFace.h"
 #include <picosha2.h>
 #include <cpr/cpr.h>
 #include <fstream>
@@ -13,6 +14,22 @@
 
 namespace arbiterAI
 {
+
+namespace
+{
+
+/// Request headers for a model download: a Hugging Face token (HF_TOKEN) is
+/// sent only to huggingface.co, and never forwarded on its CDN redirect.
+cpr::Header downloadHeaders(const std::string &url)
+{
+    cpr::Header headers{{"User-Agent", "arbiterAI/1.0"}};
+    std::string token=huggingface::accessToken();
+    if(!token.empty()&&huggingface::isHubUrl(url))
+        headers["Authorization"]="Bearer "+token;
+    return headers;
+}
+
+} // namespace
 
 ModelDownloader::ModelDownloader(std::shared_ptr<IFileVerifier> fileVerifier) : m_fileVerifier(fileVerifier)
 {
@@ -320,8 +337,8 @@ std::future<bool> ModelDownloader::downloadModelWithProgress(
 
             cpr::Response r=cpr::Get(
                 cpr::Url{downloadUrl},
-                cpr::Redirect{50, true, true, cpr::PostRedirectFlags::POST_ALL},
-                cpr::Header{{"User-Agent", "arbiterAI/1.0"}},
+                cpr::Redirect{50, true, false, cpr::PostRedirectFlags::POST_ALL},
+                downloadHeaders(downloadUrl),
                 cpr::ConnectTimeout{std::chrono::seconds(30)},
                 cpr::LowSpeed{1024, std::chrono::seconds(60)},
                 cpr::WriteCallback([this, &outFile, &writeError, &received, &downloadState,
@@ -491,8 +508,8 @@ bool ModelDownloader::probeDownload(const std::string &url, int64_t &sizeOut, bo
 
     cpr::Response r=cpr::Head(
         cpr::Url{url},
-        cpr::Redirect{50, true, true, cpr::PostRedirectFlags::POST_ALL},
-        cpr::Header{{"User-Agent", "arbiterAI/1.0"}},
+        cpr::Redirect{50, true, false, cpr::PostRedirectFlags::POST_ALL},
+        downloadHeaders(url),
         cpr::ConnectTimeout{std::chrono::seconds(30)},
         cpr::Timeout{std::chrono::seconds(60)});
 
@@ -555,10 +572,13 @@ bool ModelDownloader::downloadRange(const std::string &url, const std::string &f
 
     std::string range=std::to_string(start)+"-"+std::to_string(end);
 
+    cpr::Header rangeHeaders=downloadHeaders(url);
+    rangeHeaders["Range"]="bytes="+range;
+
     cpr::Response r=cpr::Get(
         cpr::Url{url},
-        cpr::Redirect{50, true, true, cpr::PostRedirectFlags::POST_ALL},
-        cpr::Header{{"User-Agent", "arbiterAI/1.0"}, {"Range", "bytes="+range}},
+        cpr::Redirect{50, true, false, cpr::PostRedirectFlags::POST_ALL},
+        rangeHeaders,
         cpr::ConnectTimeout{std::chrono::seconds(30)},
         cpr::LowSpeed{1024, std::chrono::seconds(60)},
         cpr::WriteCallback([this, &out, &writeError, &received, &totalDownloaded, &download,

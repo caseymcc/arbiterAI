@@ -794,6 +794,79 @@ curl -X POST http://localhost:8080/v1/chat/completions \
   -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "Hello!"}]}'
 ```
 
+#### Adding models from Hugging Face
+
+The dashboard's **Configuration** page has an **Add Model from Hugging Face** card: paste a GGUF repo
+(`https://huggingface.co/unsloth/Qwen3-VL-32B-Thinking-GGUF` or `owner/name`, optionally `/tree/<revision>`),
+pick variants, a vision projector, the KV cache type and a default context, then **Add** or **Add & Download**.
+The model is injected like `POST /api/models/config` (persisted when `injected_config_dir` is set) and shows
+up in the Startup Models picker. Each variant's table row shows its minimum VRAM and the largest context
+that fits on the best single GPU.
+
+The generated config is built from the repo itself:
+
+- **Variants** — one per quantization found in the repo's `.gguf` files (`Q4_K_M`, `UD-Q4_K_XL`, `BF16`, …),
+  with split shards grouped in order and each file's SHA-256 (from Hugging Face's LFS metadata) for verification.
+- **Projectors** — `mmproj*.gguf` files are offered as the vision projector; choosing one adds `image` to
+  `input_modalities`.
+- **Context sizing** — the first 256 KB of a GGUF is read to get the layer count and KV head shape, which
+  give `context_scaling.vram_per_1k_context_mb` for the chosen KV cache type. Hybrid models
+  (`full_attention_interval`) count only their attention layers.
+- **Files** are stored under `<models_dir>/<owner>/<name>/` so files from different repos never collide.
+
+Gated or private repos need a Hugging Face token in the server's environment (`HF_TOKEN`, or
+`HUGGING_FACE_HUB_TOKEN`). It is sent only to `huggingface.co`, never forwarded on the CDN redirect.
+
+#### `GET /api/huggingface/inspect?repo=<repo>`
+
+Look up a repo. **Response:**
+
+```json
+{
+  "repo": "unsloth/Qwen3-VL-32B-Thinking-GGUF",
+  "revision": "main",
+  "gated": false,
+  "token_configured": false,
+  "architecture": "qwen3vl",
+  "context_length": 262144,
+  "parameter_count": 32762123264,
+  "suggested_name": "Qwen3-VL-32B-Thinking",
+  "name_taken": true,
+  "kv_mb_per_1k": {"f16": 256, "q8_0": 136, "q4_0": 72},
+  "variants": [
+    {"quantization": "Q4_K_M", "size_mb": 18847, "files": 1,
+     "min_vram_mb": {"f16": 21760, "q8_0": 21248, "q4_0": 20992}}
+  ],
+  "projectors": [{"path": "mmproj-F16.gguf", "size_mb": 1142}],
+  "default_projector": "mmproj-F16.gguf",
+  "persisted": true
+}
+```
+
+`min_vram_mb` includes `default_projector`. Errors: `400` for a bad or unknown repo (the Hub answers a
+missing repo the same as a private one), `502` when huggingface.co can't be reached.
+
+#### `POST /api/huggingface/add`
+
+```json
+{
+  "repo": "unsloth/Qwen3-VL-32B-Thinking-GGUF",
+  "model": "Qwen3-VL-32B-Thinking-HF",
+  "quantizations": ["Q4_K_M"],
+  "projector": "mmproj-F16.gguf",
+  "kv_cache_type": "q8_0",
+  "default_context": 65536,
+  "replace": false,
+  "download": true
+}
+```
+
+The repo is read again server-side. Returns `201` (`200` when `replace` overwrote an existing model) with
+`{"model", "replaced", "persisted", "downloads": [{"variant", "status"}], "config"}`, where `status` is
+`started` or the error code; `409` if the name exists and `replace` is false. Download progress is on
+`GET /api/downloads`.
+
+
 ---
 
 ### 3.4 Telemetry

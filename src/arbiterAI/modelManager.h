@@ -205,6 +205,9 @@ public:
     /// after initialize() to restore previously injected models.
     void setInjectedConfigDir(const std::filesystem::path &dir);
 
+    /// Whether added/updated models are persisted (an injected config dir is set).
+    bool hasInjectedConfigDir() const { return !m_injectedConfigDir.empty(); }
+
     /// Load all previously persisted injected model configs from the injected
     /// config directory. Models that already exist (from the config repo) are
     /// skipped — injected configs never shadow repo configs.

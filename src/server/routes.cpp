@@ -13,6 +13,7 @@
 #include "arbiterAI/storageManager.h"
 #include "arbiterAI/inferenceScheduler.h"
 #include "arbiterAI/computeGate.h"
+#include "arbiterAI/huggingFace.h"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -22,6 +23,7 @@
 #include <random>
 #include <sstream>
 #include <iomanip>
+#include <cmath>
 #include <mutex>
 
 namespace arbiterAI
@@ -1556,6 +1558,10 @@ void registerRoutes(httplib::Server &server)
     server.Put("/api/models/config", handleUpdateModelConfig);
     server.Get(R"(/api/models/config/([^/]+))", handleGetModelConfig);
     server.Delete(R"(/api/models/config/([^/]+))", handleDeleteModelConfig);
+
+    // Add models from Hugging Face
+    server.Get("/api/huggingface/inspect", handleInspectHuggingFace);
+    server.Post("/api/huggingface/add", handleAddHuggingFace);
 
     // Telemetry
     server.Get("/api/stats", handleGetStats);
@@ -3891,6 +3897,185 @@ void handleAddModelConfig(const httplib::Request &req, httplib::Response &res)
 
     res.status=201;
     res.set_content(nlohmann::json{{"added", added}}.dump(), "application/json");
+}
+
+// ========== Hugging Face ==========
+
+namespace
+{
+
+int sizeMb(int64_t bytes)
+{
+    return static_cast<int>((bytes+1024*1024-1)/(1024*1024));
+}
+
+/// The projector to offer by default: F16, then BF16, then Q8_0, else the first.
+std::string defaultProjector(const huggingface::RepoInfo &info)
+{
+    for(const char *preferred:{"F16", "BF16", "Q8_0"})
+    {
+        for(const huggingface::RepoFile &file:info.projectors)
+        {
+            if(huggingface::quantizationFromPath(file.path)==preferred)
+                return file.path;
+        }
+    }
+    return info.projectors.empty()?"":info.projectors.front().path;
+}
+
+void sendInspectError(httplib::Response &res, ErrorCode code, const std::string &message)
+{
+    res.status=(code==ErrorCode::NetworkError)?502:400;
+    res.set_content(errorJson(message, "invalid_request_error").dump(), "application/json");
+}
+
+} // namespace
+
+void handleInspectHuggingFace(const httplib::Request &req, httplib::Response &res)
+{
+    std::string reference=req.has_param("repo")?req.get_param_value("repo"):"";
+
+    huggingface::RepoInfo info;
+    std::string error;
+    ErrorCode code=huggingface::inspectRepo(reference, info, error);
+    if(code!=ErrorCode::Success)
+    {
+        sendInspectError(res, code, error);
+        return;
+    }
+
+    std::string projector=defaultProjector(info);
+
+    nlohmann::json variants=nlohmann::json::array();
+    for(const huggingface::GgufVariant &variant:info.variants)
+    {
+        variants.push_back({
+            {"quantization", variant.quantization},
+            {"size_mb", sizeMb(variant.totalBytes())},
+            {"files", variant.files.size()},
+            {"min_vram_mb", {
+                {"f16", huggingface::minimumVramMb(info, variant, projector, "f16")},
+                {"q8_0", huggingface::minimumVramMb(info, variant, projector, "q8_0")},
+                {"q4_0", huggingface::minimumVramMb(info, variant, projector, "q4_0")}
+            }}
+        });
+    }
+
+    nlohmann::json projectors=nlohmann::json::array();
+    for(const huggingface::RepoFile &file:info.projectors)
+        projectors.push_back({{"path", file.path}, {"size_mb", sizeMb(file.sizeBytes)}});
+
+    auto kvPer1k=[&info](double bytesPerElement)
+    {
+        return static_cast<int>(std::ceil(info.gguf.kvBytesPerToken(bytesPerElement)*1024/(1024.0*1024.0)));
+    };
+
+    nlohmann::json response={
+        {"repo", info.repo},
+        {"revision", info.revision},
+        {"gated", info.gated},
+        {"token_configured", !huggingface::accessToken().empty()},
+        {"architecture", info.architecture},
+        {"context_length", info.contextLength},
+        {"parameter_count", info.parameterCount},
+        {"suggested_name", info.suggestedName},
+        {"name_taken", ModelManager::instance().getModelInfo(info.suggestedName).has_value()},
+        {"kv_mb_per_1k", {{"f16", kvPer1k(2.0)}, {"q8_0", kvPer1k(34.0/32.0)}, {"q4_0", kvPer1k(18.0/32.0)}}},
+        {"variants", variants},
+        {"projectors", projectors},
+        {"default_projector", projector},
+        {"persisted", ModelManager::instance().hasInjectedConfigDir()||!g_overridePath.empty()}
+    };
+    res.set_content(response.dump(), "application/json");
+}
+
+void handleAddHuggingFace(const httplib::Request &req, httplib::Response &res)
+{
+    nlohmann::json body=nlohmann::json::parse(req.body, nullptr, false);
+    if(!body.is_object())
+    {
+        res.status=400;
+        res.set_content(errorJson("Invalid JSON body", "invalid_request_error").dump(), "application/json");
+        return;
+    }
+
+    huggingface::AddRequest request;
+    request.modelName=body.value("model", "");
+    request.projector=body.value("projector", "");
+    request.kvCacheType=body.value("kv_cache_type", "f16");
+    request.defaultContext=body.value("default_context", 0);
+    if(body.contains("quantizations")&&body["quantizations"].is_array())
+    {
+        for(const nlohmann::json &q:body["quantizations"])
+        {
+            if(q.is_string())
+                request.quantizations.push_back(q.get<std::string>());
+        }
+    }
+    bool replace=body.value("replace", false);
+    bool download=body.value("download", false);
+
+    // Re-read the repo here rather than trusting a file list from the page.
+    huggingface::RepoInfo info;
+    std::string error;
+    ErrorCode code=huggingface::inspectRepo(body.value("repo", ""), info, error);
+    if(code!=ErrorCode::Success)
+    {
+        sendInspectError(res, code, error);
+        return;
+    }
+
+    nlohmann::json modelJson;
+    if(!huggingface::buildModelConfig(info, request, modelJson, error))
+    {
+        res.status=400;
+        res.set_content(errorJson(error, "invalid_request_error").dump(), "application/json");
+        return;
+    }
+
+    ModelManager &mm=ModelManager::instance();
+    std::string name=modelJson["model"].get<std::string>();
+    bool exists=mm.getModelInfo(name).has_value();
+    if(exists&&!replace)
+    {
+        res.status=409;
+        res.set_content(errorJson("A model named '"+name+"' already exists. Choose another name or replace it.",
+            "invalid_request_error").dump(), "application/json");
+        return;
+    }
+
+    bool ok=exists?mm.updateModelFromJson(modelJson, error):mm.addModelFromJson(modelJson, error);
+    if(!ok)
+    {
+        res.status=400;
+        res.set_content(errorJson("The generated config was rejected: "+error, "invalid_request_error").dump(), "application/json");
+        return;
+    }
+    if(!g_overridePath.empty())
+        mm.saveOverrides(g_overridePath);
+
+    spdlog::info("[huggingface] {} model '{}' from {} ({} variant(s))", exists?"replaced":"added", name, info.repo,
+        request.quantizations.size());
+
+    nlohmann::json downloads=nlohmann::json::array();
+    if(download)
+    {
+        for(const std::string &quantization:request.quantizations)
+        {
+            ErrorCode dl=ArbiterAI::instance().downloadModel(name, quantization);
+            downloads.push_back({{"variant", quantization}, {"status", dl==ErrorCode::Success||dl==ErrorCode::ModelDownloading
+                ?"started":errorCodeToString(dl)}});
+        }
+    }
+
+    res.status=exists?200:201;
+    res.set_content(nlohmann::json{
+        {"model", name},
+        {"replaced", exists},
+        {"persisted", mm.hasInjectedConfigDir()||!g_overridePath.empty()},
+        {"downloads", downloads},
+        {"config", modelJson}
+    }.dump(), "application/json");
 }
 
 void handleUpdateModelConfig(const httplib::Request &req, httplib::Response &res)

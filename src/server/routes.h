@@ -64,6 +64,8 @@ void handleCancelDownload(const httplib::Request &req, httplib::Response &res);
 // ========== Model Config Injection ==========
 
 void handleAddModelConfig(const httplib::Request &req, httplib::Response &res);
+void handleInspectHuggingFace(const httplib::Request &req, httplib::Response &res);
+void handleAddHuggingFace(const httplib::Request &req, httplib::Response &res);
 void handleUpdateModelConfig(const httplib::Request &req, httplib::Response &res);
 void handleGetModelConfig(const httplib::Request &req, httplib::Response &res);
 void handleDeleteModelConfig(const httplib::Request &req, httplib::Response &res);

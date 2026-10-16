@@ -180,6 +180,8 @@ set(arbiterai_src
     ./src/arbiterAI/hostLockWatcher.cpp
     ./src/arbiterAI/quietMode.h
     ./src/arbiterAI/quietMode.cpp
+    ./src/arbiterAI/huggingFace.h
+    ./src/arbiterAI/huggingFace.cpp
     ./src/arbiterAI/providers/baseProvider.h
     ./src/arbiterAI/providers/baseProvider.cpp
     ./src/arbiterAI/providers/openai.h
@@ -367,6 +369,7 @@ endif()
         tests/storageManagerTests.cpp
         tests/serverConnectTests.cpp
         tests/hostLockWatcherTests.cpp
+        tests/huggingFaceTests.cpp
     )
 
     if(ARBITERAI_ENABLE_LLAMA)
