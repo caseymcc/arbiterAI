@@ -536,7 +536,10 @@ ErrorCode ModelRuntime::loadModel(
                     int64_t totalDownloadBytes=static_cast<int64_t>(selectedVar->totalFileSizeMb())*1024*1024;
                     if(!StorageManager::instance().canDownload(totalDownloadBytes))
                     {
-                        StorageManager::instance().runCleanup();
+                        // m_mutex is held here, so pass the busy set directly:
+                        // the argument-less runCleanup() would call back into
+                        // ModelRuntime and re-enter this same mutex.
+                        StorageManager::instance().runCleanup(snapshotRuntimeStateLocked());
                         if(!StorageManager::instance().canDownload(totalDownloadBytes))
                         {
                             spdlog::error("Insufficient storage to download '{}' variant '{}' ({} MB)",
@@ -723,7 +726,8 @@ ErrorCode ModelRuntime::downloadModel(
     int64_t totalDownloadBytes=static_cast<int64_t>(selectedVar->totalFileSizeMb())*1024*1024;
     if(!StorageManager::instance().canDownload(totalDownloadBytes))
     {
-        StorageManager::instance().runCleanup();
+        // m_mutex is held here — see the note in loadModel().
+        StorageManager::instance().runCleanup(snapshotRuntimeStateLocked());
         if(!StorageManager::instance().canDownload(totalDownloadBytes))
         {
             spdlog::error("Insufficient storage to download '{}' variant '{}' ({} MB)",
@@ -1058,6 +1062,37 @@ std::optional<LoadedModel> ModelRuntime::getModelState(const std::string &model)
     return std::nullopt;
 }
 
+RuntimeStateMap ModelRuntime::snapshotRuntimeStateLocked() const
+{
+    // NOTE: caller must hold m_mutex — deliberately does NOT lock.
+
+    RuntimeStateMap states;
+
+    for(const auto &pair:m_models)
+    {
+        const LoadedModel &m=pair.second;
+
+        RuntimeModelState rs;
+        rs.variant=m.variant;
+
+        switch(m.state)
+        {
+            case ModelState::Loaded:      rs.state="Loaded"; break;
+            case ModelState::Ready:       rs.state="Ready"; break;
+            case ModelState::Downloading: rs.state="Downloading"; break;
+            case ModelState::Unloading:   rs.state="Unloading"; break;
+            default:                      rs.state="Unloaded"; break;
+        }
+
+        rs.busy=(m.state==ModelState::Loaded||m.state==ModelState::Ready
+            ||m.state==ModelState::Downloading);
+
+        states[pair.first]=rs;
+    }
+
+    return states;
+}
+
 std::vector<ModelFit> ModelRuntime::getLocalModelCapabilities() const
 {
     SystemInfo hw=HardwareDetector::instance().getSystemInfo();
@@ -1073,6 +1108,18 @@ std::vector<DownloadProgressSnapshot> ModelRuntime::getActiveDownloadSnapshots()
 std::optional<DownloadProgressSnapshot> ModelRuntime::getDownloadSnapshot(const std::string &modelName)
 {
     return m_downloader.getProgressSnapshot(modelName);
+}
+
+bool ModelRuntime::getDownloadFailure(const std::string &modelName, std::string &error)
+{
+    std::shared_ptr<ActiveDownload> state=m_downloader.getDownloadState(modelName);
+    if(!state||state->status!=DownloadStatus::Failed)
+    {
+        return false;
+    }
+
+    error=state->error;
+    return true;
 }
 
 void ModelRuntime::setReadyRamBudget(int mb)

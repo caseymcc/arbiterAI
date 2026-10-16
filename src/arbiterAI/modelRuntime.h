@@ -6,11 +6,16 @@
 #include "arbiterAI/modelFitCalculator.h"
 #include "arbiterAI/modelDownloader.h"
 #include "arbiterAI/chatFormat.h"
+// For RuntimeStateMap, the snapshot handed to StorageManager cleanup so the two
+// subsystems never take each other's locks. storageManager.h pulls in no
+// arbiterAI headers, so this direction cannot cycle.
+#include "arbiterAI/storageManager.h"
 
 #include <string>
 #include <vector>
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <mutex>
 #include <atomic>
 #include <queue>
@@ -201,6 +206,18 @@ public:
     /// Get a download progress snapshot for a specific model.
     std::optional<DownloadProgressSnapshot> getDownloadSnapshot(const std::string &modelName);
 
+    /// Reason the most recent download attempt failed, if it did.
+    ///
+    /// The downloader records why a transfer died (disk full, transport error,
+    /// bad status) but nothing used to read it back, so the REST layer reported
+    /// a bare state with no reason and callers could not tell a failed download
+    /// apart from a model that was never requested.  A new attempt installs a
+    /// fresh state object, so a stale failure never masks a healthy retry.
+    /// @param modelName Model to query.
+    /// @param error [out] Failure reason; untouched unless this returns true.
+    /// @return true when the last download attempt for this model failed.
+    bool getDownloadFailure(const std::string &modelName, std::string &error);
+
     /// Set the RAM budget for "Ready" tier models (MB).
     void setReadyRamBudget(int mb);
 
@@ -340,6 +357,12 @@ private:
         const std::string &sha256,
         const std::string &modelName,
         const std::string &variant);
+
+    /// Snapshot of every model's state, for handing to StorageManager.
+    /// Caller must hold m_mutex; reads m_models directly so it never re-enters
+    /// the mutex — which is exactly what StorageManager cleanup used to do via
+    /// getModelState(), deadlocking loadModel() against itself.
+    RuntimeStateMap snapshotRuntimeStateLocked() const;
 
     std::map<std::string, LoadedModel> m_models;
     mutable std::mutex m_mutex;

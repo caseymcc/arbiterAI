@@ -405,6 +405,15 @@ ErrorCode Llama::getEmbeddings(const EmbeddingRequest &request,
 
 DownloadStatus Llama::getDownloadStatus(const std::string &modelName, std::string &error)
 {
+    // A failed transfer is authoritative and must be reported with its reason.
+    // The model can linger in a stale runtime state or drop out of it entirely
+    // after a failure, so without this the caller sees only "not started" and
+    // cannot tell a disk-full download from a model nobody ever asked for.
+    if(ModelRuntime::instance().getDownloadFailure(modelName, error))
+    {
+        return DownloadStatus::Failed;
+    }
+
     std::optional<LoadedModel> state=ModelRuntime::instance().getModelState(modelName);
     if(!state)
     {
