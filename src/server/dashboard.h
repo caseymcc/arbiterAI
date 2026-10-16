@@ -205,6 +205,30 @@ td
     background: #3a1a1a;
     color: #ef5350;
 }
+.badge-paused
+{
+    background: #3a2a10;
+    color: #ffb74d;
+}
+.pause-banner
+{
+    display: none;
+    background: #2e2210;
+    border-bottom: 1px solid #8a6020;
+    color: #ffb74d;
+    padding: 10px 24px;
+    font-size: 14px;
+}
+.pause-banner.active
+{
+    display: block;
+}
+.pause-banner .pause-note
+{
+    color: #b0956a;
+    font-size: 12px;
+    margin-top: 2px;
+}
 .btn
 {
     padding: 4px 12px;
@@ -615,6 +639,10 @@ td
         </div>
     </div>
     <div class="status"><span class="dot" id="statusDot"></span><span id="statusText">Connected</span></div>
+</div>
+<div class="pause-banner" id="pauseBanner">
+    <strong>&#9208; Inference paused</strong> &mdash; <span id="pauseReason"></span> <span id="pauseDuration"></span>
+    <div class="pause-note">Loaded models stay resident. Queued and running requests resume when the lock is released.</div>
 </div>
 <div class="container">
     <div class="grid">
@@ -1570,6 +1598,29 @@ function renderDownloadProgress(downloads)
     el.innerHTML=html;
 }
 
+let computePaused=false;
+
+function formatPauseDuration(seconds)
+{
+    if(seconds<60) return seconds+"s";
+    const m=Math.floor(seconds/60);
+    if(m<60) return m+"m "+(seconds%60)+"s";
+    return Math.floor(m/60)+"h "+(m%60)+"m";
+}
+
+function renderComputePause(compute)
+{
+    computePaused=!!(compute&&compute.paused);
+    document.getElementById("pauseBanner").classList.toggle("active", computePaused);
+    if(!computePaused) return;
+
+    document.getElementById("pauseReason").textContent=compute.reason||"local compute is held";
+    document.getElementById("pauseDuration").textContent=
+        compute.paused_seconds!==undefined?"(for "+formatPauseDuration(compute.paused_seconds)+")":"";
+    document.getElementById("statusDot").style.background="#ffb74d";
+    document.getElementById("statusText").textContent="Connected \u2014 inference paused";
+}
+
 function renderActiveRequests(activeJobs)
 {
     const el=document.getElementById("activeRequestTable");
@@ -1592,6 +1643,8 @@ function renderActiveRequests(activeJobs)
             case "inferring":  stageBadge='<span class="badge badge-loaded">Inferring</span>'; break;
             default:           stageBadge='<span class="badge">' + j.stage + '</span>';
         }
+        if(computePaused)
+            stageBadge='<span class="badge badge-paused" title="'+escapeHtml(j.stage)+', held by lock">Paused</span>';
 
         const elapsed=(j.elapsed_ms/1000).toFixed(1);
         const promptToks=j.prompt_tokens||0;
@@ -1642,6 +1695,7 @@ async function refresh()
 
     dot.style.background="#4caf50";
     statusText.textContent="Connected";
+    renderComputePause(stats.compute);
 
     // Performance card
     document.getElementById("avgPromptTps").textContent=(stats.avg_prompt_tokens_per_second||0).toFixed(1)+" t/s";

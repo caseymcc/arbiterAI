@@ -3121,6 +3121,21 @@ void handleImageGenerations(const httplib::Request &req, httplib::Response &res)
 
 // ========== Health ==========
 
+nlohmann::json computeGateToJson()
+{
+    ComputeGate &gate=ComputeGate::instance();
+    if(!gate.isClosed())
+        return {{"paused", false}};
+
+    std::chrono::system_clock::time_point since=gate.closedSince();
+    return {
+        {"paused", true},
+        {"reason", gate.reason()},
+        {"since", std::chrono::duration_cast<std::chrono::seconds>(since.time_since_epoch()).count()},
+        {"paused_seconds", std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now()-since).count()}
+    };
+}
+
 void handleHealth(const httplib::Request &, httplib::Response &res)
 {
     auto ver=arbiterAI::getVersion();
@@ -3129,13 +3144,11 @@ void handleHealth(const httplib::Request &, httplib::Response &res)
         {"version", ver.toString()}
     };
 
-    ComputeGate &gate=ComputeGate::instance();
-    if(gate.isClosed())
+    nlohmann::json compute=computeGateToJson();
+    if(compute["paused"].get<bool>())
     {
-        response["compute_paused"]={
-            {"reason", gate.reason()},
-            {"since", std::chrono::duration_cast<std::chrono::seconds>(gate.closedSince().time_since_epoch()).count()}
-        };
+        compute.erase("paused");
+        response["compute_paused"]=compute;
     }
     res.set_content(response.dump(), "application/json");
 }
@@ -4003,6 +4016,7 @@ void handleGetStats(const httplib::Request &, httplib::Response &res)
         {"avg_prompt_tokens_per_second", snapshot.avgPromptTokensPerSecond},
         {"avg_generation_tokens_per_second", snapshot.avgGenerationTokensPerSecond},
         {"active_requests", snapshot.activeRequests},
+        {"compute", computeGateToJson()},
         {"modality", {
             {"requests_by_modality", snapshot.requestsByModality},
             {"images_generated", snapshot.imagesGenerated},

@@ -818,9 +818,13 @@ Current system snapshot including hardware, loaded models, and performance metri
   },
   "models": [],
   "avg_tokens_per_second": 42.5,
-  "active_requests": 0
+  "active_requests": 0,
+  "compute": {"paused": false}
 }
 ```
+
+`compute` reports whether local inference is held (see `mastermind_quiet`). While held it reads
+`{"paused": true, "reason": "master-mind quiet mode (perf run)", "since": 1760620000, "paused_seconds": 95}`.
 
 #### `GET /api/stats/history`
 
@@ -1241,7 +1245,7 @@ Health check.
 **Response:** `{"status": "ok", "version": "0.2.5"}`
 
 While local compute is held (see `mastermind_quiet`), the response also carries
-`"compute_paused": {"reason": "master-mind quiet mode (perf run)", "since": 1760620000}` (`since` in Unix seconds).
+`"compute_paused": {"reason": "master-mind quiet mode (perf run)", "since": 1760620000, "paused_seconds": 95}` (`since` in Unix seconds).
 
 #### `GET /api/version`
 
@@ -1274,6 +1278,7 @@ Returns an HTML page with a live-updating dashboard showing:
 - **Download progress** — Active downloads with progress bar, bytes transferred, speed (MB/s), and ETA
 - **Row age coloring** — Fresh (green, <14 days), stale (yellow, 14–30 days), old (red, >30 days)
 - Model deletion (guarded variants show disabled delete button with tooltip)
+- **Inference paused banner** — While local compute is held by a lock (`mastermind_quiet`), an amber banner under the header shows the reason and how long it has been held, the status dot turns amber, and active requests show a `Paused` badge
 - **Server log panel** — Collapsible live-scrolling log viewer with level filtering (trace/debug/info/warning/error/critical) and auto-scroll toggle. Polls `/api/logs` every 2 seconds.
 
 Open in a browser: `http://localhost:8080/dashboard`
