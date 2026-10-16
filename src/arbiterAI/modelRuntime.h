@@ -19,6 +19,7 @@
 #include <mutex>
 #include <atomic>
 #include <queue>
+#include <deque>
 #include <functional>
 #include <chrono>
 #include <sstream>
@@ -410,6 +411,17 @@ private:
     bool m_shuttingDown=false;
     std::condition_variable m_downloadCv;
     std::vector<std::thread> m_downloadThreads;
+
+    /// Variants requested while another variant of the same model was
+    /// downloading (a model downloads one variant at a time); started in
+    /// order as each download finishes.
+    std::map<std::string, std::deque<std::string>> m_queuedDownloads;
+
+    /// downloadModel() body; caller holds m_mutex.
+    ErrorCode downloadModelLocked(const std::string &model, const std::string &variant);
+
+    /// Start the next queued variant download for a model; caller holds m_mutex.
+    void startQueuedDownloadLocked(const std::string &model);
 
     /// Internal: run a background download for a model.  Respects the
     /// concurrent download semaphore and registers files with StorageManager

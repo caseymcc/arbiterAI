@@ -4060,11 +4060,20 @@ void handleAddHuggingFace(const httplib::Request &req, httplib::Response &res)
     nlohmann::json downloads=nlohmann::json::array();
     if(download)
     {
+        // A model downloads one variant at a time; the rest queue behind it.
+        bool started=false;
         for(const std::string &quantization:request.quantizations)
         {
             ErrorCode dl=ArbiterAI::instance().downloadModel(name, quantization);
-            downloads.push_back({{"variant", quantization}, {"status", dl==ErrorCode::Success||dl==ErrorCode::ModelDownloading
-                ?"started":errorCodeToString(dl)}});
+            std::string status;
+            if(dl==ErrorCode::ModelDownloading)
+                status=started?"queued":"started";
+            else if(dl==ErrorCode::Success)
+                status="already_downloaded";
+            else
+                status=errorCodeToString(dl);
+            started|=(dl==ErrorCode::ModelDownloading);
+            downloads.push_back({{"variant", quantization}, {"status", status}});
         }
     }
 

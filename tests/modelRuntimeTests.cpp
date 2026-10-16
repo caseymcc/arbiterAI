@@ -1,3 +1,4 @@
+#include <httplib.h>
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/hardwareDetector.h"
@@ -197,6 +198,68 @@ TEST_F(ModelRuntimeTest, ReloadRefusedDuringInference)
     rt.endInference("mock-model");
     EXPECT_EQ(rt.loadModel("mock-model", "", 6144), ErrorCode::Success);
     EXPECT_EQ(rt.getModelState("mock-model")->contextSize, 6144);
+}
+
+TEST_F(ModelRuntimeTest, SecondVariantDownloadQueuesBehindFirst)
+{
+    // Slow first file, so the second variant is requested mid-download.
+    httplib::Server server;
+    std::string payload(256*1024, 'x');
+    server.Get(R"(/([a-z]+)\.gguf)", [&payload](const httplib::Request &req, httplib::Response &res)
+    {
+        if(req.matches[1]=="first")
+            std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        res.set_content(payload, "application/octet-stream");
+    });
+    int port=server.bind_to_any_port("127.0.0.1");
+    std::thread serverThread([&server]() { server.listen_after_bind(); });
+
+    std::filesystem::path modelsDir=std::filesystem::absolute("rt_queue_models");
+    std::string previousModelsDir=ModelRuntime::instance().getModelsDir();
+    std::filesystem::remove_all(modelsDir);
+    std::filesystem::create_directories(modelsDir);
+    StorageManager::reset();
+    StorageManager::instance().initialize(modelsDir);
+    ModelRuntime::instance().setModelsDir(modelsDir.string());
+
+    std::string base="http://127.0.0.1:"+std::to_string(port)+"/";
+    nlohmann::json config={
+        {"model", "queue-test"},
+        {"provider", "llama"},
+        {"context_window", 4096},
+        {"variants", {
+            {{"quantization", "Q4_K_M"}, {"file_size_mb", 1},
+             {"download", {{"url", base+"first.gguf"}, {"sha256", ""}, {"filename", "queue/first.gguf"}}}},
+            {{"quantization", "Q8_0"}, {"file_size_mb", 1},
+             {"download", {{"url", base+"second.gguf"}, {"sha256", ""}, {"filename", "queue/second.gguf"}}}}
+        }}
+    };
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(config, error))<<error;
+
+    ModelRuntime &rt=ModelRuntime::instance();
+    EXPECT_EQ(rt.downloadModel("queue-test", "Q4_K_M"), ErrorCode::ModelDownloading);
+    EXPECT_EQ(rt.downloadModel("queue-test", "Q8_0"), ErrorCode::ModelDownloading);
+
+    auto bothDone=[&]()
+    {
+        std::optional<LoadedModel> state=rt.getModelState("queue-test");
+        return std::filesystem::exists(modelsDir/"queue/first.gguf")
+            &&std::filesystem::exists(modelsDir/"queue/second.gguf")
+            &&state&&state->state!=ModelState::Downloading;
+    };
+    auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+    while(!bothDone()&&std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    EXPECT_TRUE(std::filesystem::exists(modelsDir/"queue/first.gguf"));
+    EXPECT_TRUE(std::filesystem::exists(modelsDir/"queue/second.gguf"));
+
+    server.stop();
+    serverThread.join();
+    StorageManager::instance().shutdown();
+    ModelRuntime::instance().setModelsDir(previousModelsDir);
+    std::filesystem::remove_all(modelsDir);
 }
 
 TEST_F(ModelRuntimeTest, UnloadModelSucceeds)

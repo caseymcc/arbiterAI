@@ -289,6 +289,7 @@ TEST(HuggingFaceNetworkTest, AddsAndDownloadsAModel)
         GTEST_SKIP()<<"set ARBITERAI_NETWORK_TESTS=1 to download from huggingface.co";
 
     std::filesystem::path modelsDir=std::filesystem::absolute("hf_e2e_models");
+    std::string previousModelsDir=ModelRuntime::instance().getModelsDir();
     std::filesystem::remove_all(modelsDir);
     std::filesystem::create_directories(modelsDir);
 
@@ -333,6 +334,7 @@ TEST(HuggingFaceNetworkTest, AddsAndDownloadsAModel)
     StorageManager::instance().shutdown();
     ModelRuntime::reset();
     ModelManager::reset();
+    ModelRuntime::instance().setModelsDir(previousModelsDir);
     std::filesystem::remove_all(modelsDir);
 }
 #endif

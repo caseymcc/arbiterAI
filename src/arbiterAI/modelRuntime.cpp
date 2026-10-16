@@ -64,6 +64,7 @@ void ModelRuntime::reset()
     std::lock_guard<std::mutex> lock(rt.m_mutex);
 
     rt.m_downloadThreads.clear();
+    rt.m_queuedDownloads.clear();
     rt.m_activeDownloadCount=0;
     rt.m_maxConcurrentDownloads=2;
     rt.m_shuttingDown=false;
@@ -759,13 +760,46 @@ ErrorCode ModelRuntime::downloadModel(
     const std::string &variant)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    return downloadModelLocked(model, variant);
+}
 
+void ModelRuntime::startQueuedDownloadLocked(const std::string &model)
+{
+    auto it=m_queuedDownloads.find(model);
+    if(it==m_queuedDownloads.end())
+        return;
+
+    while(!m_shuttingDown&&!it->second.empty())
+    {
+        std::string next=it->second.front();
+        it->second.pop_front();
+        if(downloadModelLocked(model, next)==ErrorCode::ModelDownloading)
+            break;
+    }
+    if(it->second.empty()||m_shuttingDown)
+        m_queuedDownloads.erase(it);
+}
+
+ErrorCode ModelRuntime::downloadModelLocked(
+    const std::string &model,
+    const std::string &variant)
+{
     // Check if already downloading
     auto it=m_models.find(model);
     if(it!=m_models.end())
     {
         if(it->second.state==ModelState::Downloading)
         {
+            // One variant downloads at a time per model; queue a different one.
+            if(!variant.empty()&&variant!=it->second.variant)
+            {
+                std::deque<std::string> &queue=m_queuedDownloads[model];
+                if(std::find(queue.begin(), queue.end(), variant)==queue.end())
+                {
+                    queue.push_back(variant);
+                    spdlog::info("downloadModel: '{}' variant '{}' queued behind '{}'", model, variant, it->second.variant);
+                }
+            }
             return ErrorCode::ModelDownloading;
         }
         if(it->second.state==ModelState::Loaded||it->second.state==ModelState::Ready)
@@ -962,6 +996,7 @@ void ModelRuntime::runBackgroundDownload(
     {
         m_models.erase(model);
         spdlog::error("Download failed for model '{}' variant '{}'", model, variant);
+        startQueuedDownloadLocked(model);
         return;
     }
 
@@ -993,6 +1028,8 @@ void ModelRuntime::runBackgroundDownload(
         it->second.state=ModelState::Unloaded;
         spdlog::info("Download complete for model '{}' variant '{}' — state is now Unloaded", model, variant);
     }
+
+    startQueuedDownloadLocked(model);
 }
 
 ErrorCode ModelRuntime::unloadModel(const std::string &model)

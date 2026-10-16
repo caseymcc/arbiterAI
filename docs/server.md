@@ -565,6 +565,9 @@ Files of 64 MB or more are fetched over up to 8 ranged connections in parallel w
 range requests — hosts commonly throttle per connection, so this is several times faster than a single
 stream. The transfer falls back to one stream when ranges aren't supported.
 
+A model downloads one variant at a time. Requesting another variant while one is downloading queues it
+(the response is `202 downloading`); it starts when the current download finishes or fails.
+
 **Response (200):** `{"status": "already_available", "model": "..."}` — already downloaded.
 
 **Response (202):** `{"status": "downloading", "model": "..."}` — download started.
@@ -864,7 +867,7 @@ missing repo the same as a private one), `502` when huggingface.co can't be reac
 
 The repo is read again server-side. Returns `201` (`200` when `replace` overwrote an existing model) with
 `{"model", "replaced", "persisted", "downloads": [{"variant", "status"}], "config"}`, where `status` is
-`started` or the error code; `409` if the name exists and `replace` is false. Download progress is on
+`started`, `queued` (behind the model's other variant), `already_downloaded`, or the error code; `409` if the name exists and `replace` is false. Download progress is on
 `GET /api/downloads`.
 
 

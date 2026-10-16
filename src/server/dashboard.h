@@ -2680,7 +2680,7 @@ async function hfAdd(download)
         hfCheckName();
 
         const verb=data.replaced?'Replaced':'Added';
-        const failed=(data.downloads||[]).filter(d=>d.status!=='started');
+        const failed=(data.downloads||[]).filter(d=>!['started', 'queued', 'already_downloaded'].includes(d.status));
         if(!download)
         {
             hfSetMessage('hfAddMessage', verb+' "'+data.model+'". It downloads the first time it is loaded from the Configuration page.', 'success');
@@ -2696,7 +2696,7 @@ async function hfAdd(download)
         }
 
         refreshStorage();
-        if(download&&failed.length<data.downloads.length)
+        if(download&&data.downloads.some(d=>d.status==='started'))
             hfWatchDownloads(data.model);
     }
     catch(e)
