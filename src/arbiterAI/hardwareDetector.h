@@ -149,6 +149,7 @@ private:
     void *m_vkGetPhysicalDeviceProperties=nullptr;
     void *m_vkGetPhysicalDeviceMemoryProperties=nullptr;
     void *m_vkGetPhysicalDeviceMemoryProperties2=nullptr;
+    void *m_vkGetPhysicalDeviceProperties2=nullptr;
     void *m_vkEnumerateDeviceExtensionProperties=nullptr;
 
     // CPU utilization tracking (for delta calculation)

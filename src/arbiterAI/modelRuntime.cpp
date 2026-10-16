@@ -1987,6 +1987,8 @@ ErrorCode ModelRuntime::loadLlamaModel(
         // specific GPU(s) via mparams.devices — but NEVER include the CPU device,
         // which would cause llama.cpp to split tensors across GPU and CPU equally.
         std::vector<ggml_backend_dev_t> targetDevices;
+        std::string primaryDeviceName; // ggml device of the first target GPU, for the projector
+        std::vector<int> unresolvedGpus;
 
         SystemInfo hw=HardwareDetector::instance().getSystemInfo();
         bool isMultiGpuDiscrete=hw.gpus.size()>1;
@@ -2052,6 +2054,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
                 if(!hwGpu)
                 {
                     spdlog::warn("GPU index {} not found in hardware info for model '{}'", idx, model);
+                    unresolvedGpus.push_back(idx);
                     continue;
                 }
 
@@ -2143,6 +2146,8 @@ ErrorCode ModelRuntime::loadLlamaModel(
                 if(bestMatch)
                 {
                     targetDevices.push_back(bestMatch);
+                    if(primaryDeviceName.empty())
+                        primaryDeviceName=bestMatchName;
                     bool backendFallback=!expectedPrefix.empty()&&bestMatchName.find(expectedPrefix)==std::string::npos;
                     if(backendFallback)
                     {
@@ -2159,7 +2164,31 @@ ErrorCode ModelRuntime::loadLlamaModel(
                 {
                     spdlog::warn("GPU hw[{}] '{}' could not be matched to any ggml device for model '{}'",
                         idx, hwGpu->name, model);
+                    unresolvedGpus.push_back(idx);
                 }
+            }
+
+            // Loading anyway would let llama.cpp spread the model over every
+            // GPU, including ones reserved for other work.
+            if(!unresolvedGpus.empty())
+            {
+                endLlamaLogCapture();
+
+                std::string available;
+                for(const GpuInfo &gpu:hw.gpus)
+                    available+=(available.empty()?"":", ")+std::to_string(gpu.index)+" ("+gpu.name+")";
+
+                std::string missing;
+                for(int idx:unresolvedGpus)
+                    missing+=(missing.empty()?"":", ")+std::to_string(idx);
+
+                m_lastLoadError=LoadErrorDetail{};
+                m_lastLoadError.reason=LoadFailureReason::Unknown;
+                m_lastLoadError.summary="GPU "+missing+" requested for model '"+model+"' is not available. GPUs: "+available+".";
+                m_lastLoadError.suggestion="Pick the model's devices again on the Configuration page.";
+                m_lastLoadError.recoverable=true;
+                spdlog::error("{}", m_lastLoadError.summary);
+                return ErrorCode::ModelLoadError;
             }
 
             if(!targetDevices.empty())
@@ -2321,7 +2350,19 @@ ErrorCode ModelRuntime::loadLlamaModel(
                 mparamsMtmd.image_max_tokens=options.imageMaxTokens.value();
             }
 
+            // libmtmd puts the projector on the first GPU it finds unless told
+            // otherwise; keep it with the model (it reads this at init).
+            const char *previousDevice=std::getenv("MTMD_BACKEND_DEVICE");
+            std::string savedDevice=previousDevice?previousDevice:"";
+            if(mparamsMtmd.use_gpu&&!primaryDeviceName.empty())
+                setenv("MTMD_BACKEND_DEVICE", primaryDeviceName.c_str(), 1);
+
             mtmdCtx=mtmd_init_from_file(mmprojPath.c_str(), llamaModel, mparamsMtmd);
+
+            if(previousDevice)
+                setenv("MTMD_BACKEND_DEVICE", savedDevice.c_str(), 1);
+            else
+                unsetenv("MTMD_BACKEND_DEVICE");
             if(!mtmdCtx)
             {
                 m_lastLoadError=LoadErrorDetail{};
@@ -2340,7 +2381,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
             }
 
             spdlog::info("Loaded multimodal projector for '{}' ({}, gpu={}, vision={}, audio={})",
-                model, mmprojPath, mparamsMtmd.use_gpu?"on":"off",
+                model, mmprojPath, mparamsMtmd.use_gpu?(primaryDeviceName.empty()?"default":primaryDeviceName):"off",
                 mtmd_support_vision(mtmdCtx)?"yes":"no",
                 mtmd_support_audio(mtmdCtx)?"yes":"no");
         }
