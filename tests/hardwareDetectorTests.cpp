@@ -599,4 +599,19 @@ TEST_F(VramOverrideTest, OverrideAffectsModelFitCalculation)
     EXPECT_GT(fitAfter.maxContextSize, fitBefore.maxContextSize);
 }
 
+TEST(HardwareDetectorSettleTest, ReturnsWithinTimeout)
+{
+    HardwareDetector &detector=HardwareDetector::instance();
+
+    std::map<int, int> unreachable;
+    for(const GpuInfo &gpu:detector.getGpus())
+        unreachable[gpu.index]=gpu.vramTotalMb+1000000;
+
+    auto start=std::chrono::steady_clock::now();
+    detector.refreshUntilVramSettles(std::chrono::milliseconds(1500), unreachable);
+    auto elapsed=std::chrono::steady_clock::now()-start;
+
+    EXPECT_LT(elapsed, std::chrono::milliseconds(4000));
+}
+
 } // namespace arbiterAI

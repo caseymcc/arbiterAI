@@ -427,13 +427,28 @@ ErrorCode ModelRuntime::loadModel(
         model, previousVariant, variant.empty()?previousVariant:variant, entry.contextSize,
         contextSize>0?std::to_string(contextSize):"default");
 
+    // Free VRAM before the release, so the wait below can tell when the
+    // driver has actually handed the model's memory back.
+    std::map<int, int> expectFreeMb;
+    bool onGpu=!previousDevices.empty();
+    if(onGpu)
+    {
+        HardwareDetector::instance().refresh();
+        for(const GpuInfo &gpu:HardwareDetector::instance().getGpus())
+        {
+            if(std::find(previousDevices.begin(), previousDevices.end(), gpu.index)!=previousDevices.end())
+                expectFreeMb[gpu.index]=gpu.vramFreeMb+1024;
+        }
+    }
+
     freeLlamaModel(entry);
     entry.state=ModelState::Unloaded;
     entry.vramUsageMb=0;
     entry.ramUsageMb=0;
     entry.perGpuVramMb.clear();
     entry.kvCacheTokens.clear();
-    HardwareDetector::instance().refresh();
+    if(onGpu)
+        HardwareDetector::instance().refreshUntilVramSettles(std::chrono::seconds(15), expectFreeMb);
 
     ErrorCode result=loadModelLocked(model, variant, contextSize, optionsOverride, targetDevices);
 
@@ -442,7 +457,8 @@ ErrorCode ModelRuntime::loadModel(
         LoadErrorDetail failure=m_lastLoadError;
         spdlog::warn("Reload of '{}' failed; restoring the previous settings", model);
 
-        HardwareDetector::instance().refresh();
+        if(onGpu)
+            HardwareDetector::instance().refreshUntilVramSettles(std::chrono::seconds(15));
         if(loadModelLocked(model, previousVariant, previousContext, previousOptions, previousDevices)!=ErrorCode::Success)
             spdlog::error("Could not restore '{}' with its previous settings; it is unloaded", model);
         m_lastLoadError=failure;

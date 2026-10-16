@@ -705,7 +705,9 @@ int main(int argc, char *argv[])
     // ── Load startup models ─────────────────────────────────────
     auto loadStartupModels=[&]()
     {
-        arbiterAI::HardwareDetector::instance().refresh();
+        // A previous server process (e.g. a redeploy) may still be handing its
+        // VRAM back; sizing startup models against that reading clamps them.
+        arbiterAI::HardwareDetector::instance().refreshUntilVramSettles(std::chrono::seconds(15));
         arbiterAI::SystemInfo startupHardware=arbiterAI::HardwareDetector::instance().getSystemInfo();
 
         // New format: startup_models array (preferred)

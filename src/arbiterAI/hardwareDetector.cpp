@@ -6,6 +6,7 @@
 #include <string>
 #include <thread>
 #include <cstring>
+#include <cstdlib>
 
 #ifdef __linux__
     #include <dlfcn.h>
@@ -212,6 +213,68 @@ void HardwareDetector::refresh()
     applyVramOverrides();
 
     m_firstRefreshDone=true;
+}
+
+void HardwareDetector::refreshUntilVramSettles(std::chrono::milliseconds timeout,
+    const std::map<int, int> &atLeastFreeMb)
+{
+    const std::chrono::milliseconds interval(250);
+    const int stableReadsNeeded=4;  // ~1s without a change
+    const int toleranceMb=128;
+
+    auto freeByGpu=[this]()
+    {
+        std::map<int, int> free;
+        for(const GpuInfo &gpu:getGpus())
+            free[gpu.index]=gpu.vramFreeMb;
+        return free;
+    };
+
+    auto start=std::chrono::steady_clock::now();
+    auto deadline=start+timeout;
+
+    refresh();
+    std::map<int, int> first=freeByGpu();
+    std::map<int, int> last=first;
+    int stableReads=0;
+
+    while(std::chrono::steady_clock::now()<deadline)
+    {
+        bool reachedFloor=true;
+        for(const auto &[index, floorMb]:atLeastFreeMb)
+        {
+            auto it=last.find(index);
+            if(it!=last.end()&&it->second<floorMb)
+                reachedFloor=false;
+        }
+        if(reachedFloor&&stableReads>=stableReadsNeeded)
+            break;
+
+        std::this_thread::sleep_for(interval);
+        refresh();
+        std::map<int, int> current=freeByGpu();
+
+        bool changed=false;
+        for(const auto &[index, freeMb]:current)
+        {
+            auto it=last.find(index);
+            if(it==last.end()||std::abs(freeMb-it->second)>toleranceMb)
+                changed=true;
+        }
+        stableReads=changed?0:stableReads+1;
+        last=current;
+    }
+
+    long long waitedMs=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now()-start).count();
+    for(const auto &[index, freeMb]:last)
+    {
+        auto it=first.find(index);
+        if(it!=first.end()&&std::abs(freeMb-it->second)>toleranceMb)
+            spdlog::info("GPU {}: free VRAM settled at {}MB (was {}MB, waited {}ms)", index, freeMb, it->second, waitedMs);
+    }
+    if(std::chrono::steady_clock::now()>=deadline)
+        spdlog::warn("Free VRAM still changing after {}ms; using the latest reading", waitedMs);
 }
 
 SystemInfo HardwareDetector::getSystemInfo() const
