@@ -39,7 +39,8 @@ enum class ModelState {
     Downloading,
     Ready,      // in system RAM, quick to reload to VRAM
     Loaded,     // fully loaded in VRAM, ready for inference
-    Unloading
+    Unloading,
+    Loading     // llama.cpp is loading it; not usable yet, not evictable
 };
 
 /// Classification of why a model load failed, with actionable guidance.
@@ -355,8 +356,12 @@ private:
     /// Free llama.cpp resources for a model.
     void freeLlamaModel(LoadedModel &entry);
 
-    /// loadModel() body; caller holds m_mutex.  Treats an already-loaded model as done.
+    /// loadModel() body; caller holds m_loadMutex and `lock` (on m_mutex).
+    /// Treats an already-loaded model as done.  `lock` is released while
+    /// llama.cpp loads the weights (the model reads as Loading meanwhile), so
+    /// status queries and other models' inference aren't blocked for minutes.
     ErrorCode loadModelLocked(
+        std::unique_lock<std::mutex> &lock,
         const std::string &model,
         const std::string &variant,
         int contextSize,
@@ -387,6 +392,7 @@ private:
 
     std::map<std::string, LoadedModel> m_models;
     mutable std::mutex m_mutex;
+    std::mutex m_loadMutex; // one load at a time; taken before m_mutex
     mutable std::timed_mutex m_inferenceMutex; // serializes llama_context access
     mutable std::mutex m_activeInferenceMutex; // protects m_activeInference
     std::string m_modelsDir="/models/";

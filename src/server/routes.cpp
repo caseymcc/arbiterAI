@@ -814,6 +814,7 @@ std::string modelStateToString(ModelState state)
         case ModelState::Ready:       return "Ready";
         case ModelState::Loaded:      return "Loaded";
         case ModelState::Unloading:   return "Unloading";
+        case ModelState::Loading:     return "Loading";
         default:                      return "Unknown";
     }
 }

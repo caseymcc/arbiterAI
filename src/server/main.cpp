@@ -802,23 +802,21 @@ int main(int argc, char *argv[])
         }
     };
 
+    // Startup models load in the background so the server and dashboard come
+    // up at once (a big model can take minutes after a cold boot); they show
+    // as Loading until ready. While compute is held they wait for it.
     std::atomic<bool> stopping{false};
-    std::thread deferredStartupLoad;
 
     if(arbiterAI::ComputeGate::instance().isClosed())
     {
         spdlog::info("Startup model loads deferred until compute resumes ({})",
             arbiterAI::ComputeGate::instance().reason());
-        deferredStartupLoad=std::thread([&loadStartupModels, &stopping]()
-        {
-            if(arbiterAI::ComputeGate::instance().waitOpen([&stopping]() { return stopping.load(); }))
-                loadStartupModels();
-        });
     }
-    else
+    std::thread startupLoad([&loadStartupModels, &stopping]()
     {
-        loadStartupModels();
-    }
+        if(arbiterAI::ComputeGate::instance().waitOpen([&stopping]() { return stopping.load(); }))
+            loadStartupModels();
+    });
 
     // ── Inference Scheduler ─────────────────────────────────────────
     {
@@ -888,8 +886,8 @@ int main(int argc, char *argv[])
     bool listenOk=server.listen(host, port);
 
     stopping=true;
-    if(deferredStartupLoad.joinable())
-        deferredStartupLoad.join();
+    if(startupLoad.joinable())
+        startupLoad.join();
     quietMode.stop();
 
     // Stop scheduler worker threads before static destruction tears down

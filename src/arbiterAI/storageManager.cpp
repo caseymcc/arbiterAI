@@ -27,6 +27,7 @@ RuntimeModelState modelStateToRuntimeState(const std::string &variant, ModelStat
         case ModelState::Ready:       out.state="Ready"; break;
         case ModelState::Downloading: out.state="Downloading"; break;
         case ModelState::Unloading:   out.state="Unloading"; break;
+        case ModelState::Loading:     out.state="Loading"; break;
         default:                      out.state="Unloaded"; break;
     }
 

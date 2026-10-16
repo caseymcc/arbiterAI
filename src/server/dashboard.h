@@ -1138,7 +1138,7 @@ function formatMb(mb)
 
 function stateClass(state)
 {
-    const map={"Loaded":"loaded", "Ready":"ready", "Unloaded":"unloaded", "Downloading":"downloading", "Unloading":"unloaded"};
+    const map={"Loaded":"loaded", "Ready":"ready", "Unloaded":"unloaded", "Downloading":"downloading", "Unloading":"unloaded", "Loading":"downloading"};
     return "badge-"+(map[state]||"unloaded");
 }
 
@@ -2273,7 +2273,7 @@ function rowAgeClass(lastUsed)
 
 function stateClass(state)
 {
-    const map={"Loaded":"loaded", "Ready":"ready", "Unloaded":"unloaded", "Downloading":"downloading", "Unloading":"unloaded"};
+    const map={"Loaded":"loaded", "Ready":"ready", "Unloaded":"unloaded", "Downloading":"downloading", "Unloading":"unloaded", "Loading":"downloading"};
     return "badge-"+(map[state]||"unloaded");
 }
 

@@ -397,14 +397,15 @@ ErrorCode ModelRuntime::loadModel(
     const RuntimeOptions &optionsOverride,
     const std::vector<int> &targetDevices)
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
+    std::lock_guard<std::mutex> loadLock(m_loadMutex);
+    std::unique_lock<std::mutex> lock(m_mutex);
 
     auto it=m_models.find(model);
     bool resident=it!=m_models.end()&&!it->second.providerManaged
         &&(it->second.state==ModelState::Loaded||it->second.state==ModelState::Ready);
 
     if(!resident||!loadRequestDiffers(it->second, variant, contextSize, optionsOverride, targetDevices))
-        return loadModelLocked(model, variant, contextSize, optionsOverride, targetDevices);
+        return loadModelLocked(lock, model, variant, contextSize, optionsOverride, targetDevices);
 
     {
         std::lock_guard<std::mutex> activeLock(m_activeInferenceMutex);
@@ -452,7 +453,7 @@ ErrorCode ModelRuntime::loadModel(
     if(onGpu)
         HardwareDetector::instance().refreshUntilVramSettles(std::chrono::seconds(15), expectFreeMb);
 
-    ErrorCode result=loadModelLocked(model, variant, contextSize, optionsOverride, targetDevices);
+    ErrorCode result=loadModelLocked(lock, model, variant, contextSize, optionsOverride, targetDevices);
 
     if(result!=ErrorCode::Success&&result!=ErrorCode::ModelDownloading)
     {
@@ -461,7 +462,7 @@ ErrorCode ModelRuntime::loadModel(
 
         if(onGpu)
             HardwareDetector::instance().refreshUntilVramSettles(std::chrono::seconds(15));
-        if(loadModelLocked(model, previousVariant, previousContext, previousOptions, previousDevices)!=ErrorCode::Success)
+        if(loadModelLocked(lock, model, previousVariant, previousContext, previousOptions, previousDevices)!=ErrorCode::Success)
             spdlog::error("Could not restore '{}' with its previous settings; it is unloaded", model);
         m_lastLoadError=failure;
     }
@@ -474,6 +475,7 @@ ErrorCode ModelRuntime::loadModel(
 }
 
 ErrorCode ModelRuntime::loadModelLocked(
+    std::unique_lock<std::mutex> &lock,
     const std::string &model,
     const std::string &variant,
     int contextSize,
@@ -706,8 +708,18 @@ ErrorCode ModelRuntime::loadModelLocked(
                 {
                     mmprojPath=m_modelsDir+selectedVar->getMmprojFilename();
                 }
-                ErrorCode loadResult=loadLlamaModel(model, filePath, entry.contextSize, entry.gpuIndices,
+                // Load without holding m_mutex: this takes minutes for a big
+                // model. Loading keeps the entry from being unloaded, evicted
+                // or turned into a download placeholder meanwhile.
+                entry.state=ModelState::Loading;
+                int loadContext=entry.contextSize;
+                std::vector<int> loadGpus=entry.gpuIndices;
+
+                lock.unlock();
+                ErrorCode loadResult=loadLlamaModel(model, filePath, loadContext, loadGpus,
                     fit.maxContextSize, resolvedOptions, effectiveBackendPriority, mmprojPath);
+                lock.lock();
+
                 if(loadResult!=ErrorCode::Success)
                 {
                     // Another variant still downloading keeps the model's placeholder.
@@ -896,7 +908,7 @@ void ModelRuntime::launchDownloadLocked(const std::string &model, const std::str
     m_activeVariantDownloads[model]=variant;
 
     LoadedModel &entry=m_models[model];
-    if(entry.state!=ModelState::Loaded&&entry.state!=ModelState::Ready)
+    if(entry.state!=ModelState::Loaded&&entry.state!=ModelState::Ready&&entry.state!=ModelState::Loading)
     {
         entry.modelName=model;
         entry.variant=variant;
@@ -1064,6 +1076,12 @@ ErrorCode ModelRuntime::unloadModel(const std::string &model)
     }
 
     LoadedModel &entry=it->second;
+
+    if(entry.state==ModelState::Loading)
+    {
+        spdlog::warn("Model '{}' is still loading and can't be unloaded yet", model);
+        return ErrorCode::ServerOverloaded;
+    }
 
     if(entry.providerManaged)
     {
@@ -1247,10 +1265,11 @@ RuntimeStateMap ModelRuntime::snapshotRuntimeStateLocked() const
             case ModelState::Ready:       rs.state="Ready"; break;
             case ModelState::Downloading: rs.state="Downloading"; break;
             case ModelState::Unloading:   rs.state="Unloading"; break;
+            case ModelState::Loading:     rs.state="Loading"; break;
             default:                      rs.state="Unloaded"; break;
         }
 
-        rs.busy=(m.state==ModelState::Loaded||m.state==ModelState::Ready
+        rs.busy=(m.state==ModelState::Loaded||m.state==ModelState::Ready||m.state==ModelState::Loading
             ||m.state==ModelState::Downloading);
 
         states[pair.first]=rs;
@@ -2400,6 +2419,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
             spdlog::info("Model '{}' has no usable chat template; using the built-in prompt path", model);
         }
 
+        std::lock_guard<std::mutex> resultLock(m_mutex);
         LoadedModel &entry=m_models[model];
         entry.llamaModel=llamaModel;
         entry.llamaCtx=llamaCtx;

@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include <thread>
+#include <atomic>
 
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/chatClient.h"
@@ -627,6 +629,49 @@ protected:
         return png;
     }
 };
+
+TEST_F(LlamaVisionTest, StatusStaysResponsiveWhileLoading)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+    std::atomic<bool> done{false};
+    ErrorCode result=ErrorCode::GenerationError;
+
+    std::thread loader([&]()
+    {
+        result=rt.loadModel(VISION_MODEL_NAME, "Q4_K_M", 4096);
+        done=true;
+    });
+
+    // The weights load without the runtime lock held: status queries answer
+    // promptly and show the model as Loading instead of blocking until done.
+    bool sawLoading=false;
+    double slowestMs=0.0;
+    while(!done)
+    {
+        auto start=std::chrono::steady_clock::now();
+        std::vector<LoadedModel> states=rt.getModelStates();
+        double ms=std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count();
+        slowestMs=std::max(slowestMs, ms);
+
+        for(const LoadedModel &state:states)
+        {
+            if(state.modelName==VISION_MODEL_NAME&&state.state==ModelState::Loading)
+                sawLoading=true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    loader.join();
+
+    ASSERT_EQ(result, ErrorCode::Success);
+    EXPECT_TRUE(sawLoading);
+    EXPECT_LT(slowestMs, 500.0);
+
+    std::optional<LoadedModel> state=rt.getModelState(VISION_MODEL_NAME);
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->state, ModelState::Loaded);
+    EXPECT_NE(state->llamaCtx, nullptr);
+    EXPECT_NE(state->mtmdCtx, nullptr);
+}
 
 TEST_F(LlamaVisionTest, ProjectorLoadsWithModel)
 {
