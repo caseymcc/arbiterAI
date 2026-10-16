@@ -710,10 +710,12 @@ int main(int argc, char *argv[])
         arbiterAI::HardwareDetector::instance().refreshUntilVramSettles(std::chrono::seconds(15));
         arbiterAI::SystemInfo startupHardware=arbiterAI::HardwareDetector::instance().getSystemInfo();
 
-        // New format: startup_models array (preferred)
+        // New format: startup_models array (preferred). Present but empty
+        // means "load nothing", not "fall back to startup_defaults".
         std::vector<StartupModelEntry> startupModels=parseStartupModels(cfg);
+        bool useStartupModels=cfg.contains("startup_models")&&cfg["startup_models"].is_array();
 
-        if(!startupModels.empty())
+        if(useStartupModels)
         {
             for(const StartupModelEntry &entry:startupModels)
             {

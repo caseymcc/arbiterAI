@@ -796,11 +796,12 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 
 #### Adding models from Hugging Face
 
-The dashboard's **Configuration** page has an **Add Model from Hugging Face** card: paste a GGUF repo
-(`https://huggingface.co/unsloth/Qwen3-VL-32B-Thinking-GGUF` or `owner/name`, optionally `/tree/<revision>`),
-pick variants, a vision projector, the KV cache type and a default context, then **Add** or **Add & Download**.
-The model is injected like `POST /api/models/config` (persisted when `injected_config_dir` is set) and shows
-up in the Startup Models picker. Each variant's table row shows its minimum VRAM and the largest context
+The dashboard's **Downloaded Models** page (`/dashboard/storage`) has an **Add Model from Hugging Face**
+card: paste a GGUF repo (`https://huggingface.co/unsloth/Qwen3-VL-32B-Thinking-GGUF` or `owner/name`, optionally
+`/tree/<revision>`), pick variants, a vision projector, the KV cache type and a default context, then
+**Add & Download** (progress shows under Active Downloads on the same page) or **Add without downloading**
+(it downloads the first time it is loaded). The model is injected like `POST /api/models/config` (persisted
+when `injected_config_dir` is set) and shows up in the Configuration page's Startup Models picker. Each variant's table row shows its minimum VRAM and the largest context
 that fits on the best single GPU.
 
 The generated config is built from the repo itself:
@@ -1364,6 +1365,7 @@ Returns an HTML page with a live-updating dashboard showing:
 - Loaded models with state, variant, context size, GPU assignment
 - Performance charts (tokens/sec, memory usage)
 - Model management controls (load/unload/pin)
+- **Add Model from Hugging Face** — on the Downloaded Models page; see [Adding models from Hugging Face](#adding-models-from-hugging-face)
 - **Downloaded models** — Storage bar (used/limit), table of all downloaded GGUF files with size, download date, last used, usage count, runtime state, and toggle buttons for hot ready / protected flags
 - **Download progress** — Active downloads with progress bar, bytes transferred, speed (MB/s), and ETA
 - **Row age coloring** — Fresh (green, <14 days), stale (yellow, 14–30 days), old (red, >30 days)

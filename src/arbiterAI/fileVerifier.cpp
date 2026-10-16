@@ -14,9 +14,23 @@ bool FileVerifier::verifyFile(const std::string &filePath, const std::string &ex
         return false;
     }
 
-    std::vector<unsigned char> buffer(std::istreambuf_iterator<char>(file), {});
+    // Hash in chunks: model files are tens of GB, more than the host's RAM.
+    picosha2::hash256_one_by_one hasher;
+    std::vector<char> buffer(8*1024*1024);
+
+    while(file)
+    {
+        file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        std::streamsize count=file.gcount();
+        if(count>0)
+            hasher.process(buffer.begin(), buffer.begin()+count);
+    }
+    if(file.bad())
+        return false;
+
+    hasher.finish();
     std::string hash_hex_str;
-    picosha2::hash256_hex_string(buffer, hash_hex_str);
+    picosha2::get_hash_hex_string(hasher, hash_hex_str);
 
     return hash_hex_str == expectedHash;
 }

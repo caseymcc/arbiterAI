@@ -2045,6 +2045,93 @@ td
     background: linear-gradient(90deg, #4a6cf7, #7c8aff);
     transition: width 0.3s ease;
 }
+.hf-lookup-row
+{
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.hf-input, .hf-select
+{
+    border: 1px solid #2a2d3a;
+    border-radius: 4px;
+    background: #12141c;
+    color: #e0e0e0;
+    padding: 6px 10px;
+    font-size: 13px;
+}
+.hf-input
+{
+    flex: 1 1 360px;
+    min-width: 0;
+}
+.hf-input.short
+{
+    flex: 0 1 120px;
+    width: 120px;
+}
+.hf-fields
+{
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin: 12px 0;
+}
+.hf-field
+{
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+.hf-field.wide
+{
+    flex: 1 1 260px;
+}
+.hf-label
+{
+    font-size: 12px;
+    color: #888;
+}
+.hf-summary
+{
+    color: #ccc;
+    font-size: 13px;
+    margin-top: 12px;
+}
+.hf-warning
+{
+    color: #f0c040;
+    font-size: 12px;
+    margin-top: 6px;
+}
+.hf-actions
+{
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-top: 12px;
+}
+.hf-message
+{
+    font-size: 12px;
+    color: #888;
+}
+.hf-message.success
+{
+    color: #4caf50;
+}
+.hf-message.error
+{
+    color: #ef5350;
+}
+.btn-primary
+{
+    background: #2a3466;
+    border-color: #4a6cf7;
+    color: #eef2ff;
+}
 </style>
 </head>
 <body>
@@ -2073,6 +2160,15 @@ td
                 <span id="storageCandidatesLabel"></span>
             </div>
         </div>
+    </div>
+    <div class="card">
+        <h2>Add Model from Hugging Face</h2>
+        <div class="hf-lookup-row">
+            <input class="hf-input" id="hfRepo" placeholder="huggingface.co/owner/name-GGUF or owner/name" onkeydown="if(event.key==='Enter') hfLookup();">
+            <button class="btn" id="hfLookupBtn" onclick="hfLookup()">Look up</button>
+        </div>
+        <div class="hf-message" id="hfMessage" style="margin-top:8px;"></div>
+        <div id="hfResult" style="display:none;"></div>
     </div>
     <div id="downloadProgressCard"></div>
     <div class="card">
@@ -2304,6 +2400,341 @@ async function refreshStorage()
         const count=cleanupPreview.candidate_count||0;
         document.getElementById("storageCandidatesLabel").textContent=count>0?count+" cleanup candidate"+(count>1?"s":""):"";
     }
+}
+
+// ── Add Model from Hugging Face ───────────────────────────
+
+let hfRepoInfo=null;
+let hfGpus=[];
+let hfModelNames=new Set();
+let hfPollTimer=null;
+
+function hfEscape(text)
+{
+    const el=document.createElement('span');
+    el.textContent=text==null?'':String(text);
+    return el.innerHTML;
+}
+
+function hfFormatMb(mb)
+{
+    if(!mb||mb<=0) return '-';
+    return mb>=1024?(mb/1024).toFixed(1)+' GB':mb.toFixed(0)+' MB';
+}
+
+function hfSetMessage(id, text, state)
+{
+    const el=document.getElementById(id);
+    if(!el) return;
+    el.textContent=text||'';
+    el.className='hf-message'+(state?' '+state:'');
+}
+
+function hfFormatParams(count)
+{
+    if(!count) return '';
+    return count>=1e9?(count/1e9).toFixed(count>=1e10?0:1)+'B params':(count/1e6).toFixed(0)+'M params';
+}
+
+async function hfLookup()
+{
+    const repo=document.getElementById('hfRepo').value.trim();
+    if(!repo)
+    {
+        hfSetMessage('hfMessage', 'Enter a Hugging Face model repo.', 'error');
+        return;
+    }
+
+    const btn=document.getElementById('hfLookupBtn');
+    btn.disabled=true;
+    hfSetMessage('hfMessage', 'Looking up '+repo+'...', '');
+    document.getElementById('hfResult').style.display='none';
+
+    try
+    {
+        const [resp, hardware, models]=await Promise.all([
+            fetch('/api/huggingface/inspect?repo='+encodeURIComponent(repo)),
+            fetchJson('/api/hardware'),
+            fetchJson('/api/models')
+        ]);
+        const data=await resp.json();
+        if(!resp.ok)
+        {
+            hfSetMessage('hfMessage', (data.error&&data.error.message)||('Lookup failed (HTTP '+resp.status+')'), 'error');
+            return;
+        }
+        hfGpus=(hardware&&hardware.gpus)||[];
+        hfModelNames=new Set(((models&&models.models)||[]).map(m=>m.model));
+        hfRepoInfo=data;
+        hfSetMessage('hfMessage', '', '');
+        hfRenderResult();
+    }
+    catch(e)
+    {
+        hfSetMessage('hfMessage', 'Network error looking up the repo.', 'error');
+    }
+    finally
+    {
+        btn.disabled=false;
+    }
+}
+
+function hfSelectedProjector()
+{
+    const el=document.getElementById('hfProjector');
+    return el?el.value:'';
+}
+
+function hfSelectedKvType()
+{
+    const el=document.getElementById('hfKvType');
+    return el?el.value:'f16';
+}
+
+function hfMinVram(variant)
+{
+    const info=hfRepoInfo;
+    let mb=variant.min_vram_mb[hfSelectedKvType()];
+
+    // min_vram_mb was computed with the default projector; adjust for the chosen one.
+    const sizeOf=path=>{ const p=info.projectors.find(x=>x.path===path); return p?p.size_mb:0; };
+    mb+=sizeOf(hfSelectedProjector())-sizeOf(info.default_projector);
+    return mb;
+}
+
+/// Largest context on the best single GPU, or null if it fits on none.
+function hfFit(variant)
+{
+    const info=hfRepoInfo;
+    const kvPer1k=info.kv_mb_per_1k[hfSelectedKvType()];
+    const minVram=hfMinVram(variant);
+
+    let best=null;
+    for(const gpu of hfGpus)
+    {
+        const total=gpu.vram_total_mb||0;
+        if(total<minVram) continue;
+        let ctx=info.context_length||4096;
+        if(kvPer1k>0) ctx=Math.min(ctx, 4096+Math.floor((total-minVram)/kvPer1k)*1024);
+        if(!best||ctx>best.ctx) best={gpu, ctx};
+    }
+    return best;
+}
+
+function hfRenderVariants()
+{
+    const info=hfRepoInfo;
+    const checked=new Set([...document.querySelectorAll('.hf-variant:checked')].map(el=>el.dataset.quant));
+    const firstRender=!document.querySelector('.hf-variant');
+
+    const rows=info.variants.map((v, i)=>{
+        const fit=hfFit(v);
+        let fitText;
+        if(fit)
+            fitText='<span class="badge badge-loaded">'+hfEscape(fit.gpu.name)+'</span> up to '+Math.round(fit.ctx/1024)+'K context';
+        else if(hfGpus.length)
+            fitText='<span class="badge badge-error">too large</span>';
+        else
+            fitText='<span class="badge badge-unloaded">no GPU info</span>';
+
+        const isChecked=firstRender?i===info.preselect:checked.has(v.quantization);
+        return '<tr>'
+            +'<td><input type="checkbox" class="hf-variant" data-quant="'+hfEscape(v.quantization)+'" id="hfVariant'+i+'"'+(isChecked?' checked':'')+'></td>'
+            +'<td><label for="hfVariant'+i+'">'+hfEscape(v.quantization)+'</label></td>'
+            +'<td>'+hfFormatMb(v.size_mb)+(v.files>1?' ('+v.files+' files)':'')+'</td>'
+            +'<td>'+hfFormatMb(hfMinVram(v))+'</td>'
+            +'<td>'+fitText+'</td>'
+            +'</tr>';
+    }).join('');
+    document.getElementById('hfVariantRows').innerHTML=rows;
+}
+
+/// The largest variant that fits a GPU with 32K of f16 context to spare, else the largest that fits at all.
+function hfPreselect(info)
+{
+    for(const headroom of [info.kv_mb_per_1k.f16*28, 0])
+    {
+        for(let i=info.variants.length-1; i>=0; --i)
+        {
+            const need=info.variants[i].min_vram_mb.f16+headroom;
+            if(hfGpus.some(g=>(g.vram_total_mb||0)>=need))
+                return i;
+        }
+    }
+    return -1;
+}
+
+function hfRenderResult()
+{
+    const info=hfRepoInfo;
+    info.preselect=hfPreselect(info);
+
+    const summary=[info.architecture, hfFormatParams(info.parameter_count),
+        info.context_length?'max context '+Math.round(info.context_length/1024)+'K':'',
+        info.variants.length+' variant'+(info.variants.length===1?'':'s')].filter(Boolean).join(' · ');
+
+    let warnings='';
+    if(info.gated&&!info.token_configured)
+        warnings+='<div class="hf-warning">This repo is gated: accept its terms on huggingface.co and set HF_TOKEN for the server, or downloads will be refused.</div>';
+    if(!info.persisted)
+        warnings+='<div class="hf-warning">The server has no injected_config_dir, so this model will be forgotten on restart.</div>';
+    if(!info.kv_mb_per_1k.f16)
+        warnings+='<div class="hf-warning">Could not read the model\'s attention layout, so context sizing will be rough.</div>';
+
+    let projectorField='';
+    if(info.projectors.length)
+    {
+        const options=info.projectors.map(p=>'<option value="'+hfEscape(p.path)+'"'+(p.path===info.default_projector?' selected':'')+'>'
+            +hfEscape(p.path)+' ('+hfFormatMb(p.size_mb)+')</option>').join('');
+        projectorField='<div class="hf-field"><span class="hf-label">Vision projector</span>'
+            +'<select class="hf-select" id="hfProjector" onchange="hfRenderVariants()"><option value="">None (text only)</option>'+options+'</select></div>';
+    }
+
+    const defaultContext=Math.min(info.context_length||32768, 32768);
+
+    document.getElementById('hfResult').innerHTML=
+        '<div class="hf-summary"><strong>'+hfEscape(info.repo)+'</strong>'+(info.revision!=='main'?' @ '+hfEscape(info.revision):'')+' — '+hfEscape(summary)+'</div>'
+        +warnings
+        +'<div class="hf-fields">'
+        +  '<div class="hf-field wide"><span class="hf-label">Model name</span>'
+        +    '<input class="hf-input" id="hfName" value="'+hfEscape(info.suggested_name)+'" oninput="hfCheckName()"></div>'
+        +  '<div class="hf-field"><span class="hf-label">KV cache</span>'
+        +    '<select class="hf-select" id="hfKvType" onchange="hfRenderVariants()">'
+        +      '<option value="f16">f16</option><option value="q8_0">q8_0 (about half the memory)</option><option value="q4_0">q4_0</option></select></div>'
+        +  projectorField
+        +  '<div class="hf-field"><span class="hf-label">Default context</span>'
+        +    '<input class="hf-input short" id="hfContext" type="number" min="1024" step="1024" value="'+defaultContext+'"></div>'
+        +'</div>'
+        +'<div class="hf-warning" id="hfNameWarning" style="display:none;"></div>'
+        +'<table><thead><tr><th></th><th>Variant</th><th>Download</th><th>Min VRAM</th><th>Fits</th></tr></thead>'
+        +'<tbody id="hfVariantRows"></tbody></table>'
+        +'<div class="hf-actions">'
+        +  '<button class="btn btn-primary" id="hfAddDownloadBtn" onclick="hfAdd(true)">Add &amp; Download</button>'
+        +  '<button class="btn" id="hfAddBtn" onclick="hfAdd(false)" title="Download later, the first time the model is loaded">Add without downloading</button>'
+        +  '<span class="hf-message" id="hfAddMessage"></span>'
+        +'</div>';
+
+    document.getElementById('hfResult').style.display='';
+    hfRenderVariants();
+    hfCheckName();
+}
+
+function hfCheckName()
+{
+    const name=document.getElementById('hfName').value.trim();
+    const warning=document.getElementById('hfNameWarning');
+    if(name&&hfModelNames.has(name))
+    {
+        warning.innerHTML='A model named "'+hfEscape(name)+'" already exists. Choose another name, or '
+            +'<label><input type="checkbox" id="hfReplace"> replace its config</label>.';
+        warning.style.display='';
+    }
+    else
+    {
+        warning.innerHTML='';
+        warning.style.display='none';
+    }
+}
+
+async function hfAdd(download)
+{
+    const info=hfRepoInfo;
+    const quantizations=[...document.querySelectorAll('.hf-variant:checked')].map(el=>el.dataset.quant);
+    if(!quantizations.length)
+    {
+        hfSetMessage('hfAddMessage', 'Select at least one variant.', 'error');
+        return;
+    }
+
+    const replaceEl=document.getElementById('hfReplace');
+    const body={
+        repo: info.repo+(info.revision!=='main'?'/tree/'+info.revision:''),
+        model: document.getElementById('hfName').value.trim(),
+        quantizations,
+        projector: hfSelectedProjector(),
+        kv_cache_type: hfSelectedKvType(),
+        default_context: parseInt(document.getElementById('hfContext').value, 10)||0,
+        replace: !!(replaceEl&&replaceEl.checked),
+        download
+    };
+
+    const buttons=[document.getElementById('hfAddBtn'), document.getElementById('hfAddDownloadBtn')];
+    buttons.forEach(b=>b.disabled=true);
+    hfSetMessage('hfAddMessage', 'Adding...', '');
+
+    try
+    {
+        const resp=await fetch('/api/huggingface/add', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(body)
+        });
+        const data=await resp.json();
+        if(!resp.ok)
+        {
+            hfSetMessage('hfAddMessage', (data.error&&data.error.message)||('Add failed (HTTP '+resp.status+')'), 'error');
+            return;
+        }
+
+        hfModelNames.add(data.model);
+        hfCheckName();
+
+        const verb=data.replaced?'Replaced':'Added';
+        const failed=(data.downloads||[]).filter(d=>d.status!=='started');
+        if(!download)
+        {
+            hfSetMessage('hfAddMessage', verb+' "'+data.model+'". It downloads the first time it is loaded from the Configuration page.', 'success');
+        }
+        else if(failed.length)
+        {
+            hfSetMessage('hfAddMessage', verb+' "'+data.model+'", but the download failed for '
+                +failed.map(d=>d.variant+' ('+d.status+')').join(', ')+'.', 'error');
+        }
+        else
+        {
+            hfSetMessage('hfAddMessage', verb+' "'+data.model+'". Downloading: progress is under Active Downloads.', 'success');
+        }
+
+        refreshStorage();
+        if(download&&failed.length<data.downloads.length)
+            hfWatchDownloads(data.model);
+    }
+    catch(e)
+    {
+        hfSetMessage('hfAddMessage', 'Network error adding the model.', 'error');
+    }
+    finally
+    {
+        buttons.forEach(b=>b.disabled=false);
+    }
+}
+
+/// Report the outcome once the model's downloads finish (Active Downloads shows progress meanwhile).
+function hfWatchDownloads(model)
+{
+    if(hfPollTimer) clearInterval(hfPollTimer);
+    let seen=false;
+    let checks=0;
+
+    hfPollTimer=setInterval(async ()=>{
+        const data=await fetchJson('/api/downloads');
+        const active=((data&&data.downloads)||[]).some(d=>d.model===model);
+        if(active)
+        {
+            seen=true;
+            return;
+        }
+        if(!seen&&++checks<5) return;
+
+        clearInterval(hfPollTimer);
+        hfPollTimer=null;
+        const status=await fetchJson('/api/models/'+encodeURIComponent(model)+'/download');
+        if(status&&status.error)
+            hfSetMessage('hfAddMessage', 'Download of "'+model+'" failed: '+status.error, 'error');
+        else
+            hfSetMessage('hfAddMessage', 'Downloaded "'+model+'". Select it under Startup Models on the Configuration page to load it.', 'success');
+        refreshStorage();
+    }, 2000);
 }
 
 function versionBadgeText(data)
