@@ -835,6 +835,23 @@ function escapeHtml(text)
     return el.innerHTML;
 }
 
+/// Replace an element's HTML only when it changed: an unchanged card keeps its
+/// DOM, so a text selection in it survives the poll.
+function setHtml(el, html)
+{
+    if(!el||el._renderedHtml===html) return;
+    setHtml(el, html);
+    el._renderedHtml=html;
+}
+
+/// Set an element's text only when it changed (same reason as setHtml).
+function setText(id, text)
+{
+    const el=typeof id==="string"?document.getElementById(id):id;
+    text=String(text);
+    if(el&&el.textContent!==text) el.textContent=text;
+}
+
 function encodeStartupModelValue(model, variant)
 {
     return encodeURIComponent(JSON.stringify({model, variant: variant||""}));
@@ -1068,21 +1085,49 @@ async function refreshLogs(force)
     if(!data||!data.logs) return;
 
     const panel=document.getElementById("logPanel");
-
-    let html="";
-    for(const entry of data.logs)
-    {
-        const lvl=entry.level||"info";
-        html+=`<div class="log-entry"><span class="log-ts">${formatLogTime(entry.timestamp)}</span><span class="log-level ${logLevelClass(lvl)}">${lvl.toUpperCase().padEnd(8)}</span><span class="log-msg">${escapeHtml(entry.message)}</span></div>`;
-    }
+    const keys=data.logs.map(logKey);
 
     if(data.logs.length===0)
     {
-        html='<div class="log-entry" style="color:#666;">No log entries</div>';
+        setHtml(panel, '<div class="log-entry" style="color:#666;">No log entries</div>');
+        renderedLogKeys=[];
+        return;
     }
 
-    panel.innerHTML=html;
+    // Append only lines newer than the last one shown, so the lines already on
+    // screen (and any selection in them) stay put; rebuild only when the
+    // window no longer overlaps (filter change, burst of >200 lines).
+    const last=renderedLogKeys.length?renderedLogKeys[renderedLogKeys.length-1]:null;
+    const overlap=(!force&&last!==null)?keys.lastIndexOf(last):-1;
+
+    if(overlap<0)
+    {
+        panel.innerHTML=data.logs.map(logEntryHtml).join("");
+        panel._renderedHtml=undefined;
+    }
+    else
+    {
+        const fresh=data.logs.slice(overlap+1);
+        if(fresh.length===0) return;
+        panel.insertAdjacentHTML("beforeend", fresh.map(logEntryHtml).join(""));
+        while(panel.children.length>data.logs.length) panel.removeChild(panel.firstElementChild);
+    }
+
+    renderedLogKeys=keys;
     panel.scrollTop=panel.scrollHeight;
+}
+
+let renderedLogKeys=[];
+
+function logKey(entry)
+{
+    return entry.timestamp+"|"+entry.level+"|"+entry.message;
+}
+
+function logEntryHtml(entry)
+{
+    const lvl=entry.level||"info";
+    return `<div class="log-entry"><span class="log-ts">${formatLogTime(entry.timestamp)}</span><span class="log-level ${logLevelClass(lvl)}">${lvl.toUpperCase().padEnd(8)}</span><span class="log-msg">${escapeHtml(entry.message)}</span></div>`;
 }
 
 function formatMb(mb)
@@ -1220,9 +1265,7 @@ function updateTpsChart()
     genLine.setAttribute("points", buildPoints(genTpsHistory, niceMaxGen));
 
     // Grid lines (based on prompt/left axis)
-    grid.innerHTML="";
-    yLabelsL.innerHTML="";
-    yLabelsR.innerHTML="";
+    let gridHtml="", labelsLeft="", labelsRight="";
     const steps=4;
 
     for(let i=0; i<=steps; i++)
@@ -1230,10 +1273,13 @@ function updateTpsChart()
         const y=padT+i*((h-padT-padB)/steps);
         const promptVal=((niceMaxPrompt*(steps-i)/steps)).toFixed(0);
         const genVal=((niceMaxGen*(steps-i)/steps)).toFixed(0);
-        grid.innerHTML+=`<line x1="${padL}" y1="${y}" x2="${w-padR}" y2="${y}"/>`;
-        yLabelsL.innerHTML+=`<text class="chart-label" x="${padL-4}" y="${y+3}" text-anchor="end" fill="#4caf50">${promptVal}</text>`;
-        yLabelsR.innerHTML+=`<text class="chart-label" x="${w-padR+4}" y="${y+3}" text-anchor="start" fill="#f0c040">${genVal}</text>`;
+        gridHtml+=`<line x1="${padL}" y1="${y}" x2="${w-padR}" y2="${y}"/>`;
+        labelsLeft+=`<text class="chart-label" x="${padL-4}" y="${y+3}" text-anchor="end" fill="#4caf50">${promptVal}</text>`;
+        labelsRight+=`<text class="chart-label" x="${w-padR+4}" y="${y+3}" text-anchor="start" fill="#f0c040">${genVal}</text>`;
     }
+    setHtml(grid, gridHtml);
+    setHtml(yLabelsL, labelsLeft);
+    setHtml(yLabelsR, labelsRight);
 }
 
 function niceNum(val)
@@ -1290,7 +1336,7 @@ function renderGpus(gpus, models)
 
     if(!gpus||gpus.length===0)
     {
-        el.innerHTML='<span style="color:#666;">No GPUs detected</span>';
+        setHtml(el, '<span style="color:#666;">No GPUs detected</span>');
         return;
     }
 
@@ -1381,7 +1427,7 @@ function renderGpus(gpus, models)
             ${modelsHtml}
         </div>`;
     }
-    el.innerHTML=html;
+    setHtml(el, html);
 }
 
 function renderModels(models)
@@ -1390,7 +1436,7 @@ function renderModels(models)
 
     if(!models||models.length===0)
     {
-        el.innerHTML='<tr><td colspan="10" style="color:#666;text-align:center;">No models loaded</td></tr>';
+        setHtml(el, '<tr><td colspan="10" style="color:#666;text-align:center;">No models loaded</td></tr>');
         return;
     }
 
@@ -1457,7 +1503,7 @@ function renderModels(models)
             <td>${actions.join("")}</td>
         </tr>`;
     }
-    el.innerHTML=html;
+    setHtml(el, html);
 }
 
 function renderInferences(history)
@@ -1466,7 +1512,7 @@ function renderInferences(history)
 
     if(!history||history.length===0)
     {
-        el.innerHTML='<tr><td colspan="8" style="color:#666;text-align:center;">No recent inferences</td></tr>';
+        setHtml(el, '<tr><td colspan="8" style="color:#666;text-align:center;">No recent inferences</td></tr>');
         return;
     }
 
@@ -1492,7 +1538,7 @@ function renderInferences(history)
             <td>${s.latency_ms.toFixed(0)}ms</td>
         </tr>`;
     }
-    el.innerHTML=html;
+    setHtml(el, html);
 }
 
 function renderSwaps(swaps)
@@ -1501,7 +1547,7 @@ function renderSwaps(swaps)
 
     if(!swaps||swaps.length===0)
     {
-        el.innerHTML='<tr><td colspan="3" style="color:#666;text-align:center;">No recent swaps</td></tr>';
+        setHtml(el, '<tr><td colspan="3" style="color:#666;text-align:center;">No recent swaps</td></tr>');
         return;
     }
 
@@ -1515,7 +1561,7 @@ function renderSwaps(swaps)
             <td>${s.time_ms.toFixed(1)}</td>
         </tr>`;
     }
-    el.innerHTML=html;
+    setHtml(el, html);
 }
 
 function formatBytesJs(bytes)
@@ -1567,7 +1613,7 @@ function renderDownloadProgress(downloads)
     const el=document.getElementById("downloadProgressSection");
     if(!downloads||downloads.length===0)
     {
-        el.innerHTML="";
+        setHtml(el, "");
         hasActiveDownloads=false;
         return;
     }
@@ -1595,7 +1641,7 @@ function renderDownloadProgress(downloads)
             </div>
         </div>`;
     }
-    el.innerHTML=html;
+    setHtml(el, html);
 }
 
 let computePaused=false;
@@ -1614,11 +1660,9 @@ function renderComputePause(compute)
     document.getElementById("pauseBanner").classList.toggle("active", computePaused);
     if(!computePaused) return;
 
-    document.getElementById("pauseReason").textContent=compute.reason||"local compute is held";
-    document.getElementById("pauseDuration").textContent=
-        compute.paused_seconds!==undefined?"(for "+formatPauseDuration(compute.paused_seconds)+")":"";
-    document.getElementById("statusDot").style.background="#ffb74d";
-    document.getElementById("statusText").textContent="Connected \u2014 inference paused";
+    setText("pauseReason", compute.reason||"local compute is held");
+    setText("pauseDuration",
+        compute.paused_seconds!==undefined?"(for "+formatPauseDuration(compute.paused_seconds)+")":"");
 }
 
 function renderActiveRequests(activeJobs)
@@ -1627,7 +1671,7 @@ function renderActiveRequests(activeJobs)
 
     if(!activeJobs||activeJobs.length===0)
     {
-        el.innerHTML='<tr><td colspan="9" style="color:#666;text-align:center;">No active requests</td></tr>';
+        setHtml(el, '<tr><td colspan="9" style="color:#666;text-align:center;">No active requests</td></tr>');
         return;
     }
 
@@ -1662,7 +1706,7 @@ function renderActiveRequests(activeJobs)
             <td>${elapsed}s</td>
         </tr>`;
     }
-    el.innerHTML=html;
+    setHtml(el, html);
 }
 
 async function refreshDownloads()
@@ -1689,28 +1733,28 @@ async function refresh()
     if(!stats)
     {
         dot.style.background="#ff4444";
-        statusText.textContent="Disconnected";
+        setText(statusText, "Disconnected");
         return;
     }
 
-    dot.style.background="#4caf50";
-    statusText.textContent="Connected";
     renderComputePause(stats.compute);
+    dot.style.background=computePaused?"#ffb74d":"#4caf50";
+    setText(statusText, computePaused?"Connected \u2014 inference paused":"Connected");
 
     // Performance card
-    document.getElementById("avgPromptTps").textContent=(stats.avg_prompt_tokens_per_second||0).toFixed(1)+" t/s";
-    document.getElementById("avgGenTps").textContent=(stats.avg_generation_tokens_per_second||0).toFixed(1)+" t/s";
-    document.getElementById("activeReqs").textContent=stats.active_requests||0;
-    document.getElementById("totalInferences").textContent=history?history.length:0;
-    document.getElementById("totalSwaps").textContent=swaps?swaps.length:0;
+    setText("avgPromptTps", (stats.avg_prompt_tokens_per_second||0).toFixed(1)+" t/s");
+    setText("avgGenTps", (stats.avg_generation_tokens_per_second||0).toFixed(1)+" t/s");
+    setText("activeReqs", stats.active_requests||0);
+    setText("totalInferences", history?history.length:0);
+    setText("totalSwaps", swaps?swaps.length:0);
 
     // System memory card
     if(stats.hardware)
     {
-        document.getElementById("totalRam").textContent=formatMb(stats.hardware.total_ram_mb);
-        document.getElementById("freeRam").textContent=formatMb(stats.hardware.free_ram_mb);
-        document.getElementById("cpuCores").textContent=stats.hardware.cpu_cores;
-        document.getElementById("cpuUsage").textContent=stats.hardware.cpu_utilization_percent.toFixed(1)+"%";
+        setText("totalRam", formatMb(stats.hardware.total_ram_mb));
+        setText("freeRam", formatMb(stats.hardware.free_ram_mb));
+        setText("cpuCores", stats.hardware.cpu_cores);
+        setText("cpuUsage", stats.hardware.cpu_utilization_percent.toFixed(1)+"%");
         document.getElementById("cpuBar").style.width=stats.hardware.cpu_utilization_percent.toFixed(1)+"%";
     }
 
@@ -1759,7 +1803,7 @@ function versionBadgeText(data)
 function setVersionBadge(data)
 {
     const badge=document.getElementById("versionBadge");
-    badge.textContent=versionBadgeText(data);
+    setText(badge, versionBadgeText(data));
     badge.title=data.buildTime?"Built "+data.buildTime:"";
 }
 
@@ -1771,7 +1815,7 @@ async function loadVersion()
         setVersionBadge(data);
         if(data.llamaCppBuild)
         {
-            document.getElementById("llamaBadge").textContent="llama.cpp "+data.llamaCppBuild;
+            setText("llamaBadge", "llama.cpp "+data.llamaCppBuild);
         }
     }
 }
