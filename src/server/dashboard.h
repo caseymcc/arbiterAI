@@ -634,8 +634,8 @@ td
     <div class="header-title-block">
         <h1>ArbiterAI Dashboard <span id="versionBadge" class="version-badge"></span><span id="llamaBadge" class="version-badge"></span></h1>
         <div class="header-links">
-            <a href="/dashboard/config" class="header-link">Configuration</a>
-            <a href="/dashboard/storage" class="header-link">Downloaded Models</a>
+            <a href="/dashboard/classic/config" class="header-link">Configuration</a>
+            <a href="/dashboard/classic/storage" class="header-link">Downloaded Models</a>
         </div>
     </div>
     <div class="status"><span class="dot" id="statusDot"></span><span id="statusText">Connected</span></div>
@@ -686,7 +686,7 @@ td
         </div>
     </div>
     <div class="card" style="margin-bottom:20px;">
-        <h2>Loaded Models <a href="/dashboard/storage" style="float:right;font-size:12px;color:#7c8aff;text-decoration:none;font-weight:normal;text-transform:none;letter-spacing:normal;">Downloaded Models &rarr;</a></h2>
+        <h2>Loaded Models <a href="/dashboard/classic/storage" style="float:right;font-size:12px;color:#7c8aff;text-decoration:none;font-weight:normal;text-transform:none;letter-spacing:normal;">Downloaded Models &rarr;</a></h2>
         <table>
             <thead>
                 <tr>
@@ -2181,7 +2181,7 @@ td
 <body>
 <div class="header">
     <div>
-        <a href="/dashboard" class="back-link">&larr; Dashboard</a>
+        <a href="/dashboard/classic" class="back-link">&larr; Dashboard</a>
         <span style="font-size:20px;color:#7c8aff;font-weight:600;">Downloaded Models</span>
         <span id="versionBadge" class="version-badge"></span>
     </div>

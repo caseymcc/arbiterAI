@@ -11,80 +11,43 @@ jobs:
     runs-on: ubuntu-latest
     # Skip if this push was made by the bot (version bump commit)
     if: github.actor != 'github-actions[bot]'
+    # Serialize releases of a branch, so two pushes cannot tag the same version.
+    concurrency:
+      group: point-release-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
       packages: write
       pull-requests: read
 
     steps:
-    - name: Check if push is from a merged PR
-      id: check_pr
-      uses: actions/github-script@v7
-      with:
-        script: |
-          // Method 1: Ask GitHub for PRs associated with this commit SHA.
-          // Works for regular merge commits and sometimes squash merges
-          // (the API can take a few seconds to index the association).
-          const assoc = await github.rest.repos.listPullRequestsAssociatedWithCommit({
-            owner: context.repo.owner,
-            repo: context.repo.repo,
-            commit_sha: context.sha
-          });
-          let merged = assoc.data.filter(pr => pr.merged_at !== null);
-
-          // Method 2: Squash merges put "(#N)" in the commit message.
-          // If method 1 found nothing, parse the commit message and look up the PR directly.
-          if (merged.length === 0) {
-            const { data: commit } = await github.rest.repos.getCommit({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              ref: context.sha
-            });
-            const match = commit.commit.message.match(/\(#(\d+)\)/);
-            if (match) {
-              const prNumber = parseInt(match[1], 10);
-              core.info(`Commit message references PR #${prNumber} — checking if merged.`);
-              try {
-                const { data: pr } = await github.rest.pulls.get({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  pull_number: prNumber
-                });
-                if (pr.merged_at !== null) {
-                  merged = [pr];
-                }
-              } catch (e) {
-                core.info(`Could not fetch PR #${prNumber}: ${e.message}`);
-              }
-            }
-          }
-
-          if (merged.length === 0) {
-            core.setOutput('is_pr_merge', 'false');
-            core.info('Push is not from a merged PR — skipping release.');
-            return;
-          }
-          const pr = merged[0];
-          core.setOutput('is_pr_merge', 'true');
-          core.setOutput('pr_number', pr.number.toString());
-          core.setOutput('pr_title', pr.title);
-          core.setOutput('pr_url', pr.html_url);
-
+    # Check out the branch tip, not the pushed commit: a run queued behind
+    # another release then starts from that release's bump commit and tag.
     - name: Checkout repository
-      if: steps.check_pr.outputs.is_pr_merge == 'true'
       uses: actions/checkout@v4
       with:
+        ref: ${{ github.ref }}
         fetch-depth: 0
         ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
 
+    # Release when the push brings merged PRs since the last v* tag, whether
+    # or not its head commit is one of them.
+    - name: Find PRs merged since the last release
+      id: merged_prs
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const mergedPrsSinceTag = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/mergedPrsSinceTag.js`);
+          await mergedPrsSinceTag({github, context, core});
+
     - name: Configure Git
-      if: steps.check_pr.outputs.is_pr_merge == 'true'
+      if: steps.merged_prs.outputs.should_release == 'true'
       run: |
         git config user.name "github-actions[bot]"
         git config user.email "github-actions[bot]@users.noreply.github.com"
 
     - name: Bump patch version
-      if: steps.check_pr.outputs.is_pr_merge == 'true'
+      if: steps.merged_prs.outputs.should_release == 'true'
       id: bump
       run: |
         chmod +x ./scripts/version.sh
@@ -95,25 +58,24 @@ jobs:
         echo "Bumped version: ${OLD_VERSION} → ${NEW_VERSION}"
 
     - name: Commit version bump
-      if: steps.check_pr.outputs.is_pr_merge == 'true'
+      if: steps.merged_prs.outputs.should_release == 'true'
       run: |
         git add CMakeLists.txt
         git commit -m "chore: bump version to v${{ steps.bump.outputs.new_version }} [skip ci]"
 
     - name: Create tag
-      if: steps.check_pr.outputs.is_pr_merge == 'true'
+      id: tag
+      if: steps.merged_prs.outputs.should_release == 'true'
       run: |
-        git tag "v${{ steps.bump.outputs.new_version }}"
-
-    - name: Push commit and tag
-      if: steps.check_pr.outputs.is_pr_merge == 'true'
-      run: |
-        git push origin HEAD --follow-tags
+        # Annotated, pushed by name and given to the release as its target, so the
+        # tag sits on this commit and not on whatever the branch tip is by release time.
+        git tag -a "v${{ steps.bump.outputs.new_version }}" -m "v${{ steps.bump.outputs.new_version }}"
+        echo "sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
 
     # --- Build ---
 
     - name: Extract Docker version
-      if: steps.check_pr.outputs.is_pr_merge == 'true'
+      if: steps.merged_prs.outputs.should_release == 'true'
       id: docker_version
       run: |
         VERSION=$(grep -oP '(?<=^ARG DOCKER_VERSION=)[0-9]+\.[0-9]+\.[0-9]+' docker/Dockerfile)
@@ -122,7 +84,7 @@ jobs:
         echo "REPO_LC=$REPO_LC" >> $GITHUB_OUTPUT
 
     - name: Log in to GitHub Container Registry
-      if: steps.check_pr.outputs.is_pr_merge == 'true'
+      if: steps.merged_prs.outputs.should_release == 'true'
       uses: docker/login-action@v2
       with:
         registry: ghcr.io
@@ -130,7 +92,7 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
 
     - name: Docker meta
-      if: steps.check_pr.outputs.is_pr_merge == 'true'
+      if: steps.merged_prs.outputs.should_release == 'true'
       id: meta
       uses: docker/metadata-action@v4
       with:
@@ -141,7 +103,7 @@ jobs:
           type=raw,value=${{ steps.docker_version.outputs.DOCKER_VERSION }}
 
     - name: Build and cache Docker image
-      if: steps.check_pr.outputs.is_pr_merge == 'true'
+      if: steps.merged_prs.outputs.should_release == 'true'
       uses: docker/build-push-action@v4
       with:
         context: .
@@ -154,30 +116,30 @@ jobs:
         cache-to: type=inline
 
     - name: Create cache directories
-      if: steps.check_pr.outputs.is_pr_merge == 'true'
+      if: steps.merged_prs.outputs.should_release == 'true'
       run: |
         mkdir -p models
         mkdir -p vcpkg_cache
 
     - name: Cache vcpkg
-      if: steps.check_pr.outputs.is_pr_merge == 'true'
+      if: steps.merged_prs.outputs.should_release == 'true'
       uses: actions/cache@v3
       with:
         path: vcpkg_cache
-        key: ${{ runner.os }}-vcpkg-${{ hashFiles('vcpkg.json') }}
+        key: ${{ runner.os }}-vcpkg-${{ hashFiles('vcpkg.json', 'src/dashboard/vcpkg*.json', 'src/dashboard/ports/**') }}
         restore-keys: |
           ${{ runner.os }}-vcpkg-
 
     - name: Build project
-      if: steps.check_pr.outputs.is_pr_merge == 'true'
-      run: ./runDocker.sh --ci ./build.sh
+      if: steps.merged_prs.outputs.should_release == 'true'
+      run: ./runDocker.sh --ci ./build.sh release
       env:
         VCPKG_CACHE_PATH: ${{ github.workspace }}/vcpkg_cache
 
     # --- Package library ---
 
     - name: Package library
-      if: steps.check_pr.outputs.is_pr_merge == 'true'
+      if: steps.merged_prs.outputs.should_release == 'true'
       id: package_lib
       run: |
         VERSION="${{ steps.bump.outputs.new_version }}"
@@ -189,17 +151,17 @@ jobs:
         mkdir -p "${LIB_DIR}/share/arbiterAI/schemas"
 
         # Static library
-        cp build/linux_x64_debug/libarbiterai.a "${LIB_DIR}/lib/"
+        cp build/linux_x64_release/libarbiterai.a "${LIB_DIR}/lib/"
 
         # Public headers
         for header in src/arbiterAI/*.h; do
           cp "$header" "${LIB_DIR}/include/arbiterAI/"
         done
-        cp build/linux_x64_debug/generated/arbiterAI/version.h "${LIB_DIR}/include/arbiterAI/"
+        cp build/linux_x64_release/generated/arbiterAI/version.h "${LIB_DIR}/include/arbiterAI/"
 
         # CMake package config
-        cp build/linux_x64_debug/cmake/arbiterAIConfig.cmake "${LIB_DIR}/lib/cmake/arbiterAI/" 2>/dev/null || true
-        cp build/linux_x64_debug/cmake/arbiterAIConfigVersion.cmake "${LIB_DIR}/lib/cmake/arbiterAI/" 2>/dev/null || true
+        cp build/linux_x64_release/cmake/arbiterAIConfig.cmake "${LIB_DIR}/lib/cmake/arbiterAI/" 2>/dev/null || true
+        cp build/linux_x64_release/cmake/arbiterAIConfigVersion.cmake "${LIB_DIR}/lib/cmake/arbiterAI/" 2>/dev/null || true
 
         # JSON schema
         cp schemas/model_config.schema.json "${LIB_DIR}/share/arbiterAI/schemas/"
@@ -213,113 +175,82 @@ jobs:
     # --- Package server ---
 
     - name: Package server
-      if: steps.check_pr.outputs.is_pr_merge == 'true'
+      if: steps.merged_prs.outputs.should_release == 'true'
       id: package_server
       run: |
         VERSION="${{ steps.bump.outputs.new_version }}"
-        SRV_DIR="arbiterAI-server-v${VERSION}-linux-x64"
+        ./runDocker.sh --ci ./scripts/packageServer.sh build/linux_x64_release "${VERSION}" dist
+        echo "tarball=dist/arbiterAI-server-v${VERSION}-linux-x64.tar.gz" >> $GITHUB_OUTPUT
 
-        mkdir -p "${SRV_DIR}/bin"
-        mkdir -p "${SRV_DIR}/share/arbiterAI/schemas"
+    # --- Server image (ghcr.io/<owner>/arbiterai-server, separate from the build image) ---
 
-        # Server binary
-        cp build/linux_x64_debug/arbiterAI-server "${SRV_DIR}/bin/"
+    - name: Build and check the server image
+      if: steps.merged_prs.outputs.should_release == 'true'
+      id: server_image
+      run: |
+        VERSION="${{ steps.bump.outputs.new_version }}"
+        OWNER_LC=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+        IMAGE="ghcr.io/${OWNER_LC}/arbiterai-server"
+        docker build -f docker/server.Dockerfile --build-arg VERSION="${VERSION}" -t "${IMAGE}:v${VERSION}" dist
+        ./scripts/checkServerImage.sh "${IMAGE}:v${VERSION}" "${VERSION}"
+        echo "image=${IMAGE}" >> $GITHUB_OUTPUT
 
-        # JSON schema for config validation
-        cp schemas/model_config.schema.json "${SRV_DIR}/share/arbiterAI/schemas/"
+    # Pushed only once the build and the image check have passed: a run that fails
+    # earlier leaves no tag, so re-running it still finds the PRs since the last one.
+    # If the branch moved meanwhile the push is rejected; the run queued for that
+    # newer push then releases everything since the last tag.
+    - name: Push commit and tag
+      if: steps.merged_prs.outputs.should_release == 'true'
+      run: |
+        git push --atomic origin HEAD "refs/tags/v${{ steps.bump.outputs.new_version }}"
 
-        cp LICENSE "${SRV_DIR}/"
-
-        # README with config instructions
-        cat > "${SRV_DIR}/README.md" << 'READMEEOF'
-        # ArbiterAI Server
-
-        ## Quick Start
-
-        ```bash
-        ./bin/arbiterAI-server --port 8080 --config ./config
-        ```
-
-        ## Configuration
-
-        The server loads model configurations from the path(s) given via `--config`.
-
-        ### Downloading Model Configurations
-
-        Default model configurations are maintained in the
-        [arbiterAI_config](https://github.com/caseymcc/arbiterAI_config) repository.
-        Clone it to get started:
-
-        ```bash
-        git clone https://github.com/caseymcc/arbiterAI_config.git config
-        ```
-
-        The server will automatically discover model definitions from the cloned
-        directory. To update configurations later:
-
-        ```bash
-        cd config && git pull
-        ```
-
-        ### Environment Variables
-
-        Set API keys for cloud providers as environment variables:
-
-        | Variable             | Provider   |
-        |----------------------|------------|
-        | `OPENAI_API_KEY`     | OpenAI     |
-        | `ANTHROPIC_API_KEY`  | Anthropic  |
-        | `DEEPSEEK_API_KEY`   | DeepSeek   |
-        | `OPENROUTER_API_KEY` | OpenRouter |
-
-        ## Command-Line Options
-
-        ```
-        --port, -p        HTTP port (default: 8080)
-        --host, -H        Bind address (default: 0.0.0.0)
-        --config, -c      Model config path(s) (default: config)
-        --model, -m       Default model to load on startup
-        --variant, -v     Default variant (e.g., Q4_K_M)
-        --ram-budget      Ready model RAM budget in MB (default: auto)
-        --log-level       Log level: trace, debug, info, warn, error (default: info)
-        ```
-
-        ## Dashboard
-
-        Open `http://localhost:8080/dashboard` in a browser for the live monitoring dashboard.
-        READMEEOF
-
-        SRV_TARBALL="arbiterAI-server-v${VERSION}-linux-x64.tar.gz"
-        tar -czf "${SRV_TARBALL}" "${SRV_DIR}"
-        echo "tarball=${SRV_TARBALL}" >> $GITHUB_OUTPUT
+    - name: Push the server image
+      if: steps.merged_prs.outputs.should_release == 'true'
+      run: |
+        VERSION="${{ steps.bump.outputs.new_version }}"
+        IMAGE="${{ steps.server_image.outputs.image }}"
+        docker push "${IMAGE}:v${VERSION}"
+        # :latest only for the highest release, not a patch on an older release line.
+        HIGHEST=$(git tag -l 'v*' | sort -V | tail -n1)
+        if [ "${HIGHEST}" = "v${VERSION}" ]; then
+          docker tag "${IMAGE}:v${VERSION}" "${IMAGE}:latest"
+          docker push "${IMAGE}:latest"
+        else
+          echo "v${VERSION} is not the highest release (${HIGHEST}); not moving :latest"
+        fi
 
     # --- Create release ---
 
     - name: Create GitHub Release
-      if: steps.check_pr.outputs.is_pr_merge == 'true'
+      if: steps.merged_prs.outputs.should_release == 'true'
       uses: softprops/action-gh-release@v2
       with:
         tag_name: "v${{ steps.bump.outputs.new_version }}"
+        target_commitish: ${{ steps.tag.outputs.sha }}
         name: "v${{ steps.bump.outputs.new_version }}"
         body: |
-          Point release from PR #${{ steps.check_pr.outputs.pr_number }}: ${{ steps.check_pr.outputs.pr_title }}
+          Point release with ${{ steps.merged_prs.outputs.pr_count }} pull request(s) merged since ${{ steps.merged_prs.outputs.last_tag }}:
 
-          ${{ steps.check_pr.outputs.pr_url }}
+          ${{ steps.merged_prs.outputs.pr_list }}
 
           ### Packages
 
           | Package | Description |
           |---------|-------------|
           | `arbiterAI-lib-v${{ steps.bump.outputs.new_version }}-linux-x64.tar.gz` | Library, headers, and CMake config for linking |
-          | `arbiterAI-server-v${{ steps.bump.outputs.new_version }}-linux-x64.tar.gz` | Standalone server binary |
+          | `arbiterAI-server-v${{ steps.bump.outputs.new_version }}-linux-x64.tar.gz` | Standalone server: stripped release binary, install marker, systemd unit, compose file, README |
 
-          ### Server Configuration
+          ### Server
 
-          Download model configurations from [arbiterAI_config](https://github.com/caseymcc/arbiterAI_config):
+          The server tarball is a stripped release build for Linux x86-64 (glibc 2.38+: Ubuntu 24.04+, Debian 13+).
+          Its `README.md` covers the requirements, the configuration file and the command line:
           ```bash
-          git clone https://github.com/caseymcc/arbiterAI_config.git config
-          ./bin/arbiterAI-server --config ./config
+          tar -xzf arbiterAI-server-v${{ steps.bump.outputs.new_version }}-linux-x64.tar.gz
+          mkdir -p ~/arbiterAI && cd ~/arbiterAI    # a data directory, with your server.json in it
+          /path/to/arbiterAI-server-v${{ steps.bump.outputs.new_version }}-linux-x64/bin/arbiterAI-server -c server.json
           ```
+
+          Docker: `ghcr.io/${{ github.repository_owner }}/arbiterai-server:v${{ steps.bump.outputs.new_version }}` (see the README's "Running under Docker").
         draft: false
         prerelease: false
         files: |

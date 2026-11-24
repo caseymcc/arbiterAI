@@ -1,7 +1,12 @@
 #include "routes.h"
+#include "updateRoutes.h"
 #include "logBuffer.h"
+#include "drainController.h"
+#include "installer.h"
+#include "updateApplier.h"
 
 #include "arbiterAI/arbiterAI.h"
+#include "arbiterAI/version.h"
 #include "arbiterAI/hardwareDetector.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/modelRuntime.h"
@@ -21,6 +26,7 @@
 #include <chrono>
 #include <atomic>
 #include <fstream>
+#include <future>
 #include <string>
 #include <thread>
 #include <vector>
@@ -28,6 +34,12 @@
 #include <map>
 #include <csignal>
 #include <cstdlib>
+#include <condition_variable>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <atomic>
+#include <pthread.h>
 
 namespace
 {
@@ -429,12 +441,213 @@ int64_t parseStorageLimit(const std::string &str)
     return std::stoll(str);
 }
 
+/// SIGTERM/SIGINT are blocked in every thread and taken by sigwait() on a
+/// thread of their own, so the drain runs as ordinary code, not in a handler.
+class StopSignals {
+public:
+    StopSignals()
+    {
+        sigemptyset(&m_signals);
+        sigaddset(&m_signals, SIGTERM);
+        sigaddset(&m_signals, SIGINT);
+    }
+
+    /// Must run before any other thread starts, so they all inherit the mask.
+    /// Until start() is called, a signal exits at once: nothing needs draining
+    /// yet, and a hung clone or model load can still be interrupted.
+    void block()
+    {
+        pthread_sigmask(SIG_BLOCK, &m_signals, nullptr);
+
+        std::thread([this]()
+        {
+            while(true)
+            {
+                int sig=0;
+                if(sigwait(&m_signals, &sig)!=0)
+                    continue;
+
+                std::unique_lock<std::mutex> lock(m_mutex);
+                if(!m_started)
+                {
+                    std::function<void()> beforeEarlyExit=m_beforeEarlyExit;
+                    lock.unlock();
+                    spdlog::warn("Received {} before the server was listening, exiting now", strsignal(sig));
+                    if(beforeEarlyExit)
+                        beforeEarlyExit();
+                    spdlog::default_logger()->flush();
+                    std::_Exit(128+sig);
+                }
+                if(m_stopRequested||m_shuttingDown)
+                {
+                    lock.unlock();
+                    spdlog::warn("Received {} again, exiting now", strsignal(sig));
+                    spdlog::default_logger()->flush();
+                    std::_Exit(128+sig);
+                }
+                m_stopRequested=true;
+                lock.unlock();
+                spdlog::info("Received {}, shutting down (send it again to exit at once)", strsignal(sig));
+                m_cv.notify_all();
+            }
+        }).detach();
+    }
+
+    /// Runs on the signal thread before a signal that came before start() exits.
+    void setBeforeEarlyExit(std::function<void()> hook)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_beforeEarlyExit=std::move(hook);
+    }
+
+    /// From here on the first signal runs onStop on its own thread; any
+    /// signal after it, or after shuttingDown(), exits the process at once.
+    void start(std::function<void()> onStop)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_onStop=std::move(onStop);
+        m_started=true;
+        m_stopThread=std::thread([this]()
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_cv.wait(lock, [this]() { return m_stopRequested||m_shuttingDown; });
+            if(!m_stopRequested)
+                return;
+            lock.unlock();
+            m_onStop();
+        });
+    }
+
+    /// A stop signal has come in since start().
+    bool stopRequested()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_stopRequested;
+    }
+
+    /// For onStop: wait until shuttingDown() has been called.
+    bool waitForShutdown(std::chrono::milliseconds timeout)
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        return m_cv.wait_for(lock, timeout, [this]() { return m_shuttingDown; });
+    }
+
+    /// The server has stopped listening: no drain is started from here on.
+    void shuttingDown()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_shuttingDown=true;
+        }
+        m_cv.notify_all();
+        if(m_stopThread.joinable())
+            m_stopThread.join();
+    }
+
+private:
+    sigset_t m_signals;
+    std::function<void()> m_beforeEarlyExit;
+    std::function<void()> m_onStop;
+    std::thread m_stopThread;
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    bool m_started=false;
+    bool m_stopRequested=false;
+    bool m_shuttingDown=false;
+};
+
+/// Exits without static destruction: ~ModelRuntime would join downloads that
+/// are still running, and detached startup pollers could call into singletons
+/// being torn down. Saves storage state and the logs first.
+[[noreturn]] void exitServer(int code)
+{
+    arbiterAI::StorageManager::instance().shutdown();
+    spdlog::default_logger()->flush();
+    std::_Exit(code);
+}
+
+/// Replaces the process with <root>/bin/arbiterAI-server, same argv and cwd,
+/// after saving storage state; exits if execv fails.
+[[noreturn]] void restartServer(const std::filesystem::path &root, const std::vector<std::string> &args)
+{
+    arbiterAI::StorageManager::instance().shutdown();
+    std::filesystem::path binary=arbiterAI::server::installedBinaryPath(root);
+    spdlog::info("Restarting as {}", binary.string());
+
+    arbiterAI::server::ExecRestarter restarter;
+    std::string error;
+    restarter.restart(binary, args, error);
+    spdlog::error("Restart failed: {}", error);
+    exitServer(1);
+}
+
+/// Loads the models update-state.json says were loaded before the update,
+/// unless the startup config already loaded them, and pins the pinned ones.
+void reloadModelsAfterUpdate(const nlohmann::json &models)
+{
+    if(!models.is_array())
+        return;
+
+    arbiterAI::ArbiterAI &ai=arbiterAI::ArbiterAI::instance();
+    for(const nlohmann::json &entry:models)
+    {
+        if(!entry.is_object()||!entry.value("model", nlohmann::json()).is_string())
+            continue;
+
+        std::string model=entry["model"].get<std::string>();
+        bool loaded=false;
+        for(const arbiterAI::LoadedModel &state:ai.getLoadedModels())
+        {
+            if(state.modelName==model&&(state.state==arbiterAI::ModelState::Loaded||state.state==arbiterAI::ModelState::Ready))
+                loaded=true;
+        }
+
+        std::string variant=entry.value("variant", nlohmann::json()).is_string()?entry["variant"].get<std::string>():std::string();
+        int contextSize=entry.value("context", nlohmann::json()).is_number_integer()?sanitizeContextSize(entry["context"].get<int>()):0;
+        arbiterAI::RuntimeOptions options=parseStartupRuntimeOptions(entry.value("runtime_options", nlohmann::json::object()));
+        std::vector<int> devices;
+        if(entry.value("devices", nlohmann::json()).is_array())
+        {
+            for(const nlohmann::json &device:entry["devices"])
+            {
+                if(device.is_number_integer())
+                    devices.push_back(device.get<int>());
+            }
+        }
+
+        if(!loaded)
+        {
+            spdlog::info("Reloading '{}' (loaded before the update)", model);
+            arbiterAI::ErrorCode loadErr=ai.loadModel(model, variant, contextSize, &options, devices);
+            if(loadErr!=arbiterAI::ErrorCode::Success)
+            {
+                spdlog::warn("Could not reload '{}' after the update (error={})", model, static_cast<int>(loadErr));
+                continue;
+            }
+        }
+
+        bool pinned=entry.value("pinned", nlohmann::json()).is_boolean()&&entry["pinned"].get<bool>();
+        if(pinned&&ai.pinModel(model)!=arbiterAI::ErrorCode::Success)
+            spdlog::warn("Could not pin '{}' after the update", model);
+    }
+}
+
 void printUsage()
 {
     std::cout<<"Usage: arbiterAI-server [options]\n"
         "\n"
         "Options:\n"
         "  -c, --config <path>   Path to server configuration JSON file (required)\n"
+        "      --self-test       Check that the server would start with --config, then exit:\n"
+        "                        parse the config, load model configs, detect hardware.\n"
+        "                        Binds no port, loads no models and writes nothing; uses the\n"
+        "                        arbiterAI_config checkout in the working directory as it is.\n"
+        "                        Exits 0 if the start would succeed, non-zero with the reason if not.\n"
+        "      --seed <root>     Bring the install at <root> up to this binary's own install\n"
+        "                        (the Docker image's entrypoint does this for the install volume):\n"
+        "                        copy it into an empty <root>, or swap it in when it is newer\n"
+        "                        and has not failed there before; then exit. Needs no --config.\n"
+        "      --version         Print the version and exit\n"
         "  -h, --help            Print this help message\n"
         "\n"
         "See examples/server_config.json for the configuration file format.\n";
@@ -444,8 +657,14 @@ void printUsage()
 
 int main(int argc, char *argv[])
 {
-    // ── Parse CLI — only --config and --help ──────────────────────
+    // Static: the signal thread is detached and may outlive main's locals.
+    static StopSignals stopSignals;
+    stopSignals.block();
+
+    // ── Parse CLI ────────────────────────────────────────────────
     std::string configPath;
+    std::string seedRoot;
+    bool selfTest=false;
 
     for(int i=1; i<argc; ++i)
     {
@@ -456,7 +675,21 @@ int main(int argc, char *argv[])
             printUsage();
             return 0;
         }
-        if((arg=="-c"||arg=="--config")&&i+1<argc)
+        if(arg=="--version")
+        {
+            std::cout<<"arbiterAI-server "<<ARBITERAI_VERSION_STRING<<"\n"
+                "llama.cpp build "<<ARBITERAI_LLAMACPP_BUILD<<"\n";
+            return 0;
+        }
+        if(arg=="--self-test")
+        {
+            selfTest=true;
+        }
+        else if(arg=="--seed"&&i+1<argc)
+        {
+            seedRoot=argv[++i];
+        }
+        else if((arg=="-c"||arg=="--config")&&i+1<argc)
         {
             configPath=argv[++i];
         }
@@ -472,11 +705,67 @@ int main(int argc, char *argv[])
         }
     }
 
+    if(!seedRoot.empty())
+    {
+        std::filesystem::path imageRoot=arbiterAI::server::runningInstallRoot();
+        arbiterAI::server::SeedResult seed=arbiterAI::server::seedInstall(imageRoot, seedRoot);
+        if(seed.outcome==arbiterAI::server::SeedOutcome::Failed)
+        {
+            std::cerr<<"Seed failed: "<<seed.message<<"\n";
+            return 1;
+        }
+        if(seed.outcome==arbiterAI::server::SeedOutcome::KeptOnError)
+            std::cerr<<"Seed: "<<seed.message<<"\n";
+        else
+            std::cout<<"Seed: "<<seed.message<<"\n";
+        return 0;
+    }
+
     if(configPath.empty())
     {
         std::cerr<<"Error: --config <path> is required.\n\n";
         printUsage();
         return 1;
+    }
+
+    // ── Update probation ─────────────────────────────────────────
+    // First, so a crash anywhere in the start below can still be rolled back.
+    // Resolved now: an update moves the running binary to bin.prev.
+    std::vector<std::string> args(argv, argv+argc);
+    std::filesystem::path installRoot;
+    nlohmann::json modelsToReload=nlohmann::json::array();
+    if(!selfTest)
+        installRoot=arbiterAI::server::runningInstallRoot();
+    std::error_code markerError;
+    if(!installRoot.empty()&&std::filesystem::exists(arbiterAI::server::installMarkerPath(installRoot), markerError))
+    {
+        arbiterAI::server::ExecRestarter restarter;
+        arbiterAI::server::ProbationResult probation=arbiterAI::server::runStartupProbation(
+            installRoot, ARBITERAI_VERSION_STRING, restarter, args);
+        if(probation.outcome==arbiterAI::server::ProbationOutcome::Started)
+            modelsToReload=probation.state.loadedModels;
+
+        switch(probation.outcome)
+        {
+        case arbiterAI::server::ProbationOutcome::None:
+            break;
+        case arbiterAI::server::ProbationOutcome::Failed:
+            spdlog::error("Update probation: {}", probation.message);
+            break;
+        default:
+            spdlog::info("Update probation: {}", probation.message);
+            break;
+        }
+
+        // A stop before the server is up is not a crash: keep the new version.
+        stopSignals.setBeforeEarlyExit([installRoot]()
+        {
+            arbiterAI::server::markHealthy(installRoot, ARBITERAI_VERSION_STRING);
+        });
+    }
+    else
+    {
+        installRoot.clear();
     }
 
     // ── Load config file ─────────────────────────────────────────
@@ -556,6 +845,17 @@ int main(int argc, char *argv[])
     if(logRotateHour<0||logRotateHour>23) logRotateHour=0;
     if(logRetainDays<1) logRetainDays=1;
 
+    // Updates
+    std::string updatesError;
+    arbiterAI::server::UpdatePolicy updatePolicy=arbiterAI::server::configUpdatePolicy(cfg, updatesError);
+    int drainTimeoutSec=60;
+    if(cfg.contains("updates")&&cfg["updates"].is_object())
+    {
+        const nlohmann::json &drainTimeout=cfg["updates"].value("drain_timeout_s", nlohmann::json());
+        if(drainTimeout.is_number_integer())
+            drainTimeoutSec=drainTimeout.get<int>();
+    }
+
     // ── Configure logging ────────────────────────────────────────
     if(logLevel=="trace")       spdlog::set_level(spdlog::level::trace);
     else if(logLevel=="debug")  spdlog::set_level(spdlog::level::debug);
@@ -564,13 +864,22 @@ int main(int argc, char *argv[])
     else if(logLevel=="error")  spdlog::set_level(spdlog::level::err);
     else                        spdlog::set_level(spdlog::level::info);
 
-    auto consoleSink=std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
-    auto bufferSink=std::make_shared<arbiterAI::server::LogBufferSink>(1000);
-    arbiterAI::server::logBufferSinkInstance()=bufferSink;
+    std::vector<spdlog::sink_ptr> sinks;
 
-    std::vector<spdlog::sink_ptr> sinks{consoleSink, bufferSink};
+    if(selfTest)
+    {
+        // Report on stderr only; the live server owns the log files.
+        sinks.push_back(std::make_shared<spdlog::sinks::stderr_color_sink_mt>());
+    }
+    else
+    {
+        auto bufferSink=std::make_shared<arbiterAI::server::LogBufferSink>(1000);
+        arbiterAI::server::logBufferSinkInstance()=bufferSink;
+        sinks.push_back(std::make_shared<spdlog::sinks::stdout_color_sink_mt>());
+        sinks.push_back(bufferSink);
+    }
 
-    if(!logDir.empty())
+    if(!logDir.empty()&&!selfTest)
     {
         std::filesystem::create_directories(logDir);
         std::string logPath=logDir+"/arbiterAI-server.log";
@@ -602,7 +911,7 @@ int main(int argc, char *argv[])
     spdlog::info("arbiterAI-server {} (built {})", version.toString(), version.buildTime);
     spdlog::info("Loaded config from: {}", configPath);
 
-    if(!logDir.empty())
+    if(!logDir.empty()&&!selfTest)
     {
         spdlog::info("File logging enabled: dir={}, rotate at {:02d}:00, retain {} days",
             logDir, logRotateHour, logRetainDays);
@@ -617,19 +926,26 @@ int main(int argc, char *argv[])
 
     spdlog::info("Initializing ArbiterAI...");
 
+    // The self-test may run next to a live server in its working directory:
+    // read that server's arbiterAI_config checkout, never fetch into it.
+    if(selfTest)
+        arbiterAI::ModelManager::instance().setConfigSync(false);
+
     arbiterAI::ArbiterAI &ai=arbiterAI::ArbiterAI::instance();
     arbiterAI::ErrorCode err=ai.initialize(fsPaths);
 
     if(err!=arbiterAI::ErrorCode::Success)
     {
-        spdlog::error("Failed to initialize ArbiterAI (error={})", static_cast<int>(err));
+        spdlog::error("Failed to initialize ArbiterAI (error={}): no model config could be loaded from model_config_paths or {}",
+            static_cast<int>(err), (std::filesystem::current_path()/"arbiterAI_config").string());
         return 1;
     }
 
     spdlog::info("ArbiterAI initialized successfully");
 
     // ── Restore injected model configs ───────────────────────────
-    if(!injectedConfigDir.empty())
+    // setInjectedConfigDir() creates a missing directory.
+    if(!injectedConfigDir.empty()&&(!selfTest||std::filesystem::exists(injectedConfigDir)))
     {
         arbiterAI::ModelManager::instance().setInjectedConfigDir(injectedConfigDir);
         int restored=arbiterAI::ModelManager::instance().loadInjectedConfigs();
@@ -656,7 +972,9 @@ int main(int argc, char *argv[])
     int64_t storageLimitBytes=parseStorageLimit(storageLimitStr);
 
     arbiterAI::StorageManager &storage=arbiterAI::StorageManager::instance();
-    storage.initialize(modelsDir);
+    // initialize() creates models_dir and starts the cleanup timer.
+    if(!selfTest)
+        storage.initialize(modelsDir);
 
     // ── Models directory for ModelRuntime ─────────────────────────
     arbiterAI::ModelRuntime::instance().setModelsDir(modelsDir);
@@ -695,6 +1013,17 @@ int main(int argc, char *argv[])
         spdlog::info("Max concurrent downloads set to {}", maxDownloads);
     }
 
+    // Parsed before the self-test returns: a malformed entry fails both.
+    std::vector<StartupModelEntry> startupModels=parseStartupModels(cfg);
+
+    if(selfTest)
+    {
+        arbiterAI::HardwareDetector::instance().refresh();
+        std::cout<<"self-test passed: "<<arbiterAI::ModelManager::instance().getModelsByRanking().size()
+            <<" model configs, "<<arbiterAI::HardwareDetector::instance().getSystemInfo().gpus.size()<<" GPU(s)\n";
+        return 0;
+    }
+
     // ── master-mind quiet mode (optional) ────────────────────────
     // Applied before startup loads so they wait while the host must stay
     // quiet. The section is re-read whenever the config file changes.
@@ -703,6 +1032,8 @@ int main(int argc, char *argv[])
     quietMode.watchConfigFile(configPath);
 
     // ── Load startup models ─────────────────────────────────────
+    std::atomic<bool> stopping{false};
+
     auto loadStartupModels=[&]()
     {
         // A previous server process (e.g. a redeploy) may still be handing its
@@ -712,13 +1043,15 @@ int main(int argc, char *argv[])
 
         // New format: startup_models array (preferred). Present but empty
         // means "load nothing", not "fall back to startup_defaults".
-        std::vector<StartupModelEntry> startupModels=parseStartupModels(cfg);
         bool useStartupModels=cfg.contains("startup_models")&&cfg["startup_models"].is_array();
 
         if(useStartupModels)
         {
             for(const StartupModelEntry &entry:startupModels)
             {
+                if(stopping)
+                    return;
+
                 std::string devicesStr;
                 if(!entry.devices.empty())
                 {
@@ -805,17 +1138,23 @@ int main(int argc, char *argv[])
     // Startup models load in the background so the server and dashboard come
     // up at once (a big model can take minutes after a cold boot); they show
     // as Loading until ready. While compute is held they wait for it.
-    std::atomic<bool> stopping{false};
-
     if(arbiterAI::ComputeGate::instance().isClosed())
     {
         spdlog::info("Startup model loads deferred until compute resumes ({})",
             arbiterAI::ComputeGate::instance().reason());
     }
-    std::thread startupLoad([&loadStartupModels, &stopping]()
+    // Models that were loaded before an update follow the startup models.
+    std::promise<void> startupLoadFinished;
+    std::future<void> startupLoadDone=startupLoadFinished.get_future();
+    std::thread startupLoad([&loadStartupModels, &stopping, &modelsToReload, &startupLoadFinished]()
     {
         if(arbiterAI::ComputeGate::instance().waitOpen([&stopping]() { return stopping.load(); }))
+        {
             loadStartupModels();
+            if(!stopping)
+                reloadModelsAfterUpdate(modelsToReload);
+        }
+        startupLoadFinished.set_value();
     });
 
     // ── Inference Scheduler ─────────────────────────────────────────
@@ -832,6 +1171,17 @@ int main(int argc, char *argv[])
 
     // ── HTTP server ──────────────────────────────────────────────
     httplib::Server server;
+    arbiterAI::server::DrainController drainController;
+
+    drainController.addBusyProbe("scheduler_jobs", []()
+    {
+        return arbiterAI::InferenceScheduler::instance().getActiveJobs().size();
+    });
+    drainController.addBusyProbe("downloads", []()
+    {
+        return arbiterAI::ModelRuntime::instance().getActiveDownloadSnapshots().size();
+    });
+    arbiterAI::server::setDrainController(&drainController);
 
     arbiterAI::server::registerRoutes(server);
     arbiterAI::server::setServerConfigPath(configPath);
@@ -842,8 +1192,106 @@ int main(int argc, char *argv[])
         spdlog::info("Runtime model config overrides will be saved to: {}", overridePath);
     }
 
+    // ── Release check ───────────────────────────────────────────
+    if(!updatesError.empty())
+    {
+        spdlog::warn("Ignoring the 'updates' config block, apply is off: {}", updatesError);
+    }
+    arbiterAI::server::UpdateManager updates(
+        std::make_unique<arbiterAI::server::GitHubReleaseSource>(ARBITERAI_UPDATE_REPO),
+        ARBITERAI_VERSION_STRING);
+    arbiterAI::server::setUpdateManager(&updates);
+    updates.start(updatePolicy);
+
+    arbiterAI::server::ApplyContext applyContext;
+    applyContext.root=arbiterAI::server::runningInstallRoot();
+    std::error_code cwdError;
+    applyContext.cwd=std::filesystem::current_path(cwdError);
+    applyContext.allowApply=updatePolicy.allowApply;
+    applyContext.updatesError=updatesError;
+    applyContext.configPaths.push_back({"--config", configPath});
+    for(const std::string &path:modelConfigPaths)
+        applyContext.configPaths.push_back({"model_config_paths", path});
+    applyContext.configPaths.push_back({"models_dir", modelsDir});
+    applyContext.configPaths.push_back({"override_path", overridePath});
+    applyContext.configPaths.push_back({"injected_config_dir", injectedConfigDir});
+    applyContext.configPaths.push_back({"logging.directory", logDir});
+    std::shared_ptr<arbiterAI::server::SystemEnvironment> environment=std::make_shared<arbiterAI::server::SystemEnvironment>();
+    arbiterAI::server::setApplyContext(applyContext, environment);
+
+    // ── Apply and rollback ──────────────────────────────────────
+    // Asked for on the applier's worker thread once the install is swapped:
+    // drain, stop listening, and let main restart from the new bin/.
+    std::atomic<bool> restartRequested{false};
+    // Whoever takes it ends the process: the restart worker after its
+    // timeout, or main once listen() returned. The other one does nothing.
+    std::atomic<bool> processEnding{false};
+    arbiterAI::server::ApplierConfig applierConfig;
+    applierConfig.root=applyContext.root;
+    applierConfig.currentVersion=ARBITERAI_VERSION_STRING;
+    applierConfig.configPath=configPath;
+    applierConfig.cwd=applyContext.cwd;
+    applierConfig.drainTimeoutSeconds=drainTimeoutSec;
+    arbiterAI::server::UpdateApplier applier(applierConfig,
+        std::make_unique<arbiterAI::server::CprDownloader>(),
+        arbiterAI::server::loadedModelsSnapshot,
+        [&restartRequested, &processEnding, &drainController, &server, drainTimeoutSec, &args, applyRoot=applyContext.root]()
+        {
+            restartRequested=true;
+            spdlog::info("Restarting for the update: refusing new requests, waiting up to {} s for in-flight work", drainTimeoutSec);
+            if(drainController.drain(std::chrono::seconds(drainTimeoutSec)))
+                spdlog::info("Drain complete");
+            server.wait_until_ready();
+            server.stop();
+
+            // listen() joins the request threads; one still running after the
+            // drain timeout would hold main, so restart from here instead.
+            if(!stopSignals.waitForShutdown(std::chrono::seconds(5))&&!processEnding.exchange(true))
+            {
+                spdlog::error("Requests still running after the drain timeout, restarting without unloading models");
+                restartServer(applyRoot, args);
+            }
+        });
+    arbiterAI::server::setUpdateApplier(&applier);
+
+    // ── Auto-update ─────────────────────────────────────────────
+    arbiterAI::server::AutoUpdater::Sources autoSources;
+    autoSources.policy=[&updates]() { return updates.policy(); };
+    autoSources.status=[&updates]() { return updates.status(); };
+    autoSources.failed=[applyRoot=applyContext.root]() { return arbiterAI::server::readUpdateHistory(applyRoot).failed; };
+    autoSources.check=arbiterAI::server::currentApplyCheck;
+    autoSources.supervisor=arbiterAI::server::currentSupervisor;
+    autoSources.busy=[&drainController]()
+    {
+        std::string busy;
+        size_t requests=drainController.inFlightRequests();
+        if(requests>0)
+            busy=std::to_string(requests)+" HTTP request(s)";
+        for(const arbiterAI::server::DrainController::BusyCount &work:drainController.busyWork())
+        {
+            if(work.count==0)
+                continue;
+            busy+=(busy.empty()?"":", ")+std::to_string(work.count)+" "+work.name;
+        }
+        return busy;
+    };
+    arbiterAI::server::AutoUpdater autoUpdater(autoSources, applier, ARBITERAI_VERSION_STRING);
+    arbiterAI::server::setAutoUpdater(&autoUpdater);
+    autoUpdater.start(std::chrono::seconds(15));
+    arbiterAI::server::ApplyCheck applyCheck=arbiterAI::server::checkCanApply(applyContext, *environment);
+    nlohmann::json supervisor=arbiterAI::server::supervisorJson(arbiterAI::server::detectSupervisor(*environment));
+    spdlog::info("Update apply: {}; restart on crash: {}",
+        applyCheck.canApply?std::string("available"):"blocked, "+applyCheck.blockedReason,
+        supervisor.is_null()?std::string("none (no supervisor declared)"):supervisor.get<std::string>());
+    spdlog::info("Release check for {}: {}", ARBITERAI_UPDATE_REPO,
+        updatePolicy.check?"every "+std::to_string(updatePolicy.intervalHours)+" h":std::string("off"));
+
     spdlog::info("Server endpoints:");
     spdlog::info("  GET  /health                - Health check");
+    spdlog::info("  GET  /api/update            - Newer release check result");
+    spdlog::info("  POST /api/update/check      - Check for a newer release now");
+    spdlog::info("  POST /api/update/apply      - Install the latest release and restart");
+    spdlog::info("  POST /api/update/rollback   - Go back to the previous install and restart");
     spdlog::info("  POST /v1/chat/completions   - Chat completions (OpenAI-compatible)");
     spdlog::info("  GET  /v1/models             - List models (OpenAI-compatible)");
     spdlog::info("  GET  /v1/models/:id         - Get model info (OpenAI-compatible)");
@@ -877,28 +1325,105 @@ int main(int argc, char *argv[])
     spdlog::info("  GET  /api/storage/cleanup/preview - Preview cleanup");
     spdlog::info("  POST /api/storage/cleanup/run     - Run cleanup");
     spdlog::info("  GET  /api/downloads          - Active downloads");
-    spdlog::info("  GET  /dashboard              - Live dashboard");
-    spdlog::info("  GET  /dashboard/config       - Startup configuration");
+    spdlog::info("  GET  /dashboard              - Live dashboard (Overview tab)");
+    spdlog::info("  GET  /dashboard/storage      - Dashboard: downloaded models");
+    spdlog::info("  GET  /dashboard/config       - Dashboard: startup configuration");
+    spdlog::info("  GET  /dashboard/logs         - Dashboard with the server log open");
+    spdlog::info("  GET  /dashboard/classic      - The earlier HTML dashboard (Hugging Face add, pause banner)");
+    spdlog::info("  GET  /dashboard/app.*        - The dashboard's WebAssembly app (js, wasm, data)");
 
     spdlog::info("Starting server on {}:{}", host, port);
     spdlog::info("Dashboard: http://{}:{}/dashboard", host=="0.0.0.0"?"localhost":host, port);
 
+    // Serving this long without a crash ends an update's probation.
+    arbiterAI::server::HealthTimer healthTimer;
+    if(!installRoot.empty())
+        healthTimer.start(installRoot, ARBITERAI_VERSION_STRING, std::chrono::seconds(60));
+
+    stopSignals.start([&drainController, &server, drainTimeoutSec, installRoot]()
+    {
+        // A clean stop is not a crash: a restart right after an update keeps it.
+        if(!installRoot.empty()&&arbiterAI::server::markHealthy(installRoot, ARBITERAI_VERSION_STRING))
+            spdlog::info("Update to v{} kept: stopped cleanly during probation", ARBITERAI_VERSION_STRING);
+
+        spdlog::info("Draining: refusing new requests, waiting up to {} s for in-flight work", drainTimeoutSec);
+        bool drained=drainController.drain(std::chrono::seconds(drainTimeoutSec));
+        if(drained)
+            spdlog::info("Drain complete");
+
+        // start() runs just before listen(), which may not have bound yet.
+        server.wait_until_ready();
+        server.stop();
+
+        // listen() joins the request threads, so a request still running
+        // after the drain timeout would hold it; do not wait for it.
+        if(!drained&&!stopSignals.waitForShutdown(std::chrono::seconds(5)))
+        {
+            spdlog::error("Requests still running after the drain timeout, exiting without unloading models");
+            exitServer(1);
+        }
+    });
+
     bool listenOk=server.listen(host, port);
 
+    stopSignals.shuttingDown();
+    if(processEnding.exchange(true))
+    {
+        // the restart worker gave up waiting for this and is replacing the process
+        for(;;)
+            std::this_thread::sleep_for(std::chrono::hours(1));
+    }
+    healthTimer.stop();
+
+    // A load in progress cannot be interrupted and may take minutes; it holds
+    // ModelRuntime's mutex, so without it there is nothing to unload cleanly.
     stopping=true;
-    if(startupLoad.joinable())
-        startupLoad.join();
+    if(startupLoadDone.wait_for(std::chrono::seconds(10))!=std::future_status::ready)
+    {
+        spdlog::warn("A startup model is still loading, exiting without waiting for it");
+        startupLoad.detach();
+        if(restartRequested&&!stopSignals.stopRequested())
+            restartServer(applyContext.root, args);
+        exitServer(listenOk?0:1);
+    }
+    startupLoad.join();
     quietMode.stop();
 
     // Stop scheduler worker threads before static destruction tears down
     // the singletons (ModelRuntime, TelemetryCollector) they depend on.
     arbiterAI::InferenceScheduler::instance().shutdown();
 
+    arbiterAI::server::setAutoUpdater(nullptr);
+    autoUpdater.stop();
+    arbiterAI::server::setUpdateApplier(nullptr);
+    arbiterAI::server::setUpdateManager(nullptr);
+    updates.stop();
+
     if(!listenOk)
     {
         spdlog::error("Failed to start server on {}:{}", host, port);
-        return 1;
+        exitServer(1);
     }
 
-    return 0;
+    for(const arbiterAI::LoadedModel &model:arbiterAI::ModelRuntime::instance().getModelStates())
+    {
+        if(model.state==arbiterAI::ModelState::Loaded||model.state==arbiterAI::ModelState::Ready)
+        {
+            spdlog::info("Unloading model '{}'", model.modelName);
+            // A pinned model only drops to Ready on unload.
+            ai.unpinModel(model.modelName);
+            ai.unloadModel(model.modelName);
+        }
+    }
+
+    if(!arbiterAI::ModelRuntime::instance().getActiveDownloadSnapshots().empty())
+        spdlog::warn("Downloads still running after the drain timeout, abandoning them");
+
+    // A stop signal during the drain wins: the supervisor (or the operator)
+    // starts the new install from disk.
+    if(restartRequested&&!stopSignals.stopRequested())
+        restartServer(applyContext.root, args);
+
+    spdlog::info("shutdown complete");
+    exitServer(0);
 }

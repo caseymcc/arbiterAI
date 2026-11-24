@@ -13,7 +13,7 @@ Standalone HTTP server that wraps the ArbiterAI library, providing an OpenAI-com
    - [Telemetry](#34-telemetry)
    - [Storage Management](#35-storage-management)
    - [Logs](#36-logs)
-   - [Health & Version](#37-health--version)
+   - [Health, Version & Updates](#37-health-version--updates)
    - [Dashboard](#38-dashboard)
 4. [Configuration Persistence](#4-configuration-persistence)
 5. [Error Format](#5-error-format)
@@ -32,7 +32,7 @@ The server supports:
 - **Runtime model config injection** — Add, update, or remove model configurations via REST without restarting
 - **Storage management** — Track downloaded model files, set hot ready / protected flags, configure automated cleanup, monitor disk usage and download progress with speed and ETA
 - **Telemetry** — System snapshots, inference history, swap history, active scheduler jobs, and hardware info
-- **Live dashboard** — Browser-based UI at `/dashboard` with storage bar, download progress, and model management
+- **Live dashboard** — A WebAssembly app at `/dashboard` (Overview, Storage and Config tabs, and the server log), embedded in the server binary
 - **CORS** — All responses include permissive CORS headers
 
 ---
@@ -46,12 +46,32 @@ The server supports:
 
 ### CLI Options
 
-The server accepts only two command-line options:
-
 | Option | Description |
 |--------|-------------|
-| `-c, --config <path>` | Path to server configuration JSON file (**required**) |
+| `-c, --config <path>` | Path to server configuration JSON file (**required**, except with `--version` / `--help`) |
+| `--self-test` | With `-c`: check that the server would start, then exit (see below) |
+| `--version` | Print `arbiterAI-server <version>` and the llama.cpp build, exit `0` |
 | `-h, --help` | Print usage |
+
+#### Self-test
+
+`arbiterAI-server --self-test -c <config>` runs the normal startup up to, but not including, `listen()`:
+it parses the config file, loads the model configs (`ArbiterAI::initialize`) and detects hardware. It
+exits `0` and prints `self-test passed: …` when a real start would get that far, or exits non-zero with
+the reason on stderr: `1` for a missing config file, invalid JSON or no loadable model config; a value of
+the wrong type (`"port": "abc"`) aborts with the JSON library's message, as a real start would. The
+`startup_models` entries are parsed too, but not loaded.
+
+It is safe to run next to a live server, in that server's working directory:
+
+- **No network sync of `arbiterAI_config`.** A normal start clones or fetches the
+  [`arbiterAI_config`](https://github.com/caseymcc/arbiterAI_config) repository into
+  `./arbiterAI_config` in the working directory. The self-test turns that off
+  (`ModelManager::setConfigSync(false)`): it reads the existing checkout as it is, and if there is none it
+  skips the remote configs and relies on `model_config_paths` alone. It never clones, fetches or checks out.
+- **Nothing else is written.** No log files (output goes to stderr only), no `models_dir`,
+  `injected_config_dir` or log directory is created, and the storage manager is not initialized.
+- **No port and no background work.** It loads no models, starts no scheduler or cleanup timer and binds no port.
 
 ### Configuration File
 
@@ -90,6 +110,11 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
         "directory": "",
         "rotate_hour": 0,
         "retain_days": 7
+    },
+    "updates": {
+        "check": true,
+        "interval_hours": 24,
+        "drain_timeout_s": 60
     }
 }
 ```
@@ -156,6 +181,38 @@ on disk, so enabling, disabling or retuning it takes effect without a restart.
 | `poll_interval_ms` | `int` | `1000` | How often to poll the socket |
 | `pause_on_pending` | `bool` | `true` | Pause as soon as quiet mode is requested, so the host is already idle when it is granted (master-mind only drains its own agent locks, not arbiterAI) |
 
+**`updates` object:**
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `check` | `bool` | `true` | Check GitHub Releases for a newer server release, at startup and then every `interval_hours` (see [`GET /api/update`](#get-apiupdate)) |
+| `interval_hours` | `int` | `24` | Hours between checks (1–8760) |
+| `allow_apply` | `bool` | `true` | Allow installing the latest release from the dashboard (see `can_apply` in [`GET /api/update`](#get-apiupdate)). Read from the file only: `PUT /api/server/config` refuses it |
+| `auto_apply` | `bool` | `false` | Install a new release on its own, when every condition under [Auto-update](#auto-update) holds |
+| `auto_apply_scope` | `string` | `"patch"` | Which releases auto-update installs: `"patch"` (same major.minor), `"minor"` (same major) or `"major"` (any) |
+| `auto_apply_delay_hours` | `int` | `24` | Hours a release must have been published before auto-update installs it (0–8760) |
+| `auto_apply_window` | `string` | `""` | `"HH:MM-HH:MM"` in local time (may wrap past midnight, e.g. `"23:00-05:00"`) when auto-update may install; empty: any time |
+| `idle_minutes` | `int` | `10` | Minutes with no HTTP request, scheduler job or download before auto-update installs (0–1440) |
+| `drain_timeout_s` | `int` | `60` | Seconds a graceful stop waits for in-flight work (see [Stopping the Server](#stopping-the-server)) |
+
+`check`, `interval_hours`, `auto_apply`, `auto_apply_scope`, `auto_apply_delay_hours`,
+`auto_apply_window` and `idle_minutes` can be changed without a restart through
+`PUT /api/server/config`, e.g. `{"updates": {"check": false, "interval_hours": 6}}`: the change is
+saved to the config file and applied at once (auto-update reads it at its next check, within
+15 s). Only these keys are accepted (`drain_timeout_s` is read from the file at startup); a request that sets `allow_apply` is refused with 400; any other keys already in the file's
+`updates` block are kept as they are. `GET /api/server/config` returns the current values as
+`updates`. An invalid `updates` block in the file is ignored at startup with a warning: the defaults apply, except that `allow_apply` and `auto_apply` are off, so a typo in any key cannot turn installing back on. `apply_blocked_reason` then names the invalid key.
+
+### Stopping the Server
+
+On `SIGTERM` or `SIGINT` (`systemctl stop`, `docker stop`, Ctrl-C) the server drains before it exits:
+
+1. New requests get `503` with `Retry-After` and the error code `server_shutting_down`.
+2. In-flight requests (streamed responses until their last chunk is written), scheduler jobs and model downloads get up to `updates.drain_timeout_s` to finish.
+3. The server stops listening, stops the inference scheduler, unloads every model, logs `shutdown complete` and exits `0`.
+
+A second signal exits at once (`128+signal`). A signal that arrives before the server is listening (while it clones `arbiterAI_config`, loads startup models or runs `--self-test`) also exits at once, with `128+signal`: there is nothing to drain yet. If requests are still running 5 seconds after the drain timeout, the server logs that and exits `1` without unloading models; downloads still running then are abandoned.
+
 ### Examples
 
 ```bash
@@ -164,7 +221,181 @@ on disk, so enabling, disabling or retuning it takes effect without a restart.
 
 # Short form
 ./arbiterAI-server -c server_config.json
+
+# Check a config (or a new binary) without starting the server
+./arbiterAI-server --self-test -c server_config.json
+
+./arbiterAI-server --version
 ```
+
+### Running as a service
+
+The release tarball (`arbiterAI-server-vX.Y.Z-linux-x64.tar.gz`) ships two supported ways to run the
+server, each of which restarts it when it crashes:
+
+- **systemd**: `share/arbiterAI/systemd/arbiterai-server.service`, with the example config
+  `share/arbiterAI/examples/server.systemd.json`.
+- **Docker**: the image `ghcr.io/caseymcc/arbiterai-server:vX.Y.Z` / `:latest`, built from the tarball by
+  [`docker/server.Dockerfile`](../docker/server.Dockerfile), run with
+  [`docker/compose.yaml`](../docker/compose.yaml) (also in the tarball as `share/arbiterAI/docker/compose.yaml`)
+  and the example config `share/arbiterAI/examples/server.docker.json`. The image's release sits
+  in `/opt/arbiterAI-dist`; the server runs from the install volume `/opt/arbiterAI`, which the
+  entrypoint (`share/arbiterAI/docker/entrypoint.sh`, under tini) brings up to the image with
+  `arbiterAI-server --seed /opt/arbiterAI` before every start. `--seed <root>` first rolls back a
+  version that crashed during its probation, then copies the image into an empty root, or swaps a
+  newer image in (with `bin.prev` and a probation of its own) unless that version is in `failed`,
+  and otherwise leaves the root alone. A newer image that cannot be copied in (a full volume, say)
+  leaves the root's own version running (`Seed: kept vA, cannot install vB: …` on stderr). So an update from the dashboard survives a new container,
+  `docker compose pull` of a newer image still updates, and an older image never downgrades.
+
+The install steps are in the tarball's README ([`packaging/server/README.md`](../packaging/server/README.md)):
+"Running under systemd" and "Running under Docker". Both declare their restart policy to the server
+with `ARBITERAI_SUPERVISOR` (`systemd` / `docker`).
+
+To build the tarball and the image from a checkout instead of a release:
+
+```bash
+./runDocker.sh ./build.sh release
+./runDocker.sh ./scripts/packageServer.sh build/linux_x64_release "$(./scripts/version.sh get)" dist
+docker build -f docker/server.Dockerfile --build-arg VERSION="$(./scripts/version.sh get)" \
+    -t ghcr.io/caseymcc/arbiterai-server:latest dist
+./scripts/checkServerImage.sh ghcr.io/caseymcc/arbiterai-server:latest "$(./scripts/version.sh get)"
+```
+
+`scripts/checkServerImage.sh` is the image check CI runs on every PR: `--version`, `--self-test` on a
+read-only `/config`, a start followed by a clean `docker stop`, a crash that the restart policy
+recovers, and an install volume that is seeded on the first start (with tini as PID 1 and apply
+allowed under `supervisor: docker`) and kept by the next container.
+
+#### Checking a service install by hand
+
+These are the checks for a new install (or a change to the unit, the image or the drain). They need a
+host with systemd or Docker.
+
+**systemd** (clean Ubuntu 24.04 host, following the README's "Running under systemd" steps):
+
+1. The server starts:
+   ```bash
+   systemctl status arbiterai-server          # active (running)
+   curl -s localhost:8080/health              # {"status":"ok",...}
+   ```
+2. A stop drains and exits cleanly, well within `TimeoutStopSec=120`:
+   ```bash
+   time systemctl stop arbiterai-server
+   journalctl -u arbiterai-server -n 20 | grep "shutdown complete"
+   systemctl show arbiterai-server -p ExecMainStatus -p Result   # ExecMainStatus=0, Result=success
+   ```
+3. A crash is restarted after `RestartSec=5`:
+   ```bash
+   systemctl start arbiterai-server
+   OLD=$(systemctl show -p MainPID --value arbiterai-server)
+   kill -SEGV "$OLD"
+   sleep 8
+   journalctl -u arbiterai-server -n 200 | grep "FATAL SIGNAL"
+   systemctl show arbiterai-server -p MainPID -p NRestarts       # a new MainPID, NRestarts=1
+   curl -s localhost:8080/health
+   ```
+
+**Docker Compose** (following the README's "Running under Docker" steps):
+
+1. `docker compose up -d`, then `curl -s localhost:8080/health` answers.
+2. A stop is clean, not Docker's SIGKILL after 10 s:
+   ```bash
+   time docker compose stop                    # a second or two, not 10 s
+   docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -aq arbiterai-server)"   # 0
+   docker compose logs arbiterai-server | grep "shutdown complete"
+   ```
+3. A crash of the server restarts the container. Signal the server itself: `docker kill -s SEGV`
+   signals PID 1, which is `tini`; tini does not forward synchronous signals such as SIGSEGV, and as
+   PID 1 it ignores them, so nothing happens.
+   ```bash
+   docker compose start
+   docker compose exec arbiterai-server sh -c \
+       'for p in /proc/[0-9]*; do [ "$(cat $p/comm)" = arbiterAI-serve ] && kill -SEGV ${p#/proc/}; done; true'
+   sleep 5
+   docker inspect -f '{{.RestartCount}}' "$(docker compose ps -q arbiterai-server)"   # 1
+   docker compose logs arbiterai-server | grep "FATAL SIGNAL"
+   curl -s localhost:8080/health
+   ```
+4. A GPU is detected, on an NVIDIA or an AMD/Intel host: uncomment the matching GPU block in
+   `compose.yaml`, `docker compose up -d` again, then
+   ```bash
+   curl -s localhost:8080/api/hardware        # "gpus" lists the card, with its VRAM
+   ```
+
+#### Checking self-update by hand
+
+These need two published releases: **A**, one with self-update, and a newer **B** (say `0.1.20`
+and `0.1.21`). Replace `A` and `B` in the commands. `POST /api/update/check` makes the server see B
+at once instead of at its next daily check. Each check below says what to look for.
+
+**systemd** (A installed from its tarball as in the README's "Running under systemd"):
+
+1. The Update button installs B in place, with no restart that systemd sees:
+   ```bash
+   curl -s -X POST localhost:8080/api/update/check | jq '{latest, can_apply, supervisor}'   # "B", true, "systemd"
+   PID=$(systemctl show -p MainPID --value arbiterai-server)
+   # dashboard: Update to vB, then OK in the dialog (or: curl -X POST localhost:8080/api/update/apply -d '{"version":"B"}')
+   until [ "$(curl -s localhost:8080/api/version | jq -r .version)" = B ]; do sleep 1; done
+   systemctl show -p MainPID -p NRestarts arbiterai-server   # MainPID=$PID, NRestarts=0
+   curl -s localhost:8080/api/update | jq '{current, prev_version, rollback_available}'      # "B", "A", true
+   journalctl -u arbiterai-server -n 300 | grep -E "Update:|Restarting as"
+   ```
+   The dashboard page reloads by itself and shows "Updated from vA" under the header.
+2. A crash during probation, the first 60 s after the restart, is rolled back. Do step 3 first:
+   apply only installs a version newer than the running one, so B can be installed again only once
+   A runs (the button still offers B then, though auto-update skips it).
+   ```bash
+   curl -s -X POST localhost:8080/api/update/apply -d '{"version":"B"}'
+   until [ "$(curl -s localhost:8080/api/version | jq -r .version)" = B ]; do sleep 1; done
+   kill -SEGV "$(systemctl show -p MainPID --value arbiterai-server)"     # within 60 s
+   sleep 10
+   curl -s localhost:8080/api/version | jq -r .version                      # A
+   curl -s localhost:8080/api/update | jq '{update_error, auto}'           # "vB failed to start, rolled back"
+   ls /opt/arbiterAI                                                        # no bin.prev, no update-state.json
+   ```
+3. Roll back by hand. After a good update has run for a minute, "Roll back to vA" under the header,
+   or the command below. The PID stays the same, as in step 1.
+   ```bash
+   curl -s -X POST localhost:8080/api/update/rollback
+   ```
+4. A clean restart during probation keeps B: `systemctl restart arbiterai-server` within 60 s of an
+   update, and `/api/version` still says B afterwards.
+
+**Docker Compose** (as in the README's "Running under Docker", with
+`image: ghcr.io/caseymcc/arbiterai-server:vA` in `compose.yaml`):
+
+1. The first start seeds the install volume, and the Update button installs B there:
+   ```bash
+   docker compose up -d
+   docker compose logs arbiterai-server | grep "Seed: installed vA"
+   curl -s -X POST localhost:8080/api/update/check | jq '{latest, can_apply, supervisor}'   # "B", true, "docker"
+   # dashboard: Update to vB, OK
+   until [ "$(curl -s localhost:8080/api/version | jq -r .version)" = B ]; do sleep 1; done
+   docker inspect -f '{{.RestartCount}}' "$(docker compose ps -q arbiterai-server)"            # 0
+   docker compose exec arbiterai-server cat /proc/1/comm                                      # tini
+   ```
+2. The volume survives a new container: `docker compose down && docker compose up -d`, then
+   `/api/version` says B and the logs say `Seed: kept vB (the image has vA)`.
+3. A crash during probation is rolled back on the restart Docker does (install B again first, as for
+   systemd, then within 60 s):
+   ```bash
+   docker compose exec arbiterai-server sh -c \
+       'for p in /proc/[0-9]*; do [ "$(cat $p/comm)" = arbiterAI-serve ] && kill -SEGV ${p#/proc/}; done; true'
+   sleep 10
+   curl -s localhost:8080/api/version | jq -r .version                      # A
+   curl -s localhost:8080/api/update | jq .update_error                     # "vB failed to start, rolled back"
+   ```
+4. `docker compose pull` of a newer image updates the volume. Start from an empty volume on A
+   (`docker compose down`, `docker volume rm <project>_install`, `docker compose up -d`), then
+   change the image tag to `vB` (or `latest`):
+   ```bash
+   docker compose pull && docker compose up -d
+   docker compose logs arbiterai-server | grep "Seed: updated vA to vB"
+   curl -s localhost:8080/api/version | jq -r .version                      # B
+   ```
+   Going back to `vA` in `compose.yaml` leaves the volume on B (`Seed: kept vB`). Deleting the
+   volume resets it.
 
 ---
 
@@ -1321,7 +1552,7 @@ The ring buffer holds the most recent 1000 entries. Entries are returned in chro
 
 ---
 
-### 3.7 Health & Version
+### 3.7 Health, Version & Updates
 
 #### `GET /health` (or `/v1/health`)
 
@@ -1354,28 +1585,271 @@ Library version.
 for uncommitted changes. It is empty for a clean build of the tag itself, so a release reports just
 `0.2.5`. `version` (here and in `/health`) carries it as `+build`. `buildTime` is when the build's
 identity last changed (a new commit or new uncommitted edits), so successive test builds of a dirty tree
-are told apart. The dashboard version badge shows the build and its time, and refreshes every 15 seconds
+are told apart. The classic dashboard version badge shows the build and its time, and refreshes every 15 seconds
 so an open page notices a redeploy.
+
+#### `GET /api/update`
+
+The result of the last check for a newer `arbiterAI-server` release. The server checks
+GitHub Releases of the repository compiled into it (CMake `ARBITERAI_UPDATE_REPO`, default
+`caseymcc/arbiterAI`; never a runtime setting) on its own thread: at startup and then every
+`updates.interval_hours` while `updates.check` is on. Requests never wait on a check, and a
+check sends the last `ETag` as `If-None-Match`, so an unchanged list (304) does not count
+against GitHub's unauthenticated limit of 60 requests an hour.
+
+The latest release is the highest version among releases that are neither drafts nor
+prereleases and are tagged exactly `vX.Y.Z`; other tags are ignored. A failed check (offline,
+rate limit, an HTTP error, a body that is not a release list) logs one warning, sets
+`last_error` and keeps the previous result.
+
+**Response:**
+
+```json
+{
+  "current": "0.1.15",
+  "latest": "0.1.16",
+  "update_available": true,
+  "release_url": "https://github.com/caseymcc/arbiterAI/releases/tag/v0.1.16",
+  "release_notes": "## What's changed\n...",
+  "published_at": "2026-11-20T12:00:00Z",
+  "checked_at": "2026-11-23T08:00:00Z",
+  "last_error": null,
+  "can_apply": false,
+  "apply_blocked_reason": "the working directory (/opt/arbiterAI/bin) is inside /opt/arbiterAI/bin, which an update replaces: move it out of the install",
+  "supervisor": "systemd",
+  "state": "idle",
+  "progress": null,
+  "prev_version": "0.1.15",
+  "update_error": null,
+  "rollback_available": true,
+  "rollback_version": "0.1.15",
+  "drain_timeout_s": 60,
+  "started_at": "2026-11-23T09:14:02.117Z",
+  "auto": {
+    "enabled": true,
+    "status": "waiting for the window 02:00-04:00 (local time)",
+    "next_attempt": "2026-11-24T02:00:00Z"
+  }
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `current` | The running server's version |
+| `latest` | The latest release's version, `null` before the first successful check or when there is none |
+| `update_available` | `latest` is newer than `current` |
+| `release_url`, `release_notes`, `published_at` | The latest release's page, notes (Markdown) and publish time; `null` with `latest` |
+| `checked_at` | When a check last got an answer (UTC), `null` before that |
+| `last_error` | Why the last check failed, `null` when it succeeded |
+| `can_apply` | The server can install the latest release itself. Only when every one of these holds: it runs from a release tarball's install (`share/arbiterAI/install.json` next to `bin/`), `updates.allow_apply` is on, the install root is writable, in a container the install root is a mount point (a volume), and neither the working directory nor a path the config names (`--config`, `model_config_paths`, `models_dir`, `override_path`, `injected_config_dir`, `logging.directory`) is inside `<root>/bin` or `<root>/share`, which an update replaces |
+| `apply_blocked_reason` | The first condition of `can_apply` that fails, naming the path or config key; `null` when `can_apply` is true |
+| `supervisor` | What restarts the server after a crash (and so rolls back a bad update): `"systemd"` when `ARBITERAI_SUPERVISOR=systemd` and systemd set `INVOCATION_ID`, `"docker"` when `ARBITERAI_SUPERVISOR=docker` and `/.dockerenv` or `/run/.containerenv` exists, otherwise `null`. The variable alone, copied into a shell, does not count |
+| `state` | What apply or rollback is doing: `idle`, then `checking_space`, `downloading`, `verifying`, `unpacking`, `self_testing`, `installing` and `restarting` for an apply (an auto-update waits in `waiting_idle` between `self_testing` and `installing`), or `rolling_back` and `restarting` for a rollback |
+| `progress` | 0–1 over the whole apply while one runs, `null` otherwise |
+| `prev_version` | The version this one was updated from: during probation from `update-state.json`, after it from `update-history.json`; `null` when the running version was not installed by an update |
+| `update_error` | Why the last update attempt failed (or that a new version failed to start and was rolled back), from `update-history.json`; `null` after a successful update. Separate from `last_error`, which is about the release check |
+| `rollback_available` | `<root>/bin.prev` exists and nothing is running: [`POST /api/update/rollback`](#post-apiupdaterollback) can go back to it |
+| `rollback_version` | The version in `bin.prev`, `null` when there is none |
+| `drain_timeout_s` | `updates.drain_timeout_s`: how long an apply or rollback waits for running requests before it restarts |
+| `started_at` | When this process started (UTC, to the millisecond). The restart keeps the PID, so this is what changes when the new process answers |
+| `auto.enabled` | `updates.auto_apply` is on and nothing turns it off (`allow_apply`, a supervisor) |
+| `auto.status` | What auto-update is doing or waiting for, e.g. `"off"`, `"off: no supervisor declared (see README)"`, `"up to date"`, `"waiting: v0.1.16 installs 24 h after it was published"`, `"waiting for the server to be idle (1 HTTP request(s) running)"`, `"skipping v0.1.16: it failed here before …"`, `"installing v0.1.16"` |
+| `auto.next_attempt` | When the condition it waits for next holds (UTC), when that is known; `null` otherwise |
+
+#### `POST /api/update/check`
+
+Checks now, on the request's thread, whatever `updates.check` says, and returns the same
+object as `GET /api/update`. It gives up after 15 seconds when GitHub does not answer.
+
+#### `POST /api/update/apply`
+
+Installs the latest release in place: `{"version": "0.1.16"}` (a leading `v` is accepted). Only
+the current `latest` of `GET /api/update` is accepted, and only when it is newer than the running
+version; there is no way to install another version. Answers `202` with the `GET /api/update`
+object once the install has started on its own thread, `409` while an apply or rollback runs
+(`code: update_running`), for any other version (`not_latest`) or a release without the server
+tarball (`no_asset`), `403` while `can_apply` is false (`apply_blocked`, with the reason) and
+`400` for a body without `version`.
+
+The steps, each shown in `state` and `progress`:
+
+1. at least 3× the tarball's size must be free in the install root;
+2. the tarball is downloaded to `<root>/.update/`;
+3. its size and SHA-256 must match the release asset's `size` and `digest`;
+4. it is unpacked with `tar`, and its `share/arbiterAI/install.json` must name the version;
+5. `<staged>/bin/arbiterAI-server --self-test -c <config>` runs in the server's working
+   directory and must exit 0 within 2 minutes (a binary that does not load, or a version that
+   rejects the current config, stops here).
+
+A failure in any step leaves the install as it was, removes `.update/` and sets
+`update_error`. A failure of the release itself (digest, archive, self-test) also adds the
+version to the `failed` list in `update-history.json`, which auto-update skips; a failed
+download, a full disk (also while unpacking: the archive unpacks to about 3.2x its size) or a
+`tar` that cannot be started does not.
+
+On success the server writes `<root>/update-state.json` (`from`, `to`, the loaded models with
+their variant, context, runtime options, devices and pin state, `attempt: 0`), moves `bin/` and
+`share/` to `bin.prev/` and `share.prev/`, moves the new ones in, drains like a SIGTERM stop (up
+to `updates.drain_timeout_s`), unloads the models and `execv`s `<root>/bin/arbiterAI-server` with
+the same arguments and working directory. The process ID does not change, so systemd and
+Docker do not see a restart. The new version reloads the models that were loaded and pins the
+ones that were pinned.
+
+The new version is in probation until it has served for 60 seconds or is stopped cleanly. If
+it is started again before that (it crashed), it moves `bin.prev`/`share.prev` back, records
+"vX failed to start, rolled back" and the version in `failed`, and `execv`s the old version.
+That needs something to start it again after a crash: systemd or Docker (see `supervisor`).
+
+#### Auto-update
+
+With `updates.auto_apply` on, the server runs the same install as
+[`POST /api/update/apply`](#post-apiupdateapply) by itself. It checks every 15 seconds, and
+installs only when all of these hold:
+
+- `updates.allow_apply` is on, and a supervisor is declared (`supervisor` is not `null`):
+  without one a crash after the update would leave the server down;
+- `latest` is newer than the running version and within `auto_apply_scope`;
+- `latest` is not in the `failed` list of `update-history.json` (a release that failed to
+  install or start, or that was rolled back by hand): it is skipped until a newer one
+  appears, though the dashboard still offers it;
+- `can_apply` is true and no apply or rollback is running;
+- `latest` was published at least `auto_apply_delay_hours` ago;
+- the local time is inside `auto_apply_window`, when one is set;
+- the server has been idle for `idle_minutes`: every 15-second check in that time found no
+  HTTP request open (cloud-model requests bypass the scheduler, so the drain controller's
+  request count is what sees them), no scheduler job and no download. Idle is sampled, so a
+  request shorter than 15 s can fall between two checks. Work that comes in while the release
+  downloads and self-tests is not cut off: after staging, the install waits (`state`
+  `waiting_idle`) until nothing is open, checking every second, before it swaps and drains. Still
+  busy after 10 minutes, it removes the staged files and tries again an hour later.
+
+`auto.status` says which of these it is waiting for. After an attempt that fails without
+marking the release failed (a download error, a full disk), it waits an hour before the next.
+
+#### `POST /api/update/rollback`
+
+Goes back to the version in `bin.prev` (`rollback_version`), through the same drain and
+restart. The version rolled back from is added to `failed`, so auto-update does not install it
+again. If the swap back fails, the install stays as it is, `update_error` says why ("rolling
+back to vX failed: ...") and nothing is added to `failed`. Answers `202`, `409` while something runs (`update_running`) or when there is no
+`bin.prev` (`no_previous`), `403` while `can_apply` is false.
 
 ---
 
 ### 3.8 Dashboard
 
-#### `GET /dashboard`
+The dashboard is one WebAssembly app, written in C++ on [gweni](https://github.com/caseymcc/gweni)
+(WebGL 2) and embedded in the server binary. It reads the same `/api/*` endpoints documented above;
+it has no API of its own.
 
-Returns an HTML page with a live-updating dashboard showing:
+#### Routes
 
-- System info (GPU names, VRAM, RAM, CPU)
-- Loaded models with state, variant, context size, GPU assignment
-- Performance charts (tokens/sec, memory usage)
-- Model management controls (load/unload/pin)
-- **Add Model from Hugging Face** — on the Downloaded Models page; see [Adding models from Hugging Face](#adding-models-from-hugging-face)
-- **Downloaded models** — Storage bar (used/limit), table of all downloaded GGUF files with size, download date, last used, usage count, runtime state, and toggle buttons for hot ready / protected flags
-- **Download progress** — Active downloads with progress bar, bytes transferred, speed (MB/s), and ETA
-- **Row age coloring** — Fresh (green, <14 days), stale (yellow, 14–30 days), old (red, >30 days)
-- Model deletion (guarded variants show disabled delete button with tooltip)
-- **Inference paused banner** — While local compute is held by a lock (`mastermind_quiet`), an amber banner under the header shows the reason and how long it has been held, the status dot turns amber, and active requests show a `Paused` badge
-- **Server log panel** — Collapsible live-scrolling log viewer with level filtering (trace/debug/info/warning/error/critical) and auto-scroll toggle. Polls `/api/logs` every 2 seconds.
+| Route | Serves |
+|---|---|
+| `GET /dashboard` | the app's page, on the **Overview** tab |
+| `GET /dashboard/storage` | the same page, on the **Storage** tab |
+| `GET /dashboard/config` | the same page, on the **Config** tab |
+| `GET /dashboard/logs` | the same page, on the Overview with the **server log** open |
+| `GET /dashboard/app.js`, `app.wasm`, `app.data` | the app (Emscripten's loader, the module, and the skin's fonts and images) |
+
+Switching tabs updates the URL (history `pushState`), so reloads, bookmarks and back/forward
+keep the tab. Every file is sent with its MIME type (`application/wasm` for the module), gzipped
+when the request's `Accept-Encoding` allows gzip (raw otherwise), with an `ETag` (a SHA-256 of
+its bytes made at build time), `Cache-Control: no-cache` and `Vary: Accept-Encoding`; a matching
+`If-None-Match` gets `304 Not Modified`, so a reload transfers nothing until the server is
+rebuilt.
+
+#### What it shows
+
+The app polls the server every 2 seconds. While the server restarts the header shows
+**Disconnected** with the reason and the page keeps working; failed actions show a toast, and
+questions use gweni dialogs (no browser `alert`/`confirm`/`prompt`).
+
+When [`GET /api/update`](#get-apiupdate) reports a newer release, the header shows
+`v0.1.15 → v0.1.16 available` next to the version on every tab; a click opens the release notes
+(`release_url`) in a new tab. The app asks for it on its first poll and every 30 seconds after;
+with no update (or a server without the check) the header shows the plain version.
+
+Installing it (see [`POST /api/update/apply`](#post-apiupdateapply)):
+
+- **Update to vX** next to the badge, while `can_apply` is true. It opens a dialog first that
+  lists the loaded models (loaded again after the restart), the active jobs (drained for up to
+  `drain_timeout_s`, then cut off) and whether a crash would be rolled back (`supervisor`).
+- While `can_apply` is false, a line under the header gives `apply_blocked_reason` and the steps to
+  update by hand instead of the button.
+- While the install runs, the header shows its stage and progress (`state`, `progress`), and
+  `/api/update` is asked for on every poll. Once the server restarts, the page reloads by
+  itself: when `/api/version` reports another version, or when the restarted server answers
+  `state: idle` (a rollback to the same version), because the new server serves its own
+  dashboard.
+- After an update, the line under the header says "Updated from vX" (`prev_version`) with a
+  **Roll back to vX** button while `rollback_available`, or gives `update_error` after a failure.
+- The Config tab's **Updates** card shows "Restart on crash: systemd / docker / none (no
+  supervisor declared, see README)", the auto-update status (`auto.status`, `auto.next_attempt`),
+  whether `allow_apply` is on (set in the file only), and the auto-update policy
+  (`auto_apply`, `auto_apply_scope`, `auto_apply_delay_hours`, `auto_apply_window`,
+  `idle_minutes`), saved with `PUT /api/server/config`.
+
+- **Overview** — performance (prompt/generation tokens/s, active requests, total inferences,
+  model swaps), system memory and CPU, a tokens/s chart (prompt on the left axis, generation on
+  the right, the last two minutes, 0 while idle), the GPUs (memory bar, unified-memory figures,
+  the Vulkan heap breakdown as a tooltip, CUDA utilisation, the models on each GPU, VRAM override
+  set/clear), the loaded models (load/unload/pin/unpin, the per-device allocation as a tooltip),
+  active requests with the downloads in progress, and the last ten inferences and swaps.
+- **Storage** — the storage bar (used against the limit, or the free space), auto-cleanup and the
+  cleanup preview, active downloads (progress, size, speed, ETA), and the model files with size,
+  download and last-use dates, uses and state, coloured by age (green up to 14 days, amber up to
+  30, red older or never used), Hot Ready / Protected toggles, and a delete that is disabled for
+  a guarded variant and asks for confirmation. It polls only while it shows.
+- **Config** — the startup models (model and variant, context size with the fit on the chosen
+  devices, compute devices, API format, KV cache types, flash attention, no host-visible VRAM),
+  **Save & Load** (saves `/api/server/config`, then loads the model; the outcome is shown on the
+  entry) and **Remove**, and the VRAM overrides. It loads when first opened and is not polled, so
+  edits are not overwritten.
+- **Server log** — a panel under every tab: the last 200 entries of `/api/logs`, a level filter,
+  **Live** (off freezes the view so lines can be selected while the server keeps logging), and
+  **Copy selected** to the clipboard.
+
+The page needs WebGL 2. Being drawn on a canvas, it has no browser find (Ctrl-F), no screen-reader
+access and no free text selection (log lines are selected and copied in the log panel); text is
+greyscale-antialiased.
+
+#### Size
+
+| File | Raw | gzip |
+|---|---|---|
+| `app.wasm` | 2.8 MB | 1.1 MB |
+| `app.data` | 1.3 MB | 0.7 MB |
+| `app.js` | 170 KB | 43 KB |
+| page | 1.3 KB | 0.7 KB |
+
+About 1.9 MB over the wire on the first load, then a `304` per file. The raw and gzipped copies
+add about 6 MB to `arbiterAI-server`.
+
+#### Building
+
+The app lives in `src/dashboard/`, a CMake project of its own with its own vcpkg manifest (gweni
+comes from the overlay port in `src/dashboard/ports/gweni`, pinned to a gweni commit, until gweni
+publishes its vcpkg registry). The main build runs it twice (`cmake/webDashboard.cmake`):
+
+- for `wasm32-emscripten`, always Release, giving the assets, which
+  `cmake/embedDashboardAssets.cmake` gzips, hashes and embeds (`.incbin`) in `arbiterAI-server`;
+- for `x64-linux`, giving `build/<tree>/dashboard/native/dashboard_tests`: the same panels rendered
+  headless (surfaceless EGL on Mesa llvmpipe, no GPU, no server) from the JSON fixtures in
+  `src/dashboard/tests/fixtures/`. `--shots <dir>` writes a PNG per tab. CI runs it after the
+  build and keeps the PNGs as the `dashboard-shots` artifact.
+
+`ARBITERAI_WEB_DASHBOARD` turns this on; it defaults to ON when `EMSDK` names an emsdk, as the
+Docker image's does (emsdk 6.0.13). A build without emsdk (`-DARBITERAI_WEB_DASHBOARD=OFF`, or no
+`EMSDK`) still builds the server, which then answers `/dashboard` with a short "Dashboard not
+built" page; `-DARBITERAI_WEB_DASHBOARD=ON` without emsdk is a configure error.
+
+#### Classic pages
+
+`/dashboard/classic`, `/dashboard/classic/config` and `/dashboard/classic/storage` serve the earlier HTML
+pages, for what the app does not have yet: **Add Model from Hugging Face** (on the storage page; see
+[Adding models from Hugging Face](#adding-models-from-hugging-face)), the **Inference paused** banner shown
+while local compute is held by `mastermind_quiet`, and the version badge with the build and its time.
 
 Open in a browser: `http://localhost:8080/dashboard`
 

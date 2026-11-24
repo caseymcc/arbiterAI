@@ -20,6 +20,9 @@ jobs:
       with:
         fetch-depth: 0 # Fetch all history for version comparison
 
+    - name: Test release scripts
+      run: node .github/scripts/mergedPrsSinceTag.test.js
+
     - name: Extract Docker version
       id: docker_version
       run: |
@@ -97,7 +100,7 @@ jobs:
       uses: actions/cache@v3
       with:
         path: vcpkg_cache
-        key: ${{ runner.os }}-vcpkg-${{ hashFiles('vcpkg.json') }}
+        key: ${{ runner.os }}-vcpkg-${{ hashFiles('vcpkg.json', 'src/dashboard/vcpkg*.json', 'src/dashboard/ports/**') }}
         restore-keys: |
           ${{ runner.os }}-vcpkg-
 
@@ -105,6 +108,31 @@ jobs:
       run: ./runDocker.sh --ci ./build.sh
       env:
         VCPKG_CACHE_PATH: ${{ github.workspace }}/vcpkg_cache
+
+    - name: Run dashboard tests
+      # the web dashboard rendered headless from fixtures (llvmpipe, no GPU)
+      run: ./runDocker.sh --ci ./build/linux_x64_debug/dashboard/native/dashboard_tests --shots /app/build/dashboard-shots
+
+    - name: Upload dashboard screenshots
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: dashboard-shots
+        path: build/dashboard-shots
+        if-no-files-found: ignore
+
+    # The runtime image from a packaged tarball, the way a release builds it
+    # (from the debug build here), checked but not pushed.
+    - name: Package server
+      run: |
+        VERSION=$(./scripts/version.sh get)
+        ./runDocker.sh --ci ./scripts/packageServer.sh build/linux_x64_debug "${VERSION}" dist
+        echo "SERVER_VERSION=${VERSION}" >> $GITHUB_ENV
+
+    - name: Build and check the server image
+      run: |
+        docker build -f docker/server.Dockerfile --build-arg VERSION="${SERVER_VERSION}" -t arbiterai-server:ci dist
+        ./scripts/checkServerImage.sh arbiterai-server:ci "${SERVER_VERSION}"
 
     - name: Print vcpkg build logs on failure
       if: failure()

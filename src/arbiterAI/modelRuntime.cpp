@@ -46,20 +46,7 @@ void ModelRuntime::reset()
 {
     ModelRuntime &rt=instance();
 
-    // Signal all background download threads to stop waiting
-    {
-        std::lock_guard<std::mutex> lock(rt.m_mutex);
-        rt.m_shuttingDown=true;
-        rt.m_downloadCv.notify_all();
-    }
-
-    for(std::thread &t:rt.m_downloadThreads)
-    {
-        if(t.joinable())
-        {
-            t.join();
-        }
-    }
+    rt.stopDownloadThreads();
 
     std::lock_guard<std::mutex> lock(rt.m_mutex);
 
@@ -93,6 +80,30 @@ ModelRuntime::ModelRuntime()
     // Default ready RAM budget: 50% of total system RAM
     SystemInfo hw=HardwareDetector::instance().getSystemInfo();
     m_readyRamBudgetMb=hw.totalRamMb/2;
+}
+
+ModelRuntime::~ModelRuntime()
+{
+    // A std::thread still joinable at destruction calls std::terminate.
+    stopDownloadThreads();
+}
+
+void ModelRuntime::stopDownloadThreads()
+{
+    // Wake queued downloads so they give up waiting for a slot.
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_shuttingDown=true;
+        m_downloadCv.notify_all();
+    }
+
+    for(std::thread &t:m_downloadThreads)
+    {
+        if(t.joinable())
+        {
+            t.join();
+        }
+    }
 }
 
 // ---- llama.cpp log capture ------------------------------------------------

@@ -539,8 +539,8 @@ body
 <body>
 <div class="header">
     <div class="header-left">
-        <a href="/dashboard" class="header-link">&larr; Dashboard</a>
-        <a href="/dashboard/storage" class="header-link">Downloaded Models</a>
+        <a href="/dashboard/classic" class="header-link">&larr; Dashboard</a>
+        <a href="/dashboard/classic/storage" class="header-link">Downloaded Models</a>
         <span class="header-title">Configuration</span>
         <span id="versionBadge" class="version-badge"></span>
     </div>

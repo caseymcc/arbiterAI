@@ -30,7 +30,7 @@ foreach(_pair "WHISPER:whisper" "STABLE_DIFFUSION:stable-diffusion"
 endforeach()
 list(REMOVE_DUPLICATES VCPKG_MANIFEST_FEATURES)
 
-project(arbiterAI VERSION 0.1.15 LANGUAGES C CXX)
+project(arbiterAI VERSION 0.1.16 LANGUAGES C CXX)
 
 # Read llama-cpp build number from our custom vcpkg port
 if(ARBITERAI_ENABLE_LLAMA)
@@ -84,6 +84,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fdiagnostics-color=always")
 option(BUILD_TESTING "Build the tests" ON)
+
+include(cmake/webDashboard.cmake)
 
 # Find dependencies
 find_package(cpr CONFIG REQUIRED)
@@ -370,6 +372,16 @@ endif()
         tests/serverConnectTests.cpp
         tests/hostLockWatcherTests.cpp
         tests/huggingFaceTests.cpp
+        tests/dashboardAssetsTests.cpp
+        tests/dashboardServingTests.cpp
+        tests/updateManagerTests.cpp
+        tests/drainControllerTests.cpp
+        tests/installerTests.cpp
+        tests/installEnvironmentTests.cpp
+        tests/updateStagingTests.cpp
+        tests/updateApplierTests.cpp
+        tests/autoUpdateTests.cpp
+        src/server/drainController.cpp
     )
 
     if(ARBITERAI_ENABLE_LLAMA)
@@ -411,12 +423,23 @@ endif()
         )
     endif()
     
+    find_package(ZLIB REQUIRED)
     target_link_libraries(arbiterai_tests
         PRIVATE
             arbiterai
+            arbiterai_dashboard_assets
+            arbiterai_server_updates
+            httplib::httplib
+            spdlog::spdlog
             GTest::gtest
             GTest::gmock
+            ZLIB::ZLIB
     )
+    target_include_directories(arbiterai_tests PRIVATE ${PICOSHA2_INCLUDE_DIRS})
+    if(ARBITERAI_WEB_DASHBOARD)
+        target_compile_definitions(arbiterai_tests PRIVATE
+            ARBITERAI_DASHBOARD_ASSET_DIR="${ARBITERAI_DASHBOARD_ASSET_DIR}")
+    endif()
 endif()
 
 add_executable(arbiterAI-cli
@@ -439,11 +462,51 @@ target_link_libraries(arbiterAI-proxy
         httplib::httplib
 )
 
+# the dashboard's routes, with the embedded files (cmake/webDashboard.cmake)
+target_sources(arbiterai_dashboard_assets PRIVATE
+    src/server/dashboardAssets.h
+    src/server/dashboardAssets.cpp
+)
+target_link_libraries(arbiterai_dashboard_assets PUBLIC httplib::httplib)
+
+# the server's release check, shared with the tests
+add_library(arbiterai_server_updates STATIC
+    src/server/updateManager.h
+    src/server/updateManager.cpp
+    src/server/updateRoutes.h
+    src/server/updateRoutes.cpp
+    src/server/installer.h
+    src/server/installer.cpp
+    src/server/installEnvironment.h
+    src/server/installEnvironment.cpp
+    src/server/updateStaging.h
+    src/server/updateStaging.cpp
+    src/server/updateApplier.h
+    src/server/updateApplier.cpp
+    src/server/autoUpdate.h
+    src/server/autoUpdate.cpp
+)
+target_include_directories(arbiterai_server_updates PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/server")
+target_include_directories(arbiterai_server_updates PRIVATE ${PICOSHA2_INCLUDE_DIRS})
+target_link_libraries(arbiterai_server_updates
+    PUBLIC
+        nlohmann_json::nlohmann_json
+        httplib::httplib
+    PRIVATE
+        cpr::cpr
+        spdlog::spdlog
+)
+
+# the only repository the server checks for (and later installs) releases from;
+# never a runtime setting
+set(ARBITERAI_UPDATE_REPO "caseymcc/arbiterAI" CACHE STRING "GitHub owner/name the server checks for releases")
+
 add_executable(arbiterAI-server
     src/server/main.cpp
     src/server/routes.h
     src/server/routes.cpp
-    src/server/dashboard.h
+    src/server/drainController.h
+    src/server/drainController.cpp
 )
 
 target_include_directories(arbiterAI-server
@@ -454,9 +517,12 @@ target_include_directories(arbiterAI-server
 target_link_libraries(arbiterAI-server
     PRIVATE
         arbiterai
+        arbiterai_dashboard_assets
+        arbiterai_server_updates
         httplib::httplib
         spdlog::spdlog
 )
+target_compile_definitions(arbiterAI-server PRIVATE ARBITERAI_UPDATE_REPO="${ARBITERAI_UPDATE_REPO}")
 
 install(
     TARGETS arbiterai

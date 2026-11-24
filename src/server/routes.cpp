@@ -1,7 +1,9 @@
 #include "routes.h"
 #include "dashboard.h"
+#include "dashboardAssets.h"
 #include "dashboardConfig.h"
 #include "logBuffer.h"
+#include "updateRoutes.h"
 
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/modelManager.h"
@@ -35,6 +37,7 @@ namespace
 {
 
 std::string g_overridePath;
+DrainController *g_drainController=nullptr;
 std::string g_serverConfigPath;
 std::mutex g_serverConfigMutex;
 constexpr const char *STARTUP_ACCELERATOR_CPU="cpu";
@@ -665,6 +668,10 @@ nlohmann::json buildServerConfigResponse(const nlohmann::json &cfg)
         {"detected_accelerators", detectedAccelerators},
         {"effective_startup_default", resolveEffectiveStartupDefault(cfg, hw)}
     };
+
+    std::string updatesError;
+    UpdatePolicy updatePolicy=configUpdatePolicy(cfg, updatesError);
+    response["updates"]=updatePolicyJson(updatePolicy);
 
     if(cfg.contains("startup_models")&&cfg["startup_models"].is_array())
     {
@@ -1483,12 +1490,23 @@ void setOverridePath(const std::string &path)
 
 void handleGetSchedulerJobs(const httplib::Request &, httplib::Response &res);
 
+void setDrainController(DrainController *drainController)
+{
+    g_drainController=drainController;
+}
+
 void registerRoutes(httplib::Server &server)
 {
+    if(g_drainController)
+        g_drainController->attach(server);
+
     // Ensure POST/PUT/DELETE requests without a body include Content-Length: 0.
     // httplib's read_content() rejects requests that lack Content-Length,
     // but many REST clients omit it for bodyless POST (e.g. /api/models/:name/load).
-    server.set_pre_routing_handler([](const httplib::Request &req, httplib::Response &) -> httplib::Server::HandlerResponse {
+    server.set_pre_routing_handler([](const httplib::Request &req, httplib::Response &res) -> httplib::Server::HandlerResponse {
+        if(g_drainController&&g_drainController->gate(req, res)==httplib::Server::HandlerResponse::Handled)
+            return httplib::Server::HandlerResponse::Handled;
+
         if((req.method=="POST"||req.method=="PUT"||req.method=="DELETE")
             &&!req.has_header("Content-Length")
             &&!req.has_header("Transfer-Encoding"))
@@ -1522,6 +1540,7 @@ void registerRoutes(httplib::Server &server)
 
     // Version
     server.Get("/api/version", handleGetVersion);
+    registerUpdateRoutes(server);
 
     // Server config
     server.Get("/api/server/config", handleGetServerConfig);
@@ -1597,9 +1616,12 @@ void registerRoutes(httplib::Server &server)
     server.Get("/api/downloads", handleGetActiveDownloads);
 
     // Dashboard
-    server.Get("/dashboard/config", handleDashboardConfig);
-    server.Get("/dashboard/storage", handleDashboardStorage);
-    server.Get("/dashboard", handleDashboard);
+    registerDashboardRoutes(server);
+
+    // The HTML pages the web dashboard replaced, kept for what it lacks so far
+    server.Get("/dashboard/classic", [](const httplib::Request &, httplib::Response &res) { res.set_content(DASHBOARD_HTML, "text/html"); });
+    server.Get("/dashboard/classic/config", [](const httplib::Request &, httplib::Response &res) { res.set_content(DASHBOARD_CONFIG_HTML, "text/html"); });
+    server.Get("/dashboard/classic/storage", [](const httplib::Request &, httplib::Response &res) { res.set_content(DASHBOARD_STORAGE_HTML, "text/html"); });
 
     spdlog::info("Registered all HTTP routes");
 }
@@ -3290,12 +3312,27 @@ void handleSetServerConfig(const httplib::Request &req, httplib::Response &res)
         cfg["startup_models"]=body["startup_models"];
     }
 
+    UpdatePolicy updatePolicy;
+    if(body.contains("updates"))
+    {
+        if(!mergeUpdatesConfig(cfg, body["updates"], updatePolicy, error))
+        {
+            res.status=400;
+            res.set_content(errorJson(error, "invalid_request_error", "updates", "invalid_value").dump(), "application/json");
+            return;
+        }
+    }
+
     if(!saveServerConfigJson(cfg, error))
     {
         res.status=500;
         res.set_content(errorJson("Failed to save server config: "+error).dump(), "application/json");
         return;
     }
+
+    UpdateManager *updates=updateManager();
+    if(body.contains("updates") && updates)
+        updates->setPolicy(updatePolicy);
 
     res.set_content(buildServerConfigResponse(cfg).dump(), "application/json");
 }
@@ -3470,6 +3507,33 @@ void handleGetLoadedModels(const httplib::Request &, httplib::Response &res)
     }
 
     res.set_content(nlohmann::json{{"models", models}}.dump(), "application/json");
+}
+
+nlohmann::json loadedModelsSnapshot()
+{
+    // Ready (RAM-only) models first: the reload goes in this order, and a
+    // model loaded later can evict one loaded before it
+    std::vector<LoadedModel> loaded=ArbiterAI::instance().getLoadedModels();
+    std::stable_partition(loaded.begin(), loaded.end(), [](const LoadedModel &m) { return m.state == ModelState::Ready; });
+
+    nlohmann::json models=nlohmann::json::array();
+    for(const LoadedModel &m:loaded)
+    {
+        if(m.state != ModelState::Loaded && m.state != ModelState::Ready)
+            continue;
+        if(m.providerManaged)
+            continue;
+
+        models.push_back({
+            {"model", m.modelName},
+            {"variant", m.variant},
+            {"context", m.contextSize},
+            {"runtime_options", runtimeOptionsToJson(m.activeOptions)},
+            {"devices", m.gpuIndices},
+            {"pinned", m.pinned}
+        });
+    }
+    return models;
 }
 
 void handleLoadModel(const httplib::Request &req, httplib::Response &res)
@@ -5026,23 +5090,6 @@ void handleGetLogs(const httplib::Request &req, httplib::Response &res)
     }
 
     res.set_content(nlohmann::json{{"logs", logs}}.dump(), "application/json");
-}
-
-// ========== Dashboard ==========
-
-void handleDashboard(const httplib::Request &, httplib::Response &res)
-{
-    res.set_content(DASHBOARD_HTML, "text/html");
-}
-
-void handleDashboardConfig(const httplib::Request &, httplib::Response &res)
-{
-    res.set_content(DASHBOARD_CONFIG_HTML, "text/html");
-}
-
-void handleDashboardStorage(const httplib::Request &, httplib::Response &res)
-{
-    res.set_content(DASHBOARD_STORAGE_HTML, "text/html");
 }
 
 } // namespace server

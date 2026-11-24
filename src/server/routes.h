@@ -1,12 +1,18 @@
 #ifndef _ARBITERAI_SERVER_ROUTES_H_
 #define _ARBITERAI_SERVER_ROUTES_H_
 
+#include "drainController.h"
+
 #include <httplib.h>
+#include <nlohmann/json.hpp>
 
 namespace arbiterAI
 {
 namespace server
 {
+
+/// Gate and count requests with this controller; call before registerRoutes().
+void setDrainController(DrainController *drainController);
 
 /// Register all route handlers on the given HTTP server.
 void registerRoutes(httplib::Server &server);
@@ -53,6 +59,10 @@ void handleGetStartupOptions(const httplib::Request &req, httplib::Response &res
 
 void handleGetModels(const httplib::Request &req, httplib::Response &res);
 void handleGetLoadedModels(const httplib::Request &req, httplib::Response &res);
+
+/// The loaded models as update-state.json's loaded_models:
+/// [{model, variant, context, runtime_options, devices, pinned}].
+nlohmann::json loadedModelsSnapshot();
 void handleLoadModel(const httplib::Request &req, httplib::Response &res);
 void handleUnloadModel(const httplib::Request &req, httplib::Response &res);
 void handlePinModel(const httplib::Request &req, httplib::Response &res);
@@ -105,11 +115,6 @@ void handleGetCleanupConfig(const httplib::Request &req, httplib::Response &res)
 void handleSetCleanupConfig(const httplib::Request &req, httplib::Response &res);
 void handleGetActiveDownloads(const httplib::Request &req, httplib::Response &res);
 
-// ========== Dashboard ==========
-
-void handleDashboard(const httplib::Request &req, httplib::Response &res);
-void handleDashboardConfig(const httplib::Request &req, httplib::Response &res);
-void handleDashboardStorage(const httplib::Request &req, httplib::Response &res);
 
 } // namespace server
 } // namespace arbiterAI
