@@ -32,6 +32,10 @@ struct ApplierConfig {
     /// an automatic apply waits this long after staging for the server to be idle
     std::chrono::milliseconds idleWaitTimeout=std::chrono::minutes(10);
     std::chrono::milliseconds idlePollInterval=std::chrono::seconds(1);
+    /// a stop signal reaches a self-test child before stop() is called; a
+    /// self-test ended by SIGTERM/SIGINT (killed by it, or exited 128+signal)
+    /// waits this long for it
+    std::chrono::milliseconds stopGrace=std::chrono::seconds(5);
 };
 
 /// Installs the latest release (POST /api/update/apply) or goes back to
@@ -72,6 +76,11 @@ public:
 
     bool busy() const;
 
+    /// The server is stopping: refuses apply and rollback, cancels an update
+    /// that has not swapped yet, and returns once a running swap is done.
+    /// Its restart is not asked for. Does not wait for the worker thread.
+    void stop();
+
     /// state, progress, prev_version, update_error, rollback_available,
     /// rollback_version, drain_timeout_s.
     nlohmann::json statusJson() const;
@@ -85,7 +94,13 @@ private:
     bool waitUntilIdle(const BusyProbe &busy, std::string &reason);
     void runRollback(std::string previous);
     void setState(const std::string &state, std::optional<double> progress);
+    /// false once stopping; otherwise stop() waits for endSwap()
+    bool beginSwap();
+    /// false when a stop came in during the swap: the restart is not asked for
+    bool endSwap();
     void finishFailed(const std::string &error);
+    /// true once stop() is called, waiting up to stopGrace for it
+    bool waitForStop();
 
     ApplierConfig m_config;
     std::unique_ptr<Downloader> m_downloader;
@@ -97,7 +112,9 @@ private:
     std::string m_state="idle";
     std::optional<double> m_progress;
     bool m_stopping=false;
+    bool m_swapping=false;
     std::condition_variable m_wake;
+    std::condition_variable m_swapDone;
     std::thread m_worker;
 };
 

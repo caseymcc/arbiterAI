@@ -3,6 +3,7 @@
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/telemetryCollector.h"
 #include "arbiterAI/storageManager.h"
+#include "arbiterAI/providers/llama.h"
 
 #include <llama.h>
 #include <mtmd.h>
@@ -18,6 +19,28 @@
 
 namespace arbiterAI
 {
+
+/// Re-resolves the options that apply per request (today reasoning_budget) on
+/// a model that is already loaded: the model config merged with this load
+/// call's override.  Load-time options keep the values the model loaded with.
+static void refreshInferenceOptions(const std::string &model, LoadedModel &entry,
+    const RuntimeOptions &optionsOverride)
+{
+    std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(model);
+    if(!modelInfo.has_value())
+        return;
+
+    RuntimeOptions resolved=modelInfo->runtimeOptions;
+    resolved.mergeFrom(optionsOverride);
+
+    if(resolved.reasoningBudget!=entry.activeOptions.reasoningBudget)
+    {
+        spdlog::info("Model '{}': reasoning_budget is now {}", model,
+            resolved.reasoningBudget.has_value()?std::to_string(resolved.reasoningBudget.value()):"unset");
+    }
+    entry.activeOptions.reasoningBudget=resolved.reasoningBudget;
+    entry.requestedOptions.reasoningBudget=optionsOverride.reasoningBudget;
+}
 
 /// Map a string KV cache type name to the corresponding ggml_type enum value.
 /// Returns GGML_TYPE_COUNT if the string is not recognized.
@@ -379,7 +402,7 @@ std::string ModelRuntime::getModelsDir() const
 }
 
 bool ModelRuntime::loadRequestDiffers(const LoadedModel &entry, const std::string &variant, int contextSize,
-    const RuntimeOptions &optionsOverride, const std::vector<int> &targetDevices)
+    const RuntimeOptions &optionsOverride, const std::vector<int> &targetDevices, bool applyToLoaded)
 {
     if(!variant.empty()&&variant!=entry.variant)
         return true;
@@ -387,8 +410,16 @@ bool ModelRuntime::loadRequestDiffers(const LoadedModel &entry, const std::strin
     // fit calculator clamped does not reload again on every repeat.
     if(contextSize>0&&contextSize!=entry.requestedContextSize&&contextSize!=entry.contextSize)
         return true;
-    if(optionsOverride!=entry.requestedOptions)
-        return true;
+    // An empty override asks for the config's options only from an explicit
+    // load; before an inference it just means "as loaded". reasoning_budget is
+    // applied live (refreshInferenceOptions), so it never needs a reload.
+    if(applyToLoaded||optionsOverride!=RuntimeOptions{})
+    {
+        RuntimeOptions requested=optionsOverride;
+        requested.reasoningBudget=entry.requestedOptions.reasoningBudget;
+        if(requested!=entry.requestedOptions)
+            return true;
+    }
     if(!targetDevices.empty())
     {
         std::vector<int> requested=targetDevices;
@@ -406,7 +437,8 @@ ErrorCode ModelRuntime::loadModel(
     const std::string &variant,
     int contextSize,
     const RuntimeOptions &optionsOverride,
-    const std::vector<int> &targetDevices)
+    const std::vector<int> &targetDevices,
+    bool applyToLoaded)
 {
     std::lock_guard<std::mutex> loadLock(m_loadMutex);
     std::unique_lock<std::mutex> lock(m_mutex);
@@ -415,8 +447,8 @@ ErrorCode ModelRuntime::loadModel(
     bool resident=it!=m_models.end()&&!it->second.providerManaged
         &&(it->second.state==ModelState::Loaded||it->second.state==ModelState::Ready);
 
-    if(!resident||!loadRequestDiffers(it->second, variant, contextSize, optionsOverride, targetDevices))
-        return loadModelLocked(lock, model, variant, contextSize, optionsOverride, targetDevices);
+    if(!resident||!loadRequestDiffers(it->second, variant, contextSize, optionsOverride, targetDevices, applyToLoaded))
+        return loadModelLocked(lock, model, variant, contextSize, optionsOverride, targetDevices, applyToLoaded);
 
     {
         std::lock_guard<std::mutex> activeLock(m_activeInferenceMutex);
@@ -491,7 +523,8 @@ ErrorCode ModelRuntime::loadModelLocked(
     const std::string &variant,
     int contextSize,
     const RuntimeOptions &optionsOverride,
-    const std::vector<int> &targetDevices)
+    const std::vector<int> &targetDevices,
+    bool applyToLoaded)
 {
     // Clear previous load error
     m_lastLoadError=LoadErrorDetail{};
@@ -503,6 +536,8 @@ ErrorCode ModelRuntime::loadModelLocked(
         if(it->second.state==ModelState::Loaded)
         {
             it->second.lastUsed=std::chrono::steady_clock::now();
+            if(applyToLoaded)
+                refreshInferenceOptions(model, it->second, optionsOverride);
             return ErrorCode::Success;
         }
         if(it->second.state==ModelState::Downloading&&(variant.empty()||variant==it->second.variant))
@@ -529,6 +564,8 @@ ErrorCode ModelRuntime::loadModelLocked(
             }
             it->second.state=ModelState::Loaded;
             it->second.lastUsed=std::chrono::steady_clock::now();
+            if(applyToLoaded)
+                refreshInferenceOptions(model, it->second, optionsOverride);
             spdlog::info("Promoted model '{}' from Ready to Loaded", model);
             return ErrorCode::Success;
         }
@@ -763,6 +800,15 @@ ErrorCode ModelRuntime::loadModelLocked(
                     }
                     return loadResult;
                 }
+
+                entry.thinkTokens=detectThinkTokens(entry.llamaModel);
+                if(resolvedOptions.reasoningBudget.has_value())
+                {
+                    if(modelInfo->apiFormat=="harmony")
+                        spdlog::info("reasoning_budget is ignored for model '{}': it has no effect with api_format harmony", model);
+                    else if(!entry.thinkTokens.valid())
+                        spdlog::info("reasoning_budget is ignored for model '{}': its vocabulary has no single-token <think>/</think>", model);
+                }
             }
 
             entry.state=ModelState::Loaded;
@@ -793,6 +839,8 @@ ErrorCode ModelRuntime::loadModelLocked(
         entry.contextSize=resolvedContext;
         entry.requestedContextSize=contextSize;
         entry.requestedOptions=optionsOverride;
+        entry.activeOptions=modelInfo->runtimeOptions;
+        entry.activeOptions.mergeFrom(optionsOverride);
         entry.lastUsed=std::chrono::steady_clock::now();
     }
 
@@ -1300,6 +1348,16 @@ RuntimeStateMap ModelRuntime::snapshotRuntimeStateLocked() const
     }
 
     return states;
+}
+
+ReasoningBudget ModelRuntime::getReasoningBudget(const std::string &model) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it==m_models.end())
+        return ReasoningBudget();
+    return ReasoningBudget(it->second.activeOptions.reasoningBudget, it->second.thinkTokens);
 }
 
 std::vector<ModelFit> ModelRuntime::getLocalModelCapabilities() const

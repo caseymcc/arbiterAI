@@ -149,6 +149,11 @@ const std::string &ChatPrompt::generationPrefix() const
     return m_impl->params.generation_prompt;
 }
 
+void ChatPrompt::appendGenerationPrefix(const std::string &text)
+{
+    m_impl->params.generation_prompt+=text;
+}
+
 void ChatPrompt::setGenerationPrefixApplied(bool applied)
 {
     m_impl->generationPrefixApplied=applied;
@@ -267,9 +272,10 @@ std::string ChatFormat::source() const
 }
 
 std::shared_ptr<ChatPrompt> ChatFormat::apply(const std::vector<Message> &messages,
-    const std::vector<ToolDefinition> &tools) const
+    const std::vector<ToolDefinition> &tools, bool enableThinking) const
 {
     common_chat_templates_inputs inputs;
+    inputs.enable_thinking=enableThinking;
     inputs.messages=toCommonMessages(messages);
     inputs.tools=toCommonTools(tools);
     inputs.add_generation_prompt=true;

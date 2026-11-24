@@ -8,9 +8,13 @@
 #include "arbiterAI/providers/llama.h"
 #include "arbiterAI/telemetryCollector.h"
 #include "arbiterAI/modelManager.h"
+#include "arbiterAI/inferenceScheduler.h"
 
+#include <llama.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 
@@ -751,6 +755,241 @@ TEST_F(LlamaVisionTest, TextOnlyRequestStillWorks)
     ASSERT_EQ(provider.completion(request, *info, response), ErrorCode::Success)
         <<provider.lastErrorDetail();
     EXPECT_FALSE(response.text.empty());
+}
+
+// ─── reasoning_budget on real models ─────────────────────────────────────
+// THINK_MODEL_PATH: a GGUF of a model with single-token <think>/</think> (Qwen3
+// family, e.g. Qwen3-0.6B-Q8_0); NOTHINK_MODEL_PATH: one without (Qwen2.5).
+// Each test skips when its variable is unset or the file is missing.
+
+static const std::string THINK_MODEL_NAME="reasoning-think-test";
+static const std::string NOTHINK_MODEL_NAME="reasoning-nothink-test";
+static const std::string BUDGET_PROMPT="What is 17 times 23? Reply with just the number.";
+
+class LlamaReasoningBudgetTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        ModelRuntime::reset();
+        TelemetryCollector::reset();
+        ArbiterAI::instance().initialize({"tests/config"});
+    }
+
+    void TearDown() override
+    {
+        InferenceScheduler::instance().shutdown();
+        ModelRuntime::reset();
+        TelemetryCollector::reset();
+    }
+
+    /// Registers the model in the env variable's file as \p name; false when
+    /// the variable is unset or the file is missing.
+    bool useModel(const char *variable, const std::string &name)
+    {
+        const char *path=std::getenv(variable);
+        if(!path||!std::filesystem::exists(path))
+            return false;
+
+        std::filesystem::path file(path);
+        nlohmann::json modelJson={
+            {"model", name},
+            {"provider", "llama"},
+            {"ranking", 1},
+            {"version", "1.1.0"},
+            {"context_window", 4096},
+            {"max_tokens", 2048},
+            {"max_output_tokens", 1024},
+            {"hardware_requirements", {{"min_system_ram_mb", 1024}, {"parameter_count", "1B"}}},
+            {"context_scaling", {{"base_context", 4096}, {"max_context", 32768}, {"vram_per_1k_context_mb", 32}}},
+            {"variants", nlohmann::json::array({{
+                {"quantization", "test"},
+                {"file_size_mb", static_cast<int>(std::filesystem::file_size(file)/(1024*1024))},
+                {"min_vram_mb", 1024},
+                {"recommended_vram_mb", 2048},
+                {"download", {{"url", ""}, {"sha256", ""}, {"filename", file.filename().string()}}}
+            }})}
+        };
+        std::string error;
+        if(!ModelManager::instance().addModelFromJson(modelJson, error))
+        {
+            ADD_FAILURE()<<"addModelFromJson failed: "<<error;
+            return false;
+        }
+        ModelRuntime::instance().setModelsDir(file.parent_path().string());
+        return true;
+    }
+
+    /// An explicit load, as POST /api/models/{name}/load makes it: on a loaded
+    /// model it applies the budget live.
+    ErrorCode load(const std::string &name, std::optional<int> budget)
+    {
+        RuntimeOptions options;
+        options.reasoningBudget=budget;
+        return ArbiterAI::instance().loadModel(name, "test", 4096, &options);
+    }
+
+    CompletionRequest request(const std::string &name) const
+    {
+        CompletionRequest request;
+        request.model=name;
+        request.max_tokens=400;
+        request.messages={{"user", BUDGET_PROMPT}};
+        return request;
+    }
+
+    CompletionResponse complete(const std::string &name)
+    {
+        CompletionResponse response;
+        EXPECT_EQ(ArbiterAI::instance().completion(request(name), response), ErrorCode::Success);
+        return response;
+    }
+
+    std::string stream(const std::string &name)
+    {
+        std::string text;
+        EXPECT_EQ(ArbiterAI::instance().streamingCompletion(request(name),
+            [&text](const std::string &chunk) { text+=chunk; }), ErrorCode::Success);
+        return text;
+    }
+
+    /// Runs the request through the server's pipeline (tokenizer and
+    /// accelerator stages).
+    std::shared_ptr<InferenceJob> schedule(const std::string &name)
+    {
+        InferenceScheduler &scheduler=InferenceScheduler::instance();
+        if(!scheduler.isRunning())
+            scheduler.initialize({});
+        std::shared_ptr<InferenceJob> job=scheduler.submit(request(name), false);
+        std::unique_lock<std::mutex> lock(job->completionMutex);
+        EXPECT_TRUE(job->completionCv.wait_for(lock, std::chrono::minutes(5), [&job]() { return job->complete.load(); }));
+        return job;
+    }
+
+    int tokenCount(const std::string &name, const std::string &text)
+    {
+        const llama_vocab *vocab=llama_model_get_vocab(ModelRuntime::instance().getLlamaModel(name));
+        return -llama_tokenize(vocab, text.c_str(), text.size(), nullptr, 0, false, true);
+    }
+};
+
+TEST_F(LlamaReasoningBudgetTest, ThinkModelIsDetectedAtLoad)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    std::optional<LoadedModel> state=ModelRuntime::instance().getModelState(THINK_MODEL_NAME);
+    ASSERT_TRUE(state.has_value());
+    EXPECT_TRUE(state->thinkTokens.valid());
+    EXPECT_NE(state->thinkTokens.open, state->thinkTokens.close);
+}
+
+TEST_F(LlamaReasoningBudgetTest, ZeroTurnsThinkingOffOnALoadedModel)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    CompletionResponse thinking=complete(THINK_MODEL_NAME);
+    EXPECT_FALSE(thinking.reasoningContent.empty())<<thinking.text;
+    EXPECT_EQ(thinking.text.find("<think>"), std::string::npos)<<thinking.text;
+
+    // applied live: no reload between the two requests
+    ASSERT_EQ(load(THINK_MODEL_NAME, 0), ErrorCode::Success);
+    CompletionResponse off=complete(THINK_MODEL_NAME);
+    EXPECT_TRUE(off.reasoningContent.empty())<<off.reasoningContent;
+    EXPECT_EQ(off.text.find("<think>"), std::string::npos)<<off.text;
+    EXPECT_EQ(off.text.find("</think>"), std::string::npos)<<off.text;
+    EXPECT_NE(off.text.find("391"), std::string::npos)<<off.text;
+    EXPECT_LT(off.usage.completion_tokens*4, thinking.usage.completion_tokens)
+        <<"off: "<<off.usage.completion_tokens<<", unset: "<<thinking.usage.completion_tokens;
+
+    EXPECT_EQ(stream(THINK_MODEL_NAME), off.text);
+}
+
+TEST_F(LlamaReasoningBudgetTest, ZeroTurnsThinkingOffOnTheSchedulerPath)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, 0), ErrorCode::Success);
+
+    std::shared_ptr<InferenceJob> job=schedule(THINK_MODEL_NAME);
+    EXPECT_EQ(job->result, ErrorCode::Success);
+    EXPECT_EQ(job->resultText.find("</think>"), std::string::npos)<<job->resultText;
+    EXPECT_NE(job->resultText.find("391"), std::string::npos)<<job->resultText;
+    EXPECT_LT(job->completionTokens.load(), 40);
+}
+
+TEST_F(LlamaReasoningBudgetTest, CapClosesTheBlockThenAnswers)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    const int cap=32;
+    ASSERT_EQ(load(THINK_MODEL_NAME, cap), ErrorCode::Success);
+
+    CompletionResponse capped=complete(THINK_MODEL_NAME);
+    EXPECT_NEAR(tokenCount(THINK_MODEL_NAME, capped.reasoningContent), cap, 4)<<capped.reasoningContent;
+    EXPECT_FALSE(capped.text.empty());
+    EXPECT_EQ(capped.text.find("think>"), std::string::npos)<<capped.text;
+
+    // the injected close is counted: completion tokens are what the KV cache
+    // holds beyond the prompt
+    std::vector<int32_t> *kv=ModelRuntime::instance().kvCacheTokens(THINK_MODEL_NAME);
+    ASSERT_NE(kv, nullptr);
+    EXPECT_EQ(capped.usage.completion_tokens, static_cast<int>(kv->size())-capped.usage.prompt_tokens);
+
+    // the stream is the raw turn: the injected close is in it once
+    const std::string raw=stream(THINK_MODEL_NAME);
+    const size_t close=raw.find(ReasoningBudget::closeText());
+    ASSERT_NE(close, std::string::npos)<<raw;
+    EXPECT_EQ(raw.find("</think>", close+ReasoningBudget::closeText().size()), std::string::npos)<<raw;
+    EXPECT_EQ(raw.substr(close+ReasoningBudget::closeText().size()), capped.text);
+
+    // the scheduler runs the other generation loop (runInferenceWithTokens)
+    std::shared_ptr<InferenceJob> job=schedule(THINK_MODEL_NAME);
+    EXPECT_EQ(job->resultText, raw);
+}
+
+TEST_F(LlamaReasoningBudgetTest, TemplateMarkersAreTokenizedAsControlTokens)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    llama_model *model=ModelRuntime::instance().getLlamaModel(NOTHINK_MODEL_NAME);
+    const llama_vocab *vocab=llama_model_get_vocab(model);
+    llama_token imStart=0;
+    ASSERT_EQ(llama_tokenize(vocab, "<|im_start|>", 12, &imStart, 1, false, true), 1);
+
+    Llama llama;
+    ReasoningBudget budget;
+    std::vector<int32_t> tokens;
+    std::string formatted;
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(NOTHINK_MODEL_NAME);
+    ASSERT_TRUE(info.has_value());
+    ASSERT_EQ(llama.tokenizePrompt(model, request(NOTHINK_MODEL_NAME), *info, budget, tokens, formatted), ErrorCode::Success);
+    EXPECT_NE(std::find(tokens.begin(), tokens.end(), imStart), tokens.end())<<formatted;
+
+    CompletionResponse response=complete(NOTHINK_MODEL_NAME);
+    EXPECT_EQ(response.text.find("<|im_end|>"), std::string::npos)<<response.text;
+    EXPECT_NE(response.text.find("391"), std::string::npos)<<response.text;
+}
+
+TEST_F(LlamaReasoningBudgetTest, ModelWithoutThinkTokensIgnoresTheBudget)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    EXPECT_FALSE(ModelRuntime::instance().getModelState(NOTHINK_MODEL_NAME)->thinkTokens.valid());
+    CompletionResponse unset=complete(NOTHINK_MODEL_NAME);
+
+    for(int budget:{0, 8})
+    {
+        ASSERT_EQ(load(NOTHINK_MODEL_NAME, budget), ErrorCode::Success);
+        CompletionResponse response=complete(NOTHINK_MODEL_NAME);
+        EXPECT_EQ(response.text, unset.text)<<"budget "<<budget;
+        EXPECT_EQ(response.usage.prompt_tokens, unset.usage.prompt_tokens)<<"budget "<<budget;
+        EXPECT_EQ(response.usage.completion_tokens, unset.usage.completion_tokens)<<"budget "<<budget;
+    }
 }
 
 } // namespace arbiterAI

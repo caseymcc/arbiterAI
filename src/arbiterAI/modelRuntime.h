@@ -10,6 +10,7 @@
 // subsystems never take each other's locks. storageManager.h pulls in no
 // arbiterAI headers, so this direction cannot cycle.
 #include "arbiterAI/storageManager.h"
+#include "arbiterAI/providers/reasoningBudget.h"
 
 #include <string>
 #include <vector>
@@ -109,6 +110,7 @@ struct LoadedModel {
     RuntimeOptions activeOptions; // llama.cpp options active for this loaded model
     int requestedContextSize=0;      // context the last load asked for (0 = default), before fit clamping
     RuntimeOptions requestedOptions; // override the last load asked for, before merging config defaults
+    ThinkTokens thinkTokens; // single-token <think>/</think> ids, invalid when the vocab has none
     std::vector<int32_t> kvCacheTokens; // tokens currently in llamaCtx's KV cache (seq 0), for cache_prompt prefix reuse
 };
 
@@ -131,14 +133,22 @@ public:
     /// different variant, context size, runtime options or devices; otherwise
     /// the call is a no-op.  If the reload fails the previous settings are
     /// restored (the failure is still returned).  A model mid-inference is not
-    /// reloaded: the call returns ServerOverloaded.
+    /// reloaded: the call returns ServerOverloaded.  A change of
+    /// reasoning_budget alone never reloads.
+    /// @param applyToLoaded  On a model that is already loaded, optionsOverride
+    ///        is the complete set the caller wants: reasoning_budget is
+    ///        re-resolved live and an empty override goes back to the config's
+    ///        options.  Set for explicit load requests.  Without it an empty
+    ///        override (the ensure-loaded calls made before each inference)
+    ///        keeps the options the model was loaded with.
     /// @return ErrorCode::Success, ModelDownloading, ModelNotFound, ModelLoadError, ServerOverloaded.
     ErrorCode loadModel(
         const std::string &model,
         const std::string &variant="",
         int contextSize=0,
         const RuntimeOptions &optionsOverride=RuntimeOptions{},
-        const std::vector<int> &targetDevices={});
+        const std::vector<int> &targetDevices={},
+        bool applyToLoaded=false);
 
     /// Download model files without loading into VRAM.
     /// Launches an async background download that respects the concurrent
@@ -206,6 +216,11 @@ public:
     /// Get the state of a specific model.
     /// @return nullopt if the model is not tracked.
     std::optional<LoadedModel> getModelState(const std::string &model) const;
+
+    /// The model's active reasoning_budget and think tokens, read without
+    /// copying the rest of its state (safe while it is generating).
+    /// @return a disabled budget if the model is not tracked.
+    ReasoningBudget getReasoningBudget(const std::string &model) const;
 
     /// Get model fit capabilities for all local models given current hardware.
     std::vector<ModelFit> getLocalModelCapabilities() const;
@@ -375,11 +390,12 @@ private:
         const std::string &variant,
         int contextSize,
         const RuntimeOptions &optionsOverride,
-        const std::vector<int> &targetDevices);
+        const std::vector<int> &targetDevices,
+        bool applyToLoaded=false);
 
     /// Whether a load request asks for something the loaded entry does not have.
     static bool loadRequestDiffers(const LoadedModel &entry, const std::string &variant, int contextSize,
-        const RuntimeOptions &optionsOverride, const std::vector<int> &targetDevices);
+        const RuntimeOptions &optionsOverride, const std::vector<int> &targetDevices, bool applyToLoaded);
 
     /// Parse per-device buffer allocations from llama.cpp log output.
     void parseDeviceAllocations(LoadedModel &entry, const std::string &logOutput);

@@ -429,7 +429,11 @@ StageResult stageRelease(const StageRequest &request, Downloader &downloader, co
         request.cwd, request.selfTestTimeout);
     if(!selfTest.started || selfTest.timedOut || selfTest.signal != 0 || selfTest.exitCode != 0)
     {
-        return fail(StageStep::SelfTesting, label+" --self-test "+describeEnd(selfTest)+": "+outputTail(selfTest.output), true);
+        const bool stopSignalEnd=selfTest.signal == SIGTERM || selfTest.signal == SIGINT
+            || selfTest.exitCode == 128+SIGTERM || selfTest.exitCode == 128+SIGINT;
+        const bool stopping=stopSignalEnd && request.stopping && request.stopping();
+        return fail(StageStep::SelfTesting, label+" --self-test "+describeEnd(selfTest)+(stopping?", the server is stopping":"")
+            +": "+outputTail(selfTest.output), !stopping);
     }
 
     report(StageStep::Staged, 1.0);

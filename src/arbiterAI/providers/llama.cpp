@@ -74,7 +74,78 @@ private:
     std::string m_pending;
 };
 
+/// Tokenize text that may hold special tokens (no BOS added).
+std::vector<llama_token> tokenizeSpecial(const llama_vocab *vocab, const std::string &text)
+{
+    std::vector<llama_token> tokens(text.size()+8);
+    int nTokens=llama_tokenize(vocab, text.c_str(), text.length(),
+        tokens.data(), tokens.size(), false, true);
+    if(nTokens<0)
+    {
+        tokens.resize(-nTokens);
+        nTokens=llama_tokenize(vocab, text.c_str(), text.length(),
+            tokens.data(), tokens.size(), false, true);
+    }
+    tokens.resize(std::max(nTokens, 0));
+    return tokens;
+}
+
+/// Forces the end of a thinking block after the token just decoded: decodes
+/// ReasoningBudget::closeText() into the KV cache and the sampler and emits it
+/// like generated text.  Returns how many tokens it added; 0 with
+/// decodeResult set when llama_decode failed.
+int injectThinkClose(llama_context *ctx, const llama_vocab *vocab, llama_sampler *sampler,
+    llama_batch &batch, int &nCur, std::vector<int32_t> &generatedInKv,
+    std::string &result, Utf8StreamBuffer &streamBuf, int &completionTokens, int &decodeResult)
+{
+    std::vector<llama_token> close=tokenizeSpecial(vocab, ReasoningBudget::closeText());
+    int count=static_cast<int>(close.size());
+
+    batch.n_tokens=count;
+    for(int i=0; i<count; ++i)
+    {
+        batch.token[i]=close[i];
+        batch.pos[i]=nCur+i;
+        batch.n_seq_id[i]=1;
+        batch.seq_id[i][0]=0;
+        batch.logits[i]=(i==count-1)?1:0;
+    }
+
+    decodeResult=llama_decode(ctx, batch);
+    if(decodeResult!=0)
+        return 0;
+
+    nCur+=count;
+    for(llama_token token:close)
+    {
+        llama_sampler_accept(sampler, token);
+        generatedInKv.push_back(token);
+    }
+    result+=ReasoningBudget::closeText();
+    streamBuf.feed(ReasoningBudget::closeText());
+    completionTokens+=count;
+    return count;
+}
+
 } // namespace
+
+ThinkTokens detectThinkTokens(llama_model *model)
+{
+    ThinkTokens thinkTokens;
+    if(!model)
+        return thinkTokens;
+
+    const llama_vocab *vocab=llama_model_get_vocab(model);
+    std::vector<llama_token> open=tokenizeSpecial(vocab, ReasoningBudget::openTag());
+    std::vector<llama_token> close=tokenizeSpecial(vocab, ReasoningBudget::closeTag());
+
+    if(open.size()==1&&close.size()==1)
+    {
+        thinkTokens.open=open[0];
+        thinkTokens.close=close[0];
+    }
+    return thinkTokens;
+}
 
 Llama::Llama():
     BaseProvider("llama")
@@ -503,7 +574,7 @@ const std::vector<std::string> &controlTokenStrings(const llama_vocab *vocab)
 } // namespace
 
 std::shared_ptr<ChatPrompt> Llama::applyChatFormat(const std::string &modelName,
-    const CompletionRequest &request, const ModelInfo &modelInfo) const
+    const CompletionRequest &request, const ModelInfo &modelInfo, bool enableThinking) const
 {
     // An explicit api_format wins: it exists precisely for models whose
     // template is absent or produces the wrong thing.
@@ -524,7 +595,7 @@ std::shared_ptr<ChatPrompt> Llama::applyChatFormat(const std::string &modelName,
         tools=request.tools.value();
     }
 
-    return format->apply(request.messages, tools);
+    return format->apply(request.messages, tools, enableThinking);
 }
 
 std::vector<Message> Llama::sanitizeMessages(llama_model *model,
@@ -899,16 +970,17 @@ ErrorCode Llama::runInferenceDispatch(llama_model *model, llama_context *ctx,
     std::vector<int32_t> textTokens;
     std::string formattedPrompt;
     std::shared_ptr<ChatPrompt> chatPrompt;
+    ReasoningBudget budget=reasoningBudgetFor(request, modelInfo);
 
     ErrorCode tokenizeResult=tokenizeMultimodalPrompt(model, mtmdCtx, request, modelInfo,
-        multimodal, textTokens, formattedPrompt, &chatPrompt);
+        budget, multimodal, textTokens, formattedPrompt, &chatPrompt);
     if(chatPromptOut) *chatPromptOut=chatPrompt;
     if(tokenizeResult!=ErrorCode::Success)
     {
         return tokenizeResult;
     }
 
-    return runInferenceWithTokens(model, ctx, request, modelInfo, textTokens, result,
+    return runInferenceWithTokens(model, ctx, request, modelInfo, textTokens, budget, result,
         promptTokens, completionTokens, promptTimeMs, generationTimeMs,
         streamCallback, nullptr, &multimodal, chatPrompt.get());
 }
@@ -922,48 +994,18 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
 {
     const llama_vocab *vocab=llama_model_get_vocab(model);
     bool harmonyMode=(modelInfo.apiFormat=="harmony");
+    ReasoningBudget budget=reasoningBudgetFor(request, modelInfo);
 
-    // Apply chat template to format messages properly.  Content is stripped of
-    // control-token markup first — see tokenizePrompt().
-    CompletionRequest sanitizedRequest=request;
-    sanitizedRequest.messages=sanitizeMessages(model, request.messages);
-
-    std::shared_ptr<ChatPrompt> derived=applyChatFormat(request.model, sanitizedRequest, modelInfo);
-    if(chatPromptOut) *chatPromptOut=derived;
-
+    std::shared_ptr<ChatPrompt> derived;
     std::string prompt;
-    if(derived)
+    std::vector<llama_token> tokensList;
+    ErrorCode tokenizeResult=tokenizePrompt(model, request, modelInfo, budget, tokensList, prompt, &derived);
+    if(chatPromptOut) *chatPromptOut=derived;
+    if(tokenizeResult!=ErrorCode::Success)
     {
-        prompt=derived->text();
+        return tokenizeResult;
     }
-    else if(harmonyMode)
-    {
-        prompt=formatHarmonyPrompt(sanitizedRequest, modelInfo);
-    }
-    else
-    {
-        prompt=applyTemplate(model, sanitizedRequest.messages);
-    }
-
-    // Tokenize the formatted prompt with special-token parsing so the
-    // template's control tokens become real tokens.
-    std::vector<llama_token> tokensList(prompt.size()+256);
-    int nTokens=llama_tokenize(vocab, prompt.c_str(), prompt.length(),
-        tokensList.data(), tokensList.size(), true, true);
-    if(nTokens<0)
-    {
-        // Buffer too small, resize and retry
-        tokensList.resize(-nTokens);
-        nTokens=llama_tokenize(vocab, prompt.c_str(), prompt.length(),
-            tokensList.data(), tokensList.size(), true, true);
-        if(nTokens<0)
-        {
-            spdlog::error("Failed to tokenize prompt");
-            m_lastErrorDetail="failed to tokenize prompt";
-            return ErrorCode::GenerationError;
-        }
-    }
-    tokensList.resize(nTokens);
+    int nTokens=static_cast<int>(tokensList.size());
     promptTokens=nTokens;
 
     std::vector<int32_t> *kvRecord=ModelRuntime::instance().kvCacheTokens(request.model);
@@ -1116,14 +1158,16 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
         // Convert token to text — use special=true for harmony to preserve special token text
         char piece[128];
         int len=llama_token_to_piece(vocab, nextToken, piece, sizeof(piece), 0, harmonyMode);
+        std::string tokenText;
         if(len>0)
         {
-            std::string tokenText(piece, len);
+            tokenText.assign(piece, len);
             result+=tokenText;
             completionTokens++;
 
             streamBuf.feed(tokenText);
         }
+        bool closeThinking=budget.observe(nextToken, tokenText);
 
         // Check stop sequences
         if(request.stop.has_value())
@@ -1168,6 +1212,25 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
             return ErrorCode::GenerationError;
         }
         generatedInKv.push_back(nextToken);
+
+        if(closeThinking)
+        {
+            i+=injectThinkClose(ctx, vocab, samplerChain, batch, nCur, generatedInKv,
+                result, streamBuf, completionTokens, decodeResult);
+            if(decodeResult!=0)
+            {
+                spdlog::error("[llama] llama_decode failed injecting the reasoning_budget close (pos={}, result={})",
+                    nCur, decodeResult);
+                m_lastErrorDetail="llama backend failed to close the thinking block at the reasoning_budget (llama_decode result="
+                    +std::to_string(decodeResult)+" at position "+std::to_string(nCur)+")";
+                llama_sampler_free(samplerChain);
+                llama_batch_free(batch);
+                return ErrorCode::GenerationError;
+            }
+            budget.injected();
+            spdlog::debug("[llama] reasoning_budget reached after {} thinking tokens: closed the block",
+                budget.thinkingTokens());
+        }
     }
 
     std::chrono::steady_clock::time_point genEnd=std::chrono::steady_clock::now();
@@ -1217,7 +1280,7 @@ size_t MultimodalPrompt::tokenCount() const
 
 ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmdCtx,
     const CompletionRequest &request, const ModelInfo &modelInfo,
-    MultimodalPrompt &prompt, std::vector<int32_t> &textTokens,
+    ReasoningBudget &budget, MultimodalPrompt &prompt, std::vector<int32_t> &textTokens,
     std::string &formattedPrompt,
     std::shared_ptr<ChatPrompt> *chatPrompt)
 {
@@ -1286,7 +1349,7 @@ ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmd
     // Its response parser is still the right one, so derive that separately.
     if(chatPrompt)
     {
-        *chatPrompt=applyChatFormat(request.model, request, modelInfo);
+        *chatPrompt=applyChatFormat(request.model, request, modelInfo, !budget.wantsPrefill());
         if(*chatPrompt)
         {
             // applyTemplate stops at the assistant turn header, but the template
@@ -1303,6 +1366,8 @@ ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmd
             }
         }
     }
+
+    applyReasoningBudget(budget, formattedPrompt, chatPrompt?chatPrompt->get():nullptr);
 
     // Decode the image files (png/jpeg/…) into bitmaps.
     std::vector<mtmd_bitmap *> bitmaps;
@@ -1376,8 +1441,34 @@ ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmd
     return ErrorCode::Success;
 }
 
+ReasoningBudget Llama::reasoningBudgetFor(const CompletionRequest &request,
+    const ModelInfo &modelInfo)
+{
+    if(modelInfo.apiFormat=="harmony")
+        return ReasoningBudget();
+
+    return ModelRuntime::instance().getReasoningBudget(request.model);
+}
+
+void Llama::applyReasoningBudget(ReasoningBudget &budget, std::string &formattedPrompt,
+    ChatPrompt *chatPrompt) const
+{
+    if(budget.wantsPrefill())
+    {
+        // A template that honours enable_thinking=false already closed the
+        // block, so there may be nothing left to add.
+        std::string prefill=ReasoningBudget::prefillFor(formattedPrompt);
+
+        formattedPrompt+=prefill;
+        if(chatPrompt)
+            chatPrompt->appendGenerationPrefix(prefill);
+    }
+    budget.observePrompt(formattedPrompt);
+}
+
 ErrorCode Llama::tokenizePrompt(llama_model *model,
     const CompletionRequest &request, const ModelInfo &modelInfo,
+    ReasoningBudget &budget,
     std::vector<int32_t> &tokens, std::string &formattedPrompt,
     std::shared_ptr<ChatPrompt> *chatPrompt)
 {
@@ -1392,7 +1483,8 @@ ErrorCode Llama::tokenizePrompt(llama_model *model,
     // Preferred path: let the model's own chat template render the prompt and
     // hand back the parser for its replies.  An api_format in the config is an
     // explicit override for models whose template is missing or wrong.
-    std::shared_ptr<ChatPrompt> derived=applyChatFormat(request.model, sanitizedRequest, modelInfo);
+    std::shared_ptr<ChatPrompt> derived=applyChatFormat(request.model, sanitizedRequest, modelInfo,
+        !budget.wantsPrefill());
     if(derived)
     {
         formattedPrompt=derived->text();
@@ -1406,6 +1498,9 @@ ErrorCode Llama::tokenizePrompt(llama_model *model,
     {
         formattedPrompt=applyTemplate(model, sanitizedRequest.messages);
     }
+
+    // budget is a no-op for harmony (see reasoningBudgetFor)
+    applyReasoningBudget(budget, formattedPrompt, derived.get());
 
     // parse_special=true: the chat template emits the model's own control
     // tokens (<|im_start|>, <|im_end|>, …).  Tokenized as plain text they
@@ -1433,7 +1528,7 @@ ErrorCode Llama::tokenizePrompt(llama_model *model,
 
 ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
     const CompletionRequest &request, const ModelInfo &modelInfo,
-    const std::vector<int32_t> &promptTokens,
+    const std::vector<int32_t> &promptTokens, ReasoningBudget budget,
     std::string &result, int &promptTokenCount, int &completionTokens,
     double &promptTimeMs, double &generationTimeMs,
     std::function<void(const std::string &)> streamCallback,
@@ -1639,14 +1734,16 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
 
         char piece[128];
         int len=llama_token_to_piece(vocab, nextToken, piece, sizeof(piece), 0, harmonyMode);
+        std::string tokenText;
         if(len>0)
         {
-            std::string tokenText(piece, len);
+            tokenText.assign(piece, len);
             result+=tokenText;
             completionTokens++;
 
             streamBuf.feed(tokenText);
         }
+        bool closeThinking=budget.observe(nextToken, tokenText);
 
         if(request.stop.has_value())
         {
@@ -1688,6 +1785,25 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
             return ErrorCode::GenerationError;
         }
         generatedInKv.push_back(nextToken);
+
+        if(closeThinking)
+        {
+            i+=injectThinkClose(ctx, vocab, samplerChain, batch, nCur, generatedInKv,
+                result, streamBuf, completionTokens, decodeResult);
+            if(decodeResult!=0)
+            {
+                spdlog::error("[llama] llama_decode failed injecting the reasoning_budget close (pos={}, result={})",
+                    nCur, decodeResult);
+                m_lastErrorDetail="llama backend failed to close the thinking block at the reasoning_budget (llama_decode result="
+                    +std::to_string(decodeResult)+" at position "+std::to_string(nCur)+")";
+                llama_sampler_free(samplerChain);
+                llama_batch_free(batch);
+                return ErrorCode::GenerationError;
+            }
+            budget.injected();
+            spdlog::debug("[llama] reasoning_budget reached after {} thinking tokens: closed the block",
+                budget.thinkingTokens());
+        }
     }
 
     std::chrono::steady_clock::time_point genEnd=std::chrono::steady_clock::now();
@@ -1742,7 +1858,8 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     spdlog::info("[llama] streaming: pre-tokenizing prompt for model '{}'", request.model);
     std::vector<int32_t> tokens;
     std::string formattedPrompt;
-    ErrorCode tokenizeResult=tokenizePrompt(llamaModel, request, *modelInfo, tokens, formattedPrompt);
+    ReasoningBudget budget=reasoningBudgetFor(request, *modelInfo);
+    ErrorCode tokenizeResult=tokenizePrompt(llamaModel, request, *modelInfo, budget, tokens, formattedPrompt);
     if(tokenizeResult!=ErrorCode::Success)
     {
         return tokenizeResult;
@@ -1783,7 +1900,7 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     double generationTimeMs=0.0;
 
     ErrorCode code=runInferenceWithTokens(llamaModel, llamaCtx, request, *modelInfo,
-        tokens, resultText, promptTokens, completionTokens, promptTimeMs, generationTimeMs, callback);
+        tokens, budget, resultText, promptTokens, completionTokens, promptTimeMs, generationTimeMs, callback);
 
     std::chrono::steady_clock::time_point endTime=std::chrono::steady_clock::now();
     double totalTimeMs=std::chrono::duration<double, std::milli>(endTime-startTime).count();

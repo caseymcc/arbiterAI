@@ -2,6 +2,7 @@
 
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/chatFormat.h"
+#include "arbiterAI/providers/reasoningBudget.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/modelRuntime.h"
 
@@ -243,6 +244,65 @@ TEST(ChatFormatTemplate, ParsesSeveralXmlToolCallsAfterThinking)
     EXPECT_NE(parsed.reasoningContent.find("Let me explore"), std::string::npos);
     EXPECT_EQ(parsed.reasoningContent.find("<tool_call>"), std::string::npos);
     EXPECT_EQ(parsed.content.find("<tool_call>"), std::string::npos);
+}
+
+TEST(ChatFormatTemplate, ThinkingOffRepliesParseAsPlainContent)
+{
+    std::ifstream file("tests/data/chatTemplates/qwen3XmlTools.jinja");
+    ASSERT_TRUE(file.is_open());
+    std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+
+    std::unique_ptr<ChatFormat> format=ChatFormat::fromTemplate(source);
+    ASSERT_NE(format, nullptr);
+
+    Message user;
+    user.role="user";
+    user.content="hi";
+
+    // Both ways a budget of 0 closes the block: the template's own
+    // enable_thinking=false, and the prefill for one that ignores it.
+    for(bool enableThinking:{false, true})
+    {
+        std::shared_ptr<ChatPrompt> prompt=format->apply({user}, {}, enableThinking);
+        ASSERT_NE(prompt, nullptr);
+
+        std::string prefill=ReasoningBudget::prefillFor(prompt->text());
+        EXPECT_EQ(prefill.empty(), !enableThinking);
+        prompt->appendGenerationPrefix(prefill);
+
+        std::string full=prompt->text()+prefill;
+        const std::string expected="<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        ASSERT_GE(full.size(), expected.size());
+        EXPECT_EQ(full.substr(full.size()-expected.size()), expected);
+
+        for(bool partial:{true, false})
+        {
+            ChatParseResult parsed=prompt->parse("Hello there.", partial);
+            EXPECT_EQ(parsed.content, "Hello there.")<<enableThinking;
+            EXPECT_TRUE(parsed.reasoningContent.empty())<<parsed.reasoningContent;
+        }
+    }
+}
+
+TEST(ChatFormatTemplate, InjectedCloseSplitsReasoningFromTheAnswer)
+{
+    std::ifstream file("tests/data/chatTemplates/qwen3XmlTools.jinja");
+    ASSERT_TRUE(file.is_open());
+    std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+
+    std::unique_ptr<ChatFormat> format=ChatFormat::fromTemplate(source);
+    ASSERT_NE(format, nullptr);
+
+    Message user;
+    user.role="user";
+    user.content="hi";
+    std::shared_ptr<ChatPrompt> prompt=format->apply({user}, {});
+    ASSERT_NE(prompt, nullptr);
+
+    ChatParseResult parsed=prompt->parse("Cut off mid"+ReasoningBudget::closeText()+"Answer.", false);
+    EXPECT_EQ(parsed.content, "Answer.");
+    // the parser keeps the newline before the tag, as for a block the model closes
+    EXPECT_EQ(parsed.reasoningContent, "Cut off mid\n");
 }
 
 TEST_F(ChatFormatTest, CreateReturnsNullForNoModel)

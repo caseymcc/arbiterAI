@@ -201,7 +201,7 @@ on disk, so enabling, disabling or retuning it takes effect without a restart.
 saved to the config file and applied at once (auto-update reads it at its next check, within
 15 s). Only these keys are accepted (`drain_timeout_s` is read from the file at startup); a request that sets `allow_apply` is refused with 400; any other keys already in the file's
 `updates` block are kept as they are. `GET /api/server/config` returns the current values as
-`updates`. An invalid `updates` block in the file is ignored at startup with a warning: the defaults apply, except that `allow_apply` and `auto_apply` are off, so a typo in any key cannot turn installing back on. `apply_blocked_reason` then names the invalid key.
+`updates`. An invalid `updates` block in the file is ignored at startup with a warning: the defaults apply, except that `allow_apply` and `auto_apply` are off, so a typo in any key cannot turn installing back on. `apply_blocked_reason` then names the invalid key. Fixing the block over `PUT /api/server/config` does not turn apply back on: `allow_apply` is read from the file at startup, so apply stays off, and the reason says so, until the server restarts.
 
 ### Stopping the Server
 
@@ -212,6 +212,8 @@ On `SIGTERM` or `SIGINT` (`systemctl stop`, `docker stop`, Ctrl-C) the server dr
 3. The server stops listening, stops the inference scheduler, unloads every model, logs `shutdown complete` and exits `0`.
 
 A second signal exits at once (`128+signal`). A signal that arrives before the server is listening (while it clones `arbiterAI_config`, loads startup models or runs `--self-test`) also exits at once, with `128+signal`: there is nothing to drain yet. If requests are still running 5 seconds after the drain timeout, the server logs that and exits `1` without unloading models; downloads still running then are abandoned.
+
+A stop also stops self-update. An apply that reaches the swap after the stop is cancelled (`.update/` is removed), and so is a rollback that has not swapped yet. One that is moving directories is let finish before the server exits, so `bin/` is never left half moved. An apply still downloading, verifying or self-testing is not waited for: the process exits around it, and the `.update/` it leaves is cleared by the next apply. The stop itself does not mark its release failed: a self-test that the stop's signal ends (systemd sends it to the whole cgroup; the self-test is then either killed by `SIGTERM`/`SIGINT` or, like any server not yet listening, exits `128+signal`, e.g. 143) is recorded in `update-history.json` (if it lands before the process exits) as an attempt whose `last_error` says "the server is stopping", but the version is not added to `failed`, so auto-update tries it again after the next start. Such a self-test end waits up to 5 s for the server's stop to reach the updater before it counts against the release; any other end (another signal, another exit status) counts at once. A stop that comes while the server drains to restart into an update wins: the server exits instead of `execv`ing, and the supervisor starts the new install, in probation, the next time it starts the service.
 
 ### Examples
 
@@ -706,12 +708,32 @@ Load a model into VRAM for inference.
 | `variant` | Quantization variant (e.g., `Q4_K_M`). Omit to auto-select. |
 | `context` | Context size. Omit for model default. |
 
+**Request body (optional, JSON; takes precedence over the query string):** `variant`, `context` (or `context_size`), `devices` (array of GPU indices) and `runtime_options` (object). `GET /api/runtime-options` lists the options. A `runtime_options` value given here overrides the same key in the model config's `runtime_options`, and a key that is absent falls back to the config.
+
 If the model is already loaded with the same settings this is a no-op. If the request asks for a
 different variant, context size, runtime options or devices, the model is unloaded and reloaded with them;
 if that reload fails, the previous settings are restored and the error is returned.
 
+**Runtime options on a loaded model.** Most options (`kv_cache_type_k`/`_v`, `flash_attn`, `n_gpu_layers`, `no_mmap`, …) take effect only when the model is loaded, so a load call that changes them reloads the model. `reasoning_budget` is the exception: a load call resolves it again (model config merged with this call's `runtime_options`), and the new value applies from the next request, with no reload. Leaving the key out returns to the config's value. A request that is already generating keeps the budget it started with.
+
+**`reasoning_budget`** limits the `<think>` block of local llama.cpp models:
+
+| Value | Effect |
+|-------|--------|
+| unset (or negative) | No limit; prompts and output are unchanged. |
+| `0` | Thinking off: the chat template is rendered with `enable_thinking=false`; when that leaves the block open or missing, the prompt is completed with an empty `<think>\n\n</think>\n\n` block. |
+| `N` > 0 | After N tokens inside the block (at the next complete UTF-8 character) the server injects `\n</think>\n\n`, and the model goes on to its answer. Its tokens count as completion tokens; responses split by the chat template carry the thinking in `reasoning_content`. |
+
+It applies only to models whose vocabulary has `<think>` and `</think>` as single tokens (e.g. the Qwen3 family), detected at load. For other models (Llama 3, Mistral, Qwen2.5, …) and for `api_format: harmony` models (gpt-oss, which keep `Reasoning: high`), it does nothing, whatever its value. Loading such a model with the option set logs once that it is ignored.
+
+```bash
+curl -X POST http://localhost:8080/api/models/qwen3-8b/load \
+  -H 'Content-Type: application/json' \
+  -d '{"runtime_options": {"reasoning_budget": 1024}}'
+```
+
 **Response (200):** `{"status": "loaded", "model": "qwen2.5-7b-instruct", "context_size": 65536, "max_context_size": 262144}`
-— `context_size` is what was actually allocated, which can be lower than requested when it does not fit.
+— `context_size` is what was actually allocated, which can be lower than requested when it does not fit. Also carries the model's active `runtime_options` (which `GET /api/models/loaded` also shows).
 
 **Response (202):** `{"status": "downloading", "model": "qwen2.5-7b-instruct"}` — model file is being downloaded.
 
@@ -1685,7 +1707,9 @@ A failure in any step leaves the install as it was, removes `.update/` and sets
 `update_error`. A failure of the release itself (digest, archive, self-test) also adds the
 version to the `failed` list in `update-history.json`, which auto-update skips; a failed
 download, a full disk (also while unpacking: the archive unpacks to about 3.2x its size) or a
-`tar` that cannot be started does not.
+`tar` that cannot be started does not, and neither does a self-test ended by `SIGTERM`/`SIGINT`
+(killed by it, or exited with status 130/143) while the server is stopping (under systemd's default
+`KillMode=control-group` a `systemctl stop` sends SIGTERM to the self-test too).
 
 On success the server writes `<root>/update-state.json` (`from`, `to`, the loaded models with
 their variant, context, runtime options, devices and pin state, `attempt: 0`), moves `bin/` and
@@ -1695,7 +1719,9 @@ the same arguments and working directory. The process ID does not change, so sys
 Docker do not see a restart. The new version reloads the models that were loaded and pins the
 ones that were pinned.
 
-The new version is in probation until it has served for 60 seconds or is stopped cleanly. If
+The new version is in probation until it has served for 60 seconds or is stopped cleanly. An
+apply during probation first records the running version as healthy (it is serving, and it is
+what a rollback of the new update goes back to). If
 it is started again before that (it crashed), it moves `bin.prev`/`share.prev` back, records
 "vX failed to start, rolled back" and the version in `failed`, and `execv`s the old version.
 That needs something to start it again after a crash: systemd or Docker (see `supervisor`).

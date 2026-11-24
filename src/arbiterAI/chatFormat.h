@@ -68,6 +68,11 @@ public:
     /// the parser — which reconstructs the turn from this prefix — sees it twice.
     const std::string &generationPrefix() const;
 
+    /// Text the caller pre-filled after the template's own generation prefix
+    /// (the empty thinking block of reasoning_budget 0), so parsing
+    /// reconstructs the turn the model actually continued.
+    void appendGenerationPrefix(const std::string &text);
+
 private:
     friend class ChatFormat;
     ChatPrompt();
@@ -110,9 +115,11 @@ public:
     ChatFormat &operator=(const ChatFormat &)=delete;
 
     /// Render messages into a prompt carrying its own parser.
+    /// enableThinking=false asks the template to turn thinking off; not every
+    /// template honours it.
     /// Returns nullptr if the template could not be applied.
     std::shared_ptr<ChatPrompt> apply(const std::vector<Message> &messages,
-        const std::vector<ToolDefinition> &tools) const;
+        const std::vector<ToolDefinition> &tools, bool enableThinking=true) const;
 
     /// The template's origin (built-in name or "custom"), for logging.
     std::string source() const;

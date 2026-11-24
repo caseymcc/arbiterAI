@@ -3,6 +3,7 @@
 
 #include "arbiterAI/providers/baseProvider.h"
 #include "arbiterAI/chatFormat.h"
+#include "arbiterAI/providers/reasoningBudget.h"
 
 #include <vector>
 #include <string>
@@ -57,6 +58,10 @@ int kvPrefixReuseLength(const std::vector<int32_t> &cachedTokens,
 std::string stripTokenStrings(const std::string &text,
     const std::vector<std::string> &tokenStrings);
 
+/// The model's <think> / </think> token ids, when each tag is a single token
+/// in its vocabulary; invalid otherwise.
+ThinkTokens detectThinkTokens(llama_model *model);
+
 class Llama : public BaseProvider {
 public:
     Llama();
@@ -86,13 +91,22 @@ public:
     /// generation failed rather than just the error code. Empty on success.
     const std::string &lastErrorDetail() const { return m_lastErrorDetail; }
 
+    /// The reasoning_budget that applies to a request on request.model, read
+    /// once when the request starts.  A no-op for harmony models and models
+    /// without think tokens.
+    static ReasoningBudget reasoningBudgetFor(const CompletionRequest &request,
+        const ModelInfo &modelInfo);
+
     /// Tokenize the prompt outside of the inference mutex.
     /// Only reads llama_model/vocab (thread-safe without context lock).
+    /// A budget of 0 appends the empty thinking block; the budget is shown
+    /// the final prompt so it knows whether generation starts inside a block.
     /// @param chatPrompt  Receives the template-derived prompt and its response
     ///                    parser when the model has a usable chat template and
     ///                    no api_format override; null otherwise.
     ErrorCode tokenizePrompt(llama_model *model,
         const CompletionRequest &request, const ModelInfo &modelInfo,
+        ReasoningBudget &budget,
         std::vector<int32_t> &tokens, std::string &formattedPrompt,
         std::shared_ptr<ChatPrompt> *chatPrompt=nullptr);
 
@@ -103,6 +117,7 @@ public:
     ///                    to seed the sampler and for prompt statistics.
     ErrorCode tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmdCtx,
         const CompletionRequest &request, const ModelInfo &modelInfo,
+        ReasoningBudget &budget,
         MultimodalPrompt &prompt, std::vector<int32_t> &textTokens,
         std::string &formattedPrompt,
         std::shared_ptr<ChatPrompt> *chatPrompt=nullptr);
@@ -112,7 +127,7 @@ public:
     /// instead of promptTokens (which is then only used for the sampler).
     ErrorCode runInferenceWithTokens(llama_model *model, llama_context *ctx,
         const CompletionRequest &request, const ModelInfo &modelInfo,
-        const std::vector<int32_t> &promptTokens,
+        const std::vector<int32_t> &promptTokens, ReasoningBudget budget,
         std::string &result, int &promptTokenCount, int &completionTokens,
         double &promptTimeMs, double &generationTimeMs,
         std::function<void(const std::string &)> streamCallback,
@@ -124,7 +139,13 @@ private:
     /// Render a prompt through the model's template-derived chat format, or
     /// null when an api_format override is set or the model has no template.
     std::shared_ptr<ChatPrompt> applyChatFormat(const std::string &modelName,
-        const CompletionRequest &request, const ModelInfo &modelInfo) const;
+        const CompletionRequest &request, const ModelInfo &modelInfo,
+        bool enableThinking=true) const;
+
+    /// Append what a budget of 0 still needs to the prompt (and to the parser
+    /// travelling with it) and show the budget the final prompt.
+    void applyReasoningBudget(ReasoningBudget &budget, std::string &formattedPrompt,
+        ChatPrompt *chatPrompt) const;
 
     /// Copy messages with any of the model's control-token strings removed from
     /// their content (see stripTokenStrings).  `extraMarkers` are additional

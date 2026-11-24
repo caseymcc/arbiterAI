@@ -409,6 +409,7 @@ void InferenceScheduler::tokenizerLoop()
 
         // Tokenize — this only reads llama_model/vocab (thread-safe, no context needed)
         Llama llamaProvider;
+        job->reasoningBudget=Llama::reasoningBudgetFor(job->request, *modelInfo);
         ErrorCode tokenizeResult;
 
         if(hasImageContent(job->request.messages))
@@ -424,14 +425,14 @@ void InferenceScheduler::tokenizerLoop()
             }
 
             tokenizeResult=llamaProvider.tokenizeMultimodalPrompt(
-                llamaModel, mtmdCtx, job->request, *modelInfo,
+                llamaModel, mtmdCtx, job->request, *modelInfo, job->reasoningBudget,
                 job->multimodal, job->tokens, job->formattedPrompt,
                 &job->chatPrompt);
         }
         else
         {
             tokenizeResult=llamaProvider.tokenizePrompt(
-                llamaModel, job->request, *modelInfo, job->tokens, job->formattedPrompt,
+                llamaModel, job->request, *modelInfo, job->reasoningBudget, job->tokens, job->formattedPrompt,
                 &job->chatPrompt);
         }
 
@@ -598,7 +599,7 @@ void InferenceScheduler::acceleratorLoop(AcceleratorQueue &queue)
         Llama llamaProvider;
         ErrorCode code=llamaProvider.runInferenceWithTokens(
             llamaModel, llamaCtx, job->request, *modelInfo,
-            job->tokens, job->resultText,
+            job->tokens, job->reasoningBudget, job->resultText,
             job->promptTokens, completionTokens,
             job->promptTimeMs, job->generationTimeMs,
             streamCallback, abortCheck,

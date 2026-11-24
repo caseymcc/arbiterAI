@@ -3,6 +3,7 @@
 
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/providers/llama.h"
+#include "arbiterAI/providers/reasoningBudget.h"
 
 #include <string>
 #include <vector>
@@ -102,6 +103,9 @@ struct InferenceJob {
     /// Template-derived response parser for this request.  Null when the model
     /// has an api_format override or ships no usable chat template.
     std::shared_ptr<ChatPrompt> chatPrompt;
+
+    /// reasoning_budget read when the job was tokenized; kept for its whole run.
+    ReasoningBudget reasoningBudget;
 
     /// Result for non-streaming requests.
     std::string resultText;
