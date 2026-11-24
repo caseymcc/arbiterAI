@@ -4,8 +4,8 @@
 # against the llama ggml so exactly one copy exists. The two ggml versions must
 # stay compatible — bump both ports together if the final link breaks.
 #
-# sd.cpp has no pinned release tags, so we clone master (depth 1). Pin to a
-# specific commit here if reproducibility matters.
+# sd.cpp has no pinned release tags and breaks its C API on master, so a commit
+# that src/arbiterAI/providers/stableDiffusion.cpp builds against is pinned.
 
 file(MAKE_DIRECTORY "${CURRENT_BUILDTREES_DIR}/src")
 
@@ -13,9 +13,19 @@ set(SOURCE_PATH "${CURRENT_BUILDTREES_DIR}/src/stable-diffusion-cpp-master")
 if(NOT EXISTS "${SOURCE_PATH}/.git")
     file(REMOVE_RECURSE "${SOURCE_PATH}")
     vcpkg_execute_required_process(
-        COMMAND git clone --depth 1 --recursive https://github.com/leejet/stable-diffusion.cpp.git "${SOURCE_PATH}"
+        COMMAND git clone --recursive https://github.com/leejet/stable-diffusion.cpp.git "${SOURCE_PATH}"
         WORKING_DIRECTORY "${CURRENT_BUILDTREES_DIR}/src"
         LOGNAME clone-stable-diffusion-cpp
+    )
+    vcpkg_execute_required_process(
+        COMMAND git checkout --recurse-submodules ea4e566ccffa10f853ecc3f29e74b1820bc91beb
+        WORKING_DIRECTORY "${SOURCE_PATH}"
+        LOGNAME checkout-stable-diffusion-cpp
+    )
+    vcpkg_execute_required_process(
+        COMMAND git submodule update --init --recursive
+        WORKING_DIRECTORY "${SOURCE_PATH}"
+        LOGNAME submodules-stable-diffusion-cpp
     )
 endif()
 
