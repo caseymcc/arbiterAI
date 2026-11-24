@@ -87,6 +87,21 @@ std::vector<common_chat_tool> toCommonTools(const std::vector<ToolDefinition> &t
     return result;
 }
 
+/// The same tools with no required parameters, for building the output parser.
+/// llama.cpp's tagged-argument parser (e.g. <parameter=x>) expects required
+/// arguments first and in schema order, but models write them in any order;
+/// one out-of-order argument fails the parse of the entire turn.
+std::vector<common_chat_tool> withoutRequiredParameters(std::vector<common_chat_tool> tools)
+{
+    for(common_chat_tool &tool:tools)
+    {
+        nlohmann::json schema=nlohmann::json::parse(tool.parameters, nullptr, false);
+        if(schema.is_object()&&schema.erase("required")>0)
+            tool.parameters=schema.dump();
+    }
+    return tools;
+}
+
 /// Some formats carry no tool-call id of their own (harmony among them), but
 /// clients correlate a tool result to its call by id, so mint one.
 std::string generateToolCallId()
@@ -224,6 +239,28 @@ std::unique_ptr<ChatFormat> ChatFormat::create(llama_model *model)
     return format;
 }
 
+std::unique_ptr<ChatFormat> ChatFormat::fromTemplate(const std::string &source)
+{
+    std::unique_ptr<ChatFormat> format(new ChatFormat());
+
+    try
+    {
+        format->m_impl->templates=common_chat_templates_init(nullptr, source);
+    }
+    catch(const std::exception &e)
+    {
+        spdlog::warn("[chat] unusable chat template ({})", e.what());
+        return nullptr;
+    }
+
+    if(!format->m_impl->templates)
+    {
+        return nullptr;
+    }
+
+    return format;
+}
+
 std::string ChatFormat::source() const
 {
     return common_chat_templates_source(m_impl->templates.get());
@@ -237,6 +274,9 @@ std::shared_ptr<ChatPrompt> ChatFormat::apply(const std::vector<Message> &messag
     inputs.tools=toCommonTools(tools);
     inputs.add_generation_prompt=true;
     inputs.use_jinja=true;
+    // OpenAI's default. Without it the generated parser accepts a single tool
+    // call, and a turn with two fails to parse altogether.
+    inputs.parallel_tool_calls=true;
     inputs.reasoning_format=COMMON_REASONING_FORMAT_DEEPSEEK;
 
     std::shared_ptr<ChatPrompt> prompt(new ChatPrompt());
@@ -249,6 +289,14 @@ std::shared_ptr<ChatPrompt> ChatFormat::apply(const std::vector<Message> &messag
         // contention cost is irrelevant.
         std::lock_guard<std::mutex> lock(m_applyMutex);
         prompt->m_impl->params=common_chat_templates_apply(m_impl->templates.get(), inputs);
+
+        // The prompt keeps the real schema; only the parser is relaxed.
+        if(!inputs.tools.empty())
+        {
+            common_chat_templates_inputs parserInputs=inputs;
+            parserInputs.tools=withoutRequiredParameters(inputs.tools);
+            prompt->m_impl->params.parser=common_chat_templates_apply(m_impl->templates.get(), parserInputs).parser;
+        }
 
         if(!prompt->m_impl->params.parser.empty())
         {

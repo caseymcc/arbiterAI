@@ -313,6 +313,11 @@ private:
     /// Select the best variant for a model given current hardware.
     std::string selectBestVariant(const ModelInfo &model) const;
 
+    /// Current hardware with the VRAM of evictable models (loaded, unpinned,
+    /// idle) counted as free, so a load can plan around models it may evict.
+    /// Caller must hold m_mutex.
+    SystemInfo hardwareWithReclaimableVramLocked() const;
+
     /// Execute a pending swap (called when inference completes).
     void drainPendingSwaps();
 

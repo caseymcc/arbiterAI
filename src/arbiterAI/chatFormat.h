@@ -100,6 +100,10 @@ public:
     /// ships no usable chat template, so callers fall back to the built-in path.
     static std::unique_ptr<ChatFormat> create(llama_model *model);
 
+    /// Build a ChatFormat from jinja template source, without a model.
+    /// Returns nullptr when the template can't be used.
+    static std::unique_ptr<ChatFormat> fromTemplate(const std::string &source);
+
     ~ChatFormat();
 
     ChatFormat(const ChatFormat &)=delete;

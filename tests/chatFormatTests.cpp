@@ -6,6 +6,7 @@
 #include "arbiterAI/modelRuntime.h"
 
 #include <filesystem>
+#include <fstream>
 
 namespace arbiterAI
 {
@@ -155,6 +156,93 @@ TEST_F(ChatFormatTest, PartialParseToleratesAnUnterminatedBlock)
     ChatParseResult parsed=prompt->parse("<think>still thinking", true);
     EXPECT_TRUE(parsed.content.empty())
         <<"partial content leaked: '"<<parsed.content<<"'";
+}
+
+TEST_F(ChatFormatTest, ParsesSeveralToolCallsInOneTurn)
+{
+    m_loaded="chatformat-thinking";
+    llama_model *model=loadProbeModel(m_loaded, "Qwen3VL-2B-Thinking-Q4_K_M.gguf");
+    if(!model) GTEST_SKIP() << "Qwen3VL-2B-Thinking-Q4_K_M.gguf not staged in model_cache/";
+
+    std::unique_ptr<ChatFormat> format=ChatFormat::create(model);
+    ASSERT_NE(format, nullptr);
+    Message user;
+    user.role="user";
+    user.content="look around";
+
+    ToolDefinition shell;
+    shell.name="shell";
+    shell.description="Run a shell command";
+    shell.parametersSchema={{"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}}, {"required", {"command"}}};
+    ToolDefinition grep;
+    grep.name="grep";
+    grep.description="Search files";
+    grep.parametersSchema={{"type", "object"}, {"properties", {{"pattern", {{"type", "string"}}}}}, {"required", {"pattern"}}};
+
+    std::shared_ptr<ChatPrompt> prompt=format->apply({user}, {shell, grep});
+    ASSERT_NE(prompt, nullptr);
+
+    // Clients default to parallel tool calls; a second call must not make the
+    // whole turn unparseable and leak the raw markup back as text.
+    ChatParseResult parsed=prompt->parse(
+        "<think>explore first</think>\n"
+        "<tool_call>\n{\"name\": \"shell\", \"arguments\": {\"command\": \"ls\"}}\n</tool_call>\n"
+        "<tool_call>\n{\"name\": \"grep\", \"arguments\": {\"pattern\": \"tripo\"}}\n</tool_call>", false);
+
+    ASSERT_EQ(parsed.toolCalls.size(), 2u)<<"content: '"<<parsed.content<<"'";
+    EXPECT_EQ(parsed.toolCalls[0].name, "shell");
+    EXPECT_EQ(parsed.toolCalls[1].name, "grep");
+    EXPECT_EQ(parsed.toolCalls[1].arguments.value("pattern", ""), "tripo");
+    EXPECT_NE(parsed.reasoningContent.find("explore first"), std::string::npos);
+    EXPECT_EQ(parsed.content.find("<tool_call>"), std::string::npos);
+}
+
+TEST(ChatFormatTemplate, ParsesSeveralXmlToolCallsAfterThinking)
+{
+    std::ifstream file("tests/data/chatTemplates/qwen3XmlTools.jinja");
+    ASSERT_TRUE(file.is_open());
+    std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+
+    std::unique_ptr<ChatFormat> format=ChatFormat::fromTemplate(source);
+    ASSERT_NE(format, nullptr);
+
+    Message user;
+    user.role="user";
+    user.content="what exists for tripo?";
+
+    ToolDefinition shell;
+    shell.name="shell";
+    shell.description="Run a shell command";
+    shell.parametersSchema={{"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}}, {"required", {"command"}}};
+    ToolDefinition grep;
+    grep.name="grep";
+    grep.description="Search files";
+    grep.parametersSchema={{"type", "object"}, {"properties", {
+        {"pattern", {{"type", "string"}}}, {"path", {{"type", "string"}}}, {"limit", {{"type", "integer"}}}}},
+        {"required", {"pattern"}}};
+
+    std::shared_ptr<ChatPrompt> prompt=format->apply({user}, {shell, grep});
+    ASSERT_NE(prompt, nullptr);
+
+    // Output as the model produced it: the prompt already opened <think>, then
+    // two calls in one turn (clients ask for parallel calls by default), the
+    // second with its optional argument ahead of the required one.
+    std::string output=
+        "Let me explore the project structure to understand what exists.\n"
+        "</think>\n\n"
+        "<tool_call>\n<function=shell>\n<parameter=command>\nls -la /mnt/data/projects/vanGogh\n</parameter>\n</function>\n</tool_call>\n"
+        "<tool_call>\n<function=grep>\n<parameter=path>\n/mnt/data/projects/vanGogh\n</parameter>\n"
+        "<parameter=pattern>\ntripo|Tripo|TRIPO\n</parameter>\n<parameter=limit>\n30\n</parameter>\n</function>\n</tool_call>";
+
+    ChatParseResult parsed=prompt->parse(output, false);
+
+    ASSERT_EQ(parsed.toolCalls.size(), 2u)<<"content: '"<<parsed.content<<"'";
+    EXPECT_EQ(parsed.toolCalls[0].name, "shell");
+    EXPECT_EQ(parsed.toolCalls[1].name, "grep");
+    EXPECT_EQ(parsed.toolCalls[1].arguments.value("pattern", ""), "tripo|Tripo|TRIPO");
+    EXPECT_NE(parsed.reasoningContent.find("Let me explore"), std::string::npos);
+    EXPECT_EQ(parsed.reasoningContent.find("<tool_call>"), std::string::npos);
+    EXPECT_EQ(parsed.content.find("<tool_call>"), std::string::npos);
 }
 
 TEST_F(ChatFormatTest, CreateReturnsNullForNoModel)

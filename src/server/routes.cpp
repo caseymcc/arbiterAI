@@ -1626,6 +1626,9 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
     try
     {
         arbiterRequest.model=requestJson.at("model");
+        spdlog::info("Chat completion from {} ({}): model='{}' stream={}",
+            req.remote_addr, req.get_header_value("User-Agent"), arbiterRequest.model,
+            requestJson.value("stream", false));
 
         // Parse "model:variant" syntax (e.g. "Qwen3.5-27B:Q4_K_M")
         // Strip the variant from the model name so the core API gets the bare
@@ -1796,6 +1799,16 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
         return;
     }
 
+    // Reject unknown models before streaming starts; once SSE headers are sent
+    // the client only sees a bare finish_reason "error" with no explanation.
+    if(!ModelManager::instance().getModelInfo(arbiterRequest.model))
+    {
+        spdlog::warn("Chat completion for unknown model '{}'", arbiterRequest.model);
+        res.status=404;
+        res.set_content(errorJson("Model '"+arbiterRequest.model+"' not found", "invalid_request_error", "model", "model_not_found").dump(), "application/json");
+        return;
+    }
+
     bool stream=requestJson.value("stream", false);
     std::string requestId=generateId("chatcmpl-");
     auto created=std::time(nullptr);
@@ -1843,6 +1856,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                 std::string rawSoFar;
                 std::string emittedContent;
                 std::string emittedReasoning;
+                std::vector<ToolCall> templateToolCalls;
 
                 auto deltaFrom=[](const std::string &now, std::string &alreadySent) -> std::string
                 {
@@ -1983,6 +1997,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                             std::string line="data: "+safeDump(makeDelta(tailContent, tailReasoning))+"\n\n";
                             sink.write(line.c_str(), line.length());
                         }
+                        templateToolCalls=std::move(finalParse.toolCalls);
                     }
                     else if(thinkTagMode)
                     {
@@ -2054,14 +2069,23 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                     spdlog::error("Streaming completion failed: {}", errorCodeToString(err));
                 }
 
-                // For harmony mode, check if tool calls were detected and emit them
+                // Tool calls go out after the text, one chunk per call, as
+                // complete calls (OpenAI clients accept a call in one delta).
+                std::vector<ToolCall> toolCalls=std::move(templateToolCalls);
                 if(harmonyMode&&harmonyParser.hasToolCall())
                 {
+                    for(const HarmonyToolCall &call:harmonyParser.getToolCalls())
+                        toolCalls.push_back({"call_"+generateId(""), call.name, call.arguments});
+                }
+
+                if(!toolCalls.empty()&&err==ErrorCode::Success)
+                {
                     finishReason="tool_calls";
-                    const std::vector<HarmonyToolCall> &toolCalls=harmonyParser.getToolCalls();
                     for(size_t i=0; i<toolCalls.size(); i++)
                     {
-                        std::string callId="call_"+generateId("");
+                        std::string argsStr=toolCalls[i].arguments.is_string()
+                            ?toolCalls[i].arguments.get<std::string>()
+                            :toolCalls[i].arguments.dump();
                         nlohmann::json toolCallChunk={
                             {"id", requestId},
                             {"object", "chat.completion.chunk"},
@@ -2073,11 +2097,11 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                                 {"delta", {
                                     {"tool_calls", {{
                                         {"index", static_cast<int>(i)},
-                                        {"id", callId},
+                                        {"id", toolCalls[i].id},
                                         {"type", "function"},
                                         {"function", {
                                             {"name", toolCalls[i].name},
-                                            {"arguments", toolCalls[i].arguments}
+                                            {"arguments", argsStr}
                                         }}
                                     }}}
                                 }},

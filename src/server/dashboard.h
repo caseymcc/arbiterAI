@@ -840,7 +840,7 @@ function escapeHtml(text)
 function setHtml(el, html)
 {
     if(!el||el._renderedHtml===html) return;
-    setHtml(el, html);
+    el.innerHTML=html;
     el._renderedHtml=html;
 }
 

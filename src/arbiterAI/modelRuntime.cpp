@@ -562,7 +562,10 @@ ErrorCode ModelRuntime::loadModelLocked(
     // Check hardware fit
     if(!modelInfo->variants.empty())
     {
-        SystemInfo hw=HardwareDetector::instance().getSystemInfo();
+        // Fit against VRAM the eviction below can reclaim; fitting against
+        // only what is free now falls back to CPU whenever another model holds
+        // the GPU, and never evicts it.
+        SystemInfo hw=hardwareWithReclaimableVramLocked();
 
         // Find the selected variant
         const ModelVariant *selectedVar=nullptr;
@@ -697,6 +700,16 @@ ErrorCode ModelRuntime::loadModelLocked(
                 // Resolve runtime options: model config defaults + API override
                 RuntimeOptions resolvedOptions=modelInfo->runtimeOptions;
                 resolvedOptions.mergeFrom(optionsOverride);
+
+                // No GPU selected means the fit fell back to CPU. Without a
+                // device list llama.cpp would otherwise offload n_gpu_layers to
+                // every GPU, including ones another model has filled.
+                if(fit.gpuIndices.empty()&&!hw.gpus.empty())
+                {
+                    spdlog::warn("Model '{}' variant '{}' does not fit in available VRAM; loading on CPU only",
+                        model, selectedVariant);
+                    resolvedOptions.nGpuLayers=0;
+                }
                 entry.activeOptions=resolvedOptions;
 
                 // Resolve backend priority: model config > architecture rule > server default
@@ -1680,6 +1693,31 @@ int ModelRuntime::getEstimatedFreeVramMb(int gpuIndex) const
     int committed=getCommittedVramMb(gpuIndex);
 
     return std::max(0, totalVram-committed);
+}
+
+SystemInfo ModelRuntime::hardwareWithReclaimableVramLocked() const
+{
+    SystemInfo hw=HardwareDetector::instance().getSystemInfo();
+
+    std::lock_guard<std::mutex> activeLock(m_activeInferenceMutex);
+    for(const auto &pair:m_models)
+    {
+        const LoadedModel &entry=pair.second;
+        if(entry.state!=ModelState::Loaded||entry.pinned||m_activeInference.count(pair.first))
+            continue;
+
+        for(const auto &[gpuIndex, vramMb]:entry.perGpuVramMb)
+        {
+            if(gpuIndex<0||gpuIndex>=static_cast<int>(hw.gpus.size()))
+                continue;
+
+            GpuInfo &gpu=hw.gpus[gpuIndex];
+            gpu.vramFreeMb=std::min(gpu.vramTotalMb, gpu.vramFreeMb+vramMb);
+            if(gpu.unifiedMemory&&gpu.gpuAccessibleRamFreeMb>0)
+                gpu.gpuAccessibleRamFreeMb=std::min(gpu.gpuAccessibleRamMb, gpu.gpuAccessibleRamFreeMb+vramMb);
+        }
+    }
+    return hw;
 }
 
 std::string ModelRuntime::selectBestVariant(const ModelInfo &model) const
