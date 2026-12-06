@@ -55,6 +55,11 @@ public:
     /// generation failed rather than just the error code. Empty on success.
     const std::string &lastErrorDetail() const { return m_lastErrorDetail; }
 
+    /// Why the last successful generation on this instance ended: "length"
+    /// when it reached max_tokens, "stop" otherwise (an end-of-generation
+    /// token or a stop sequence).
+    const std::string &lastFinishReason() const { return m_lastFinishReason; }
+
     /// The reasoning_budget that applies to a request on request.model, read
     /// once when the request starts.  A no-op for harmony models and models
     /// without think tokens.
@@ -97,6 +102,7 @@ private:
 
     /// Detail for the most recent failure (see lastErrorDetail()).
     std::string m_lastErrorDetail;
+    std::string m_lastFinishReason;
 };
 
 } // namespace arbiterAI

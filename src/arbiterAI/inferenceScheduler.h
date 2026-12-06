@@ -108,6 +108,8 @@ struct InferenceJob {
     /// result), surfaced in the API error response so clients see the reason,
     /// not just the error code. Empty on success.
     std::string errorDetail;
+    /// "length" when generation reached max_tokens, "stop" otherwise (set on success)
+    std::string finishReason;
 
     /// Completion token count. Atomic because the dashboard snapshots it
     /// while the accelerator thread is still generating.

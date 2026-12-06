@@ -1760,6 +1760,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                 ErrorCode err=ErrorCode::Success;
                 int usagePromptTokens=0;
                 int usageCompletionTokens=0;
+                std::string finishReason;
 
                 if(useScheduler)
                 {
@@ -1845,6 +1846,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                     err=job->channel->getResult();
                     usagePromptTokens=job->promptTokens;
                     usageCompletionTokens=job->completionTokens.load();
+                    finishReason=job->finishReason;
                 }
                 else
                 {
@@ -1889,7 +1891,10 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                     err=ArbiterAI::instance().streamingCompletion(arbiterRequest, callback, waitCallback);
                 }
 
-                std::string finishReason=(err==ErrorCode::Success)?"stop":"error";
+                if(err!=ErrorCode::Success)
+                    finishReason="error";
+                else if(finishReason.empty())
+                    finishReason="stop";
 
                 if(err!=ErrorCode::Success)
                 {
@@ -2063,7 +2068,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                     arbiterResponse.usage.prompt_tokens=job->promptTokens;
                     arbiterResponse.usage.completion_tokens=job->completionTokens.load();
                     arbiterResponse.usage.total_tokens=job->promptTokens+job->completionTokens.load();
-                    arbiterResponse.finishReason="stop";
+                    arbiterResponse.finishReason=job->finishReason.empty()?"stop":job->finishReason;
                 }
 
                 if(err!=ErrorCode::Success)

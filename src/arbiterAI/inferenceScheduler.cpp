@@ -568,6 +568,10 @@ void InferenceScheduler::acceleratorLoop(AcceleratorQueue &queue)
         {
             job->errorDetail=llamaProvider.lastErrorDetail();
         }
+        else
+        {
+            job->finishReason=llamaProvider.lastFinishReason();
+        }
 
         auto endTime=std::chrono::steady_clock::now();
         double totalTimeMs=std::chrono::duration<double, std::milli>(

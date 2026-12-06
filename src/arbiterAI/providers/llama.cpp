@@ -232,7 +232,7 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     response.usage.prompt_tokens=promptTokens;
     response.usage.completion_tokens=completionTokens;
     response.usage.total_tokens=promptTokens+completionTokens;
-    response.finishReason="stop";
+    response.finishReason=m_lastFinishReason;
 
     // Record telemetry
     std::optional<LoadedModel> state=runtime.getModelState(request.model);
@@ -929,6 +929,8 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
 
     Utf8StreamBuffer streamBuf(streamCallback);
 
+    // a break below is a stop; running out of the loop is max_tokens
+    m_lastFinishReason="length";
     for(int i=0; i<maxOutputTokens; ++i)
     {
         llama_token nextToken=sampler.sample(ctx);
@@ -948,6 +950,7 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
                     streamBuf.feed("<|call|>");
                 }
                 completionTokens++;
+                m_lastFinishReason="stop";
                 break;
             }
         }
@@ -959,6 +962,7 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
             {
                 spdlog::info("[llama] harmony EOG hit: token={}", nextToken);
             }
+            m_lastFinishReason="stop";
             break;
         }
 
@@ -993,6 +997,7 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
             }
             if(stopFound)
             {
+                m_lastFinishReason="stop";
                 break;
             }
         }
@@ -1220,6 +1225,8 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
 
     Utf8StreamBuffer streamBuf(streamCallback);
 
+    // a break below is a stop; running out of the loop is max_tokens
+    m_lastFinishReason="length";
     for(int i=0; i<maxOutputTokens; ++i)
     {
         // Check abort every token
@@ -1245,6 +1252,7 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
                     streamBuf.feed("<|call|>");
                 }
                 completionTokens++;
+                m_lastFinishReason="stop";
                 break;
             }
         }
@@ -1255,6 +1263,7 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
             {
                 spdlog::info("[llama] harmony EOG hit: token={}", nextToken);
             }
+            m_lastFinishReason="stop";
             break;
         }
 
@@ -1286,6 +1295,7 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
             }
             if(stopFound)
             {
+                m_lastFinishReason="stop";
                 break;
             }
         }

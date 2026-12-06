@@ -1296,6 +1296,34 @@ TEST_F(LlamaSamplingFieldsTest, DryReducesRepetition)
     EXPECT_EQ(scheduledRequest(request), penalized);
 }
 
+TEST_F(LlamaSamplingFieldsTest, FinishReasonIsLengthAtTheCapAndStopOtherwise)
+{
+    CompletionRequest request=samplingRequest(0.0, 1);
+    request.messages={{"user", "Reply with just the word yes."}};
+    request.max_tokens=40;
+    ASSERT_EQ(completeRequest(request).finishReason, "stop");
+
+    std::shared_ptr<InferenceJob> stopped=schedule(request);
+    EXPECT_EQ(stopped->finishReason, "stop");
+
+    request.max_tokens=1;
+    EXPECT_EQ(completeRequest(request).finishReason, "length");
+    std::shared_ptr<InferenceJob> capped=schedule(request);
+    EXPECT_EQ(capped->finishReason, "length");
+
+    // the streaming job, as the server's SSE path runs it
+    std::shared_ptr<InferenceJob> streamed=InferenceScheduler::instance().submit(request, true);
+    std::string token;
+    while(streamed->channel->pop(token, std::chrono::milliseconds(500)))
+        ;
+    EXPECT_EQ(streamed->channel->getResult(), ErrorCode::Success);
+    EXPECT_EQ(streamed->finishReason, "length");
+
+    request.max_tokens=40;
+    request.ignore_eos=true;
+    EXPECT_EQ(completeRequest(request).finishReason, "length");
+}
+
 // ─── per-model sampling defaults ─────────────────────────────────────────
 // NOTHINK_MODEL_PATH: runtime_options.sampling of a load call applies to the
 // requests that leave a field unset; the request's field wins.
