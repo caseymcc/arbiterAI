@@ -155,15 +155,25 @@ private:
 /// The request's tool_choice as ChatInputs takes it: "auto", "none",
 /// "required" or a tool's name.  The server keeps an object tool_choice
 /// ({"type": "function", "function": {"name": ...}}) as its JSON text.
-std::string toolChoiceOf(const CompletionRequest &request)
+/// false with \p error when that name is not a string.
+bool toolChoiceOf(const CompletionRequest &request, std::string &toolChoice, std::string &error)
 {
+    toolChoice="auto";
     if(!request.tool_choice.has_value())
-        return "auto";
-    const std::string &choice=request.tool_choice.value();
-    nlohmann::json parsed=nlohmann::json::parse(choice, nullptr, false);
+        return true;
+    toolChoice=request.tool_choice.value();
+    nlohmann::json parsed=nlohmann::json::parse(toolChoice, nullptr, false);
     if(parsed.is_object()&&parsed.contains("function")&&parsed["function"].is_object())
-        return parsed["function"].value("name", std::string());
-    return choice;
+    {
+        const nlohmann::json &function=parsed["function"];
+        if(function.contains("name")&&!function["name"].is_string())
+        {
+            error="tool_choice function name must be a string";
+            return false;
+        }
+        toolChoice=function.value("name", std::string());
+    }
+    return true;
 }
 
 /// The JSON schema the reply must follow, as JSON text (empty: none), from
@@ -179,6 +189,11 @@ bool jsonSchemaOf(const CompletionRequest &request, std::string &schema, std::st
     if(request.response_format.has_value())
     {
         const nlohmann::json &format=request.response_format.value();
+        if(format.is_object()&&format.contains("type")&&!format["type"].is_string())
+        {
+            error="response_format type must be a string";
+            return false;
+        }
         std::string type=format.is_object()?format.value("type", std::string()):std::string();
         if(type=="json_object")
         {
@@ -1079,12 +1094,11 @@ ErrorCode Llama::tokenizePrompt(llama_model *model,
         ChatInputs inputs;
         inputs.messages=request.messages;
         inputs.tools=request.tools.value_or(std::vector<ToolDefinition>());
-        inputs.toolChoice=toolChoiceOf(request);
         inputs.grammar=request.grammar.value_or("");
-        std::string schemaError;
-        if(!jsonSchemaOf(request, inputs.jsonSchema, schemaError))
+        std::string fieldError;
+        if(!toolChoiceOf(request, inputs.toolChoice, fieldError)||!jsonSchemaOf(request, inputs.jsonSchema, fieldError))
         {
-            m_lastErrorDetail=schemaError;
+            m_lastErrorDetail=fieldError;
             return ErrorCode::InvalidRequest;
         }
         inputs.stop=request.stop.value_or(std::vector<std::string>());

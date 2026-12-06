@@ -8,6 +8,7 @@
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/inferenceScheduler.h"
 #include "arbiterAI/llamaParams.h"
+#include "arbiterAI/llamaSampler.h"
 
 #include <llama.h>
 #include <ggml-backend.h>
@@ -1380,6 +1381,43 @@ TEST_F(LlamaToolCallTest, AToolChoiceNamingNoToolIsRefused)
     EXPECT_EQ(ArbiterAI::instance().completion(toolRequest(WEATHER_PROMPT, "get_time"), response), ErrorCode::InvalidRequest);
 }
 
+TEST_F(LlamaToolCallTest, AToolChoiceNameThatIsNotAStringIsRefused)
+{
+    CompletionRequest request=toolRequest(WEATHER_PROMPT, R"({"type":"function","function":{"name":123}})");
+    CompletionResponse response;
+    EXPECT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::InvalidRequest);
+
+    std::shared_ptr<InferenceJob> job=schedule(request);
+    EXPECT_EQ(job->result, ErrorCode::InvalidRequest);
+}
+
+TEST_F(LlamaToolCallTest, ToolsWithoutABudgetKeepTheGrammarOffInsideTheReasoningBlock)
+{
+    CompletionRequest request=toolRequest(WEATHER_PROMPT);
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(THINK_MODEL_NAME);
+    ASSERT_TRUE(info.has_value());
+    llama_model *model=ModelRuntime::instance().getLlamaModel(THINK_MODEL_NAME);
+    RuntimeOptions options=ModelRuntime::instance().getActiveOptions(THINK_MODEL_NAME);
+    ASSERT_FALSE(options.reasoningBudget.has_value());
+
+    Llama llama;
+    std::vector<int32_t> tokens;
+    std::string formatted;
+    std::shared_ptr<ChatSession> session;
+    ASSERT_EQ(llama.tokenizePrompt(model, request, *info, options.reasoningBudget, tokens, formatted, &session), ErrorCode::Success);
+    ASSERT_NE(session, nullptr);
+
+    // the reasoning-budget sampler tracks the block that suppresses the lazy
+    // tool-call grammar: inside <think> it can be forced, so it exists
+    LlamaSampler sampler(model, request, options, session.get(), options.reasoningBudget);
+    ASSERT_TRUE(sampler.valid())<<sampler.error();
+    const llama_vocab *vocab=llama_model_get_vocab(model);
+    llama_token think;
+    ASSERT_EQ(llama_tokenize(vocab, "<think>", 7, &think, 1, false, true), 1);
+    sampler.accept(think, true);
+    EXPECT_TRUE(sampler.forceReasoningEnd());
+}
+
 // ─── structured output on a real model ──────────────────────────────────
 // THINK_MODEL_PATH (Qwen3-0.6B): response_format, json_schema and grammar
 // become the sampler's grammar.
@@ -1514,6 +1552,28 @@ TEST_F(LlamaStructuredOutputTest, ConflictingConstraintsAreRefused)
     withTools.response_format=nlohmann::json{{"type", "json_object"}};
     withTools.tools=std::vector<ToolDefinition>{cityTool("get_weather", "Get the current weather of a city")};
     EXPECT_EQ(ArbiterAI::instance().completion(withTools, response), ErrorCode::InvalidRequest);
+}
+
+TEST_F(LlamaStructuredOutputTest, AGrammarThatDoesNotParseIsRefused)
+{
+    CompletionRequest request=ask("hi");
+    request.grammar="root ::= (";
+    CompletionResponse response;
+    EXPECT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::InvalidRequest);
+
+    std::shared_ptr<InferenceJob> job=schedule(request);
+    EXPECT_EQ(job->result, ErrorCode::InvalidRequest);
+}
+
+TEST_F(LlamaStructuredOutputTest, AResponseFormatTypeThatIsNotAStringIsRefused)
+{
+    CompletionRequest request=ask("hi");
+    request.response_format=nlohmann::json{{"type", 1}};
+    CompletionResponse response;
+    EXPECT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::InvalidRequest);
+
+    std::shared_ptr<InferenceJob> job=schedule(request);
+    EXPECT_EQ(job->result, ErrorCode::InvalidRequest);
 }
 
 // ─── gpt-oss: the chat template against api_format harmony ──────────────

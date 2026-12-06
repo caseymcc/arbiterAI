@@ -52,10 +52,11 @@ public:
     /// \p config: the loaded model's runtime options, whose sampling group
     /// holds the model's defaults.  \p session (the request's, null with an
     /// api_format override) adds its grammar and generation prompt; on a
-    /// template with a reasoning block, \p reasoningBudget 0 or more caps the
-    /// block with llama.cpp's reasoning-budget sampler: it starts counting at
-    /// the template's start tag (already in the generation prompt, or
-    /// generated) and, at the cap, forces the first end tag.
+    /// template with a reasoning block, the block's tags reach llama.cpp's
+    /// reasoning-budget sampler, which keeps a lazy grammar off inside the
+    /// block, and \p reasoningBudget 0 or more caps the block: counting
+    /// starts at the template's start tag (already in the generation prompt,
+    /// or generated) and, at the cap, the first end tag is forced.
     LlamaSampler(const llama_model *model, const CompletionRequest &request, const RuntimeOptions &config,
         const ChatSession *session=nullptr, std::optional<int> reasoningBudget=std::nullopt);
     ~LlamaSampler();
@@ -74,6 +75,10 @@ public:
     /// Records \p token in the sampler's history (penalties, DRY); a prompt
     /// token is not \p generated.
     void accept(llama_token token, bool generated);
+
+    /// Starts forcing the reasoning block's end tag now; false when there is
+    /// no reasoning-budget sampler or it is not inside a block.
+    bool forceReasoningEnd();
 
 private:
     common_sampler *m_sampler;

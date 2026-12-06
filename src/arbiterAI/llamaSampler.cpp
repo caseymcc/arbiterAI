@@ -273,35 +273,47 @@ LlamaSampler::LlamaSampler(const llama_model *model, const CompletionRequest &re
     }
 
     common_params_sampling params=samplingParams(model, withSamplingDefaults(request, config, ggufSamplingDefaults(model)));
-    if(session)
+    // llama-common throws for a grammar that does not parse, a banned EOG
+    // token with a grammar, or a grammar the generation prompt does not fit
+    try
     {
-        session->applySampling(params);
-        if(reasoningBudget.value_or(-1)>=0&&session->supportsThinking()&&!session->thinkingStartTag().empty())
+        if(session)
         {
-            const llama_vocab *vocab=llama_model_get_vocab(model);
-            params.reasoning_budget_tokens=reasoningBudget.value();
-            params.reasoning_budget_start=common_tokenize(vocab, session->thinkingStartTag(), false, true);
-            for(const std::string &tag:session->thinkingEndTags())
-                params.reasoning_budget_end.push_back(common_tokenize(vocab, tag, false, true));
-            params.reasoning_budget_forced=params.reasoning_budget_end.front();
-            if(session->generationPromptOpensReasoning())
+            session->applySampling(params);
+            // as llama-server: the tags whenever the template has a reasoning
+            // block, so a lazy grammar stays off inside it with no budget set
+            if(session->supportsThinking()&&!session->thinkingStartTag().empty()&&!session->thinkingEndTags().empty())
             {
-                // The sampler is fed the generation prompt: with budget 0 its
-                // start tag starts the forcing, and the prompt's text after the
-                // tag would count as the forced tokens. The forced sequence
-                // starts with that text, so the end tag is still generated.
-                const std::string &prompt=session->generationPrompt();
-                std::string tail=prompt.substr(prompt.rfind(session->thinkingStartTag())+session->thinkingStartTag().size());
-                if(reasoningBudget.value()==0&&!tail.empty())
+                const llama_vocab *vocab=llama_model_get_vocab(model);
+                params.reasoning_budget_tokens=reasoningBudget.value_or(-1);
+                params.reasoning_budget_start=common_tokenize(vocab, session->thinkingStartTag(), false, true);
+                for(const std::string &tag:session->thinkingEndTags())
+                    params.reasoning_budget_end.push_back(common_tokenize(vocab, tag, false, true));
+                params.reasoning_budget_forced=params.reasoning_budget_end.front();
+                if(session->generationPromptOpensReasoning())
                 {
-                    llama_tokens forced=common_tokenize(vocab, tail, false, true);
-                    forced.insert(forced.end(), params.reasoning_budget_forced.begin(), params.reasoning_budget_forced.end());
-                    params.reasoning_budget_forced=forced;
+                    // The sampler is fed the generation prompt: with budget 0 its
+                    // start tag starts the forcing, and the prompt's text after the
+                    // tag would count as the forced tokens. The forced sequence
+                    // starts with that text, so the end tag is still generated.
+                    const std::string &prompt=session->generationPrompt();
+                    std::string tail=prompt.substr(prompt.rfind(session->thinkingStartTag())+session->thinkingStartTag().size());
+                    if(reasoningBudget.value_or(-1)==0&&!tail.empty())
+                    {
+                        llama_tokens forced=common_tokenize(vocab, tail, false, true);
+                        forced.insert(forced.end(), params.reasoning_budget_forced.begin(), params.reasoning_budget_forced.end());
+                        params.reasoning_budget_forced=forced;
+                    }
                 }
             }
         }
+        m_sampler=common_sampler_init(model, params);
     }
-    m_sampler=common_sampler_init(model, params);
+    catch(const std::exception &e)
+    {
+        m_error=std::string("llama.cpp refused the request's sampling parameters: ")+e.what();
+        return;
+    }
     if(!m_sampler)
         m_error="llama.cpp refused the request's sampling parameters";
     else
@@ -322,6 +334,11 @@ llama_token LlamaSampler::sample(llama_context *ctx, int idx)
 void LlamaSampler::accept(llama_token token, bool generated)
 {
     common_sampler_accept(m_sampler, token, generated);
+}
+
+bool LlamaSampler::forceReasoningEnd()
+{
+    return common_sampler_reasoning_budget_force(m_sampler);
 }
 
 } // namespace arbiterAI

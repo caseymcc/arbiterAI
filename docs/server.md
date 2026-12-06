@@ -530,7 +530,7 @@ template's parser reads the reply while it streams:
 - **`tool_choice`:** `"auto"` (default) lets the model choose. `"none"` leaves the tools out of the prompt, so the
   model answers in text. `"required"` makes the reply unable to end without a call; as in llama-server, the model
   may write some content first. A tool's name, or `{"type": "function", "function": {"name": ...}}`, gives only
-  that tool to choose. A name that matches no tool is refused with 400. The calls are constrained by a grammar
+  that tool to choose. A name that matches no tool, or is not a string, is refused with 400. The calls are constrained by a grammar
   built from the tools' parameter schemas.
 - **`max_tokens`** counts every generated token, reasoning included, as in llama-server (and OpenAI's
   `max_completion_tokens`). A reasoning model given a small `max_tokens` can stop before its answer
@@ -553,8 +553,9 @@ llama-server; cloud providers ignore them.
 | `grammar` | A GBNF grammar the answer follows as written, e.g. `root ::= "yes" \| "no"`. It applies from the first token, so a thinking model does not think. |
 
 The template's grammar lets a thinking model reason first (in `reasoning_content`); the answer in `content` is
-what follows the schema. Refused with 400: a `response_format` type other than these three, a schema with a
-`grammar`, and either with `tools` (unless `tool_choice` is `"none"`).
+what follows the schema. Refused with 400: a `response_format` type other than these three (or not a string),
+a schema with a `grammar`, either with `tools` (unless `tool_choice` is `"none"`), and a `grammar` that does not
+parse.
 
 #### `GET /v1/models`
 
