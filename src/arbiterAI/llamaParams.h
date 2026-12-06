@@ -28,15 +28,15 @@ extern const char *const MoeExpertsPattern;
 /// ("pattern=BUFFER,pattern=BUFFER"), then cpu_moe (every layer's experts on
 /// the CPU) or n_cpu_moe (those of layers 0..N-1), built as upstream's
 /// --cpu-moe / --n-cpu-moe. \return false with \p error for a malformed
-/// override_tensor.
+/// override_tensor (an entry without '=' or a pattern that is no regex).
 bool tensorOverrides(const RuntimeOptions &options, std::vector<TensorOverride> &overrides, std::string &error);
 
 /// Where the options put the weights of the GGUF \p files (every shard), from
 /// their tensor tables (read with no_alloc, no weights are read): the tensors an
 /// override sends to a CPU buffer type, the input embeddings, the layers below
-/// the first of the last n_gpu_layers, and the output layer unless n_gpu_layers
-/// exceeds the layer count go to the CPU, the rest to the GPU, as llama.cpp
-/// places them. \return false with \p error for an unreadable file.
+/// the first of the last n_gpu_layers (the output layer counts as the last
+/// one) go to the CPU, the rest to the GPU, as llama.cpp places them.
+/// \return false with \p error for an unreadable file or a malformed override.
 bool readWeightPlacement(const std::vector<std::string> &files, const RuntimeOptions &options,
     WeightPlacement &placement, std::string &error);
 

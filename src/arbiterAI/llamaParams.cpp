@@ -128,7 +128,17 @@ bool tensorOverrides(const RuntimeOptions &options, std::vector<TensorOverride> 
                 error="override_tensor entry '"+item+"' is not <tensor name pattern>=<buffer type>";
                 return false;
             }
-            overrides.push_back({item.substr(0, equals), item.substr(equals+1)});
+            const std::string pattern=item.substr(0, equals);
+            try
+            {
+                std::regex check(pattern);
+            }
+            catch(const std::regex_error &failure)
+            {
+                error="override_tensor pattern '"+pattern+"' is not a regular expression: "+failure.what();
+                return false;
+            }
+            overrides.push_back({pattern, item.substr(equals+1)});
         }
     }
 
@@ -173,10 +183,11 @@ bool readWeightPlacement(const std::vector<std::string> &files, const RuntimeOpt
             const int64_t countKey=archKey<0?-1:gguf_find_key(gguf, (std::string(gguf_get_val_str(gguf, archKey))+".block_count").c_str());
             layerCount=countKey<0?0:static_cast<int>(gguf_get_val_u32(gguf, countKey));
         }
-        // llama.cpp offloads the last n_gpu_layers layers, and the output layer
-        // only when n_gpu_layers exceeds the layer count
-        const int firstGpuLayer=gpuLayers<0?0:std::max(0, layerCount-gpuLayers);
-        const bool outputOnGpu=gpuLayers<0||gpuLayers>layerCount;
+        // llama.cpp counts the output layer as layer n_layer and offloads the
+        // last n_gpu_layers of the n_layer+1
+        const int firstGpuLayer=gpuLayers<0?0:std::max(0, layerCount+1-gpuLayers);
+        const bool outputOnGpu=gpuLayers<0||gpuLayers>=1;
+        placement.layersOffGpu=placement.layersOffGpu||firstGpuLayer>0;
 
         for(int64_t i=0; i<gguf_get_n_tensors(gguf); ++i)
         {

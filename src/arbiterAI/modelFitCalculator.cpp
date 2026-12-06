@@ -128,9 +128,11 @@ ModelFit ModelFitCalculator::calculateModelFit(
     // Weights the options keep off the GPU: with the file's tensor table, the
     // VRAM is the weights left on the GPU plus today's overhead (min_vram_mb
     // less all the weights) and the moved ones need RAM; before the download
-    // the free VRAM and RAM together must hold min_vram_mb.
+    // the free VRAM and RAM together must hold min_vram_mb. Whether
+    // n_gpu_layers leaves layers off the GPU only the file's table says.
     int minVramMb=variant.minVramMb;
-    if(options.movesWeightsOffGpu()&&minVramMb>0)
+    const bool layersOffGpu=placement.has_value()&&placement->layersOffGpu;
+    if((options.movesWeightsOffGpu()||layersOffGpu)&&minVramMb>0)
     {
         if(placement.has_value())
         {

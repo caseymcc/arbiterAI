@@ -514,7 +514,7 @@ ErrorCode ModelRuntime::loadModel(
             RuntimeOptions fitOptions=modelInfo->runtimeOptions;
             fitOptions.mergeFrom(optionsOverride);
             std::optional<WeightPlacement> placement;
-            if(fitOptions.movesWeightsOffGpu())
+            if(fitOptions.movesWeightsOffGpu()||fitOptions.nGpuLayers.has_value())
             {
                 std::vector<std::string> paths;
                 for(const VariantDownload &file:selectedVar->getAllFiles())
@@ -530,7 +530,7 @@ ErrorCode ModelRuntime::loadModel(
             }
 
             ModelFit fit=ModelFitCalculator::calculateModelFit(modelInfo.value(), *selectedVar, hw, fitOptions, placement);
-            if(fitOptions.movesWeightsOffGpu())
+            if(fitOptions.movesWeightsOffGpu()||(placement.has_value()&&placement->layersOffGpu))
             {
                 spdlog::info("Fit check of '{}' variant '{}' with weights off the GPU ({}): needs {} MiB of VRAM and {} MiB of RAM for the moved weights: {}",
                     model, selectedVariant,

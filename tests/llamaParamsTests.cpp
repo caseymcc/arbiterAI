@@ -171,6 +171,29 @@ TEST(LlamaParamsTest, AMalformedOverrideTensorIsAnError)
     }
 }
 
+TEST(LlamaParamsTest, AnOverrideTensorPatternThatIsNoRegexIsAnError)
+{
+    RuntimeOptions options;
+    options.overrideTensor="ffn_(up=CPU";
+    std::vector<TensorOverride> overrides;
+    std::string error;
+    EXPECT_FALSE(tensorOverrides(options, overrides, error));
+    EXPECT_NE(error.find("override_tensor pattern 'ffn_(up' is not a regular expression"), std::string::npos)<<error;
+
+    // the fit check refuses it before reading the file, and the load with
+    // unsupported_option instead of llama.cpp's loader throwing
+    WeightPlacement placement;
+    error.clear();
+    EXPECT_FALSE(readWeightPlacement({"/no/such/model.gguf"}, options, placement, error));
+    EXPECT_NE(error.find("is not a regular expression"), std::string::npos)<<error;
+
+    ggml_backend_load_all();
+    LlamaModelStorage storage;
+    llama_model_params model=buildModelParams(options, storage);
+    EXPECT_NE(storage.error.find("is not a regular expression"), std::string::npos)<<storage.error;
+    EXPECT_EQ(model.tensor_buft_overrides, nullptr);
+}
+
 TEST(LlamaParamsTest, ModelParamsCarryTheBufferOverrides)
 {
     ggml_backend_load_all();
@@ -233,14 +256,21 @@ TEST(WeightPlacementTest, StoriesMoeSplitsAsLlamaDoes)
     EXPECT_NEAR(moved.gpuBytes/MiB, 11.40, 0.05);
     EXPECT_EQ(moved.gpuBytes+moved.cpuBytes, all.gpuBytes+all.cpuBytes);
 
-    // 3 of 6 layers on the GPU: layers 0-2 and the output layer stay on the CPU
+    EXPECT_FALSE(all.layersOffGpu);
+
+    // n_gpu_layers 3 of 6 layers: llama.cpp offloads from layer 6+1-3=4 and the
+    // output layer, 15.40 MiB (its load log)
     RuntimeOptions layers;
     layers.nGpuLayers=3;
     const WeightPlacement half=placementOf(file, layers);
-    EXPECT_LT(half.gpuBytes, all.gpuBytes*0.6);
-    EXPECT_GT(half.gpuBytes, all.gpuBytes*0.3);
+    EXPECT_NEAR(half.gpuBytes/MiB, 15.40, 0.05);
+    EXPECT_TRUE(half.layersOffGpu);
+    layers.nGpuLayers=6;
+    EXPECT_TRUE(placementOf(file, layers).layersOffGpu);
     layers.nGpuLayers=7;
-    EXPECT_EQ(placementOf(file, layers).gpuBytes, all.gpuBytes);
+    const WeightPlacement every=placementOf(file, layers);
+    EXPECT_EQ(every.gpuBytes, all.gpuBytes);
+    EXPECT_FALSE(every.layersOffGpu);
 }
 
 // gpt-oss-20b Q4_K_M (GPTOSS_MODEL_PATH): llama.cpp's Vulkan0 model buffer was

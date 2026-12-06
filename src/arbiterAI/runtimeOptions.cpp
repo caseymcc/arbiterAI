@@ -188,7 +188,7 @@ std::optional<std::string> RuntimeOptions::resolvedLoadMode() const
 
 bool RuntimeOptions::movesWeightsOffGpu() const
 {
-    if(cpuMoe.value_or(false)||nCpuMoe.value_or(0)>0||nGpuLayers.has_value())
+    if(cpuMoe.value_or(false)||nCpuMoe.value_or(0)>0)
         return true;
     if(!overrideTensor.has_value())
         return false;

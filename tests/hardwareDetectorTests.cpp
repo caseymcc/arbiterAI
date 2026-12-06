@@ -1,7 +1,9 @@
 #include "arbiterAI/hardwareDetector.h"
 #include "arbiterAI/modelFitCalculator.h"
 #include "arbiterAI/modelManager.h"
+#include "arbiterAI/runtimeOptions.h"
 #include <gtest/gtest.h>
+#include <fstream>
 
 namespace arbiterAI
 {
@@ -472,8 +474,62 @@ TEST(RuntimeOptionsTest, WhichOptionsMoveWeightsOffTheGpu)
     EXPECT_TRUE(options.movesWeightsOffGpu());
     options.cpuMoe=false;
     EXPECT_FALSE(options.movesWeightsOffGpu());
+    // whether n_gpu_layers leaves layers off the GPU takes the file's layer
+    // count: the placement read from it says (WeightPlacement::layersOffGpu)
     options.nGpuLayers=10;
-    EXPECT_TRUE(options.movesWeightsOffGpu());
+    EXPECT_FALSE(options.movesWeightsOffGpu());
+}
+
+// The default config's gpt-oss-20b (runtime_options flash_attn, n_gpu_layers 99)
+// on an 8 GB GPU: every layer is on the GPU, so it does not fit, before the
+// download or after it.
+TEST_F(ModelFitCalculatorTest, AllLayersOnTheGpuLeaveTheEstimateUnchanged)
+{
+    std::ifstream file(std::string(ARBITERAI_SOURCE_DIR)+"/arbiterAI_config/configs/defaults/models/llama.json");
+    ASSERT_TRUE(file.is_open());
+    const nlohmann::json configs=nlohmann::json::parse(file);
+    nlohmann::json gptOss;
+    for(const nlohmann::json &entry:configs.at("models"))
+    {
+        if(entry.at("model")=="gpt-oss-20b")
+            gptOss=entry;
+    }
+    ASSERT_TRUE(gptOss.contains("runtime_options"));
+    RuntimeOptions options;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(parseRuntimeOptions(gptOss.at("runtime_options"), options, errors));
+    ASSERT_EQ(options.nGpuLayers, 99);
+
+    SystemInfo hw=makeSystemInfo(64000, 60000, {makeGpu(0, 8192, 8000)});
+    ModelInfo model=makeLocalModel("gpt-oss-20b", 0, "20B", 4096, 131072, 64);
+    ModelVariant variant=makeVariant("Q3_K_M", 11776, 12288, 16384);
+    const ModelFit plain=ModelFitCalculator::calculateModelFit(model, variant, hw);
+
+    const ModelFit before=ModelFitCalculator::calculateModelFit(model, variant, hw, options);
+    EXPECT_FALSE(before.canRun);
+    EXPECT_EQ(before.minVramMb, plain.minVramMb);
+    EXPECT_EQ(before.limitingFactor, plain.limitingFactor);
+
+    const WeightPlacement allOnGpu{11500*MiB, 276*MiB, false};
+    const ModelFit after=ModelFitCalculator::calculateModelFit(model, variant, hw, options, allOnGpu);
+    EXPECT_FALSE(after.canRun);
+    EXPECT_EQ(after.minVramMb, plain.minVramMb);
+    EXPECT_EQ(after.cpuWeightsMb, 0);
+}
+
+TEST_F(ModelFitCalculatorTest, LayersLeftOffTheGpuCountOnceTheFileIsRead)
+{
+    SystemInfo hw=makeSystemInfo(64000, 60000, {makeGpu(0, 8192, 8000)});
+    ModelInfo model=makeLocalModel("dense", 0, "20B", 4096, 131072, 64);
+    ModelVariant variant=makeVariant("Q4_K_M", 11000, 12000, 14000);
+    RuntimeOptions options;
+    options.nGpuLayers=10;
+
+    const WeightPlacement tenLayers{5000*MiB, 6000*MiB, true};
+    const ModelFit fit=ModelFitCalculator::calculateModelFit(model, variant, hw, options, tenLayers);
+    EXPECT_TRUE(fit.canRun)<<fit.limitingFactor;
+    EXPECT_EQ(fit.minVramMb, 5000+(12000-11000));
+    EXPECT_EQ(fit.cpuWeightsMb, 6000);
 }
 
 TEST_F(ModelFitCalculatorTest, UnifiedMemoryLargerContextThanVramAlone)

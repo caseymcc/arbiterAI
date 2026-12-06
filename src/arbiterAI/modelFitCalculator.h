@@ -32,15 +32,18 @@ struct ModelFit {
 struct WeightPlacement {
     int64_t gpuBytes=0;
     int64_t cpuBytes=0;
+    /// n_gpu_layers leaves layers (or the output layer) on the CPU
+    bool layersOffGpu=false;
 };
 
 class ModelFitCalculator {
 public:
     /// Calculate fit for a specific model variant against current hardware.
-    /// With \p options that move weights off the GPU (RuntimeOptions::movesWeightsOffGpu),
-    /// \p placement (the file is on disk) sets the VRAM the weights take and the RAM
-    /// the moved ones take; without it (before the download) the free VRAM and RAM
-    /// together are compared with the variant's min_vram_mb.
+    /// With \p options that move weights off the GPU (RuntimeOptions::movesWeightsOffGpu)
+    /// or a \p placement whose n_gpu_layers leaves layers off it, \p placement (the
+    /// file is on disk) sets the VRAM the weights take and the RAM the moved ones
+    /// take; without it (before the download) the free VRAM and RAM together are
+    /// compared with the variant's min_vram_mb, which n_gpu_layers alone never does.
     static ModelFit calculateModelFit(
         const ModelInfo &model,
         const ModelVariant &variant,

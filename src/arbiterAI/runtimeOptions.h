@@ -46,9 +46,9 @@ struct RuntimeOptions {
     /// load_mode is unset; nullopt when neither is set.
     std::optional<std::string> resolvedLoadMode() const;
 
-    /// Whether these options may keep weights off the GPU: cpu_moe, n_cpu_moe > 0,
-    /// an override_tensor entry to a CPU buffer type, or n_gpu_layers (which
-    /// moves weights when it is below the model's layer count).
+    /// Whether these options keep weights off the GPU: cpu_moe, n_cpu_moe > 0 or
+    /// an override_tensor entry to a CPU buffer type. Whether n_gpu_layers does
+    /// takes the model's layer count (WeightPlacement::layersOffGpu).
     bool movesWeightsOffGpu() const;
 };
 
