@@ -727,13 +727,28 @@ List currently loaded or tracked models.
       "estimated_vram_mb": 5120,
       "context_size": 4096,
       "gpu_indices": [0],
-      "pinned": false
+      "pinned": false,
+      "slots": [
+        {"id": 0, "state": "generating", "job_id": 113, "tokens_used": 1650},
+        {"id": 1, "state": "idle", "job_id": null, "tokens_used": 310}
+      ]
     }
   ]
 }
 ```
 
 Model states: `Unloaded`, `Downloading`, `Ready`, `Loaded`, `Unloading`.
+
+`slots` (a loaded local model; `n_parallel` of them) as of the model's last decode step:
+
+| Field | Description |
+|-------|-------------|
+| `id` | The slot (its llama.cpp sequence). |
+| `state` | `idle`, `prefill` (its prompt is being decoded) or `generating`. |
+| `job_id` | The `/api/scheduler/jobs` job on the slot; `null` when idle or for a library request (`ArbiterAI::completion`). |
+| `tokens_used` | The KV cells the slot holds: so far for a busy slot; an idle slot keeps its last request's for `cache_prompt`. |
+
+`GET /api/stats` lists the same entries under `models`.
 
 #### `POST /api/models/:name/load`
 
@@ -770,6 +785,8 @@ Load a model into VRAM for inference.
 | `mmproj_use_gpu` | boolean | `true` | Vision models: the projector (the variant's `mmproj`) on the GPU; `false` runs the image encoder on the CPU (`--no-mmproj-offload`). |
 | `image_min_tokens`, `image_max_tokens` | integer ≥ 1 | the mmproj's | Vision models with dynamic resolution: the fewest and most tokens an image is encoded to (`--image-min-tokens`/`--image-max-tokens`). Qwen-VL wants 1024 or more for grounding and OCR. |
 | `swa_full` | boolean | llama.cpp's default | Full-size sliding-window attention cache (`--swa-full`). |
+| `n_parallel` | integer ≥ 1 | 1 | Slots: how many requests the model serves at once (`-np`). See *Parallel slots* below. |
+| `kv_unified` | boolean | llama.cpp's default (off) | With `n_parallel` > 1, one KV buffer the slots share (`-kvu`) instead of a fixed share per slot. |
 | `vulkan_no_host_visible_vram` | boolean | `false` | Vulkan: skip the host-visible (BAR) heap, device-local memory only. |
 | `reasoning_budget` | integer ≥ -1 | unlimited | Live: see below. |
 | `sampling` | object | none | Live: the model's defaults of the request's sampling fields, by the same names (`{"temperature": 0.6, "top_k": 20}`); see *Sampling fields* under `POST /v1/chat/completions`. Catalog entries carry `"group": "sampling"`. |
@@ -785,6 +802,13 @@ The fit check adds the projector's `file_size_mb` to `min_vram_mb` when it is on
 GPU), so `min_vram_mb` counts the model alone.
 
 **Context.** A load that gives no `context` uses the model config's `default_context` when it has one; otherwise the largest context that fits the free VRAM, capped by the model's training context.
+
+**Parallel slots.** A local model loaded with `n_parallel: N` serves N requests at once, each on a slot of its own (a sequence of one llama.cpp context), from the server and the library alike; more requests wait in its queue for a free slot. The slots share each decode step: the prompt chunks of the slots in prefill and one token of every generating slot go into one batch of at most `n_batch` tokens, and each slot samples and streams its own reply. Requests to different models still take turns on the GPU, step by step.
+- `context` (`context_size`) stays the context of **one** request: the KV cache holds `context × n_parallel` tokens (llama.cpp's `n_ctx`), and `context_size` in the responses is the per-slot context. The fit check counts every slot: each slot past the first adds its KV at the config's `base_context` to `min_vram_mb`, and the largest context offered is the one every slot can hold.
+- A client that disconnects frees its slot at once (at the next step), and the first queued request takes it.
+- `cache_prompt` keeps a record of each slot's cells. A request goes to the idle slot whose record its prompt continues (a follow-up turn keeps its whole previous prompt), else to an empty slot, else to the slot used longest ago; the log names it: `cache_prompt: reusing 51 of 66 prompt tokens from KV cache on slot 0`. An image is evaluated into its slot's sequence, and its record is the image's SHA-256, so another image never reuses its cells.
+- With `n_parallel` 1 (the default) a request clears the whole cache as before, so replies are unchanged; with several slots a slot is cleared alone, and a long reply at `temperature: 0` may differ slightly from the one-slot reply (the cells land elsewhere in the cache).
+- Measured on Qwen2.5-1.5B-Instruct Q4_K_M (Radeon 8060S, Vulkan), 8 concurrent requests of 128 tokens: 159 tokens/s in total with `n_parallel` 1, 358 with 4.
 
 **Runtime options on a loaded model.** Load-time options (`apply: load` in the catalog: everything but `reasoning_budget` and `sampling`) take effect only when the model is loaded, and again when a pinned model's context is recreated (`Ready` → `Loaded`), with the options it first loaded with. A load call on a model that is already loaded does not change them. `reasoning_budget` and the `sampling` options (`apply: live`) are the exception: such a call resolves them again (model config merged with this call's `runtime_options`), and the new values apply from the next request, with no reload. Leaving the key out returns to the config's value. A request that is already generating keeps the budget it started with.
 
@@ -1774,7 +1798,7 @@ Installing it (see [`POST /api/update/apply`](#post-apiupdateapply)):
   the right, the last two minutes, 0 while idle), the GPUs (memory bar, unified-memory figures,
   the Vulkan heap breakdown as a tooltip, CUDA utilisation, the models on each GPU, VRAM override
   set/clear), the loaded models (load/unload/pin/unpin, the per-device allocation as a tooltip),
-  active requests with the downloads in progress, and the last ten inferences and swaps.
+  their parallel slots (state, job and tokens of each), active requests with the downloads in progress, and the last ten inferences and swaps.
 - **Storage** — the storage bar (used against the limit, or the free space), auto-cleanup and the
   cleanup preview, active downloads (progress, size, speed, ETA), and the model files with size,
   download and last-use dates, uses and state, coloured by age (green up to 14 days, amber up to

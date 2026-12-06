@@ -875,6 +875,21 @@ nlohmann::json loadedModelToJson(const LoadedModel &m)
         j["runtime_options"]=activeOpts;
     }
 
+    if(!m.slots.empty())
+    {
+        nlohmann::json slots=nlohmann::json::array();
+        for(const SlotStatus &slot:m.slots)
+        {
+            slots.push_back({
+                {"id", slot.id},
+                {"state", slot.state},
+                {"job_id", slot.jobId>0?nlohmann::json(slot.jobId):nlohmann::json()},
+                {"tokens_used", slot.tokens}
+            });
+        }
+        j["slots"]=slots;
+    }
+
     return j;
 }
 

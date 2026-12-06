@@ -2533,4 +2533,112 @@ TEST_F(LlamaParallelSlotsTest, AReloadedModelStartsFromEmptySlots)
     EXPECT_NE(again.text.find("4817"), std::string::npos)<<again.text;
 }
 
+// GET /api/models/loaded and /api/stats show LoadedModel::slots
+TEST_F(LlamaParallelSlotsTest, TheLoadedModelShowsItsSlots)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadParallel(4), ErrorCode::Success);
+    auto slots=[]() { return ModelRuntime::instance().getModelState(NOTHINK_MODEL_NAME)->slots; };
+
+    std::vector<SlotStatus> idle=slots();
+    ASSERT_EQ(idle.size(), 4u);
+    for(const SlotStatus &slot:idle)
+    {
+        EXPECT_EQ(slot.state, "idle");
+        EXPECT_EQ(slot.jobId, 0u);
+        EXPECT_EQ(slot.tokens, 0);
+    }
+
+    std::vector<std::shared_ptr<InferenceJob>> running={submitStreaming(longRequest(4000)), submitStreaming(longRequest(4000))};
+    ASSERT_TRUE(waitFor([&running]()
+    {
+        return running[0]->completionTokens.load()>8&&running[1]->completionTokens.load()>8;
+    }, std::chrono::seconds(60)));
+
+    std::vector<SlotStatus> busy=slots();
+    std::set<uint64_t> jobs;
+    int generating=0;
+    for(const SlotStatus &slot:busy)
+    {
+        if(slot.state=="generating")
+        {
+            ++generating;
+            jobs.insert(slot.jobId);
+            EXPECT_GT(slot.tokens, 8)<<slot.id;
+        }
+        else
+        {
+            EXPECT_EQ(slot.state, "idle")<<slot.id;
+            EXPECT_EQ(slot.tokens, 0)<<slot.id;
+        }
+    }
+    EXPECT_EQ(generating, 2);
+    EXPECT_EQ(jobs, std::set<uint64_t>({running[0]->id, running[1]->id}));
+
+    for(const std::shared_ptr<InferenceJob> &job:running)
+        InferenceScheduler::instance().cancel(job->id);
+    for(const std::shared_ptr<InferenceJob> &job:running)
+        ASSERT_TRUE(waitForJob(job, std::chrono::seconds(30)));
+
+    // an idle slot keeps its last request's cells
+    CompletionResponse reply;
+    ASSERT_EQ(ArbiterAI::instance().completion(repeatRequest("4817"), reply), ErrorCode::Success);
+    int kept=0;
+    for(const SlotStatus &slot:slots())
+    {
+        EXPECT_EQ(slot.state, "idle")<<slot.id;
+        kept=std::max(kept, slot.tokens);
+    }
+    EXPECT_EQ(kept, reply.usage.prompt_tokens+reply.usage.completion_tokens);
+}
+
+// A measurement, not a check: SLOTS_BENCH=1 runs it. The same 8 requests
+// (128 tokens each, at once through the scheduler) on 1 and on 4 slots;
+// aggregate throughput is every generated token over the wall time.
+TEST_F(LlamaParallelSlotsTest, AggregateThroughputOnOneAndFourSlots)
+{
+    if(!std::getenv("SLOTS_BENCH"))
+        GTEST_SKIP()<<"SLOTS_BENCH not set";
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+
+    const std::vector<std::string> topics={"a lighthouse", "a dragon", "the sea", "a city at night",
+        "a robot", "a forest", "a train journey", "a mountain"};
+    const int tokens=128;
+    for(int slots:{1, 4})
+    {
+        ModelRuntime::instance().unloadModel(NOTHINK_MODEL_NAME);
+        ASSERT_EQ(loadParallel(slots), ErrorCode::Success);
+        CompletionResponse warm;
+        ASSERT_EQ(ArbiterAI::instance().completion(repeatRequest("1"), warm), ErrorCode::Success);
+
+        Clock::time_point start=Clock::now();
+        std::vector<std::shared_ptr<InferenceJob>> jobs;
+        for(const std::string &topic:topics)
+        {
+            CompletionRequest request=longRequest(tokens);
+            request.messages={{"user", "Tell me a story about "+topic+"."}};
+            jobs.push_back(submitStreaming(request));
+        }
+        std::vector<Streamed> runs(jobs.size());
+        std::vector<std::thread> readers;
+        for(size_t i=0; i<jobs.size(); ++i)
+            readers.emplace_back(readStream, jobs[i], std::ref(runs[i]));
+        for(std::thread &reader:readers)
+            reader.join();
+        double seconds=std::chrono::duration<double>(Clock::now()-start).count();
+
+        int generated=0;
+        for(const std::shared_ptr<InferenceJob> &job:jobs)
+        {
+            EXPECT_EQ(job->completionTokens.load(), tokens);
+            generated+=job->completionTokens.load();
+        }
+        std::cout<<"n_parallel "<<slots<<": "<<jobs.size()<<" requests, "<<generated<<" tokens in "
+            <<seconds<<" s = "<<generated/seconds<<" tok/s aggregate"<<std::endl;
+        InferenceScheduler::instance().shutdown();
+    }
+}
+
 } // namespace arbiterAI

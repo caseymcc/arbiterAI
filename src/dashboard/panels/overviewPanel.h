@@ -24,7 +24,8 @@ namespace dashboard
 {
 
 /// The Overview tab: performance, system memory, the tokens/s chart, the
-/// GPUs (VRAM override), the loaded models (load, unload, pin), the active
+/// GPUs (VRAM override), the loaded models (load, unload, pin), their
+/// parallel slots, the active
 /// requests and downloads, and the recent inferences and swaps. Each update*()
 /// takes one endpoint's reply; the actions call \p refresh once the server has
 /// answered.
@@ -61,6 +62,7 @@ public:
     gweni::controls::Chart *chart() const { return m_chart; }
     gweni::controls::ProgressBar *cpuBar() const { return m_cpuBar; }
     gweni::controls::DataTable *modelsTable() const { return m_models; }
+    gweni::controls::DataTable *slotsTable() const { return m_slots; }
     gweni::controls::DataTable *jobsTable() const { return m_jobs; }
     gweni::controls::DataTable *inferencesTable() const { return m_inferences; }
     gweni::controls::DataTable *swapsTable() const { return m_swaps; }
@@ -83,6 +85,8 @@ public:
 private:
     void renderGpus(const nlohmann::json &gpus);
     void renderModels(const nlohmann::json &models);
+    /// a row per slot of each model that has them (its "slots")
+    void renderSlots(const nlohmann::json &models);
     void renderChart();
     /// a failed action's toast; \return whether it failed
     bool reportFailure(const Response &response, const std::string &what);
@@ -106,6 +110,7 @@ private:
     std::vector<GpuRow> m_gpuRows;
 
     gweni::controls::DataTable *m_models;
+    gweni::controls::DataTable *m_slots;
     gweni::controls::Base *m_downloads;
     gweni::controls::DataTable *m_jobs;
     gweni::controls::DataTable *m_inferences;

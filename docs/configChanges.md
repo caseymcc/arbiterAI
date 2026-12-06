@@ -50,6 +50,8 @@ Every field is read first by 0.1.17; a config that uses one sets `compatibility.
 | `runtime_options.sampling.mirostat` / `mirostat_tau` / `mirostat_eta` | 0 / 5 / 0.1 | `mirostat` 0, 1 or 2. |
 | `runtime_options.sampling.dynatemp_range` / `dynatemp_exponent` | 0 / 1 | |
 | `runtime_options.sampling.samplers` | `["penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature"]` | The chain's order; only these names. |
+| `runtime_options.n_parallel` | 1 | Slots: requests the model serves at once (`-np`). Load-time. The context stays one request's; the KV cache is context × `n_parallel`. |
+| `runtime_options.kv_unified` | llama.cpp's default (off) | With `n_parallel` > 1, one KV buffer the slots share (`-kvu`). Load-time. |
 
 ### Config fields changed
 
@@ -103,6 +105,11 @@ llama.cpp tools may name them:
   chain always ends in a seeded random pick.
 - **`finish_reason: "length"`** when a local model's output stops at `max_tokens` (streaming and not); it was always
   `"stop"`.
+- **Parallel slots.** With `n_parallel` > 1 a model serves that many requests at once (the server's and the
+  library's); with the default 1 they queue as before. The fit check counts every slot's KV: each slot past the
+  first adds its KV at `context_scaling.base_context` (`base_context / 1024 × vram_per_1k_context_mb`) to
+  `min_vram_mb`, and the largest context offered is per slot, so a config that sets `n_parallel` may need a
+  smaller `default_context`. `GET /api/models/loaded` and `/api/stats` list each loaded model's `slots`.
 
 ### Chat templates, tool calls and structured output
 

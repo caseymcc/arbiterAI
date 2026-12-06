@@ -31,6 +31,7 @@ SlotEngine::SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex 
     m_slots.resize(std::max<uint32_t>(1, llama_n_seq_max(ctx)));
     for(size_t i=0; i<m_slots.size(); ++i)
         m_slots[i].id=static_cast<int>(i);
+    publishStatus();
     m_thread=std::thread(&SlotEngine::workerLoop, this);
 }
 
@@ -257,6 +258,7 @@ void SlotEngine::workerLoop()
         if(task)
         {
             task();
+            publishStatus();
             continue;
         }
         for(const std::shared_ptr<SlotJob> &job:starting)
@@ -267,6 +269,7 @@ void SlotEngine::workerLoop()
         }
         if(busy())
             step();
+        publishStatus();
     }
 
     // stopping: every job ends, those on a slot after the step they were in
@@ -289,6 +292,28 @@ void SlotEngine::workerLoop()
     // a task's waiter returns once it ran; with the engine stopped it does nothing
     for(std::function<void()> &pending:tasks)
         pending();
+    publishStatus();
+}
+
+std::vector<SlotStatus> SlotEngine::slotStatus() const
+{
+    std::lock_guard<std::mutex> lock(m_recordMutex);
+    return m_status;
+}
+
+void SlotEngine::publishStatus()
+{
+    std::lock_guard<std::mutex> lock(m_recordMutex);
+    m_status.resize(m_slots.size());
+    for(size_t i=0; i<m_slots.size(); ++i)
+    {
+        const Slot &slot=m_slots[i];
+        SlotStatus &status=m_status[i];
+        status.id=slot.id;
+        status.state=slot.state==SlotState::Prefill?"prefill":slot.state==SlotState::Generating?"generating":"idle";
+        status.jobId=slot.job?slot.job->jobId:0;
+        status.tokens=slot.state==SlotState::Idle?static_cast<int>(slot.record.size()):slot.nPast;
+    }
 }
 
 int SlotEngine::reuseLength(const Slot &slot, const SlotJob &job) const

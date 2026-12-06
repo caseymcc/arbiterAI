@@ -588,6 +588,7 @@ void InferenceScheduler::handOff(AcceleratorQueue &queue, const std::shared_ptr<
         return;
     }
 
+    generation->jobId=job->id;
     const int gpuIndex=queue.gpuIndex;
     generation->onStart=[raw, gpuIndex]()
     {

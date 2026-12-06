@@ -82,6 +82,16 @@ std::string joinIndices(const nlohmann::json &indices)
     return out;
 }
 
+/// A slot's state as the table shows it, and its colour.
+std::pair<std::string, gweni::Color> slotState(const std::string &state)
+{
+    if(state=="generating")
+        return {"Generating", palette::good};
+    if(state=="prefill")
+        return {"Prefill", palette::accent};
+    return {state=="idle"?"Idle":state, palette::muted};
+}
+
 std::string stageName(const std::string &stage)
 {
     static const std::map<std::string, std::string> names={
@@ -104,7 +114,7 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
 
     gweni::controls::Base *content=m_scroll->newChild<gweni::controls::Base>();
     content->setDock(gweni::DockPosition::Top);
-    content->setHeight(TopRowHeight+12+170+12+TableHeight+40+12+TableHeight+60+12+TableHeight+40);
+    content->setHeight(TopRowHeight+12+170+12+TableHeight+40+12+TableHeight+40+12+TableHeight+60+12+TableHeight+40);
 
     gweni::controls::Base *topRow=content->newChild<gweni::controls::Base>();
     topRow->setDock(gweni::DockPosition::Top);
@@ -148,6 +158,10 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
     m_models=addTable(models, TableHeight, {{"Model", 200}, {"Variant", 90}, {"State", 90}, {"Context", 90}, {"Max Context", 100},
         {"GPU(s)", 70}, {"VRAM (MB)", 160}, {"RAM (MB)", 80}, {"Pinned", 60}, {"Actions", 160}});
     setRows(m_models, {}, "No models loaded");
+
+    gweni::controls::Base *slots=addCard(content, "PARALLEL SLOTS", gweni::DockPosition::Top, 0, TableHeight+40);
+    m_slots=addTable(slots, TableHeight, {{"Model", 200}, {"Slot", 60}, {"State", 100}, {"Job", 80}, {"Tokens", 100}});
+    setRows(m_slots, {}, "No slots");
 
     gweni::controls::Base *requests=addCard(content, "ACTIVE REQUESTS", gweni::DockPosition::Top, 0, TableHeight+60);
     m_downloads=requests->newChild<gweni::controls::Base>();
@@ -461,6 +475,7 @@ void OverviewPanel::renderModels(const nlohmann::json &models)
         return;
     m_shownModels=shown;
 
+    renderSlots(models);
     m_models->clear();
     if(models.empty())
     {
@@ -525,6 +540,31 @@ void OverviewPanel::renderModels(const nlohmann::json &models)
         }
         row->setCellContents(9, actions);
     }
+}
+
+void OverviewPanel::renderSlots(const nlohmann::json &models)
+{
+    std::vector<std::vector<std::string>> rows;
+    std::vector<gweni::Color> colors;
+    for(const nlohmann::json &model:models)
+    {
+        if(!model.is_object() || !model.contains("slots") || !model["slots"].is_array())
+            continue;
+        for(const nlohmann::json &slot:model["slots"])
+        {
+            const std::pair<std::string, gweni::Color> state=slotState(text(slot, "state"));
+            const bool hasJob=slot.contains("job_id") && slot["job_id"].is_number();
+            rows.push_back({text(model, "model"),
+                "#"+formatFixed(number(slot, "id"), 0),
+                state.first,
+                hasJob?"#"+slot["job_id"].dump():"-",
+                formatThousands(static_cast<long long>(number(slot, "tokens_used")))});
+            colors.push_back(state.second);
+        }
+    }
+    setRows(m_slots, rows, "No slots");
+    for(int i=0; i<static_cast<int>(rows.size()); ++i)
+        m_slots->getRow(i)->getCell(2)->setTextColor(colors[i]);
 }
 
 bool OverviewPanel::reportFailure(const Response &response, const std::string &what)

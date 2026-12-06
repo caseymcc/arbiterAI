@@ -25,9 +25,22 @@ namespace arbiterAI
 class LlamaSampler;
 class MultimodalPrompt;
 
+/// One slot of a loaded model, as GET /api/models/loaded shows it.
+struct SlotStatus {
+    int id=0;
+    /// "idle", "prefill" or "generating"
+    std::string state;
+    /// The scheduler's job on the slot; 0 when idle, or for a library request.
+    uint64_t jobId=0;
+    /// The KV cells the slot holds; an idle slot keeps its last request's for cache_prompt.
+    int tokens=0;
+};
+
 /// One generation on a slot of a SlotEngine: what the caller gives it, and
 /// what it reports back once SlotEngine::run returns.
 struct SlotJob {
+    /// The scheduler's job id, shown in the slot's status; 0 for none.
+    uint64_t jobId=0;
     /// The prompt's tokens; with \p multimodal it is prefilled from its chunks instead.
     const std::vector<int32_t> *promptTokens=nullptr;
     const MultimodalPrompt *multimodal=nullptr;
@@ -109,6 +122,9 @@ public:
     /// The embedding of \p tokens, decoded on sequence 0 after every slot's
     /// KV cells are cleared, once no slot is busy.
     ErrorCode embed(const std::vector<int32_t> &tokens, std::vector<float> &embedding, std::string &errorDetail);
+
+    /// Each slot's state as of the engine's last step.
+    std::vector<SlotStatus> slotStatus() const;
 
 private:
     enum class SlotState {
@@ -194,6 +210,9 @@ private:
 
     bool busy() const;
 
+    /// Publishes the slots' state for slotStatus().
+    void publishStatus();
+
     llama_model *m_model;
     llama_context *m_ctx;
     llama_batch_ext *m_batch;
@@ -201,7 +220,8 @@ private:
     std::vector<Slot> m_slots; // the engine's thread's alone
 
     std::mutex m_mutex; // guards the queue, the tasks and m_stopping
-    mutable std::mutex m_recordMutex; // guards the slots' records against kvRecord's readers
+    mutable std::mutex m_recordMutex; // guards the slots' records and m_status against their readers
+    std::vector<SlotStatus> m_status;
     std::condition_variable m_cv;
     std::deque<std::shared_ptr<SlotJob>> m_queue;
     std::deque<std::function<void()>> m_tasks;

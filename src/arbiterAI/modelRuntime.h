@@ -5,6 +5,7 @@
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/modelFitCalculator.h"
 #include "arbiterAI/modelDownloader.h"
+#include "arbiterAI/slotEngine.h"
 
 #include <string>
 #include <vector>
@@ -92,6 +93,7 @@ struct LoadedModel {
     bool pinned=false;
     llama_model *llamaModel=nullptr;
     std::shared_ptr<SlotEngine> engine; // owns the llama_context and serves its slots; null in Ready and in getModelState(s)' copies
+    std::vector<SlotStatus> slots; // the engine's slots, in getModelState(s)' copies
     mtmd_context *mtmdCtx=nullptr; // the variant's projector (vision models), null otherwise
     RuntimeOptions activeOptions; // llama.cpp options active for this loaded model
     std::shared_ptr<ChatFormat> chatFormat; // the chat template (chat_template, else the GGUF's, else ChatML)

@@ -59,7 +59,8 @@ Components supporting local (llama.cpp) models — see [Local Model Management T
 
 - **[`HardwareDetector`](../src/arbiterAI/hardwareDetector.h)** — GPU/RAM/CPU detection (NVML + Vulkan)
 - **[`ModelRuntime`](../src/arbiterAI/modelRuntime.h)** — Multi-model loading, swap queueing, LRU eviction, load-failure classification
-- **[`InferenceScheduler`](../src/arbiterAI/inferenceScheduler.h)** — Inference pipeline used by the server for local models. HTTP threads submit jobs; a tokenizer thread loads the model and pre-tokenizes the prompt; per-accelerator worker threads run inference. Streaming tokens flow back to the HTTP thread through a `TokenChannel`, and jobs are cancelled on client disconnect. Active jobs are exposed at `/api/scheduler/jobs`.
+- **[`SlotEngine`](../src/arbiterAI/slotEngine.h)** — One per loaded llama.cpp model: owns its `llama_context` and serves its `n_parallel` slots on a thread of its own (see *Slot engine* below)
+- **[`InferenceScheduler`](../src/arbiterAI/inferenceScheduler.h)** — Inference pipeline used by the server for local models. HTTP threads submit jobs; a tokenizer thread loads the model and pre-tokenizes the prompt; per-accelerator worker threads hand each job to its model's `SlotEngine` and finish it when the engine reports back. Streaming tokens flow back to the HTTP thread through a `TokenChannel`, and jobs are cancelled on client disconnect. Active jobs are exposed at `/api/scheduler/jobs`.
 - **[`TelemetryCollector`](../src/arbiterAI/telemetryCollector.h)** — Inference stats and system snapshots
 - **Standalone Server** — Separate `arbiterAI-server` application providing an OpenAI-compatible API, model management endpoints, and a live stats dashboard (see [Server Guide](server.md))
 
@@ -552,9 +553,47 @@ Load-time options (KV types, flash attention, GPU layers, …) are not changed o
 
 Templated prompts are tokenized with special-token parsing, so the template's turn markers (`<|im_start|>`, …) are control tokens.
 
+#### Slot engine (`SlotEngine`, `LlamaGeneration`)
+
+Every local generation, the library's (`Llama::completion`, `streamingCompletion`) and the server's (the
+scheduler), runs on the loaded model's [`SlotEngine`](../src/arbiterAI/slotEngine.h). `ModelRuntime` creates it
+with the context (`LoadedModel::engine`; `getSlotEngine(model)`), and it owns the `llama_context`: its
+`llama_n_seq_max` sequences (`n_parallel`, `buildContextParams` makes `n_ctx` the per-request context times
+that) are its slots.
+
+- **Jobs.** A `SlotJob` carries the prompt (tokens, or a `MultimodalPrompt`), `cache_prompt`, `max_tokens`, the
+  sampler, `onToken` (each sampled token, before it is decoded; true ends the reply), `shouldAbort`, `onStart`
+  and `onFinish`. `Llama::prepareGeneration` builds a `LlamaGeneration`, the `SlotJob` that owns one request's
+  `LlamaSampler`, reply writer (the template's `ChatSession`, harmony or raw text) and token handling;
+  `complete(Success)` flushes the writer. `submit()` queues a job and ends it through `onFinish`, exactly once;
+  `run()` (used by `Llama::runInferenceWithTokens`) submits and waits, with the library path's 5-minute start
+  limit (`ServerOverloaded`) and the streaming `waitCallback` every 500 ms while it waits.
+- **The thread.** Each iteration it drops queued jobs whose `shouldAbort` is set, gives each queued job a slot
+  (`chooseSlot`: the idle slot whose KV record the prompt continues, else an empty one, else the least recently
+  used), and, holding the GPU lock (`ModelRuntime`'s inference mutex, so models take turns on the GPU) runs one
+  `step()`:
+  1. a slot whose job's `shouldAbort` is set ends `Cancelled` (a disconnect frees its slot at once);
+  2. an image chunk a slot's prefill has reached is evaluated alone, into the slot's `seq_id`
+     (`mtmd_helper_eval_chunk_single`);
+  3. one `llama_batch_ext`: the pending token of each generating slot, then prefill tokens, within `n_batch`;
+  4. `llama_process(DECODE)`;
+  5. each slot samples from its own output index of the batch.
+- **KV records.** Each slot keeps the record of the tokens its cells hold (an image's as ids from its hash) for
+  `cache_prompt`: `start()` keeps the prefix `kvPrefixReuseLength` / `multimodalReuseLength` allow and removes
+  the rest of the slot's sequence (with one slot, the whole cache is cleared as before). Records are written
+  under a mutex; `kvRecord(slot)` and `ModelRuntime::kvCacheTokens(model)` (slot 0) return copies.
+- **Status.** After each step the engine publishes `slotStatus()` (state, job id, tokens), which
+  `getModelState(s)` copy into `LoadedModel::slots` for `GET /api/models/loaded` and `/api/stats`. The copies
+  never carry the engine, so they never keep a context alive.
+- **Stopping.** `stop()` ends every job (`ModelNotLoaded`) and joins the thread. An unload, a move to Ready, an
+  eviction and Vulkan device-lost recovery (`reinitLlamaBackend`, which frees every loaded model first) stop the
+  engine before the model is freed, even while a request still holds it. `onFinish` must not take the runtime's
+  locks: the scheduler's only queues the job id for its accelerator thread.
+- **Embeddings** run as an exclusive task once no slot is busy (`embed`).
+
 #### Sampling (`LlamaSampler`)
 
-Both generation loops (`runInference`, `runInferenceWithTokens`) sample through
+Every generation samples through
 [`LlamaSampler`](../src/arbiterAI/llamaSampler.h), which wraps llama-common's `common_sampler`
 (`common_sampler_init` / `_sample` / `_accept`), the sampler llama-server uses. It is the only code that includes
 `<sampling.h>`; its header forward-declares `common_sampler`. Prompt tokens are accepted as not generated, sampled
@@ -577,8 +616,8 @@ The `sampling` group of the option registry (`SamplingGroup` in `runtimeOptions.
 once, by the request's names, with llama.cpp's defaults: the schema, the catalog (`"group": "sampling"`) and the
 dashboard's Config tab come from it, and `LlamaSamplingDefaultsTest.RegistryDefaultsAreLlamaCpps` checks the
 defaults and sampler names against `common_params_sampling`. `logit_bias` keys outside the vocabulary are ignored
-with a warning; `ignore_eos` adds a -inf bias on every end-of-generation token. Both loops set
-`Llama::lastFinishReason()`: `"length"` when they reach `max_tokens`, `"stop"` at an end-of-generation token, a
+with a warning; `ignore_eos` adds a -inf bias on every end-of-generation token. A generation sets
+`Llama::lastFinishReason()` (`LlamaGeneration::finishReason()`): `"length"` when they reach `max_tokens`, `"stop"` at an end-of-generation token, a
 harmony stop token or a stop sequence; `completion()` returns it and the scheduler copies it to
 `InferenceJob::finishReason`.
 

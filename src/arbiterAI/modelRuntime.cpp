@@ -1119,6 +1119,8 @@ std::vector<LoadedModel> ModelRuntime::getModelStates() const
     for(const auto &pair:m_models)
     {
         result.push_back(pair.second);
+        if(result.back().engine)
+            result.back().slots=result.back().engine->slotStatus();
         result.back().engine.reset();
     }
     return result;
@@ -1132,6 +1134,8 @@ std::optional<LoadedModel> ModelRuntime::getModelState(const std::string &model)
     if(it!=m_models.end())
     {
         LoadedModel state=it->second;
+        if(state.engine)
+            state.slots=state.engine->slotStatus();
         state.engine.reset();
         return state;
     }
