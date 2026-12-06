@@ -436,17 +436,34 @@ architecture b9204 rejected), `VIBEVOICE_MODEL_PATH`, and `WHISPER_MODEL_PATH` w
 (`mm ref get whisper-base-en-jfk`: `ggml-base.en.bin` and whisper.cpp's `jfk.wav`), and `SD_MODEL_PATH`
 (`mm ref get sd-turbo-q4-gguf`: SD-Turbo `sd_turbo_q4_0.gguf`).
 
-#### Reasoning budget (`<think>` models)
+#### Reasoning budget
 
-`RuntimeOptions::reasoningBudget` (`runtime_options.reasoning_budget`) limits the `<think>` block of local llama.cpp models:
+`RuntimeOptions::reasoningBudget` (`runtime_options.reasoning_budget`) limits the reasoning block of local llama.cpp
+models whose chat template has one (`ChatSession::supportsThinking()`: Qwen3's `<think>`, …). `LlamaSampler` turns
+it into llama.cpp's reasoning-budget sampler, part of `common_sampler`, as llama-server does: the start tag and
+the end tags come from the template (`ChatSession::thinkingStartTag()` / `thinkingEndTags()`), and the sampler is
+fed the generation prompt, so a template whose generation prompt already opens the block starts counting at the
+first token.
 
-- **unset (or negative):** no limit; prompts and output are unchanged.
-- **`0`:** thinking off. `Llama::tokenizePrompt` appends an empty `<think>\n\n</think>\n\n` block after the generation prompt.
-- **`N` > 0:** [`ReasoningBudget`](../src/arbiterAI/providers/reasoningBudget.h) follows the generated tokens. After N tokens inside the block (deferred to the end of a multi-byte UTF-8 character), both generation loops inject `\n</think>\n\n` (decoded into the KV cache, accepted by the sampler, appended to the result and the stream, counted as completion tokens) and go on sampling.
+- **unset (or negative):** no limit; no budget sampler.
+- **`0`:** thinking off: the template is rendered with `enable_thinking` false (Qwen3's closes an empty block in
+  the generation prompt), and the sampler forces the first end tag as soon as a block opens anyway. A template whose
+  generation prompt opens the block itself (`ChatSession::generationPromptOpensReasoning()`, llama.cpp's
+  `bailing-think`, #917) keeps thinking on, so no empty block is nested in it; the sampler closes it at the first
+  token (the forced sequence starts with the prompt's text after the start tag, which the sampler is fed).
+- **`N` > 0:** after N tokens inside the block (at the end of a UTF-8 character) the first end tag is forced, token
+  by token through the sampler, and the model goes on to its answer.
 
-It applies only to models whose vocabulary has `<think>` and `</think>` as single tokens; `ModelRuntime` detects them at load and stores the ids in `LoadedModel::thinkTokens`. A request reads the budget and the ids through `ModelRuntime::getReasoningBudget`, which copies nothing else (the KV token record is written by the generating thread). Generation starts inside a block only when the prompt ends with `<think>`. Other models and `api_format: harmony` models ignore it for every value, and the load logs that once.
+The forced tokens are sampled like any other, so they are in the KV cache, the reply and the completion tokens; the
+template's parser reads the closed block as `reasoning_content`. Templates without a reasoning block and
+`api_format: harmony` models (no `ChatSession`) ignore it for every value.
 
-The value comes from `LoadedModel::activeOptions`, read once when each request starts. `ArbiterAI::loadModel(model, variant, context, &options)` on a model that is already loaded re-resolves only the live options, `reasoningBudget` and the `sampling` group (model config merged with `options`), so a change applies live from the next request. Passing no key returns to the config's value. A call with `optionsOverride == nullptr` (every inference makes one to ensure the model is loaded) leaves it alone. Load-time options (KV types, flash attention, GPU layers, …) are not changed on a loaded model.
+The value comes from `LoadedModel::activeOptions`, read once when each request starts (the scheduler keeps it on
+the job from tokenization on). `ArbiterAI::loadModel(model, variant, context, &options)` on a model that is already
+loaded re-resolves only the live options, `reasoningBudget` and the `sampling` group (model config merged with
+`options`), so a change applies live from the next request. Passing no key returns to the config's value. A call
+with `optionsOverride == nullptr` (every inference makes one to ensure the model is loaded) leaves it alone.
+Load-time options (KV types, flash attention, GPU layers, …) are not changed on a loaded model.
 
 Templated prompts are tokenized with special-token parsing, so the template's turn markers (`<|im_start|>`, …) are control tokens.
 

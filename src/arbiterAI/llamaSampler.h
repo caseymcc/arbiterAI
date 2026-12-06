@@ -15,6 +15,8 @@ struct common_sampler;
 namespace arbiterAI
 {
 
+class ChatSession;
+
 /// The sampling group of the GGUF's general.sampling.* values, the ones
 /// llama.cpp reads: temperature, top_k, top_p, min_p, xtc_probability,
 /// xtc_threshold, repeat_penalty, repeat_last_n, mirostat, mirostat_tau,
@@ -48,8 +50,14 @@ bool isLlamaSamplerName(const std::string &name);
 class LlamaSampler {
 public:
     /// \p config: the loaded model's runtime options, whose sampling group
-    /// holds the model's defaults.
-    LlamaSampler(const llama_model *model, const CompletionRequest &request, const RuntimeOptions &config);
+    /// holds the model's defaults.  \p session (the request's, null with an
+    /// api_format override) adds its grammar and generation prompt; on a
+    /// template with a reasoning block, \p reasoningBudget 0 or more caps the
+    /// block with llama.cpp's reasoning-budget sampler: it starts counting at
+    /// the template's start tag (already in the generation prompt, or
+    /// generated) and, at the cap, forces the first end tag.
+    LlamaSampler(const llama_model *model, const CompletionRequest &request, const RuntimeOptions &config,
+        const ChatSession *session=nullptr, std::optional<int> reasoningBudget=std::nullopt);
     ~LlamaSampler();
 
     LlamaSampler(const LlamaSampler &)=delete;

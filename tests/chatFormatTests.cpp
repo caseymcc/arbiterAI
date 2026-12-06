@@ -472,6 +472,74 @@ TEST(ChatFormatTest, GptOssStreamedToolCallMatchesTheWholeParse)
     EXPECT_EQ(nlohmann::json::parse(arguments), nlohmann::json({{"city", "Paris"}}))<<arguments;
 }
 
+// ─── A generation prompt that opens the reasoning block (#917) ─
+
+namespace
+{
+
+/// Qwen3's template with its generation prompt opening <think>, as llama.cpp's
+/// bailing-think does.
+std::unique_ptr<ChatFormat> openBlockFormat()
+{
+    std::string jinja=readTemplate("Qwen-Qwen3-0.6B.jinja");
+    const std::string assistant="{{- '<|im_start|>assistant\\n' }}";
+    size_t at=jinja.find(assistant);
+    EXPECT_NE(at, std::string::npos);
+    jinja.replace(at, assistant.size(), "{{- '<|im_start|>assistant\\n<think>\\n' }}");
+
+    std::string error;
+    std::unique_ptr<ChatFormat> format=ChatFormat::fromTemplate(jinja, error, "", "<|im_end|>");
+    EXPECT_NE(format, nullptr)<<error;
+    return format;
+}
+
+} // namespace
+
+TEST(ChatFormatTest, AGenerationPromptThatOpensTheBlockIsSeen)
+{
+    std::unique_ptr<ChatFormat> format=openBlockFormat();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("hi"));
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_EQ(session->generationPrompt(), "<|im_start|>assistant\n<think>\n");
+    EXPECT_TRUE(session->generationPromptOpensReasoning());
+
+    // thinking off nests the template's empty block in the open one
+    ChatInputs off=askWith("hi");
+    off.enableThinking=false;
+    std::unique_ptr<ChatSession> nested=startSession(*format, off);
+    ASSERT_NE(nested, nullptr);
+    EXPECT_TRUE(nested->generationPromptOpensReasoning())<<nested->generationPrompt();
+}
+
+TEST(ChatFormatTest, ABalancedGenerationPromptDoesNotOpenTheBlock)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> on=startSession(*format, askWith("hi"));
+    ASSERT_NE(on, nullptr);
+    EXPECT_FALSE(on->generationPromptOpensReasoning())<<on->generationPrompt();
+
+    ChatInputs inputs=askWith("hi");
+    inputs.enableThinking=false;
+    std::unique_ptr<ChatSession> off=startSession(*format, inputs);
+    ASSERT_NE(off, nullptr);
+    EXPECT_FALSE(off->generationPromptOpensReasoning())<<off->generationPrompt();
+}
+
+TEST(ChatFormatTest, AReplyToAnOpenedBlockStartsAsReasoning)
+{
+    std::unique_ptr<ChatFormat> format=openBlockFormat();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("What is 2+2?"));
+    ASSERT_NE(session, nullptr);
+
+    Streamed streamed=streamByCharacter(*session, "The user asks for 2+2.\n</think>\n\nThe answer is 4.");
+    EXPECT_EQ(streamed.reasoning, "The user asks for 2+2.\n");
+    EXPECT_EQ(streamed.content, "The answer is 4.");
+}
+
 // ─── Stop strings and held-back text ─────────────────────────
 
 TEST(ChatFormatTest, AStopStringEndsTheReplyAndIsLeftOut)

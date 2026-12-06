@@ -1,4 +1,5 @@
 #include "arbiterAI/llamaSampler.h"
+#include "arbiterAI/chatFormat.h"
 
 #include <sampling.h>
 #include <spdlog/spdlog.h>
@@ -258,7 +259,8 @@ bool isLlamaSamplerName(const std::string &name)
     return types.size()==1&&std::find(chainSamplerTypes().begin(), chainSamplerTypes().end(), types[0])!=chainSamplerTypes().end();
 }
 
-LlamaSampler::LlamaSampler(const llama_model *model, const CompletionRequest &request, const RuntimeOptions &config):
+LlamaSampler::LlamaSampler(const llama_model *model, const CompletionRequest &request, const RuntimeOptions &config,
+    const ChatSession *session, std::optional<int> reasoningBudget):
     m_sampler(nullptr)
 {
     nlohmann::json fields;
@@ -271,6 +273,34 @@ LlamaSampler::LlamaSampler(const llama_model *model, const CompletionRequest &re
     }
 
     common_params_sampling params=samplingParams(model, withSamplingDefaults(request, config, ggufSamplingDefaults(model)));
+    if(session)
+    {
+        session->applySampling(params);
+        if(reasoningBudget.value_or(-1)>=0&&session->supportsThinking()&&!session->thinkingStartTag().empty())
+        {
+            const llama_vocab *vocab=llama_model_get_vocab(model);
+            params.reasoning_budget_tokens=reasoningBudget.value();
+            params.reasoning_budget_start=common_tokenize(vocab, session->thinkingStartTag(), false, true);
+            for(const std::string &tag:session->thinkingEndTags())
+                params.reasoning_budget_end.push_back(common_tokenize(vocab, tag, false, true));
+            params.reasoning_budget_forced=params.reasoning_budget_end.front();
+            if(session->generationPromptOpensReasoning())
+            {
+                // The sampler is fed the generation prompt: with budget 0 its
+                // start tag starts the forcing, and the prompt's text after the
+                // tag would count as the forced tokens. The forced sequence
+                // starts with that text, so the end tag is still generated.
+                const std::string &prompt=session->generationPrompt();
+                std::string tail=prompt.substr(prompt.rfind(session->thinkingStartTag())+session->thinkingStartTag().size());
+                if(reasoningBudget.value()==0&&!tail.empty())
+                {
+                    llama_tokens forced=common_tokenize(vocab, tail, false, true);
+                    forced.insert(forced.end(), params.reasoning_budget_forced.begin(), params.reasoning_budget_forced.end());
+                    params.reasoning_budget_forced=forced;
+                }
+            }
+        }
+    }
     m_sampler=common_sampler_init(model, params);
     if(!m_sampler)
         m_error="llama.cpp refused the request's sampling parameters";

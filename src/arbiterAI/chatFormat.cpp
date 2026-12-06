@@ -147,6 +147,22 @@ const std::vector<std::string> &ChatSession::thinkingEndTags() const
     return m_session->thinking_end_tags();
 }
 
+bool ChatSession::generationPromptOpensReasoning() const
+{
+    auto count=[this](const std::string &tag)
+    {
+        size_t found=0;
+        for(size_t at=generationPrompt().find(tag); !tag.empty()&&at!=std::string::npos; at=generationPrompt().find(tag, at+tag.size()))
+            ++found;
+        return found;
+    };
+
+    size_t closes=0;
+    for(const std::string &tag:thinkingEndTags())
+        closes+=count(tag);
+    return supportsThinking()&&count(thinkingStartTag())>closes;
+}
+
 const std::vector<std::string> &ChatSession::additionalStops() const
 {
     return m_session->additional_stops();

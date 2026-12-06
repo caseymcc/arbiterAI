@@ -2,7 +2,6 @@
 #define _ARBITERAI_INFERENCESCHEDULER_H_
 
 #include "arbiterAI/arbiterAI.h"
-#include "arbiterAI/providers/reasoningBudget.h"
 #include "arbiterAI/chatFormat.h"
 
 #include <string>
@@ -16,6 +15,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <chrono>
 #include <cstdint>
 
@@ -98,7 +98,7 @@ struct InferenceJob {
     std::string formattedPrompt;
 
     /// reasoning_budget read when the job was tokenized; kept for its whole run.
-    ReasoningBudget reasoningBudget;
+    std::optional<int> reasoningBudget;
 
     /// The rendered prompt's parser of the reply; null with api_format harmony.
     std::shared_ptr<ChatSession> chatSession;

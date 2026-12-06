@@ -402,7 +402,7 @@ void InferenceScheduler::tokenizerLoop()
 
         // Tokenize — this only reads llama_model/vocab (thread-safe, no context needed)
         Llama llamaProvider;
-        job->reasoningBudget=Llama::reasoningBudgetFor(job->request, *modelInfo);
+        job->reasoningBudget=runtime.getActiveOptions(job->request.model).reasoningBudget;
         ErrorCode tokenizeResult=llamaProvider.tokenizePrompt(
             llamaModel, job->request, *modelInfo, job->reasoningBudget, job->tokens, job->formattedPrompt,
             &job->chatSession);

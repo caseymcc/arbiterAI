@@ -28,7 +28,7 @@ std::vector<RuntimeOptionSpec> buildRegistry()
     specs.push_back({"no_mmap", "No mmap", &RuntimeOptions::noMmap, RuntimeOptionApply::LoadTime, nullptr, {}, {}, {},
         "Alias of load_mode (--no-mmap): true is load_mode none, false is mmap. load_mode wins when both are set."});
     specs.push_back({"reasoning_budget", "Reasoning Budget", &RuntimeOptions::reasoningBudget, RuntimeOptionApply::Live, nullptr, {}, -1, {},
-        "Token budget for the <think> block of local models with single-token <think>/</think> (a no-op for other models and harmony). Unset or -1: unlimited; 0: thinking off; N: the block is closed after N tokens. Applies live on a load call to a loaded model."});
+        "Token budget for the reasoning block of local models whose chat template has one, e.g. <think> (a no-op for other models and for api_format harmony). Unset or -1: unlimited; 0: thinking off, the block is closed as soon as it opens; N: the block is closed after N tokens. Applies live on a load call to a loaded model."});
     specs.push_back({"swa_full", "Full SWA Cache", &RuntimeOptions::swaFull, RuntimeOptionApply::LoadTime, nullptr, {}, {}, {},
         "Use full-size sliding window attention cache (--swa-full)."});
     specs.push_back({"n_gpu_layers", "GPU Layers", &RuntimeOptions::nGpuLayers, RuntimeOptionApply::LoadTime, 99, {}, 0, {},

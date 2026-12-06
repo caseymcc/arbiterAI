@@ -700,15 +700,15 @@ Load a model into VRAM for inference.
 
 **Runtime options on a loaded model.** Load-time options (`apply: load` in the catalog: everything but `reasoning_budget` and `sampling`) take effect only when the model is loaded, and again when a pinned model's context is recreated (`Ready` → `Loaded`), with the options it first loaded with. A load call on a model that is already loaded does not change them. `reasoning_budget` and the `sampling` options (`apply: live`) are the exception: such a call resolves them again (model config merged with this call's `runtime_options`), and the new values apply from the next request, with no reload. Leaving the key out returns to the config's value. A request that is already generating keeps the budget it started with.
 
-**`reasoning_budget`** limits the `<think>` block of local llama.cpp models:
+**`reasoning_budget`** limits the reasoning block (`<think>` on the Qwen3 family) of local llama.cpp models, through llama.cpp's reasoning-budget sampler, as llama-server's `--reasoning-budget`. The tags come from the model's chat template:
 
 | Value | Effect |
 |-------|--------|
-| unset or `-1` | No limit; prompts and output are unchanged. |
-| `0` | Thinking off: an empty `<think>\n\n</think>\n\n` block is appended after the generation prompt (what Qwen3-family templates do for `enable_thinking=false`). |
-| `N` > 0 | After N tokens inside the block (at the next complete UTF-8 character) the server injects `\n</think>\n\n`, and the model goes on to its answer. The injected text appears in the content and the stream, and its tokens count as completion tokens. |
+| unset or `-1` | No limit. |
+| `0` | Thinking off: the template renders its thinking-off prompt (`enable_thinking` false; Qwen3's closes an empty `<think>` block), and a block that opens anyway is closed at once, so `reasoning_content` is empty. |
+| `N` > 0 | After N tokens inside the block (at the next complete UTF-8 character) the end tag is forced and the model goes on to its answer. `reasoning_content` holds the N tokens; the forced end tag counts as completion tokens. |
 
-It applies only to models whose vocabulary has `<think>` and `</think>` as single tokens (e.g. the Qwen3 family), detected at load. For other models (Llama 3, Mistral, Qwen2.5, …) and for `api_format: harmony` models (gpt-oss, which keep `Reasoning: high`), it does nothing, whatever its value. Loading such a model with the option set logs once that it is ignored.
+A template whose generation prompt already opens the block counts from the first generated token. For models whose template has no reasoning block (Llama 3, Mistral, Qwen2.5, …) and for `api_format: harmony` models (gpt-oss, which keep `Reasoning: high`), it does nothing, whatever its value. Loading an `api_format: harmony` model with the option set logs once that it is ignored.
 
 ```bash
 curl -X POST http://localhost:8080/api/models/qwen3-8b/load \

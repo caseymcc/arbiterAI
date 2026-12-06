@@ -18,6 +18,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <iostream>
 #include <regex>
 #include <set>
@@ -928,6 +930,20 @@ protected:
         return job;
     }
 
+    /// The session the request on \p name starts, as the scheduler's tokenizer starts it.
+    std::shared_ptr<ChatSession> startSession(const std::string &name)
+    {
+        std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(name);
+        EXPECT_TRUE(info.has_value());
+        Llama llama;
+        std::vector<int32_t> tokens;
+        std::string formatted;
+        std::shared_ptr<ChatSession> session;
+        EXPECT_EQ(llama.tokenizePrompt(ModelRuntime::instance().getLlamaModel(name), request(name), *info,
+            ModelRuntime::instance().getActiveOptions(name).reasoningBudget, tokens, formatted, &session), ErrorCode::Success);
+        return session;
+    }
+
     int tokenCount(const std::string &name, const std::string &text)
     {
         const llama_vocab *vocab=llama_model_get_vocab(ModelRuntime::instance().getLlamaModel(name));
@@ -935,16 +951,16 @@ protected:
     }
 };
 
-TEST_F(LlamaReasoningBudgetTest, ThinkModelIsDetectedAtLoad)
+TEST_F(LlamaReasoningBudgetTest, TheBlocksTagsComeFromTheTemplate)
 {
     if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
         GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
     ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
 
-    std::optional<LoadedModel> state=ModelRuntime::instance().getModelState(THINK_MODEL_NAME);
-    ASSERT_TRUE(state.has_value());
-    EXPECT_TRUE(state->thinkTokens.valid());
-    EXPECT_NE(state->thinkTokens.open, state->thinkTokens.close);
+    std::shared_ptr<ChatSession> session=startSession(THINK_MODEL_NAME);
+    ASSERT_NE(session, nullptr);
+    EXPECT_TRUE(session->supportsThinking());
+    EXPECT_EQ(session->thinkingStartTag(), "<think>");
 }
 
 TEST_F(LlamaReasoningBudgetTest, ZeroTurnsThinkingOffOnALoadedModel)
@@ -975,8 +991,9 @@ TEST_F(LlamaReasoningBudgetTest, ZeroTurnsThinkingOffOnTheSchedulerPath)
 
     std::shared_ptr<InferenceJob> job=schedule(THINK_MODEL_NAME);
     EXPECT_EQ(job->result, ErrorCode::Success);
-    EXPECT_EQ(job->resultText.find("</think>"), std::string::npos)<<job->resultText;
-    EXPECT_NE(job->resultText.find("391"), std::string::npos)<<job->resultText;
+    EXPECT_TRUE(job->reply.reasoningContent.empty())<<job->resultText;
+    EXPECT_EQ(job->reply.content.find("</think>"), std::string::npos)<<job->resultText;
+    EXPECT_NE(job->reply.content.find("391"), std::string::npos)<<job->resultText;
     EXPECT_LT(job->completionTokens.load(), 40);
 }
 
@@ -993,7 +1010,7 @@ TEST_F(LlamaReasoningBudgetTest, CapClosesTheBlockThenAnswers)
     EXPECT_FALSE(capped.text.empty())<<capped.reasoningContent;
     EXPECT_EQ(capped.text.find("</think>"), std::string::npos)<<capped.text;
 
-    // the injected close is counted: completion tokens are what the KV cache
+    // the forced end tag is counted: completion tokens are what the KV cache
     // holds beyond the prompt
     std::vector<int32_t> *kv=ModelRuntime::instance().kvCacheTokens(THINK_MODEL_NAME);
     ASSERT_NE(kv, nullptr);
@@ -1019,12 +1036,11 @@ TEST_F(LlamaReasoningBudgetTest, TemplateMarkersAreTokenizedAsControlTokens)
     ASSERT_EQ(llama_tokenize(vocab, "<|im_start|>", 12, &imStart, 1, false, true), 1);
 
     Llama llama;
-    ReasoningBudget budget;
     std::vector<int32_t> tokens;
     std::string formatted;
     std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(NOTHINK_MODEL_NAME);
     ASSERT_TRUE(info.has_value());
-    ASSERT_EQ(llama.tokenizePrompt(model, request(NOTHINK_MODEL_NAME), *info, budget, tokens, formatted), ErrorCode::Success);
+    ASSERT_EQ(llama.tokenizePrompt(model, request(NOTHINK_MODEL_NAME), *info, std::nullopt, tokens, formatted), ErrorCode::Success);
     EXPECT_NE(std::find(tokens.begin(), tokens.end(), imStart), tokens.end())<<formatted;
 
     CompletionResponse response=complete(NOTHINK_MODEL_NAME);
@@ -1032,12 +1048,14 @@ TEST_F(LlamaReasoningBudgetTest, TemplateMarkersAreTokenizedAsControlTokens)
     EXPECT_NE(response.text.find("391"), std::string::npos)<<response.text;
 }
 
-TEST_F(LlamaReasoningBudgetTest, ModelWithoutThinkTokensIgnoresTheBudget)
+TEST_F(LlamaReasoningBudgetTest, ATemplateWithoutAReasoningBlockIgnoresTheBudget)
 {
     if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
         GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
     ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
-    EXPECT_FALSE(ModelRuntime::instance().getModelState(NOTHINK_MODEL_NAME)->thinkTokens.valid());
+    std::shared_ptr<ChatSession> session=startSession(NOTHINK_MODEL_NAME);
+    ASSERT_NE(session, nullptr);
+    EXPECT_FALSE(session->supportsThinking());
     CompletionResponse unset=complete(NOTHINK_MODEL_NAME);
 
     for(int budget:{0, 8})
@@ -1048,6 +1066,79 @@ TEST_F(LlamaReasoningBudgetTest, ModelWithoutThinkTokensIgnoresTheBudget)
         EXPECT_EQ(response.usage.prompt_tokens, unset.usage.prompt_tokens)<<"budget "<<budget;
         EXPECT_EQ(response.usage.completion_tokens, unset.usage.completion_tokens)<<"budget "<<budget;
     }
+}
+
+// #917: a template whose generation prompt already opens the block (as
+// llama.cpp's bailing-think does). Qwen3's own template with "<think>\n" at the
+// end of its generation prompt: the budget sampler starts counting at the
+// first generated token, and budget 0 closes that block instead of nesting another.
+
+class LlamaOpenBlockBudgetTest : public LlamaReasoningBudgetTest {
+protected:
+    ErrorCode loadOpenBlock(std::optional<int> budget)
+    {
+        std::ifstream file(std::string(ARBITERAI_TEST_DATA_DIR)+"/chatTemplates/Qwen-Qwen3-0.6B.jinja");
+        std::stringstream text;
+        text<<file.rdbuf();
+        std::string jinja=text.str();
+        const std::string assistant="{{- '<|im_start|>assistant\\n' }}";
+        size_t at=jinja.find(assistant);
+        EXPECT_NE(at, std::string::npos);
+        jinja.replace(at, assistant.size(), "{{- '<|im_start|>assistant\\n<think>\\n' }}");
+
+        RuntimeOptions options;
+        options.chatTemplate=jinja;
+        options.reasoningBudget=budget;
+        return ArbiterAI::instance().loadModel(THINK_MODEL_NAME, "test", 4096, &options);
+    }
+};
+
+TEST_F(LlamaOpenBlockBudgetTest, TheGenerationPromptOpensTheBlock)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadOpenBlock(std::nullopt), ErrorCode::Success);
+
+    std::shared_ptr<ChatSession> session=startSession(THINK_MODEL_NAME);
+    ASSERT_NE(session, nullptr);
+    EXPECT_EQ(session->generationPrompt(), "<|im_start|>assistant\n<think>\n");
+    EXPECT_TRUE(session->supportsThinking());
+
+    // unlimited: the model thinks inside the block the prompt opened
+    CompletionResponse response=complete(THINK_MODEL_NAME);
+    EXPECT_GT(tokenCount(THINK_MODEL_NAME, response.reasoningContent), 40)<<response.reasoningContent;
+    EXPECT_EQ(response.text.find("think>"), std::string::npos)<<response.text;
+}
+
+TEST_F(LlamaOpenBlockBudgetTest, ZeroClosesTheBlockThePromptOpened)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadOpenBlock(0), ErrorCode::Success);
+
+    // the block the generation prompt opened is not nested in another
+    std::shared_ptr<ChatSession> session=startSession(THINK_MODEL_NAME);
+    ASSERT_NE(session, nullptr);
+    EXPECT_EQ(session->generationPrompt(), "<|im_start|>assistant\n<think>\n");
+
+    CompletionResponse off=complete(THINK_MODEL_NAME);
+    EXPECT_TRUE(off.reasoningContent.find_first_not_of(" \n")==std::string::npos)<<off.reasoningContent;
+    EXPECT_EQ(off.text.find("think>"), std::string::npos)<<off.text;
+    EXPECT_NE(off.text.find("391"), std::string::npos)<<off.text;
+    EXPECT_LT(off.usage.completion_tokens, 40);
+}
+
+TEST_F(LlamaOpenBlockBudgetTest, TheCapCountsFromTheFirstGeneratedToken)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    const int cap=32;
+    ASSERT_EQ(loadOpenBlock(cap), ErrorCode::Success);
+
+    CompletionResponse capped=complete(THINK_MODEL_NAME);
+    EXPECT_NEAR(tokenCount(THINK_MODEL_NAME, capped.reasoningContent), cap, 4)<<capped.reasoningContent;
+    EXPECT_FALSE(capped.text.empty())<<capped.reasoningContent;
+    EXPECT_EQ(capped.text.find("think>"), std::string::npos)<<capped.text;
 }
 
 // ─── chat templates on a real model ─────────────────────────────────────
@@ -1150,10 +1241,9 @@ TEST_F(LlamaChatTemplateTest, AConfigChatTemplateRendersThePrompt)
     std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(THINK_MODEL_NAME);
     ASSERT_TRUE(info.has_value());
     Llama llama;
-    ReasoningBudget budget;
     std::vector<int32_t> tokens;
     std::string formatted;
-    ASSERT_EQ(llama.tokenizePrompt(model, request(THINK_MODEL_NAME), *info, budget, tokens, formatted), ErrorCode::Success);
+    ASSERT_EQ(llama.tokenizePrompt(model, request(THINK_MODEL_NAME), *info, std::nullopt, tokens, formatted), ErrorCode::Success);
     EXPECT_EQ(formatted, "<|im_start|>user\nQ: "+BUDGET_PROMPT+"<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
 
     // the config's template closes the block, so the model answers without thinking

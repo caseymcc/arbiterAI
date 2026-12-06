@@ -5,7 +5,6 @@
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/modelFitCalculator.h"
 #include "arbiterAI/modelDownloader.h"
-#include "arbiterAI/providers/reasoningBudget.h"
 
 #include <string>
 #include <vector>
@@ -92,7 +91,6 @@ struct LoadedModel {
     llama_model *llamaModel=nullptr;
     llama_context *llamaCtx=nullptr;
     RuntimeOptions activeOptions; // llama.cpp options active for this loaded model
-    ThinkTokens thinkTokens; // single-token <think>/</think> ids, invalid when the vocab has none
     std::shared_ptr<ChatFormat> chatFormat; // the chat template (chat_template, else the GGUF's, else ChatML)
     std::vector<int32_t> kvCacheTokens; // tokens currently in llamaCtx's KV cache (seq 0), for cache_prompt prefix reuse
 };
@@ -168,11 +166,6 @@ public:
     /// Get the state of a specific model.
     /// @return nullopt if the model is not tracked.
     std::optional<LoadedModel> getModelState(const std::string &model) const;
-
-    /// The model's active reasoning_budget and think tokens, read without
-    /// copying the rest of its state (safe while it is generating).
-    /// @return a disabled budget if the model is not tracked.
-    ReasoningBudget getReasoningBudget(const std::string &model) const;
 
     /// The runtime options active for a loaded model (its config merged with
     /// the load call's); empty when it is not loaded.

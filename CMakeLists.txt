@@ -160,8 +160,6 @@ set(arbiterai_src
     ./src/arbiterAI/providers/deepseek.cpp
     ./src/arbiterAI/providers/mock.h
     ./src/arbiterAI/providers/mock.cpp
-    ./src/arbiterAI/providers/reasoningBudget.h
-    ./src/arbiterAI/providers/reasoningBudget.cpp
     ./src/arbiterAI/thinkTags.h
     ./src/arbiterAI/thinkTags.cpp
    ./src/arbiterAI/providers/openrouter.h
@@ -333,7 +331,6 @@ endif()
         tests/chatClientTests.cpp
         tests/providerTests.cpp
         tests/mockProviderTests.cpp
-        tests/reasoningBudgetTests.cpp
         tests/thinkTagsTests.cpp
         tests/runtimeOptionsTests.cpp
         tests/hardwareDetectorTests.cpp

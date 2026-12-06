@@ -85,6 +85,10 @@ public:
     const std::vector<std::string> &thinkingEndTags() const;
     bool supportsThinking() const { return !thinkingEndTags().empty(); }
 
+    /// Whether the generation prompt leaves a reasoning block open: it has more
+    /// start tags than end tags, so the reply starts inside the block.
+    bool generationPromptOpensReasoning() const;
+
     /// Stop strings the template declares beyond the vocab's end-of-generation tokens.
     const std::vector<std::string> &additionalStops() const;
 
