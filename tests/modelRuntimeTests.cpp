@@ -4,6 +4,7 @@
 #include "arbiterAI/storageManager.h"
 #include <gtest/gtest.h>
 #include <fstream>
+#include <sstream>
 #include <filesystem>
 #include <chrono>
 #include <cstdlib>
@@ -903,6 +904,62 @@ TEST_F(ModelRuntimeTest, ExitAfterDownloadDoesNotAbort)
             std::exit(0);
         },
         ::testing::ExitedWithCode(0), "");
+}
+
+// ─── llama.cpp log scraping on captured b12977 text ──────────────────────
+// tests/data/llamaLogs/b12977/README.md says how each log was captured.
+
+static std::string capturedLlamaLog(const std::string &name)
+{
+    std::ifstream file(std::string(ARBITERAI_TEST_DATA_DIR)+"/llamaLogs/b12977/"+name+".log");
+    std::stringstream text;
+    text<<file.rdbuf();
+    EXPECT_FALSE(text.str().empty())<<"missing captured log "<<name;
+    return text.str();
+}
+
+static LoadFailureReason classifyCaptured(const std::string &name)
+{
+    return ModelRuntime::instance().classifyLoadFailure(capturedLlamaLog(name), "m", "/models/m.gguf", 4096).reason;
+}
+
+TEST(LlamaLoadFailureClassification, UnknownArchitectureIsUnsupportedArch)
+{
+    EXPECT_STREQ(loadFailureReasonToString(classifyCaptured("unsupported_arch")), "unsupported_arch");
+}
+
+TEST(LlamaLoadFailureClassification, TruncatedFileIsFileCorrupt)
+{
+    EXPECT_STREQ(loadFailureReasonToString(classifyCaptured("file_corrupt_truncated")), "file_corrupt");
+}
+
+TEST(LlamaLoadFailureClassification, BadMagicIsFileCorrupt)
+{
+    EXPECT_STREQ(loadFailureReasonToString(classifyCaptured("file_corrupt_magic")), "file_corrupt");
+}
+
+TEST(LlamaLoadFailureClassification, AllocationFailureIsInsufficientVram)
+{
+    EXPECT_STREQ(loadFailureReasonToString(classifyCaptured("insufficient_vram")), "insufficient_vram");
+}
+
+TEST(LlamaLoadFailureClassification, ContextBeyondTrainingThatFailsToAllocateIsContextTooLarge)
+{
+    EXPECT_STREQ(loadFailureReasonToString(classifyCaptured("context_too_large")), "context_too_large");
+}
+
+TEST(LlamaLoadLogParsing, BufferSizesAndGraphSplitsAreFound)
+{
+    LoadedModel entry;
+    ModelRuntime::instance().parseDeviceAllocations(entry, capturedLlamaLog("load_ok"));
+
+    ASSERT_EQ(entry.deviceAllocations.count("Vulkan0"), 1u);
+    const DeviceAllocation &gpu=entry.deviceAllocations.at("Vulkan0");
+    EXPECT_EQ(gpu.modelBufferMb, 604);
+    EXPECT_EQ(gpu.kvCacheBufferMb, 448);
+    EXPECT_EQ(gpu.computeBufferMb, 313);
+    EXPECT_EQ(gpu.totalMb, 604+448+313);
+    EXPECT_EQ(entry.graphSplits, 2);
 }
 
 } // namespace arbiterAI

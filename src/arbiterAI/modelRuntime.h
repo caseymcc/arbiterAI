@@ -235,6 +235,18 @@ public:
     /// Cleared at the start of each loadModel() call.
     LoadErrorDetail getLastLoadError() const;
 
+    /// Parse per-device buffer allocations from llama.cpp log output.
+    /// Public so tests can feed it captured llama.cpp log text.
+    void parseDeviceAllocations(LoadedModel &entry, const std::string &logOutput);
+
+    /// Analyze captured llama.cpp log to classify the failure reason.
+    /// Public so tests can feed it captured llama.cpp log text.
+    LoadErrorDetail classifyLoadFailure(
+        const std::string &llamaLog,
+        const std::string &model,
+        const std::string &filePath,
+        int contextSize) const;
+
     /// Called from the llama.cpp log callback to append captured text.
     /// Public so the C-style callback can reach it; not intended for external use.
     void appendLlamaLog(const char *text);
@@ -298,9 +310,6 @@ private:
     /// Free llama.cpp resources for a model.
     void freeLlamaModel(LoadedModel &entry);
 
-    /// Parse per-device buffer allocations from llama.cpp log output.
-    void parseDeviceAllocations(LoadedModel &entry, const std::string &logOutput);
-
     /// Download a model file synchronously.
     /// @return true on success, false on failure.
     bool downloadModelFile(
@@ -356,12 +365,6 @@ private:
     void beginLlamaLogCapture();
     void endLlamaLogCapture();
 
-    /// Analyze captured llama.cpp log to classify the failure reason.
-    LoadErrorDetail classifyLoadFailure(
-        const std::string &llamaLog,
-        const std::string &model,
-        const std::string &filePath,
-        int contextSize) const;
 };
 
 } // namespace arbiterAI

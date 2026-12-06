@@ -239,7 +239,8 @@ LoadErrorDetail ModelRuntime::classifyLoadFailure(
         logLower.find("unexpected end")!=std::string::npos||
         logLower.find("truncated")!=std::string::npos||
         logLower.find("invalid header")!=std::string::npos||
-        logLower.find("bad magic")!=std::string::npos)
+        logLower.find("bad magic")!=std::string::npos||
+        logLower.find("corrupted or incomplete")!=std::string::npos)
     {
         detail.reason=LoadFailureReason::FileCorrupt;
         detail.summary="Model file appears corrupt or truncated: "+filePath;
@@ -263,6 +264,20 @@ LoadErrorDetail ModelRuntime::classifyLoadFailure(
             "If this persists, restart the server. Possible causes: GPU overheating, "
             "driver bug, or another process crashing the GPU.";
         detail.action="reinit_backend";
+        detail.recoverable=true;
+        return detail;
+    }
+
+    // A context beyond the model's training context that then fails to
+    // allocate: llama.cpp only warns "n_ctx_seq (N) > n_ctx_train (M)".
+    if(logLower.find("> n_ctx_train")!=std::string::npos&&
+        logLower.find("failed to allocate")!=std::string::npos)
+    {
+        detail.reason=LoadFailureReason::ContextTooLarge;
+        detail.summary="Requested context size "+std::to_string(contextSize)+" exceeds model or hardware limits";
+        detail.suggestion="Use a smaller context size. The model may support a maximum context window smaller "
+            "than what was requested.";
+        detail.action="reduce_context";
         detail.recoverable=true;
         return detail;
     }
@@ -294,19 +309,6 @@ LoadErrorDetail ModelRuntime::classifyLoadFailure(
         detail.reason=LoadFailureReason::InsufficientRam;
         detail.summary="Insufficient system RAM to load model";
         detail.suggestion="Close other applications, unload other models, or use a smaller quantization variant.";
-        detail.action="reduce_context";
-        detail.recoverable=true;
-        return detail;
-    }
-
-    // Check for context size issues
-    if(logLower.find("n_ctx")!=std::string::npos&&
-        (logLower.find("too large")!=std::string::npos||logLower.find("exceeds")!=std::string::npos))
-    {
-        detail.reason=LoadFailureReason::ContextTooLarge;
-        detail.summary="Requested context size "+std::to_string(contextSize)+" exceeds model or hardware limits";
-        detail.suggestion="Use a smaller context size. The model may support a maximum context window smaller "
-            "than what was requested.";
         detail.action="reduce_context";
         detail.recoverable=true;
         return detail;
@@ -2174,8 +2176,9 @@ void ModelRuntime::parseDeviceAllocations(LoadedModel &entry, const std::string 
     std::regex kvBufRe(R"(llama_kv_cache:\s+(\S+)\s+KV buffer size\s*=\s*([\d.]+)\s*MiB)");
     // Parse: "sched_reserve:    Vulkan1 compute buffer size =   801.28 MiB"
     std::regex computeBufRe(R"(sched_reserve:\s+(\S+)\s+compute buffer size\s*=\s*([\d.]+)\s*MiB)");
-    // Parse: "sched_reserve: graph splits = 2"
-    std::regex graphSplitsRe(R"(sched_reserve:\s+graph splits\s*=\s*(\d+))");
+    // Parse: "sched_reserve: graph: nodes = 989, splits = 2, input objects = 4, input tensors = 9"
+    // and "sched_reserve: graph (pp bs=512, tg bs=1): nodes = 989 / 985, splits = 2 / 2, ..."
+    std::regex graphSplitsRe(R"(sched_reserve:\s+graph\b.*\bsplits\s*=\s*(\d+))");
 
     std::istringstream stream(logOutput);
     std::string line;

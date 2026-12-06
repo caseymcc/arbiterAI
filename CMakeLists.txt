@@ -317,6 +317,8 @@ endif()
             tests/llamaProviderTests.cpp
             tests/inferenceSchedulerTests.cpp
         )
+        target_compile_definitions(arbiterai_tests PRIVATE
+            ARBITERAI_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     endif()
 
     if(ARBITERAI_ENABLE_WHISPER)
