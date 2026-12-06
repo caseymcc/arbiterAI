@@ -394,13 +394,19 @@ Neither is in llama's CMake export set: `CMakeLists.txt` finds them with `find_p
 VibeVoice ([`vcpkg/custom_ports/vibevoice-cpp`](../vcpkg/custom_ports/vibevoice-cpp)) is pinned to a commit and built
 against this ggml (`VIBEVOICE_USE_SYSTEM_GGML`). Our changes for the ggml 1.x API are `.patch` files in the port.
 
+whisper.cpp ([`vcpkg/custom_ports/whisper-cpp`](../vcpkg/custom_ports/whisper-cpp), off by default:
+`ARBITERAI_ENABLE_WHISPER`) is pinned to master commit **1978877** (2026-12-01, whisper 1.9.6-dev; no release is on
+ggml 1.2 yet). It is built against this ggml through upstream's `WHISPER_USE_SYSTEM_GGML`, so it compiles against the
+installed ggml headers and builds none of its bundled ggml. It needs no patches on ggml 1.2.0.
+
 Load-failure classification (`ModelRuntime::classifyLoadFailure`) and the buffer sizes in `/api/models/loaded`
 (`ModelRuntime::parseDeviceAllocations`) scrape llama.cpp's log text. Their tests run on real b12977 logs in
 [`tests/data/llamaLogs/b12977`](../tests/data/llamaLogs/b12977). When the build changes, capture its text again.
 
 Real-model tests take their GGUFs from environment variables and skip without them:
 `NOTHINK_MODEL_PATH` (Qwen2.5-1.5B-Instruct), `THINK_MODEL_PATH` (Qwen3-0.6B), `LFM3_MODEL_PATH` (LFM3-1.7B, an
-architecture b9204 rejected) and `VIBEVOICE_MODEL_PATH`.
+architecture b9204 rejected), `VIBEVOICE_MODEL_PATH`, and `WHISPER_MODEL_PATH` with `WHISPER_AUDIO_PATH`
+(`mm ref get whisper-base-en-jfk`: `ggml-base.en.bin` and whisper.cpp's `jfk.wav`).
 
 #### Reasoning budget (`<think>` models)
 

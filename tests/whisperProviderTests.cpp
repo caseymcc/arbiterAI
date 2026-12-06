@@ -4,7 +4,8 @@
  *
  * Only compiled when ARBITERAI_ENABLE_WHISPER is on. Tests that need a real
  * model file skip when WHISPER_MODEL_PATH is unset or the file is absent, so
- * the suite stays green in environments without whisper weights.
+ * the suite stays green in environments without whisper weights. The
+ * known-clip test also needs WHISPER_AUDIO_PATH (whisper.cpp's samples/jfk.wav).
  */
 
 #include "arbiterAI/providers/whisper.h"
@@ -13,8 +14,12 @@
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <cstdlib>
+#include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <vector>
 
 namespace arbiterAI
@@ -122,6 +127,33 @@ TEST_F(WhisperProviderTest, TranscribeSilence)
     EXPECT_EQ(provider.transcribe(req, model, resp), ErrorCode::Success);
     EXPECT_EQ(resp.provider, "whisper");
     EXPECT_NEAR(resp.duration, 1.0, 0.01);
+}
+
+// whisper.cpp's samples/jfk.wav transcribes to the words it speaks.
+TEST_F(WhisperProviderTest, TranscribeKnownClip)
+{
+    if(!model.filePath.has_value() || !std::filesystem::exists(model.filePath.value()))
+        GTEST_SKIP() << "WHISPER_MODEL_PATH not set or file missing";
+    const char *audioPath=std::getenv("WHISPER_AUDIO_PATH");
+    if(!audioPath || !std::filesystem::exists(audioPath))
+        GTEST_SKIP() << "WHISPER_AUDIO_PATH not set or file missing";
+
+    std::ifstream file(audioPath, std::ios::binary);
+    AudioTranscriptionRequest req;
+    req.model=model.model;
+    req.language="en";
+    req.audio.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+
+    AudioTranscriptionResponse resp;
+    ASSERT_EQ(provider.transcribe(req, model, resp), ErrorCode::Success);
+
+    std::string text=resp.text;
+    std::transform(text.begin(), text.end(), text.begin(),
+        [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
+    EXPECT_NE(text.find("ask not what your country can do for you"), std::string::npos) << resp.text;
+    EXPECT_NE(text.find("what you can do for your country"), std::string::npos) << resp.text;
+    EXPECT_FALSE(resp.segments.empty());
+    EXPECT_NEAR(resp.duration, 11.0, 0.1);
 }
 
 } // namespace arbiterAI
