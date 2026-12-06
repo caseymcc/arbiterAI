@@ -177,7 +177,7 @@ llama_context_params buildContextParams(const RuntimeOptions &options, uint32_t 
     return params;
 }
 
-std::string describeLlamaParams(const llama_model_params &model, const llama_context_params &context)
+std::string describeModelParams(const llama_model_params &model)
 {
     std::ostringstream out;
     out<<"ngl="<<model.n_gpu_layers
@@ -199,7 +199,13 @@ std::string describeLlamaParams(const llama_model_params &model, const llama_con
     {
         out<<"auto";
     }
-    out<<", n_ctx="<<context.n_ctx
+    return out.str();
+}
+
+std::string describeContextParams(const llama_context_params &context)
+{
+    std::ostringstream out;
+    out<<"n_ctx="<<context.n_ctx
         <<", n_batch="<<context.n_batch
         <<", n_ubatch="<<context.n_ubatch
         <<", n_threads="<<context.n_threads

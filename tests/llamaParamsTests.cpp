@@ -50,7 +50,7 @@ TEST(LlamaParamsTest, ModelParamsCarryEveryModelOption)
     EXPECT_FLOAT_EQ(model.tensor_split[0], 3.0f);
     EXPECT_FLOAT_EQ(model.tensor_split[1], 1.0f);
 
-    const std::string described=describeLlamaParams(model, buildContextParams(options, 1024));
+    const std::string described=describeModelParams(model);
     EXPECT_NE(described.find("ngl=12, load_mode=mlock, split_mode=none, main_gpu=1, tensor_split=[3,1]"), std::string::npos)<<described;
 }
 

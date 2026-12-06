@@ -32,8 +32,10 @@ ggml_type kvCacheType(const std::string &name);
 /// process when it builds such a context. Empty when all of them can.
 std::string deviceWithoutKvCacheType(ggml_type type, ggml_backend_dev_t *devices);
 
-/// The effective settings of \p model and \p context, as the load log shows them.
-std::string describeLlamaParams(const llama_model_params &model, const llama_context_params &context);
+/// The effective settings of \p model, as the load log shows them.
+std::string describeModelParams(const llama_model_params &model);
+/// The effective settings of \p context, as the load log shows them.
+std::string describeContextParams(const llama_context_params &context);
 
 } // namespace arbiterAI
 

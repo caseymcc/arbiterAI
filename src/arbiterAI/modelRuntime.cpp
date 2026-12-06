@@ -420,7 +420,7 @@ ErrorCode ModelRuntime::loadModel(
                 llama_context_params cparams=buildContextParams(it->second.activeOptions,
                     static_cast<uint32_t>(it->second.contextSize));
                 spdlog::info("Recreating the llama context of model '{}' ({})", model,
-                    describeLlamaParams(llama_model_default_params(), cparams));
+                    describeContextParams(cparams));
 
                 it->second.llamaCtx=llama_init_from_model(it->second.llamaModel, cparams);
                 if(!it->second.llamaCtx)
@@ -2097,7 +2097,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
 
         spdlog::info("llama.cpp model loaded: {} (context={}, maxContext={}, {}, backend_filter={}) runtime_options={}",
             model, entry.contextSize, entry.maxContextSize,
-            describeLlamaParams(mparams, cparams),
+            describeModelParams(mparams)+", "+describeContextParams(cparams),
             backendPriority.empty()?"all":[&]()
             {
                 std::string s;
