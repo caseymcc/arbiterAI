@@ -374,6 +374,34 @@ The provider system abstracts LLM backends using a strategy pattern.
 
 [`Llama`](../src/arbiterAI/providers/llama.h) delegates to [`LlamaInterface`](../src/arbiterAI/providers/llamaInterface.h) for local model inference via llama.cpp. Currently disabled in the build. See the [Local Model Management Task](tasks/local_model_management.md) for the planned refactor into `ModelRuntime` with multi-model and multi-GPU support.
 
+#### llama.cpp build
+
+llama.cpp comes from our vcpkg port [`vcpkg/custom_ports/llama-cpp`](../vcpkg/custom_ports/llama-cpp), pinned by
+build number: **b12977** (v1.1.1, ggml 1.2.0). The port's `version` is what `GET /api/version` reports as
+`llamaCppBuild` and the dashboard shows in its top bar. Config-visible changes between builds are listed in
+[`configChanges.md`](configChanges.md).
+
+Besides `llama` and `ggml` (Vulkan), the port installs:
+
+- **`llama-common`** (`libllama-common.a`), with its headers under `include/llama-common/` (upstream installs none,
+  and names like `common.h` and `chat.h` are too generic for the include root). It is private to arbiterAI:
+  include it only from `.cpp` files in `src/arbiterAI/`, never from a public header.
+- **`mtmd`** (`libmtmd.a`, `mtmd.h`, `mtmd-helper.h`), built through upstream's standalone `LLAMA_BUILD_MTMD`.
+
+Neither is in llama's CMake export set: `CMakeLists.txt` finds them with `find_path`/`find_library`
+(`LLAMA_COMMON_*`, `MTMD_*`). Tools, server, app, UI, OpenSSL and subprocess support are off.
+
+VibeVoice ([`vcpkg/custom_ports/vibevoice-cpp`](../vcpkg/custom_ports/vibevoice-cpp)) is pinned to a commit and built
+against this ggml (`VIBEVOICE_USE_SYSTEM_GGML`). Our changes for the ggml 1.x API are `.patch` files in the port.
+
+Load-failure classification (`ModelRuntime::classifyLoadFailure`) and the buffer sizes in `/api/models/loaded`
+(`ModelRuntime::parseDeviceAllocations`) scrape llama.cpp's log text. Their tests run on real b12977 logs in
+[`tests/data/llamaLogs/b12977`](../tests/data/llamaLogs/b12977). When the build changes, capture its text again.
+
+Real-model tests take their GGUFs from environment variables and skip without them:
+`NOTHINK_MODEL_PATH` (Qwen2.5-1.5B-Instruct), `THINK_MODEL_PATH` (Qwen3-0.6B), `LFM3_MODEL_PATH` (LFM3-1.7B, an
+architecture b9204 rejected) and `VIBEVOICE_MODEL_PATH`.
+
 #### Reasoning budget (`<think>` models)
 
 `RuntimeOptions::reasoningBudget` (`runtime_options.reasoning_budget`) limits the `<think>` block of local llama.cpp models:
