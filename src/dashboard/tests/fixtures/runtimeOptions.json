@@ -243,6 +243,23 @@
       "type": "integer"
     },
     {
+      "apply": "load",
+      "default": 1,
+      "description": "How many requests the model serves at once (-np), each on a slot of its own; more wait for a free slot. The context size stays the context of one request: the KV cache is the context size times n_parallel, and the fit check counts it.",
+      "label": "Parallel Slots",
+      "minimum": 1,
+      "name": "n_parallel",
+      "type": "integer"
+    },
+    {
+      "apply": "load",
+      "default": null,
+      "description": "With n_parallel > 1: one KV buffer that the slots share (-kvu), instead of a fixed part per slot. A request can then use more than its share while the others are short, and shared prompt prefixes attend faster; without it, sequences that share little run faster. Unset: llama.cpp's default, off.",
+      "label": "Unified KV Cache",
+      "name": "kv_unified",
+      "type": "boolean"
+    },
+    {
       "apply": "live",
       "default": 0.8,
       "description": "Sampling temperature; 0 samples greedily. Applies when a request sends none. Unset: the GGUF's general.sampling value, else the default.",

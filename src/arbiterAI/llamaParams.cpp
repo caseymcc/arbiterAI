@@ -277,7 +277,12 @@ llama_model_params buildModelParams(const RuntimeOptions &options, LlamaModelSto
 llama_context_params buildContextParams(const RuntimeOptions &options, uint32_t contextSize)
 {
     llama_context_params params=llama_context_default_params();
-    params.n_ctx=contextSize;
+    // contextSize is one request's: each slot gets as much
+    const uint32_t slots=static_cast<uint32_t>(std::max(1, options.nParallel.value_or(1)));
+    params.n_seq_max=slots;
+    params.n_ctx=contextSize*slots;
+    if(options.kvUnified.has_value())
+        params.kv_unified=options.kvUnified.value();
     const int cores=static_cast<int>(std::thread::hardware_concurrency());
     params.n_threads=options.nThreads.value_or(cores);
     params.n_threads_batch=options.nThreadsBatch.value_or(cores);
@@ -355,7 +360,9 @@ std::string describeContextParams(const llama_context_params &context)
         <<", type_k="<<ggml_type_name(context.type_k)
         <<", type_v="<<ggml_type_name(context.type_v)
         <<", swa_full="<<(context.swa_full?"true":"false")
-        <<", kv_offload="<<(context.offload_kqv?"true":"false");
+        <<", kv_offload="<<(context.offload_kqv?"true":"false")
+        <<", n_seq_max="<<context.n_seq_max
+        <<", kv_unified="<<(context.kv_unified?"true":"false");
     return out.str();
 }
 

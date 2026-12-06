@@ -65,7 +65,8 @@ std::vector<int> ModelFitCalculator::allGpuIndices(const SystemInfo &hw)
 int ModelFitCalculator::estimateMaxContext(
     int availableVramMb,
     int variantMinVramMb,
-    const ContextScaling &scaling)
+    const ContextScaling &scaling,
+    int slots)
 {
     if(scaling.vramPer1kContextMb<=0)
     {
@@ -79,8 +80,8 @@ int ModelFitCalculator::estimateMaxContext(
         return scaling.baseContext;
     }
 
-    // Each 1K additional context tokens costs vramPer1kContextMb MB
-    int extraContextTokens=(extraVramMb/scaling.vramPer1kContextMb)*1024;
+    // Each 1K additional context tokens costs vramPer1kContextMb MB, once per slot
+    int extraContextTokens=(extraVramMb/(scaling.vramPer1kContextMb*slots))*1024;
     int maxContext=scaling.baseContext+extraContextTokens;
 
     // Clamp to the model's maximum supported context
@@ -156,6 +157,14 @@ ModelFit ModelFitCalculator::calculateModelFit(
         {
             minVramMb=totalFreeVram;
         }
+    }
+    // min_vram_mb holds one request's KV at the base context; each further
+    // slot of n_parallel holds as much
+    const int slots=std::max(1, options.nParallel.value_or(1));
+    const int vramPer1k=model.contextScaling.has_value()?model.contextScaling->vramPer1kContextMb:0;
+    if(minVramMb>0&&slots>1&&vramPer1k>0)
+    {
+        minVramMb+=(slots-1)*(model.contextScaling->baseContext/1024)*vramPer1k;
     }
     // The projector loads beside the model: min_vram_mb counts the model
     // alone, so the projector adds its size when it is on the GPU (or on a
@@ -246,21 +255,21 @@ ModelFit ModelFitCalculator::calculateModelFit(
     if(model.contextScaling.has_value())
     {
         fit.maxContextSize=estimateMaxContext(
-            availableVram, minVramMb, model.contextScaling.value());
+            availableVram, minVramMb, model.contextScaling.value(), slots);
     }
     else
     {
         fit.maxContextSize=model.contextWindow;
     }
 
-    // Estimate VRAM usage at the calculated context size
+    // Estimate VRAM usage at the calculated context size, in every slot
     fit.estimatedVramUsageMb=minVramMb;
-    if(model.contextScaling.has_value()&&model.contextScaling->vramPer1kContextMb>0)
+    if(vramPer1k>0)
     {
         int extraContext=fit.maxContextSize-model.contextScaling->baseContext;
         if(extraContext>0)
         {
-            fit.estimatedVramUsageMb+=(extraContext/1024)*model.contextScaling->vramPer1kContextMb;
+            fit.estimatedVramUsageMb+=(extraContext/1024)*vramPer1k*slots;
         }
     }
 

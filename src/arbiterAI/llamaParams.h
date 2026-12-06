@@ -54,9 +54,11 @@ struct LlamaModelStorage {
 /// buffer overrides. Devices and the unified-memory load mode are the caller's.
 llama_model_params buildModelParams(const RuntimeOptions &options, LlamaModelStorage &storage);
 
-/// The llama.cpp context params of a context of \p contextSize tokens: flash_attn,
-/// the KV cache types, swa_full, n_batch, n_ubatch, the thread counts and
-/// no_kv_offload. Used by a fresh load and by the Ready -> Loaded promotion alike.
+/// The llama.cpp context params of a context of \p contextSize tokens per
+/// request: n_parallel slots (n_seq_max, n_ctx is contextSize times it),
+/// kv_unified, flash_attn, the KV cache types, swa_full, n_batch, n_ubatch, the
+/// thread counts and no_kv_offload. Used by a fresh load and by the Ready ->
+/// Loaded promotion alike.
 llama_context_params buildContextParams(const RuntimeOptions &options, uint32_t contextSize);
 
 /// The ggml type a kv_cache_type_k/_v name names (ggml_type_name), GGML_TYPE_COUNT

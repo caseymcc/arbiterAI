@@ -2268,4 +2268,200 @@ TEST_F(LlamaSlotEngineTest, AJobWithoutASlotInTimeIsOverloaded)
     EXPECT_TRUE(waitForJob(running, std::chrono::seconds(30)));
 }
 
+// ─── parallel slots ─────────────────────────────────────────────────────
+// NOTHINK_MODEL_PATH, loaded with n_parallel 4: one engine serves four
+// requests at once, from the library path and the scheduler alike.
+
+class LlamaParallelSlotsTest : public LlamaSlotEngineTest {
+protected:
+    using Clock=std::chrono::steady_clock;
+
+    /// One streamed request: its text, when its first piece came and when it ended.
+    struct Streamed {
+        std::string text;
+        Clock::time_point first;
+        Clock::time_point end;
+        ErrorCode result=ErrorCode::Success;
+        int pieces=0;
+    };
+
+    ErrorCode loadParallel(int slots)
+    {
+        RuntimeOptions options;
+        options.nParallel=slots;
+        return ArbiterAI::instance().loadModel(NOTHINK_MODEL_NAME, "test", 4096, &options);
+    }
+
+    CompletionRequest repeatRequest(const std::string &number) const
+    {
+        CompletionRequest request=LlamaReasoningBudgetTest::request(NOTHINK_MODEL_NAME);
+        request.max_tokens=16;
+        request.messages={{"user", "Repeat this number exactly and say nothing else: "+number}};
+        return request;
+    }
+
+    CompletionRequest longRequest(int tokens) const
+    {
+        CompletionRequest request=LlamaReasoningBudgetTest::request(NOTHINK_MODEL_NAME);
+        request.max_tokens=tokens;
+        request.ignore_eos=true;
+        request.messages={{"user", "Tell me a long story about a lighthouse."}};
+        return request;
+    }
+
+    /// Streams \p request through the library path (ArbiterAI::streamingCompletion).
+    static void streamLibrary(const CompletionRequest &request, Streamed &out)
+    {
+        out.result=ArbiterAI::instance().streamingCompletion(request, [&out](const std::string &chunk)
+        {
+            if(out.pieces++==0)
+                out.first=Clock::now();
+            out.text+=chunk;
+        });
+        out.end=Clock::now();
+    }
+
+    /// Reads \p job's stream to its end, as the server's SSE path does.
+    static void readStream(const std::shared_ptr<InferenceJob> &job, Streamed &out)
+    {
+        ChatDelta delta;
+        while(job->channel->pop(delta, std::chrono::milliseconds(50)))
+        {
+            if(delta.content.empty())
+                continue;
+            if(out.pieces++==0)
+                out.first=Clock::now();
+            out.text+=delta.content;
+            delta.content.clear();
+        }
+        out.end=Clock::now();
+        out.result=job->channel->getResult();
+    }
+
+    std::shared_ptr<InferenceJob> submitStreaming(const CompletionRequest &request)
+    {
+        InferenceScheduler &scheduler=InferenceScheduler::instance();
+        if(!scheduler.isRunning())
+            scheduler.initialize({});
+        return scheduler.submit(request, true);
+    }
+
+    static bool waitFor(const std::function<bool()> &condition, std::chrono::milliseconds timeout)
+    {
+        Clock::time_point deadline=Clock::now()+timeout;
+        while(!condition())
+        {
+            if(Clock::now()>deadline)
+                return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return true;
+    }
+};
+
+TEST_F(LlamaParallelSlotsTest, FourConcurrentRequestsEachGetTheirOwnNumber)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadParallel(4), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().getSlotEngine(NOTHINK_MODEL_NAME)->slotCount(), 4);
+
+    const std::vector<std::string> numbers={"4817", "9236", "5150", "7703"};
+    std::vector<Streamed> runs(numbers.size());
+    // two on the server path (the scheduler) and two on the library path, at once
+    std::vector<std::shared_ptr<InferenceJob>> jobs={submitStreaming(repeatRequest(numbers[0])),
+        submitStreaming(repeatRequest(numbers[1]))};
+    std::vector<std::thread> threads;
+    threads.emplace_back(readStream, jobs[0], std::ref(runs[0]));
+    threads.emplace_back(readStream, jobs[1], std::ref(runs[1]));
+    threads.emplace_back(streamLibrary, repeatRequest(numbers[2]), std::ref(runs[2]));
+    threads.emplace_back(streamLibrary, repeatRequest(numbers[3]), std::ref(runs[3]));
+    for(std::thread &thread:threads)
+        thread.join();
+
+    Clock::time_point lastFirst=Clock::time_point::min();
+    Clock::time_point firstEnd=Clock::time_point::max();
+    for(size_t i=0; i<numbers.size(); ++i)
+    {
+        EXPECT_EQ(runs[i].result, ErrorCode::Success)<<numbers[i];
+        EXPECT_NE(runs[i].text.find(numbers[i]), std::string::npos)<<numbers[i]<<": "<<runs[i].text;
+        for(size_t other=0; other<numbers.size(); ++other)
+        {
+            if(other!=i)
+                EXPECT_EQ(runs[i].text.find(numbers[other]), std::string::npos)<<numbers[i]<<": "<<runs[i].text;
+        }
+        lastFirst=std::max(lastFirst, runs[i].first);
+        firstEnd=std::min(firstEnd, runs[i].end);
+    }
+    // they ran at once: every request had its first piece before any ended
+    EXPECT_LT(lastFirst, firstEnd);
+}
+
+TEST_F(LlamaParallelSlotsTest, FourStreamsEachGetTheirFirstTokenBeforeAnyFinishes)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadParallel(4), ErrorCode::Success);
+
+    const int tokens=96;
+    std::vector<std::shared_ptr<InferenceJob>> jobs;
+    for(int i=0; i<4; ++i)
+        jobs.push_back(submitStreaming(longRequest(tokens)));
+    std::vector<Streamed> runs(jobs.size());
+    std::vector<std::thread> readers;
+    for(size_t i=0; i<jobs.size(); ++i)
+        readers.emplace_back(readStream, jobs[i], std::ref(runs[i]));
+    for(std::thread &reader:readers)
+        reader.join();
+
+    Clock::time_point lastFirst=Clock::time_point::min();
+    Clock::time_point firstEnd=Clock::time_point::max();
+    for(size_t i=0; i<jobs.size(); ++i)
+    {
+        EXPECT_EQ(runs[i].result, ErrorCode::Success)<<i;
+        EXPECT_EQ(jobs[i]->completionTokens.load(), tokens)<<i;
+        lastFirst=std::max(lastFirst, runs[i].first);
+        firstEnd=std::min(firstEnd, runs[i].end);
+    }
+    EXPECT_LT(lastFirst, firstEnd)<<"the last first token came "
+        <<std::chrono::duration<double, std::milli>(lastFirst-firstEnd).count()<<" ms after a stream ended";
+}
+
+TEST_F(LlamaParallelSlotsTest, ADisconnectFreesItsSlotForAQueuedRequest)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadParallel(4), ErrorCode::Success);
+
+    std::vector<std::shared_ptr<InferenceJob>> running;
+    for(int i=0; i<4; ++i)
+        running.push_back(submitStreaming(longRequest(4000)));
+    ASSERT_TRUE(waitFor([&running]()
+    {
+        return std::all_of(running.begin(), running.end(),
+            [](const std::shared_ptr<InferenceJob> &job) { return job->completionTokens.load()>0; });
+    }, std::chrono::seconds(60)));
+
+    // every slot is busy: the fifth waits
+    std::shared_ptr<InferenceJob> fifth=submitStreaming(longRequest(8));
+    ASSERT_TRUE(waitFor([&fifth]() { return fifth->stage.load()==InferenceStage::WaitingAccelerator; },
+        std::chrono::seconds(30)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    EXPECT_EQ(fifth->completionTokens.load(), 0);
+
+    // the client of the first goes away, as the server cancels on a disconnect
+    InferenceScheduler::instance().cancel(running[0]->id);
+    EXPECT_TRUE(waitFor([&fifth]() { return fifth->complete.load(); }, std::chrono::seconds(10)));
+    EXPECT_EQ(fifth->result, ErrorCode::Success);
+    EXPECT_EQ(fifth->completionTokens.load(), 8);
+    EXPECT_EQ(running[0]->result, ErrorCode::Cancelled);
+    for(size_t i=1; i<running.size(); ++i)
+        EXPECT_FALSE(running[i]->complete.load())<<i;
+
+    for(const std::shared_ptr<InferenceJob> &job:running)
+        InferenceScheduler::instance().cancel(job->id);
+    for(const std::shared_ptr<InferenceJob> &job:running)
+        EXPECT_TRUE(waitForJob(job, std::chrono::seconds(30)));
+}
+
 } // namespace arbiterAI

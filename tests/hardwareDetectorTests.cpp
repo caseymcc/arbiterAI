@@ -287,6 +287,47 @@ TEST_F(ModelFitCalculatorTest, ContextScalingCalculation)
     EXPECT_EQ(fit.maxContextSize, 131072);
 }
 
+// n_parallel: min_vram_mb holds one request's KV at the base context, and
+// each slot holds the whole context of a request
+TEST_F(ModelFitCalculatorTest, EachParallelSlotHoldsTheContextOfARequest)
+{
+    GpuInfo gpu=makeGpu(0, 12000, 10000);
+    SystemInfo hw=makeSystemInfo(32000, 24000, {gpu});
+    ModelInfo model=makeLocalModel("llama-7b", 8192, "7B", 4096, 131072, 64);
+    ModelVariant variant=makeVariant("Q4_K_M", 4370, 4096, 8192);
+
+    ModelFit one=ModelFitCalculator::calculateModelFit(model, variant, hw);
+    // (10000-4096)/64 = 92 extra 1K blocks
+    EXPECT_EQ(one.maxContextSize, 4096+92*1024);
+    EXPECT_EQ(one.minVramMb, 4096);
+
+    RuntimeOptions options;
+    options.nParallel=4;
+    ModelFit four=ModelFitCalculator::calculateModelFit(model, variant, hw, options);
+    EXPECT_TRUE(four.canRun);
+    // three more slots at the base context: 3*4*64 MB
+    EXPECT_EQ(four.minVramMb, 4096+3*4*64);
+    // (10000-4864)/(64*4) = 20 extra 1K blocks per request
+    EXPECT_EQ(four.maxContextSize, 4096+20*1024);
+    EXPECT_EQ(four.estimatedVramUsageMb, 4864+20*64*4);
+}
+
+TEST_F(ModelFitCalculatorTest, ParallelSlotsNeedTheirBaseKvToFit)
+{
+    GpuInfo gpu=makeGpu(0, 6000, 4500);
+    SystemInfo hw=makeSystemInfo(32000, 2000, {gpu});
+    ModelInfo model=makeLocalModel("llama-7b", 8192, "7B", 4096, 131072, 64);
+    ModelVariant variant=makeVariant("Q4_K_M", 4370, 4096, 8192);
+
+    EXPECT_TRUE(ModelFitCalculator::calculateModelFit(model, variant, hw).canRun);
+
+    RuntimeOptions options;
+    options.nParallel=4;
+    ModelFit four=ModelFitCalculator::calculateModelFit(model, variant, hw, options);
+    EXPECT_FALSE(four.canRun);
+    EXPECT_EQ(four.limitingFactor, "vram");
+}
+
 TEST_F(ModelFitCalculatorTest, NoGpusCpuFallback)
 {
     // No GPUs available, but enough system RAM for CPU fallback

@@ -39,6 +39,8 @@ struct RuntimeOptions {
     std::optional<bool> mmprojUseGpu;
     std::optional<int> imageMinTokens;
     std::optional<int> imageMaxTokens;
+    std::optional<int> nParallel;
+    std::optional<bool> kvUnified;
 
     // the "sampling" group: per-model defaults of llama-server's request fields
     std::optional<double> temperature;

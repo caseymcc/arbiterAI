@@ -106,6 +106,23 @@ TEST(LlamaParamsTest, ContextParamsCarryEveryContextOption)
     EXPECT_FALSE(context.offload_kqv);
 }
 
+TEST(LlamaParamsTest, EachParallelSlotGetsTheContextOfARequest)
+{
+    llama_context_params single=buildContextParams(RuntimeOptions(), 4096);
+    EXPECT_EQ(single.n_ctx, 4096u);
+    EXPECT_EQ(single.n_seq_max, 1u);
+
+    RuntimeOptions options;
+    options.nParallel=4;
+    options.kvUnified=true;
+    llama_context_params four=buildContextParams(options, 4096);
+    EXPECT_EQ(four.n_ctx, 4u*4096u);
+    EXPECT_EQ(four.n_seq_max, 4u);
+    EXPECT_TRUE(four.kv_unified);
+    options.kvUnified=false;
+    EXPECT_FALSE(buildContextParams(options, 4096).kv_unified);
+}
+
 TEST(LlamaParamsTest, EveryListedKvCacheTypeIsAGgmlType)
 {
     for(const char *option:{"kv_cache_type_k", "kv_cache_type_v"})

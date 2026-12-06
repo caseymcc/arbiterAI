@@ -2254,7 +2254,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
         entry.mtmdCtx=mtmdCtx;
         entry.chatFormat=std::move(chatFormat);
         entry.maxContextSize=nativeContext;
-        entry.contextSize=static_cast<int>(llama_n_ctx(llamaCtx));
+        entry.contextSize=static_cast<int>(llama_n_ctx_seq(llamaCtx));
 
         // Parse per-device buffer allocations from llama.cpp log output
         parseDeviceAllocations(entry, capturedLog);

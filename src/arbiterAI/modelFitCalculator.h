@@ -39,6 +39,8 @@ struct WeightPlacement {
 class ModelFitCalculator {
 public:
     /// Calculate fit for a specific model variant against current hardware.
+    /// The KV of every slot of \p options' n_parallel counts: maxContextSize
+    /// is one request's context.
     /// With \p options that move weights off the GPU (RuntimeOptions::movesWeightsOffGpu)
     /// or a \p placement whose n_gpu_layers leaves layers off it, \p placement (the
     /// file is on disk) sets the VRAM the weights take and the RAM the moved ones
@@ -68,11 +70,13 @@ private:
     /// Get all GPU indices from the system info.
     static std::vector<int> allGpuIndices(const SystemInfo &hw);
 
-    /// Estimate maximum context size given available VRAM and model scaling info.
+    /// Estimate the maximum context of one request given available VRAM and
+    /// model scaling info; each of \p slots holds that much context.
     static int estimateMaxContext(
         int availableVramMb,
         int variantMinVramMb,
-        const ContextScaling &scaling);
+        const ContextScaling &scaling,
+        int slots);
 };
 
 } // namespace arbiterAI
