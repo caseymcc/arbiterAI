@@ -2,9 +2,11 @@
 #define _ARBITERAI_PROVIDERS_LLAMA_H_
 
 #include "arbiterAI/providers/baseProvider.h"
+#include "arbiterAI/slotEngine.h"
 
 #include <vector>
 #include <string>
+#include <chrono>
 #include <functional>
 #include <cstdint>
 #include <memory>
@@ -20,7 +22,6 @@ namespace arbiterAI
 {
 
 class ChatSession;
-class SlotEngine;
 struct ChatDelta;
 struct ChatParseResult;
 
@@ -76,6 +77,30 @@ private:
     std::vector<int32_t> m_textTokens;
 };
 
+/// One request's generation, the SlotJob a Llama hands to a SlotEngine: it
+/// owns the request's sampler, its reply writer and the token handling of
+/// its format.  Llama::prepareGeneration makes it.
+class LlamaGeneration : public SlotJob {
+public:
+    LlamaGeneration();
+    ~LlamaGeneration();
+
+    /// The reply's tokens; read it once the job ended.
+    int completionTokens() const;
+
+    /// Ends the reply once the job ended (after its onFinish, off the
+    /// engine's thread): with Success the writer sends what it held back.
+    void complete(ErrorCode result);
+
+    /// "stop" or "length", once complete(Success) ran.
+    const std::string &finishReason() const;
+
+private:
+    friend class Llama;
+    struct State;
+    std::unique_ptr<State> m_state;
+};
+
 class Llama : public BaseProvider {
 public:
     Llama();
@@ -110,7 +135,7 @@ public:
     /// token or a stop sequence).
     const std::string &lastFinishReason() const { return m_lastFinishReason; }
 
-    /// Tokenize the prompt outside of the inference mutex.
+    /// Tokenize the prompt before the request waits for a slot.
     /// Only reads llama_model/vocab (thread-safe without context lock).
     /// The prompt is rendered by the model's chat template, which starts the
     /// request's \p session (the parser of its reply); with api_format harmony
@@ -134,8 +159,20 @@ public:
     /// \p result as its content, split on <think> tags with api_format think_tags.
     static ChatParseResult rawReply(const std::string &result, const ModelInfo &modelInfo);
 
-    /// Run inference with pre-tokenized prompt on a slot of \p engine
-    /// (requires inference lock held).  The reply goes through \p session (tokenizePrompt's) into \p deltaCallback;
+    /// The generation of a pre-tokenized prompt, for SlotEngine::submit:
+    /// InvalidRequest (with lastErrorDetail) when a sampling field is invalid.
+    /// \p request, \p promptTokens, \p session, \p multimodal and \p result
+    /// outlive it.  See runInferenceWithTokens for the rest.
+    ErrorCode prepareGeneration(SlotEngine &engine,
+        const CompletionRequest &request, const ModelInfo &modelInfo,
+        const std::vector<int32_t> &promptTokens, std::optional<int> reasoningBudget, ChatSession *session,
+        std::string &result, std::function<void(const ChatDelta &)> deltaCallback,
+        std::function<bool()> shouldAbort, const MultimodalPrompt *multimodal,
+        std::shared_ptr<LlamaGeneration> &generation);
+
+    /// Run inference with pre-tokenized prompt on a slot of \p engine, and
+    /// wait for it (SlotEngine::run: \p waitCallback while it waits for a
+    /// slot, ServerOverloaded after \p startTimeout).  The reply goes through \p session (tokenizePrompt's) into \p deltaCallback;
     /// without a session it goes out as raw content.  \p result is the raw
     /// generated text.  \p reasoningBudget (runtime_options.reasoning_budget,
     /// read when the request started) caps the session's reasoning block.
@@ -148,7 +185,9 @@ public:
         double &promptTimeMs, double &generationTimeMs,
         std::function<void(const ChatDelta &)> deltaCallback,
         std::function<bool()> shouldAbort=nullptr,
-        const MultimodalPrompt *multimodal=nullptr);
+        const MultimodalPrompt *multimodal=nullptr,
+        const std::function<void()> &waitCallback=nullptr,
+        std::chrono::milliseconds startTimeout=std::chrono::milliseconds(0));
 
 private:
     /// Render the request's prompt: the chat template's (starting \p session),
@@ -166,7 +205,8 @@ private:
         const CompletionRequest &request, const ModelInfo &modelInfo,
         std::string &result, ChatParseResult &reply, int &promptTokens, int &completionTokens,
         double &promptTimeMs, double &generationTimeMs,
-        std::function<void(const ChatDelta &)> deltaCallback);
+        std::function<void(const ChatDelta &)> deltaCallback,
+        const std::function<void()> &waitCallback, std::chrono::milliseconds startTimeout);
 
     /// Detail for the most recent failure (see lastErrorDetail()).
     std::string m_lastErrorDetail;

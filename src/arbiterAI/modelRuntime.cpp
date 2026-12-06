@@ -448,7 +448,7 @@ ErrorCode ModelRuntime::loadModel(
                     spdlog::error("Failed to recreate llama context for model: {}", model);
                     return ErrorCode::ModelLoadError;
                 }
-                it->second.engine=std::make_shared<SlotEngine>(it->second.llamaModel, llamaCtx);
+                it->second.engine=std::make_shared<SlotEngine>(it->second.llamaModel, llamaCtx, m_inferenceMutex);
             }
             it->second.state=ModelState::Loaded;
             it->second.lastUsed=std::chrono::steady_clock::now();
@@ -993,6 +993,8 @@ ErrorCode ModelRuntime::unloadModel(const std::string &model)
     {
         // Move pinned model to Ready (keep in RAM)
         // Free context but keep model weights
+        if(entry.engine)
+            entry.engine->stop();
         entry.engine.reset();
         entry.state=ModelState::Ready;
         entry.ramUsageMb=entry.estimatedVramUsageMb; // approximate
@@ -1447,7 +1449,7 @@ void ModelRuntime::beginInference(const std::string &model)
 {
     {
         std::lock_guard<std::mutex> lock(m_activeInferenceMutex);
-        m_activeInference.insert(model);
+        ++m_activeInference[model];
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -1474,7 +1476,9 @@ void ModelRuntime::endInference(const std::string &model)
     bool shouldDrain=false;
     {
         std::lock_guard<std::mutex> lock(m_activeInferenceMutex);
-        m_activeInference.erase(model);
+        std::map<std::string, int>::iterator it=m_activeInference.find(model);
+        if(it!=m_activeInference.end()&&--it->second<=0)
+            m_activeInference.erase(it);
         shouldDrain=m_activeInference.empty();
     }
 
@@ -1683,6 +1687,21 @@ void ModelRuntime::initLlamaBackend()
 void ModelRuntime::reinitLlamaBackend()
 {
     spdlog::warn("Reinitializing llama.cpp backend (Vulkan device recovery)");
+
+    // every engine ends its jobs first; the loaded models' buffers were on
+    // the lost device, so they are freed and reload on their next request
+    for(std::pair<const std::string, LoadedModel> &pair:m_models)
+    {
+        LoadedModel &entry=pair.second;
+        if(!entry.engine&&!entry.llamaModel)
+            continue;
+        spdlog::warn("Unloading model '{}' for the backend reinitialization", pair.first);
+        freeLlamaModel(entry);
+        entry.state=ModelState::Unloaded;
+        entry.vramUsageMb=0;
+        entry.ramUsageMb=0;
+    }
+    std::lock_guard<std::timed_mutex> gpu(m_inferenceMutex);
 
     if(m_llamaInitialized)
     {
@@ -2231,7 +2250,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
 
         LoadedModel &entry=m_models[model];
         entry.llamaModel=llamaModel;
-        entry.engine=std::make_shared<SlotEngine>(llamaModel, llamaCtx);
+        entry.engine=std::make_shared<SlotEngine>(llamaModel, llamaCtx, m_inferenceMutex);
         entry.mtmdCtx=mtmdCtx;
         entry.chatFormat=std::move(chatFormat);
         entry.maxContextSize=nativeContext;
@@ -2271,6 +2290,9 @@ void ModelRuntime::freeLlamaModel(LoadedModel &entry)
         mtmd_free(entry.mtmdCtx);
         entry.mtmdCtx=nullptr;
     }
+    // a request may still hold the engine: it stops here, before its model goes
+    if(entry.engine)
+        entry.engine->stop();
     entry.engine.reset();
     if(entry.llamaModel)
     {

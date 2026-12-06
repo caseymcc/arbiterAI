@@ -279,31 +279,8 @@ ErrorCode Llama::completion(const CompletionRequest &request,
         return ErrorCode::ModelNotLoaded;
     }
 
-    spdlog::info("[llama] completion request for model '{}', waiting for inference lock", request.model);
-    auto lockWaitStart=std::chrono::steady_clock::now();
-
-    runtime.beginInference(request.model);
-
-    // Use timed lock to avoid blocking HTTP threads indefinitely.
-    // If the lock can't be acquired within 5 minutes, return overloaded.
-    bool lockAcquired=runtime.getInferenceMutex().try_lock_for(std::chrono::minutes(5));
-    if(!lockAcquired)
-    {
-        runtime.endInference(request.model);
-        spdlog::warn("[llama] completion request for model '{}' timed out waiting for inference lock", request.model);
-        return ErrorCode::ServerOverloaded;
-    }
-    std::lock_guard<std::timed_mutex> inferenceLock(runtime.getInferenceMutex(), std::adopt_lock);
-
-    auto lockWaitMs=std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now()-lockWaitStart).count();
-    if(lockWaitMs>100.0)
-    {
-        spdlog::warn("[llama] inference lock acquired after {:.1f}ms wait", lockWaitMs);
-    }
-
     spdlog::info("[llama] starting inference for model '{}'", request.model);
-    std::chrono::steady_clock::time_point startTime=std::chrono::steady_clock::now();
+    runtime.beginInference(request.model);
 
     std::string resultText;
     ChatParseResult reply;
@@ -312,11 +289,12 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     double promptTimeMs=0.0;
     double generationTimeMs=0.0;
 
+    // a slot that does not come free in 5 minutes returns overloaded, so the
+    // HTTP thread is not blocked indefinitely
     ErrorCode code=runInference(*engine, request, model,
-        resultText, reply, promptTokens, completionTokens, promptTimeMs, generationTimeMs, nullptr);
-
-    std::chrono::steady_clock::time_point endTime=std::chrono::steady_clock::now();
-    double totalTimeMs=std::chrono::duration<double, std::milli>(endTime-startTime).count();
+        resultText, reply, promptTokens, completionTokens, promptTimeMs, generationTimeMs, nullptr,
+        nullptr, std::chrono::minutes(5));
+    double totalTimeMs=promptTimeMs+generationTimeMs;
 
     runtime.endInference(request.model);
 
@@ -384,29 +362,8 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
         return ErrorCode::ModelNotFound;
     }
 
-    spdlog::info("[llama] streaming completion request for model '{}', waiting for inference lock", request.model);
-    auto lockWaitStart=std::chrono::steady_clock::now();
-
-    runtime.beginInference(request.model);
-
-    bool lockAcquired=runtime.getInferenceMutex().try_lock_for(std::chrono::minutes(5));
-    if(!lockAcquired)
-    {
-        runtime.endInference(request.model);
-        spdlog::warn("[llama] streaming completion request for model '{}' timed out waiting for inference lock", request.model);
-        return ErrorCode::ServerOverloaded;
-    }
-    std::lock_guard<std::timed_mutex> inferenceLock(runtime.getInferenceMutex(), std::adopt_lock);
-
-    auto lockWaitMs=std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now()-lockWaitStart).count();
-    if(lockWaitMs>100.0)
-    {
-        spdlog::warn("[llama] streaming inference lock acquired after {:.1f}ms wait", lockWaitMs);
-    }
-
     spdlog::info("[llama] starting streaming inference for model '{}'", request.model);
-    std::chrono::steady_clock::time_point startTime=std::chrono::steady_clock::now();
+    runtime.beginInference(request.model);
 
     std::string resultText;
     ChatParseResult reply;
@@ -416,10 +373,9 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     double generationTimeMs=0.0;
 
     ErrorCode code=runInference(*engine, request, *modelInfo,
-        resultText, reply, promptTokens, completionTokens, promptTimeMs, generationTimeMs, contentOf(callback));
-
-    std::chrono::steady_clock::time_point endTime=std::chrono::steady_clock::now();
-    double totalTimeMs=std::chrono::duration<double, std::milli>(endTime-startTime).count();
+        resultText, reply, promptTokens, completionTokens, promptTimeMs, generationTimeMs, contentOf(callback),
+        nullptr, std::chrono::minutes(5));
+    double totalTimeMs=promptTimeMs+generationTimeMs;
 
     runtime.endInference(request.model);
 
@@ -470,8 +426,6 @@ ErrorCode Llama::getEmbeddings(const EmbeddingRequest &request,
     {
         return ErrorCode::ModelNotLoaded;
     }
-
-    std::lock_guard<std::timed_mutex> inferenceLock(runtime.getInferenceMutex());
 
     // Combine input text
     std::string inputText;
@@ -773,7 +727,8 @@ ErrorCode Llama::runInference(SlotEngine &engine,
     const CompletionRequest &request, const ModelInfo &modelInfo,
     std::string &result, ChatParseResult &reply, int &promptTokens, int &completionTokens,
     double &promptTimeMs, double &generationTimeMs,
-    std::function<void(const ChatDelta &)> deltaCallback)
+    std::function<void(const ChatDelta &)> deltaCallback,
+    const std::function<void()> &waitCallback, std::chrono::milliseconds startTimeout)
 {
     std::optional<int> reasoningBudget=ModelRuntime::instance().getActiveOptions(request.model).reasoningBudget;
 
@@ -793,7 +748,7 @@ ErrorCode Llama::runInference(SlotEngine &engine,
     ErrorCode code=runInferenceWithTokens(engine, request, modelInfo,
         multimodal.valid()?multimodal.textTokens():tokensList, reasoningBudget, chatSession.get(),
         result, promptTokens, completionTokens, promptTimeMs, generationTimeMs, deltaCallback,
-        nullptr, multimodal.valid()?&multimodal:nullptr);
+        nullptr, multimodal.valid()?&multimodal:nullptr, waitCallback, startTimeout);
     if(code!=ErrorCode::Success)
     {
         return code;
@@ -1086,14 +1041,50 @@ ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmd
     return ErrorCode::Success;
 }
 
-ErrorCode Llama::runInferenceWithTokens(SlotEngine &engine,
+struct LlamaGeneration::State {
+    State(ChatSession *session, const CompletionRequest &request, const ModelInfo &modelInfo, std::string &result,
+        std::function<void(const ChatDelta &)> callback, std::unique_ptr<LlamaSampler> sampler):
+        callback(std::move(callback)),
+        sampler(std::move(sampler)),
+        writer(session, request, modelInfo, result, this->callback)
+    {
+    }
+
+    std::function<void(const ChatDelta &)> callback;
+    std::unique_ptr<LlamaSampler> sampler;
+    ReplyWriter writer;
+    int completionTokens=0;
+    std::string finishReason;
+};
+
+LlamaGeneration::LlamaGeneration()=default;
+
+LlamaGeneration::~LlamaGeneration()=default;
+
+int LlamaGeneration::completionTokens() const
+{
+    return m_state->completionTokens;
+}
+
+void LlamaGeneration::complete(ErrorCode result)
+{
+    if(result!=ErrorCode::Success)
+        return;
+    m_state->writer.finish();
+    m_state->finishReason=stopped?"stop":"length";
+}
+
+const std::string &LlamaGeneration::finishReason() const
+{
+    return m_state->finishReason;
+}
+
+ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     const CompletionRequest &request, const ModelInfo &modelInfo,
     const std::vector<int32_t> &promptTokens, std::optional<int> reasoningBudget, ChatSession *session,
-    std::string &result, int &promptTokenCount, int &completionTokens,
-    double &promptTimeMs, double &generationTimeMs,
-    std::function<void(const ChatDelta &)> deltaCallback,
-    std::function<bool()> shouldAbort,
-    const MultimodalPrompt *multimodal)
+    std::string &result, std::function<void(const ChatDelta &)> deltaCallback,
+    std::function<bool()> shouldAbort, const MultimodalPrompt *multimodal,
+    std::shared_ptr<LlamaGeneration> &generation)
 {
     const llama_vocab *vocab=llama_model_get_vocab(engine.model());
     bool harmonyMode=(modelInfo.apiFormat=="harmony");
@@ -1106,16 +1097,17 @@ ErrorCode Llama::runInferenceWithTokens(SlotEngine &engine,
         maxOutputTokens=std::min(minHarmonyTokens, modelInfo.maxOutputTokens>0?modelInfo.maxOutputTokens:131072);
     }
 
-    LlamaSampler sampler(engine.model(), request, ModelRuntime::instance().getActiveOptions(request.model), session, reasoningBudget);
-    if(!sampler.valid())
+    std::unique_ptr<LlamaSampler> sampler=std::make_unique<LlamaSampler>(engine.model(), request,
+        ModelRuntime::instance().getActiveOptions(request.model), session, reasoningBudget);
+    if(!sampler->valid())
     {
-        m_lastErrorDetail=sampler.error();
+        m_lastErrorDetail=sampler->error();
         return ErrorCode::InvalidRequest;
     }
 
     for(const llama_token &token:promptTokens)
     {
-        sampler.accept(token, false);
+        sampler->accept(token, false);
     }
 
     llama_token harmonyCallToken=-1;
@@ -1135,24 +1127,25 @@ ErrorCode Llama::runInferenceWithTokens(SlotEngine &engine,
             harmonyCallToken, harmonyReturnToken);
     }
 
-    ReplyWriter writer(session, request, modelInfo, result, deltaCallback);
-    completionTokens=0;
+    generation=std::make_shared<LlamaGeneration>();
+    generation->m_state=std::make_unique<LlamaGeneration::State>(session, request, modelInfo, result,
+        std::move(deltaCallback), std::move(sampler));
+    LlamaGeneration::State *state=generation->m_state.get();
 
-    SlotJob job;
-    job.promptTokens=&promptTokens;
-    job.multimodal=multimodal&&multimodal->valid()?multimodal:nullptr;
-    job.cachePrompt=request.cache_prompt.value_or(false);
-    job.maxTokens=maxOutputTokens;
-    job.sampler=&sampler;
-    job.shouldAbort=shouldAbort;
+    generation->promptTokens=&promptTokens;
+    generation->multimodal=multimodal&&multimodal->valid()?multimodal:nullptr;
+    generation->cachePrompt=request.cache_prompt.value_or(false);
+    generation->maxTokens=maxOutputTokens;
+    generation->sampler=state->sampler.get();
+    generation->shouldAbort=std::move(shouldAbort);
     // true ends the reply: an end-of-generation token or a stop string
-    job.onToken=[&](int32_t token)
+    generation->onToken=[state, vocab, harmonyMode, harmonyCallToken, harmonyReturnToken, special=harmonyMode||session](int32_t token)
     {
         if(harmonyMode&&(token==harmonyCallToken||token==harmonyReturnToken))
         {
             if(token==harmonyCallToken)
-                writer.write("<|call|>", token);
-            completionTokens++;
+                state->writer.write("<|call|>", token);
+            state->completionTokens++;
             return true;
         }
 
@@ -1166,27 +1159,49 @@ ErrorCode Llama::runInferenceWithTokens(SlotEngine &engine,
         }
 
         // special: the template's parser (and harmony's) reads control tokens' text
-        std::string tokenText=tokenPiece(vocab, token, harmonyMode||session);
+        std::string tokenText=tokenPiece(vocab, token, special);
         if(tokenText.empty())
             return false;
-        completionTokens++;
-        return writer.write(tokenText, token);
+        state->completionTokens++;
+        return state->writer.write(tokenText, token);
     };
+    return ErrorCode::Success;
+}
 
-    ErrorCode code=engine.run(job);
-    promptTokenCount=job.promptCells;
-    promptTimeMs=job.promptTimeMs;
-    generationTimeMs=job.generationTimeMs;
+ErrorCode Llama::runInferenceWithTokens(SlotEngine &engine,
+    const CompletionRequest &request, const ModelInfo &modelInfo,
+    const std::vector<int32_t> &promptTokens, std::optional<int> reasoningBudget, ChatSession *session,
+    std::string &result, int &promptTokenCount, int &completionTokens,
+    double &promptTimeMs, double &generationTimeMs,
+    std::function<void(const ChatDelta &)> deltaCallback,
+    std::function<bool()> shouldAbort,
+    const MultimodalPrompt *multimodal,
+    const std::function<void()> &waitCallback,
+    std::chrono::milliseconds startTimeout)
+{
+    completionTokens=0;
+    std::shared_ptr<LlamaGeneration> generation;
+    ErrorCode prepared=prepareGeneration(engine, request, modelInfo, promptTokens, reasoningBudget, session,
+        result, std::move(deltaCallback), std::move(shouldAbort), multimodal, generation);
+    if(prepared!=ErrorCode::Success)
+        return prepared;
+
+    ErrorCode code=engine.run(*generation, waitCallback, startTimeout);
+    promptTokenCount=generation->promptCells;
+    completionTokens=generation->completionTokens();
+    promptTimeMs=generation->promptTimeMs;
+    generationTimeMs=generation->generationTimeMs;
     if(code!=ErrorCode::Success)
     {
-        m_lastErrorDetail=job.errorDetail;
+        m_lastErrorDetail=generation->errorDetail;
         return code;
     }
 
-    writer.finish();
-    m_lastFinishReason=job.stopped?"stop":"length";
+    generation->complete(code);
+    m_lastFinishReason=generation->finishReason();
     return ErrorCode::Success;
 }
+
 ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     std::function<void(const std::string &)> callback,
     std::function<void()> waitCallback)
@@ -1212,7 +1227,7 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
         return ErrorCode::ModelNotFound;
     }
 
-    // Tokenize prompt BEFORE acquiring the inference lock.
+    // Tokenize the prompt BEFORE the request waits for a slot.
     // applyTemplate/formatHarmonyPrompt and llama_tokenize only need
     // llama_model/llama_vocab (read-only), not llama_context.
     spdlog::info("[llama] streaming: pre-tokenizing prompt for model '{}'", request.model);
@@ -1230,34 +1245,8 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
         return tokenizeResult;
     }
     const std::vector<int32_t> &tokens=multimodal.valid()?multimodal.textTokens():tokensList;
-    spdlog::info("[llama] streaming: tokenized {} tokens, waiting for inference lock", tokens.size());
-
-    auto lockWaitStart=std::chrono::steady_clock::now();
-
-    runtime.beginInference(request.model);
-
-    // Use timed try-lock loop so we can call waitCallback periodically
-    // while another request holds the lock.
-    bool lockAcquired=false;
-    while(!lockAcquired)
-    {
-        lockAcquired=runtime.getInferenceMutex().try_lock_for(std::chrono::milliseconds(500));
-        if(!lockAcquired&&waitCallback)
-        {
-            waitCallback();
-        }
-    }
-    std::lock_guard<std::timed_mutex> inferenceLock(runtime.getInferenceMutex(), std::adopt_lock);
-
-    auto lockWaitMs=std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now()-lockWaitStart).count();
-    if(lockWaitMs>100.0)
-    {
-        spdlog::warn("[llama] streaming inference lock acquired after {:.1f}ms wait", lockWaitMs);
-    }
-
     spdlog::info("[llama] starting streaming inference for model '{}' ({} prompt tokens pre-tokenized)", request.model, tokens.size());
-    std::chrono::steady_clock::time_point startTime=std::chrono::steady_clock::now();
+    runtime.beginInference(request.model);
 
     std::string resultText;
     int promptTokens=0;
@@ -1267,10 +1256,8 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
 
     ErrorCode code=runInferenceWithTokens(*engine, request, *modelInfo,
         tokens, reasoningBudget, session.get(), resultText, promptTokens, completionTokens, promptTimeMs, generationTimeMs,
-        contentOf(callback), nullptr, multimodal.valid()?&multimodal:nullptr);
-
-    std::chrono::steady_clock::time_point endTime=std::chrono::steady_clock::now();
-    double totalTimeMs=std::chrono::duration<double, std::milli>(endTime-startTime).count();
+        contentOf(callback), nullptr, multimodal.valid()?&multimodal:nullptr, waitCallback);
+    double totalTimeMs=promptTimeMs+generationTimeMs;
 
     runtime.endInference(request.model);
 

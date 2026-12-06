@@ -152,18 +152,27 @@ struct JobSnapshot {
     double elapsedMs=0.0;
 };
 
-/// Per-accelerator worker that processes inference jobs from its queue.
+/// A job the accelerator thread handed to its model's SlotEngine.
+struct HandedJob {
+    std::shared_ptr<InferenceJob> job;
+    std::shared_ptr<LlamaGeneration> generation;
+    ModelInfo modelInfo;
+};
+
+/// Per-accelerator worker: it hands the tokenized jobs of its queue to their
+/// models' engines and finishes them when the engines report back.
 struct AcceleratorQueue {
     int gpuIndex=-1;
     std::string deviceName;
 
     mutable std::mutex mutex;
     std::condition_variable cv;
-    std::deque<std::shared_ptr<InferenceJob>> jobs;
-    std::shared_ptr<InferenceJob> activeJob; // currently inferring
+    std::deque<std::shared_ptr<InferenceJob>> jobs; // tokenized, not handed yet
+    std::vector<HandedJob> handed; // with an engine: waiting for a slot or inferring
+    std::vector<std::pair<uint64_t, ErrorCode>> ended; // handed jobs their engines ended (job id, result)
 
     std::thread workerThread;
-    std::atomic<bool> running{false};
+    bool running=false; // under mutex
 };
 
 /// Central inference pipeline scheduler.
@@ -226,6 +235,12 @@ private:
 
     /// Accelerator worker thread function.
     void acceleratorLoop(AcceleratorQueue &queue);
+
+    /// Hands \p job to its model's engine, or finishes it when it cannot run.
+    void handOff(AcceleratorQueue &queue, const std::shared_ptr<InferenceJob> &job);
+
+    /// Finishes the handed job \p jobId that its engine ended with \p result.
+    void completeHanded(AcceleratorQueue &queue, uint64_t jobId, ErrorCode result);
 
     /// Pick the best accelerator queue for a job.
     AcceleratorQueue &selectAccelerator(const InferenceJob &job);

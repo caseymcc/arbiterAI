@@ -3,6 +3,9 @@
 #include "arbiterAI/modelRuntime.h"
 
 #include <gtest/gtest.h>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <chrono>
 #include <string>
 #include <thread>
@@ -270,6 +273,42 @@ TEST_F(InferenceSchedulerTest, JobIdsAreUnique)
 TEST_F(InferenceSchedulerTest, GetJobStageUnknownReturnsComplete)
 {
     EXPECT_EQ(InferenceScheduler::instance().getJobStage(123456789), InferenceStage::Complete);
+}
+
+// #915: a shutdown right after initialize, while the accelerator thread
+// reaches its first wait, must not lose the wake-up.  A hang aborts the run
+// with this test's name instead of blocking it.
+TEST(InferenceSchedulerShutdownTest, ShutdownRightAfterInitializeNeverHangs)
+{
+    ModelRuntime::reset();
+    ModelManager::reset();
+    std::atomic<bool> done{false};
+    std::thread watchdog([&done]()
+    {
+        std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::now()+std::chrono::seconds(60);
+        while(!done.load())
+        {
+            if(std::chrono::steady_clock::now()>deadline)
+            {
+                fprintf(stderr, "ShutdownRightAfterInitializeNeverHangs: shutdown hung\n");
+                std::abort();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    });
+
+    CompletionRequest request;
+    request.model="no-such-model";
+    request.messages={{"user", "hello"}};
+    for(int i=0; i<200; ++i)
+    {
+        InferenceScheduler::instance().initialize({});
+        std::shared_ptr<InferenceJob> job=InferenceScheduler::instance().submit(request, false);
+        InferenceScheduler::instance().shutdown();
+        EXPECT_TRUE(job->complete.load())<<"round "<<i;
+    }
+    done.store(true);
+    watchdog.join();
 }
 
 TEST_F(InferenceSchedulerTest, ShutdownIsIdempotent)

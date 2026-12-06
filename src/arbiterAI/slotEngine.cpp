@@ -22,18 +22,21 @@ double msSince(std::chrono::steady_clock::time_point start)
 
 } // namespace
 
-SlotEngine::SlotEngine(llama_model *model, llama_context *ctx):
+SlotEngine::SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock):
     m_model(model),
     m_ctx(ctx),
-    m_batch(llama_batch_ext_init(ctx))
+    m_batch(llama_batch_ext_init(ctx)),
+    m_gpuLock(gpuLock)
 {
     m_slots.resize(std::max<uint32_t>(1, llama_n_seq_max(ctx)));
     for(size_t i=0; i<m_slots.size(); ++i)
         m_slots[i].id=static_cast<int>(i);
+    m_thread=std::thread(&SlotEngine::workerLoop, this);
 }
 
 SlotEngine::~SlotEngine()
 {
+    stop();
     if(m_batch)
         llama_batch_ext_free(m_batch);
     if(m_ctx)
@@ -47,30 +50,251 @@ std::vector<int32_t> *SlotEngine::kvRecord(int slot)
     return &m_slots[slot].record;
 }
 
-ErrorCode SlotEngine::run(SlotJob &job)
+ErrorCode SlotEngine::submit(std::shared_ptr<SlotJob> job)
 {
-    std::vector<Slot>::iterator slot=std::find_if(m_slots.begin(), m_slots.end(),
-        [](const Slot &candidate) { return candidate.state==SlotState::Idle; });
-    if(slot==m_slots.end())
+    const bool multimodal=job->multimodal&&job->multimodal->valid();
+    if(multimodal?job->multimodal->kvRecord().empty():(!job->promptTokens||job->promptTokens->empty()))
     {
-        job.errorDetail="every slot of the model is busy";
-        return ErrorCode::InvalidRequest;
-    }
-    const bool multimodal=job.multimodal&&job.multimodal->valid();
-    if(multimodal?job.multimodal->kvRecord().empty():(!job.promptTokens||job.promptTokens->empty()))
-    {
-        job.errorDetail="the prompt is empty";
+        job->errorDetail="the prompt is empty";
         return ErrorCode::InvalidRequest;
     }
 
-    start(*slot, job);
-    while(slot->job==&job)
-        step();
-    return slot->result;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if(m_stopping)
+        {
+            job->errorDetail="the model was unloaded";
+            return ErrorCode::ModelNotLoaded;
+        }
+        m_queue.push_back(std::move(job));
+    }
+    m_cv.notify_all();
+    return ErrorCode::Success;
 }
 
-void SlotEngine::start(Slot &slot, SlotJob &job)
+ErrorCode SlotEngine::run(SlotJob &job, const std::function<void()> &waitCallback, std::chrono::milliseconds startTimeout)
 {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool started=false;
+    bool done=false;
+    ErrorCode result=ErrorCode::Success;
+    job.onStart=[&]()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        started=true;
+    };
+    job.onFinish=[&](ErrorCode code)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        result=code;
+        done=true;
+        cv.notify_all();
+    };
+
+    // the callbacks point into this frame
+    struct Detach {
+        SlotJob &job;
+        ~Detach()
+        {
+            job.onStart=nullptr;
+            job.onFinish=nullptr;
+        }
+    } detach{job};
+
+    // the job lives on the caller's stack: run returns only once it ended
+    ErrorCode submitted=submit(std::shared_ptr<SlotJob>(&job, [](SlotJob *) {}));
+    if(submitted!=ErrorCode::Success)
+        return submitted;
+
+    const std::chrono::steady_clock::time_point waitStart=std::chrono::steady_clock::now();
+    std::unique_lock<std::mutex> lock(mutex);
+    while(!done)
+    {
+        if(cv.wait_for(lock, std::chrono::milliseconds(500), [&]() { return done; }))
+            break;
+        if(started)
+            continue;
+        if(startTimeout.count()>0&&std::chrono::steady_clock::now()-waitStart>=startTimeout)
+        {
+            lock.unlock();
+            bool withdrawn=withdraw(&job);
+            lock.lock();
+            if(withdrawn)
+            {
+                job.errorDetail="no slot of the model came free in "+std::to_string(startTimeout.count()/1000)+" s";
+                return ErrorCode::ServerOverloaded;
+            }
+            continue;
+        }
+        if(waitCallback)
+        {
+            lock.unlock();
+            waitCallback();
+            lock.lock();
+        }
+    }
+    return result;
+}
+
+bool SlotEngine::withdraw(const SlotJob *job)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::deque<std::shared_ptr<SlotJob>>::iterator it=std::find_if(m_queue.begin(), m_queue.end(),
+        [job](const std::shared_ptr<SlotJob> &queued) { return queued.get()==job; });
+    if(it==m_queue.end())
+        return false;
+    m_queue.erase(it);
+    return true;
+}
+
+void SlotEngine::stop()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if(m_stopping&&!m_thread.joinable())
+            return;
+        m_stopping=true;
+    }
+    m_cv.notify_all();
+    if(m_thread.joinable()&&m_thread.get_id()!=std::this_thread::get_id())
+        m_thread.join();
+}
+
+bool SlotEngine::busy() const
+{
+    return std::any_of(m_slots.begin(), m_slots.end(),
+        [](const Slot &slot) { return slot.state!=SlotState::Idle; });
+}
+
+bool SlotEngine::runExclusive(const std::function<void()> &task)
+{
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done=false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if(m_stopping)
+            return false;
+        m_tasks.push_back([&]()
+        {
+            task();
+            std::lock_guard<std::mutex> doneLock(mutex);
+            done=true;
+            cv.notify_all();
+        });
+    }
+    m_cv.notify_all();
+
+    std::unique_lock<std::mutex> lock(mutex);
+    cv.wait(lock, [&]() { return done; });
+    return true;
+}
+
+void SlotEngine::finishQueued(const std::shared_ptr<SlotJob> &job, ErrorCode result)
+{
+    if(result==ErrorCode::ModelNotLoaded)
+        job->errorDetail="the model was unloaded while the request waited for a slot";
+    std::function<void(ErrorCode)> onFinish=std::move(job->onFinish);
+    if(onFinish)
+        onFinish(result);
+}
+
+void SlotEngine::workerLoop()
+{
+    for(;;)
+    {
+        std::vector<std::shared_ptr<SlotJob>> starting;
+        std::vector<std::shared_ptr<SlotJob>> aborted;
+        std::function<void()> task;
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_cv.wait(lock, [this]()
+            {
+                return m_stopping||busy()||!m_queue.empty()||!m_tasks.empty();
+            });
+            if(m_stopping)
+                break;
+
+            // a request that left while it waited gives its place up at once
+            for(std::deque<std::shared_ptr<SlotJob>>::iterator it=m_queue.begin(); it!=m_queue.end();)
+            {
+                if((*it)->shouldAbort&&(*it)->shouldAbort())
+                {
+                    aborted.push_back(*it);
+                    it=m_queue.erase(it);
+                }
+                else
+                    ++it;
+            }
+
+            if(!m_tasks.empty())
+            {
+                // a task waits for the busy slots, and no job starts before it
+                if(!busy())
+                {
+                    task=std::move(m_tasks.front());
+                    m_tasks.pop_front();
+                }
+            }
+            else
+            {
+                size_t freeSlots=std::count_if(m_slots.begin(), m_slots.end(),
+                    [](const Slot &slot) { return slot.state==SlotState::Idle; });
+                while(starting.size()<freeSlots&&!m_queue.empty())
+                {
+                    starting.push_back(std::move(m_queue.front()));
+                    m_queue.pop_front();
+                }
+            }
+        }
+
+        for(const std::shared_ptr<SlotJob> &job:aborted)
+            finishQueued(job, ErrorCode::Cancelled);
+
+        std::lock_guard<std::timed_mutex> gpu(m_gpuLock);
+        if(task)
+        {
+            task();
+            continue;
+        }
+        for(const std::shared_ptr<SlotJob> &job:starting)
+        {
+            Slot &slot=*std::find_if(m_slots.begin(), m_slots.end(),
+                [](const Slot &candidate) { return candidate.state==SlotState::Idle; });
+            start(slot, job);
+            if(job->onStart)
+                job->onStart();
+        }
+        if(busy())
+            step();
+    }
+
+    // stopping: every job ends, those on a slot after the step they were in
+    for(Slot &slot:m_slots)
+    {
+        if(slot.state==SlotState::Idle)
+            continue;
+        slot.job->errorDetail="the model was unloaded while the request ran";
+        finish(slot, ErrorCode::ModelNotLoaded);
+    }
+    std::deque<std::shared_ptr<SlotJob>> queued;
+    std::deque<std::function<void()>> tasks;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        queued.swap(m_queue);
+        tasks.swap(m_tasks);
+    }
+    for(const std::shared_ptr<SlotJob> &job:queued)
+        finishQueued(job, ErrorCode::ModelNotLoaded);
+    // a task's waiter returns once it ran; with the engine stopped it does nothing
+    for(std::function<void()> &pending:tasks)
+        pending();
+}
+
+void SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
+{
+    SlotJob &job=*shared;
     llama_memory_t mem=llama_get_memory(m_ctx);
     const bool multimodal=job.multimodal&&job.multimodal->valid();
     const std::vector<int32_t> &prompt=multimodal?job.multimodal->kvRecord():*job.promptTokens;
@@ -136,8 +360,7 @@ void SlotEngine::start(Slot &slot, SlotJob &job)
         slot.chunkPos=reused-offset;
     }
 
-    slot.job=&job;
-    slot.result=ErrorCode::Success;
+    slot.job=shared;
     slot.state=SlotState::Prefill;
     slot.hasPending=false;
     slot.outputIndex=-1;
@@ -390,12 +613,29 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
     slot.promptRecord.clear();
     slot.generatedInKv.clear();
     slot.hasPending=false;
-    slot.result=result;
     slot.state=SlotState::Idle;
-    slot.job=nullptr;
+
+    std::shared_ptr<SlotJob> ended=std::move(slot.job);
+    std::function<void(ErrorCode)> onFinish=std::move(ended->onFinish);
+    if(onFinish)
+        onFinish(result);
 }
 
 ErrorCode SlotEngine::embed(const std::vector<int32_t> &tokens, std::vector<float> &embedding, std::string &errorDetail)
+{
+    ErrorCode code=ErrorCode::ModelNotLoaded;
+    errorDetail="the model was unloaded";
+    runExclusive([&]()
+    {
+        if(m_stopping)
+            return;
+        errorDetail.clear();
+        code=embedNow(tokens, embedding, errorDetail);
+    });
+    return code;
+}
+
+ErrorCode SlotEngine::embedNow(const std::vector<int32_t> &tokens, std::vector<float> &embedding, std::string &errorDetail)
 {
     // the embedding batches overwrite the cells the slots' records describe
     for(Slot &slot:m_slots)

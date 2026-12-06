@@ -206,7 +206,8 @@ public:
     /// Mark inference as completed on a model and drain pending swaps.
     void endInference(const std::string &model);
 
-    /// Get the inference mutex for serializing llama_context access.
+    /// The GPU lock: each model's SlotEngine holds it for a step, so different
+    /// models take turns on the GPU; one model's requests share its steps.
     std::timed_mutex &getInferenceMutex() { return m_inferenceMutex; }
 
     /// Check if any inference is currently active.
@@ -238,8 +239,7 @@ public:
     /// (nullptr if not loaded): SlotEngine::kvRecord(0).  It mirrors the
     /// tokens decoded into the slot's KV cells so cache_prompt requests can
     /// reuse the common prefix; an image's positions hold ids derived from its
-    /// hash (MultimodalPrompt).  Callers must hold the inference mutex while
-    /// reading or mutating it.
+    /// hash (MultimodalPrompt).  Read it while the model runs no request.
     std::vector<int32_t> *kvCacheTokens(const std::string &model);
 
     /// Get the ModelInfo for a loaded model.
@@ -338,12 +338,12 @@ private:
 
     std::map<std::string, LoadedModel> m_models;
     mutable std::mutex m_mutex;
-    mutable std::timed_mutex m_inferenceMutex; // serializes llama_context access
+    mutable std::timed_mutex m_inferenceMutex; // the GPU lock, held for each engine step
     mutable std::mutex m_activeInferenceMutex; // protects m_activeInference
     std::string m_modelsDir="/models/";
     int m_readyRamBudgetMb=0;
     std::vector<std::string> m_defaultBackendPriority;
-    std::set<std::string> m_activeInference; // models currently running inference
+    std::map<std::string, int> m_activeInference; // models currently running inference → their running requests
     bool m_llamaInitialized=false;
 
     struct SwapRequest {

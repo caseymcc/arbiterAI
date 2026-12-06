@@ -9,6 +9,7 @@
 #include "arbiterAI/inferenceScheduler.h"
 #include "arbiterAI/llamaParams.h"
 #include "arbiterAI/llamaSampler.h"
+#include "arbiterAI/slotEngine.h"
 
 #include <llama.h>
 #include <ggml-backend.h>
@@ -16,6 +17,8 @@
 #include <spdlog/sinks/ringbuffer_sink.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <thread>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -2119,6 +2122,150 @@ TEST_F(LlamaNewArchitectureTest, Lfm3LoadsAndAnswers)
     std::string answer=thinkEnd==std::string::npos?response.text:response.text.substr(thinkEnd+8);
     EXPECT_NE(answer.find('4'), std::string::npos)<<response.text;
     std::cout<<"lfm3 answered: "<<response.text<<std::endl;
+}
+
+// ─── the slot engine ────────────────────────────────────────────────────
+// THINK_MODEL_PATH: each loaded model's SlotEngine runs its requests on its
+// own thread; the tests below need a generation long enough to act on.
+
+class LlamaSlotEngineTest : public LlamaReasoningBudgetTest {
+protected:
+    /// A request that generates \p tokens tokens whatever the model says.
+    CompletionRequest longRequest(int tokens) const
+    {
+        CompletionRequest request=LlamaReasoningBudgetTest::request(THINK_MODEL_NAME);
+        request.max_tokens=tokens;
+        request.ignore_eos=true;
+        return request;
+    }
+
+    /// Submits \p request to the scheduler as a streaming job and waits for
+    /// its first delta.
+    std::shared_ptr<InferenceJob> streamUntilFirstDelta(const CompletionRequest &request)
+    {
+        InferenceScheduler &scheduler=InferenceScheduler::instance();
+        if(!scheduler.isRunning())
+            scheduler.initialize({});
+        std::shared_ptr<InferenceJob> job=scheduler.submit(request, true);
+        ChatDelta delta;
+        std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::now()+std::chrono::minutes(2);
+        while(job->completionTokens.load()==0&&!job->channel->isDone()&&std::chrono::steady_clock::now()<deadline)
+            job->channel->pop(delta, std::chrono::milliseconds(50));
+        return job;
+    }
+
+    static bool waitForJob(const std::shared_ptr<InferenceJob> &job, std::chrono::milliseconds timeout)
+    {
+        std::unique_lock<std::mutex> lock(job->completionMutex);
+        return job->completionCv.wait_for(lock, timeout, [&job]() { return job->complete.load(); });
+    }
+};
+
+TEST_F(LlamaSlotEngineTest, UnloadingTheModelEndsItsRunningRequest)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    const int maxTokens=4000;
+    std::atomic<int> chunks{0};
+    std::thread unloader([&chunks]()
+    {
+        while(chunks.load()<5)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        ModelRuntime::instance().unloadModel(THINK_MODEL_NAME);
+    });
+    ErrorCode code=ArbiterAI::instance().streamingCompletion(longRequest(maxTokens),
+        [&chunks](const std::string &) { chunks.fetch_add(1); });
+    unloader.join();
+
+    EXPECT_EQ(code, ErrorCode::ModelNotLoaded);
+    EXPECT_LT(chunks.load(), maxTokens/2);
+    EXPECT_EQ(ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME), nullptr);
+}
+
+TEST_F(LlamaSlotEngineTest, ACancelledQueuedJobLeavesWhileTheSlotIsBusy)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    std::shared_ptr<InferenceJob> running=streamUntilFirstDelta(longRequest(4000));
+    ASSERT_GT(running->completionTokens.load(), 0);
+
+    // one slot: the second job waits in the engine's queue
+    std::shared_ptr<InferenceJob> queued=InferenceScheduler::instance().submit(request(THINK_MODEL_NAME), false);
+    std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+    while(queued->stage.load()!=InferenceStage::WaitingAccelerator&&std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_EQ(queued->stage.load(), InferenceStage::WaitingAccelerator);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    InferenceScheduler::instance().cancel(queued->id);
+    ASSERT_TRUE(waitForJob(queued, std::chrono::seconds(3)));
+    EXPECT_EQ(queued->result, ErrorCode::Cancelled);
+    EXPECT_FALSE(running->complete.load());
+
+    InferenceScheduler::instance().cancel(running->id);
+    EXPECT_TRUE(waitForJob(running, std::chrono::seconds(30)));
+}
+
+TEST_F(LlamaSlotEngineTest, ShutdownEndsTheRunningJob)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    const int maxTokens=4000;
+    std::shared_ptr<InferenceJob> running=streamUntilFirstDelta(longRequest(maxTokens));
+    ASSERT_GT(running->completionTokens.load(), 0);
+
+    InferenceScheduler::instance().shutdown();
+    ASSERT_TRUE(running->complete.load());
+    EXPECT_EQ(running->result, ErrorCode::Cancelled);
+    EXPECT_LT(running->completionTokens.load(), maxTokens/2);
+}
+
+TEST_F(LlamaSlotEngineTest, AJobWithoutASlotInTimeIsOverloaded)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    std::shared_ptr<InferenceJob> running=streamUntilFirstDelta(longRequest(4000));
+    ASSERT_GT(running->completionTokens.load(), 0);
+
+    // the library path waits for the same engine's one slot
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME);
+    ASSERT_NE(engine, nullptr);
+    std::optional<ModelInfo> info=ModelRuntime::instance().getLoadedModelInfo(THINK_MODEL_NAME);
+    ASSERT_TRUE(info.has_value());
+    CompletionRequest waiting=request(THINK_MODEL_NAME);
+    Llama llama;
+    std::vector<int32_t> tokens;
+    std::string formatted;
+    ASSERT_EQ(llama.tokenizePrompt(engine->model(), waiting, *info, std::nullopt, tokens, formatted), ErrorCode::Success);
+
+    std::string result;
+    int promptTokens=0;
+    int completionTokens=0;
+    double promptMs=0.0;
+    double generationMs=0.0;
+    int waitCalls=0;
+    std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+    ErrorCode code=llama.runInferenceWithTokens(*engine, waiting, *info, tokens, std::nullopt, nullptr,
+        result, promptTokens, completionTokens, promptMs, generationMs, nullptr, nullptr, nullptr,
+        [&waitCalls]() { ++waitCalls; }, std::chrono::milliseconds(1200));
+    double waitedMs=std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count();
+
+    EXPECT_EQ(code, ErrorCode::ServerOverloaded);
+    EXPECT_GE(waitCalls, 1);
+    EXPECT_LT(waitedMs, 5000.0);
+    EXPECT_TRUE(result.empty())<<result;
+    EXPECT_FALSE(running->complete.load());
+
+    InferenceScheduler::instance().cancel(running->id);
+    EXPECT_TRUE(waitForJob(running, std::chrono::seconds(30)));
 }
 
 } // namespace arbiterAI
