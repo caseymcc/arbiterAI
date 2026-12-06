@@ -57,25 +57,12 @@ struct StartupModelEntry {
 arbiterAI::RuntimeOptions parseStartupRuntimeOptions(const nlohmann::json &j)
 {
     arbiterAI::RuntimeOptions opts;
-    if(!j.is_object()) return opts;
-    if(j.contains("flash_attn")&&j["flash_attn"].is_boolean())
-        opts.flashAttn=j["flash_attn"].get<bool>();
-    if(j.contains("kv_cache_type_k")&&j["kv_cache_type_k"].is_string())
-        opts.kvCacheTypeK=j["kv_cache_type_k"].get<std::string>();
-    if(j.contains("kv_cache_type_v")&&j["kv_cache_type_v"].is_string())
-        opts.kvCacheTypeV=j["kv_cache_type_v"].get<std::string>();
-    if(j.contains("no_mmap")&&j["no_mmap"].is_boolean())
-        opts.noMmap=j["no_mmap"].get<bool>();
-    if(j.contains("reasoning_budget")&&j["reasoning_budget"].is_number_integer())
-        opts.reasoningBudget=j["reasoning_budget"].get<int>();
-    if(j.contains("swa_full")&&j["swa_full"].is_boolean())
-        opts.swaFull=j["swa_full"].get<bool>();
-    if(j.contains("n_gpu_layers")&&j["n_gpu_layers"].is_number_integer())
-        opts.nGpuLayers=j["n_gpu_layers"].get<int>();
-    if(j.contains("override_tensor")&&j["override_tensor"].is_string())
-        opts.overrideTensor=j["override_tensor"].get<std::string>();
-    if(j.contains("vulkan_no_host_visible_vram")&&j["vulkan_no_host_visible_vram"].is_boolean())
-        opts.vulkanNoHostVisibleVram=j["vulkan_no_host_visible_vram"].get<bool>();
+    std::vector<std::string> errors;
+    if(!arbiterAI::parseRuntimeOptions(j, opts, errors))
+    {
+        for(const std::string &error:errors)
+            spdlog::warn("Server config: ignoring {}", error);
+    }
     return opts;
 }
 

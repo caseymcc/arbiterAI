@@ -62,19 +62,6 @@ bool ModelVariant::isSplit() const
     return files.size()>1;
 }
 
-void RuntimeOptions::mergeFrom(const RuntimeOptions &other)
-{
-    if(other.flashAttn.has_value()) flashAttn=other.flashAttn;
-    if(other.kvCacheTypeK.has_value()) kvCacheTypeK=other.kvCacheTypeK;
-    if(other.kvCacheTypeV.has_value()) kvCacheTypeV=other.kvCacheTypeV;
-    if(other.noMmap.has_value()) noMmap=other.noMmap;
-    if(other.reasoningBudget.has_value()) reasoningBudget=other.reasoningBudget;
-    if(other.swaFull.has_value()) swaFull=other.swaFull;
-    if(other.nGpuLayers.has_value()) nGpuLayers=other.nGpuLayers;
-    if(other.overrideTensor.has_value()) overrideTensor=other.overrideTensor;
-    if(other.vulkanNoHostVisibleVram.has_value()) vulkanNoHostVisibleVram=other.vulkanNoHostVisibleVram;
-}
-
 ModelManager &ModelManager::instance()
 {
     static ModelManager instance;
@@ -394,24 +381,12 @@ bool ModelManager::parseModelInfo(const nlohmann::json &modelJson, ModelInfo &in
     // Runtime options (llama.cpp model load/inference parameters)
     if(modelJson.contains("runtime_options")&&modelJson["runtime_options"].is_object())
     {
-        auto &ro=modelJson["runtime_options"];
-
-        if(ro.contains("flash_attn")&&ro["flash_attn"].is_boolean())
-            info.runtimeOptions.flashAttn=ro["flash_attn"].get<bool>();
-        if(ro.contains("kv_cache_type_k")&&ro["kv_cache_type_k"].is_string())
-            info.runtimeOptions.kvCacheTypeK=ro["kv_cache_type_k"].get<std::string>();
-        if(ro.contains("kv_cache_type_v")&&ro["kv_cache_type_v"].is_string())
-            info.runtimeOptions.kvCacheTypeV=ro["kv_cache_type_v"].get<std::string>();
-        if(ro.contains("no_mmap")&&ro["no_mmap"].is_boolean())
-            info.runtimeOptions.noMmap=ro["no_mmap"].get<bool>();
-        if(ro.contains("reasoning_budget")&&ro["reasoning_budget"].is_number_integer())
-            info.runtimeOptions.reasoningBudget=ro["reasoning_budget"].get<int>();
-        if(ro.contains("swa_full")&&ro["swa_full"].is_boolean())
-            info.runtimeOptions.swaFull=ro["swa_full"].get<bool>();
-        if(ro.contains("n_gpu_layers")&&ro["n_gpu_layers"].is_number_integer())
-            info.runtimeOptions.nGpuLayers=ro["n_gpu_layers"].get<int>();
-        if(ro.contains("override_tensor")&&ro["override_tensor"].is_string())
-            info.runtimeOptions.overrideTensor=ro["override_tensor"].get<std::string>();
+        std::vector<std::string> errors;
+        if(!parseRuntimeOptions(modelJson["runtime_options"], info.runtimeOptions, errors))
+        {
+            for(const std::string &error:errors)
+                spdlog::warn("Model '{}': ignoring {}", info.model, error);
+        }
     }
 
     // Backend priority (ordered preference for GPU compute backends)
@@ -1042,23 +1017,7 @@ nlohmann::json ModelManager::modelInfoToJson(const ModelInfo &info)
 
     // Runtime options
     {
-        nlohmann::json ro;
-        if(info.runtimeOptions.flashAttn.has_value())
-            ro["flash_attn"]=info.runtimeOptions.flashAttn.value();
-        if(info.runtimeOptions.kvCacheTypeK.has_value())
-            ro["kv_cache_type_k"]=info.runtimeOptions.kvCacheTypeK.value();
-        if(info.runtimeOptions.kvCacheTypeV.has_value())
-            ro["kv_cache_type_v"]=info.runtimeOptions.kvCacheTypeV.value();
-        if(info.runtimeOptions.noMmap.has_value())
-            ro["no_mmap"]=info.runtimeOptions.noMmap.value();
-        if(info.runtimeOptions.reasoningBudget.has_value())
-            ro["reasoning_budget"]=info.runtimeOptions.reasoningBudget.value();
-        if(info.runtimeOptions.swaFull.has_value())
-            ro["swa_full"]=info.runtimeOptions.swaFull.value();
-        if(info.runtimeOptions.nGpuLayers.has_value())
-            ro["n_gpu_layers"]=info.runtimeOptions.nGpuLayers.value();
-        if(info.runtimeOptions.overrideTensor.has_value())
-            ro["override_tensor"]=info.runtimeOptions.overrideTensor.value();
+        nlohmann::json ro=runtimeOptionsToJson(info.runtimeOptions);
         if(!ro.empty())
             j["runtime_options"]=ro;
     }

@@ -1,0 +1,163 @@
+#include "arbiterAI/runtimeOptions.h"
+#include "arbiterAI/modelManager.h"
+#include <gtest/gtest.h>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <string>
+
+namespace arbiterAI
+{
+
+namespace
+{
+
+// A valid value for every registered option, derived from the registry alone.
+nlohmann::json sampleOptions()
+{
+    nlohmann::json sample=nlohmann::json::object();
+
+    for(const RuntimeOptionSpec &spec:runtimeOptionRegistry())
+    {
+        std::string type=spec.typeName();
+        if(type=="boolean")
+            sample[spec.name]=true;
+        else if(type=="integer")
+            sample[spec.name]=spec.minimum.value_or(0)+1;
+        else
+            sample[spec.name]=spec.validValues.empty()?"sample":spec.validValues.back();
+    }
+    return sample;
+}
+
+// Option names a parser could plausibly accept that are not registered.
+const std::vector<std::string> unlistedNames={"unlisted_option", "mlock", "cache_type_k", "ngl", "flashAttn"};
+
+} // namespace
+
+class RuntimeOptionsRegistryTest : public ::testing::Test
+{
+protected:
+    void SetUp() override
+    {
+        ModelManager::reset();
+        std::filesystem::create_directories("runtime_options_cfg/models");
+        std::ofstream("runtime_options_cfg/models/base.json")<<R"({"models": []})";
+        ModelManager::instance().setConfigSync(false);
+        ModelManager::instance().initialize({"runtime_options_cfg"});
+    }
+
+    void TearDown() override
+    {
+        std::filesystem::remove_all("runtime_options_cfg");
+        ModelManager::reset();
+    }
+
+    nlohmann::json configRoundTrip(const nlohmann::json &runtimeOptions)
+    {
+        nlohmann::json modelJson={
+            {"model", "runtime-options-model"},
+            {"provider", "mock"},
+            {"runtime_options", runtimeOptions}
+        };
+        std::string error;
+        ModelManager::instance().removeModel("runtime-options-model");
+        if(!ModelManager::instance().addModelFromJson(modelJson, error))
+            return nlohmann::json::object();
+
+        std::optional<ModelInfo> info=ModelManager::instance().getModelInfo("runtime-options-model");
+        if(!info.has_value())
+            return nlohmann::json::object();
+        return ModelManager::modelInfoToJson(info.value()).value("runtime_options", nlohmann::json::object());
+    }
+};
+
+TEST_F(RuntimeOptionsRegistryTest, EveryRegisteredOptionRoundTrips)
+{
+    nlohmann::json sample=sampleOptions();
+
+    RuntimeOptions opts;
+    std::vector<std::string> errors;
+    EXPECT_TRUE(parseRuntimeOptions(sample, opts, errors))<<(errors.empty()?"":errors.front());
+    EXPECT_EQ(runtimeOptionsToJson(opts), sample);
+
+    RuntimeOptions merged;
+    merged.mergeFrom(opts);
+    EXPECT_EQ(runtimeOptionsToJson(merged), sample);
+
+    EXPECT_EQ(configRoundTrip(sample), sample);
+}
+
+TEST_F(RuntimeOptionsRegistryTest, ParsersRejectOptionsNotInRegistry)
+{
+    for(const std::string &name:unlistedNames)
+    {
+        ASSERT_EQ(findRuntimeOption(name), nullptr)<<name;
+
+        nlohmann::json input={{name, true}};
+        RuntimeOptions opts;
+        std::vector<std::string> errors;
+        EXPECT_FALSE(parseRuntimeOptions(input, opts, errors))<<"parser accepted unlisted option '"<<name<<"'";
+        EXPECT_EQ(runtimeOptionsToJson(opts), nlohmann::json::object())<<name;
+
+        nlohmann::json fromConfig=configRoundTrip(input);
+        EXPECT_FALSE(fromConfig.contains(name))<<"model config parser accepted unlisted option '"<<name<<"'";
+    }
+}
+
+TEST_F(RuntimeOptionsRegistryTest, InvalidValuesAreRejected)
+{
+    std::vector<nlohmann::json> invalid={
+        {{"flash_attn", "yes"}},
+        {{"kv_cache_type_k", "q9_9"}},
+        {{"reasoning_budget", -1}},
+        {{"n_gpu_layers", 1.5}},
+        {{"override_tensor", 3}}
+    };
+
+    for(const nlohmann::json &input:invalid)
+    {
+        RuntimeOptions opts;
+        std::vector<std::string> errors;
+        EXPECT_FALSE(parseRuntimeOptions(input, opts, errors))<<input.dump();
+        EXPECT_EQ(runtimeOptionsToJson(opts), nlohmann::json::object())<<input.dump();
+    }
+}
+
+TEST_F(RuntimeOptionsRegistryTest, ValidOptionsSurviveAnInvalidNeighbour)
+{
+    RuntimeOptions opts;
+    std::vector<std::string> errors;
+    EXPECT_FALSE(parseRuntimeOptions({{"flash_attn", false}, {"unlisted_option", 1}}, opts, errors));
+    ASSERT_EQ(errors.size(), 1u);
+    EXPECT_EQ(opts.flashAttn, std::optional<bool>(false));
+}
+
+TEST_F(RuntimeOptionsRegistryTest, CatalogListsEveryRegisteredOption)
+{
+    nlohmann::json catalog=runtimeOptionCatalog();
+    ASSERT_EQ(catalog.size(), runtimeOptionRegistry().size());
+
+    std::set<std::string> names;
+    for(const nlohmann::json &entry:catalog)
+    {
+        names.insert(entry.at("name").get<std::string>());
+        EXPECT_TRUE(entry.contains("type"));
+        EXPECT_TRUE(entry.contains("default"));
+        EXPECT_TRUE(entry.contains("description"));
+        std::string apply=entry.at("apply").get<std::string>();
+        EXPECT_TRUE(apply=="load"||apply=="live")<<apply;
+    }
+    for(const RuntimeOptionSpec &spec:runtimeOptionRegistry())
+        EXPECT_EQ(names.count(spec.name), 1u)<<spec.name;
+
+    EXPECT_EQ(names.count("vulkan_no_host_visible_vram"), 1u);
+}
+
+TEST_F(RuntimeOptionsRegistryTest, VulkanNoHostVisibleVramIsReadFromModelConfigs)
+{
+    nlohmann::json input={{"vulkan_no_host_visible_vram", true}};
+    EXPECT_EQ(configRoundTrip(input), input);
+}
+
+} // namespace arbiterAI

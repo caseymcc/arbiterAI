@@ -819,58 +819,6 @@ std::string modelStateToString(ModelState state)
     }
 }
 
-nlohmann::json runtimeOptionsToJson(const RuntimeOptions &opts)
-{
-    nlohmann::json j=nlohmann::json::object();
-
-    if(opts.flashAttn.has_value())
-        j["flash_attn"]=opts.flashAttn.value();
-    if(opts.kvCacheTypeK.has_value())
-        j["kv_cache_type_k"]=opts.kvCacheTypeK.value();
-    if(opts.kvCacheTypeV.has_value())
-        j["kv_cache_type_v"]=opts.kvCacheTypeV.value();
-    if(opts.noMmap.has_value())
-        j["no_mmap"]=opts.noMmap.value();
-    if(opts.reasoningBudget.has_value())
-        j["reasoning_budget"]=opts.reasoningBudget.value();
-    if(opts.swaFull.has_value())
-        j["swa_full"]=opts.swaFull.value();
-    if(opts.nGpuLayers.has_value())
-        j["n_gpu_layers"]=opts.nGpuLayers.value();
-    if(opts.overrideTensor.has_value())
-        j["override_tensor"]=opts.overrideTensor.value();
-    if(opts.vulkanNoHostVisibleVram.has_value())
-        j["vulkan_no_host_visible_vram"]=opts.vulkanNoHostVisibleVram.value();
-
-    return j;
-}
-
-RuntimeOptions parseRuntimeOptions(const nlohmann::json &j)
-{
-    RuntimeOptions opts;
-
-    if(j.contains("flash_attn")&&j["flash_attn"].is_boolean())
-        opts.flashAttn=j["flash_attn"].get<bool>();
-    if(j.contains("kv_cache_type_k")&&j["kv_cache_type_k"].is_string())
-        opts.kvCacheTypeK=j["kv_cache_type_k"].get<std::string>();
-    if(j.contains("kv_cache_type_v")&&j["kv_cache_type_v"].is_string())
-        opts.kvCacheTypeV=j["kv_cache_type_v"].get<std::string>();
-    if(j.contains("no_mmap")&&j["no_mmap"].is_boolean())
-        opts.noMmap=j["no_mmap"].get<bool>();
-    if(j.contains("reasoning_budget")&&j["reasoning_budget"].is_number_integer())
-        opts.reasoningBudget=j["reasoning_budget"].get<int>();
-    if(j.contains("swa_full")&&j["swa_full"].is_boolean())
-        opts.swaFull=j["swa_full"].get<bool>();
-    if(j.contains("n_gpu_layers")&&j["n_gpu_layers"].is_number_integer())
-        opts.nGpuLayers=j["n_gpu_layers"].get<int>();
-    if(j.contains("override_tensor")&&j["override_tensor"].is_string())
-        opts.overrideTensor=j["override_tensor"].get<std::string>();
-    if(j.contains("vulkan_no_host_visible_vram")&&j["vulkan_no_host_visible_vram"].is_boolean())
-        opts.vulkanNoHostVisibleVram=j["vulkan_no_host_visible_vram"].get<bool>();
-
-    return opts;
-}
-
 nlohmann::json loadedModelToJson(const LoadedModel &m)
 {
     nlohmann::json gpuIndices=nlohmann::json::array();
@@ -3316,8 +3264,16 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
                     contextSize=body["context"].get<int>();
                 if(body.contains("context_size")&&body["context_size"].is_number_integer())
                     contextSize=body["context_size"].get<int>();
-                if(body.contains("runtime_options")&&body["runtime_options"].is_object())
-                    optionsOverride=parseRuntimeOptions(body["runtime_options"]);
+                if(body.contains("runtime_options"))
+                {
+                    std::vector<std::string> errors;
+                    if(!parseRuntimeOptions(body["runtime_options"], optionsOverride, errors))
+                    {
+                        res.status=400;
+                        res.set_content(errorJson(errors.front(), "invalid_request_error", "runtime_options", "invalid_runtime_option").dump(), "application/json");
+                        return;
+                    }
+                }
                 if(body.contains("devices")&&body["devices"].is_array())
                 {
                     for(const auto &d:body["devices"])
@@ -4482,58 +4438,7 @@ void handleGetRuntimeOptions(const httplib::Request &, httplib::Response &res)
 {
     // Return a schema describing all available runtime options, their types,
     // defaults, and valid values — so callers know what can be set.
-    nlohmann::json options=nlohmann::json::array();
-
-    options.push_back({
-        {"name", "flash_attn"},
-        {"type", "boolean"},
-        {"description", "Enable or disable flash attention (-fa). Some models crash with it enabled."},
-        {"default", nullptr}
-    });
-    options.push_back({
-        {"name", "kv_cache_type_k"},
-        {"type", "string"},
-        {"description", "KV cache data type for keys (-ctk). Lower precision uses less VRAM."},
-        {"valid_values", {"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"}},
-        {"default", "f16"}
-    });
-    options.push_back({
-        {"name", "kv_cache_type_v"},
-        {"type", "string"},
-        {"description", "KV cache data type for values (-ctv). Lower precision uses less VRAM."},
-        {"valid_values", {"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"}},
-        {"default", "f16"}
-    });
-    options.push_back({
-        {"name", "no_mmap"},
-        {"type", "boolean"},
-        {"description", "Disable memory-mapped file I/O (--no-mmap). Required for some models/systems."},
-        {"default", false}
-    });
-    options.push_back({
-        {"name", "reasoning_budget"},
-        {"type", "integer"},
-        {"description", "Token budget for the <think> block of local models with single-token <think>/</think> (a no-op for other models and harmony). Unset: unlimited; 0: thinking off; N: the block is closed after N tokens. Applies live on a load call to a loaded model."},
-        {"default", nullptr}
-    });
-    options.push_back({
-        {"name", "swa_full"},
-        {"type", "boolean"},
-        {"description", "Use full-size sliding window attention cache (--swa-full)."},
-        {"default", nullptr}
-    });
-    options.push_back({
-        {"name", "n_gpu_layers"},
-        {"type", "integer"},
-        {"description", "Number of layers to offload to GPU (-ngl). 99 offloads all layers."},
-        {"default", 99}
-    });
-    options.push_back({
-        {"name", "override_tensor"},
-        {"type", "string"},
-        {"description", "Tensor override pattern (-ot). Advanced: route specific tensors to CPU/GPU."},
-        {"default", nullptr}
-    });
+    nlohmann::json options=runtimeOptionCatalog();
 
     nlohmann::json backendPriorityInfo={
         {"name", "backend_priority"},

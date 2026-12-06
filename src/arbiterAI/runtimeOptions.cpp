@@ -1,0 +1,193 @@
+#include "arbiterAI/runtimeOptions.h"
+
+#include <algorithm>
+#include <type_traits>
+
+namespace arbiterAI
+{
+
+namespace
+{
+
+const std::vector<std::string> kvCacheTypes={"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"};
+
+std::vector<RuntimeOptionSpec> buildRegistry()
+{
+    std::vector<RuntimeOptionSpec> specs;
+
+    specs.push_back({"flash_attn", &RuntimeOptions::flashAttn, RuntimeOptionApply::LoadTime, nullptr, {}, {}, {},
+        "Enable or disable flash attention (-fa). Some models crash with it enabled."});
+    specs.push_back({"kv_cache_type_k", &RuntimeOptions::kvCacheTypeK, RuntimeOptionApply::LoadTime, "f16", kvCacheTypes, {}, {},
+        "KV cache data type for keys (-ctk). Lower precision uses less VRAM."});
+    specs.push_back({"kv_cache_type_v", &RuntimeOptions::kvCacheTypeV, RuntimeOptionApply::LoadTime, "f16", kvCacheTypes, {}, {},
+        "KV cache data type for values (-ctv). Lower precision uses less VRAM."});
+    specs.push_back({"no_mmap", &RuntimeOptions::noMmap, RuntimeOptionApply::LoadTime, false, {}, {}, {},
+        "Disable memory-mapped file I/O (--no-mmap). Required for some models/systems."});
+    specs.push_back({"reasoning_budget", &RuntimeOptions::reasoningBudget, RuntimeOptionApply::Live, nullptr, {}, 0, {},
+        "Token budget for the <think> block of local models with single-token <think>/</think> (a no-op for other models and harmony). Unset: unlimited; 0: thinking off; N: the block is closed after N tokens. Applies live on a load call to a loaded model."});
+    specs.push_back({"swa_full", &RuntimeOptions::swaFull, RuntimeOptionApply::LoadTime, nullptr, {}, {}, {},
+        "Use full-size sliding window attention cache (--swa-full)."});
+    specs.push_back({"n_gpu_layers", &RuntimeOptions::nGpuLayers, RuntimeOptionApply::LoadTime, 99, {}, 0, {},
+        "Number of layers to offload to GPU (-ngl). 99 offloads all layers."});
+    specs.push_back({"override_tensor", &RuntimeOptions::overrideTensor, RuntimeOptionApply::LoadTime, nullptr, {}, {}, {},
+        "Tensor override pattern (-ot). Advanced: route specific tensors to CPU/GPU."});
+    specs.push_back({"vulkan_no_host_visible_vram", &RuntimeOptions::vulkanNoHostVisibleVram, RuntimeOptionApply::LoadTime, false, {}, {}, {},
+        "Vulkan only: skip the host-visible (BAR-mapped) VRAM heap and allocate device-local memory only (GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM)."});
+
+    return specs;
+}
+
+template<typename T>
+bool jsonHasType(const nlohmann::json &value)
+{
+    if constexpr(std::is_same_v<T, bool>)
+        return value.is_boolean();
+    else if constexpr(std::is_same_v<T, int>)
+        return value.is_number_integer();
+    else
+        return value.is_string();
+}
+
+bool parseOption(const RuntimeOptionSpec &spec, const nlohmann::json &value, RuntimeOptions &opts, std::string &error)
+{
+    return std::visit([&](auto member)
+    {
+        using T=typename std::remove_reference_t<decltype(opts.*member)>::value_type;
+
+        if(!jsonHasType<T>(value))
+        {
+            error="runtime option '"+spec.name+"' must be of type "+spec.typeName();
+            return false;
+        }
+
+        T parsed=value.get<T>();
+
+        if constexpr(std::is_same_v<T, int>)
+        {
+            if((spec.minimum.has_value()&&parsed<spec.minimum.value())||(spec.maximum.has_value()&&parsed>spec.maximum.value()))
+            {
+                error="runtime option '"+spec.name+"' is out of range";
+                return false;
+            }
+        }
+        else if constexpr(std::is_same_v<T, std::string>)
+        {
+            if(!spec.validValues.empty()&&std::find(spec.validValues.begin(), spec.validValues.end(), parsed)==spec.validValues.end())
+            {
+                error="runtime option '"+spec.name+"' has invalid value '"+parsed+"'";
+                return false;
+            }
+        }
+
+        opts.*member=parsed;
+        return true;
+    }, spec.field);
+}
+
+} // namespace
+
+std::string RuntimeOptionSpec::typeName() const
+{
+    switch(field.index())
+    {
+        case 0: return "boolean";
+        case 1: return "integer";
+        default: return "string";
+    }
+}
+
+const std::vector<RuntimeOptionSpec> &runtimeOptionRegistry()
+{
+    static const std::vector<RuntimeOptionSpec> registry=buildRegistry();
+    return registry;
+}
+
+const RuntimeOptionSpec *findRuntimeOption(const std::string &name)
+{
+    for(const RuntimeOptionSpec &spec:runtimeOptionRegistry())
+    {
+        if(spec.name==name)
+            return &spec;
+    }
+    return nullptr;
+}
+
+void RuntimeOptions::mergeFrom(const RuntimeOptions &other)
+{
+    for(const RuntimeOptionSpec &spec:runtimeOptionRegistry())
+    {
+        std::visit([&](auto member)
+        {
+            if((other.*member).has_value())
+                this->*member=other.*member;
+        }, spec.field);
+    }
+}
+
+bool parseRuntimeOptions(const nlohmann::json &j, RuntimeOptions &opts, std::vector<std::string> &errors)
+{
+    size_t errorCount=errors.size();
+
+    if(!j.is_object())
+    {
+        errors.push_back("runtime_options must be an object");
+        return false;
+    }
+
+    for(auto it=j.begin(); it!=j.end(); ++it)
+    {
+        const RuntimeOptionSpec *spec=findRuntimeOption(it.key());
+        if(!spec)
+        {
+            errors.push_back("unknown runtime option '"+it.key()+"'");
+            continue;
+        }
+
+        std::string error;
+        if(!parseOption(*spec, it.value(), opts, error))
+            errors.push_back(error);
+    }
+
+    return errors.size()==errorCount;
+}
+
+nlohmann::json runtimeOptionsToJson(const RuntimeOptions &opts)
+{
+    nlohmann::json j=nlohmann::json::object();
+
+    for(const RuntimeOptionSpec &spec:runtimeOptionRegistry())
+    {
+        std::visit([&](auto member)
+        {
+            if((opts.*member).has_value())
+                j[spec.name]=(opts.*member).value();
+        }, spec.field);
+    }
+    return j;
+}
+
+nlohmann::json runtimeOptionCatalog()
+{
+    nlohmann::json options=nlohmann::json::array();
+
+    for(const RuntimeOptionSpec &spec:runtimeOptionRegistry())
+    {
+        nlohmann::json entry={
+            {"name", spec.name},
+            {"type", spec.typeName()},
+            {"apply", spec.apply==RuntimeOptionApply::Live?"live":"load"},
+            {"description", spec.description},
+            {"default", spec.defaultValue}
+        };
+        if(!spec.validValues.empty())
+            entry["valid_values"]=spec.validValues;
+        if(spec.minimum.has_value())
+            entry["minimum"]=spec.minimum.value();
+        if(spec.maximum.has_value())
+            entry["maximum"]=spec.maximum.value();
+        options.push_back(entry);
+    }
+    return options;
+}
+
+} // namespace arbiterAI

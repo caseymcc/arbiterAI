@@ -134,6 +134,8 @@ set(arbiterai_src
     ./src/arbiterAI/costManager.cpp
     ./src/arbiterAI/modelManager.h
     ./src/arbiterAI/modelManager.cpp
+    ./src/arbiterAI/runtimeOptions.h
+    ./src/arbiterAI/runtimeOptions.cpp
     ./src/arbiterAI/modelDownloader.h
     ./src/arbiterAI/modelDownloader.cpp
     ./src/arbiterAI/fileVerifier.h
@@ -294,6 +296,7 @@ endif()
         tests/providerTests.cpp
         tests/mockProviderTests.cpp
         tests/reasoningBudgetTests.cpp
+        tests/runtimeOptionsTests.cpp
         tests/hardwareDetectorTests.cpp
         tests/telemetryCollectorTests.cpp
         tests/storageManagerTests.cpp

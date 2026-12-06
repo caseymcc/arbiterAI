@@ -11,6 +11,7 @@
 #include <nlohmann/json-schema.hpp>
 
 #include "configDownloader.h"
+#include "runtimeOptions.h"
 
 namespace arbiterAI
 {
@@ -38,23 +39,6 @@ struct VariantDownload {
     std::string url;
     std::string sha256;
     std::string filename;
-};
-
-/// Runtime options that control llama.cpp model loading and inference behavior.
-/// These can be set per-model in the config and overridden at load time via the API.
-struct RuntimeOptions {
-    std::optional<bool> flashAttn;              // -fa: enable/disable flash attention
-    std::optional<std::string> kvCacheTypeK;    // -ctk: KV cache type for keys (e.g. "f16", "q8_0", "q4_0")
-    std::optional<std::string> kvCacheTypeV;    // -ctv: KV cache type for values
-    std::optional<bool> noMmap;                 // --no-mmap: disable memory mapping
-    std::optional<int> reasoningBudget;         // <think> token budget (unset=unlimited, 0=off, N=close after N); <think> models only, applied live
-    std::optional<bool> swaFull;                // --swa-full: full SWA (sliding window attention)
-    std::optional<int> nGpuLayers;              // -ngl: number of GPU layers (99=all)
-    std::optional<std::string> overrideTensor;  // -ot: tensor override pattern (e.g. "per_layer_token_embd.weight=CPU")
-    std::optional<bool> vulkanNoHostVisibleVram; // GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM: skip BAR-mapped heap, force device-local only
-
-    /// Merge another set of options on top of this one (override only non-empty fields).
-    void mergeFrom(const RuntimeOptions &other);
 };
 
 struct ModelVariant {
