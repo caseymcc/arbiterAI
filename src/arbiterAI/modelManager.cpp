@@ -404,6 +404,12 @@ bool ModelManager::parseModelInfo(const nlohmann::json &modelJson, ModelInfo &in
         info.apiFormat=modelJson["api_format"].get<std::string>();
     }
 
+    // Context to allocate when a load doesn't give one
+    if(modelJson.contains("default_context")&&modelJson["default_context"].is_number_integer())
+    {
+        info.defaultContext=modelJson["default_context"].get<int>();
+    }
+
     if(modelJson.contains("whisper_options")&&modelJson["whisper_options"].is_object())
     {
         info.whisperOptions=modelJson["whisper_options"];
@@ -669,6 +675,8 @@ void ModelManager::mergeModelInfo(ModelInfo &existing, const ModelInfo &source, 
         existing.configVersion=source.configVersion;
     if(sourceJson.contains("api_format"))
         existing.apiFormat=source.apiFormat;
+    if(sourceJson.contains("default_context"))
+        existing.defaultContext=source.defaultContext;
     if(sourceJson.contains("whisper_options"))
         existing.whisperOptions=source.whisperOptions;
     if(sourceJson.contains("sd_options"))
@@ -1038,6 +1046,11 @@ nlohmann::json ModelManager::modelInfoToJson(const ModelInfo &info)
     if(!info.apiFormat.empty())
     {
         j["api_format"]=info.apiFormat;
+    }
+
+    if(info.defaultContext>0)
+    {
+        j["default_context"]=info.defaultContext;
     }
 
     // Engine-specific option blocks (whisper / stable-diffusion / sherpa-onnx)

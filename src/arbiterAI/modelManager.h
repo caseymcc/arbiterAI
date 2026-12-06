@@ -17,7 +17,7 @@ namespace arbiterAI
 {
 
 /// The schema_version written to and assumed for model configs.
-constexpr const char *MODEL_CONFIG_SCHEMA_VERSION="1.1.0";
+constexpr const char *MODEL_CONFIG_SCHEMA_VERSION="1.2.0";
 
 class ModelManager; // Forward declaration
 
@@ -101,7 +101,7 @@ struct ModelInfo
     std::string model;
     std::string provider;
     std::string mode{ "chat" };
-    std::string configVersion{ "1.1.0" }; // Current schema version
+    std::string configVersion{ MODEL_CONFIG_SCHEMA_VERSION }; // Current schema version
     std::string minSchemaVersion{ "1.0.0" }; // Minimum compatible schema version
     int ranking{ 50 }; // Default ranking (0-100)
     std::optional<std::string> apiBase;
@@ -112,6 +112,7 @@ struct ModelInfo
     std::optional<std::string> maxClientVersion;
     bool examplesAsSysMsg{ false };
     int contextWindow{ 4096 };
+    int defaultContext{ 0 };                    // Context to allocate when a load doesn't give one (0 = auto-fit)
     int maxTokens{ 2048 };
     int maxInputTokens{ 3072 };
     int maxOutputTokens{ 1024 };

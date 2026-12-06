@@ -369,6 +369,29 @@ TEST_F(ModelManagerConfigInjectionTest, AddModelFromJson_ValidModel)
     EXPECT_EQ(provider.value(), "mock");
 }
 
+TEST_F(ModelManagerConfigInjectionTest, DefaultContextIsReadWrittenAndMerged)
+{
+    nlohmann::json modelJson={{"model", "default-context"}, {"provider", "mock"}, {"default_context", 65536}};
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(modelJson, error))<<error;
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo("default-context");
+    ASSERT_TRUE(info.has_value());
+    EXPECT_EQ(info->defaultContext, 65536);
+    EXPECT_EQ(ModelManager::modelInfoToJson(info.value())["default_context"], 65536);
+
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson({{"model", "default-context"}, {"provider", "mock"}, {"default_context", 8192}}, error))<<error;
+    EXPECT_EQ(ModelManager::instance().getModelInfo("default-context")->defaultContext, 8192);
+    // an update without the field keeps it
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson({{"model", "default-context"}, {"provider", "mock"}, {"ranking", 60}}, error))<<error;
+    EXPECT_EQ(ModelManager::instance().getModelInfo("default-context")->defaultContext, 8192);
+
+    // unset: absent from the JSON
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson({{"model", "no-default-context"}, {"provider", "mock"}}, error))<<error;
+    EXPECT_FALSE(ModelManager::modelInfoToJson(ModelManager::instance().getModelInfo("no-default-context").value()).contains("default_context"));
+
+    EXPECT_FALSE(ModelManager::instance().addModelFromJson({{"model", "bad-default-context"}, {"provider", "mock"}, {"default_context", -1}}, error));
+}
+
 TEST_F(ModelManagerConfigInjectionTest, AddModelFromJson_InvalidSchema)
 {
     // Missing required 'provider' field
@@ -557,7 +580,7 @@ TEST_F(ModelManagerConfigInjectionTest, SaveOverrides_WritesFile)
     std::ifstream file(overridePath);
     nlohmann::json saved=nlohmann::json::parse(file);
 
-    EXPECT_EQ(saved["schema_version"], "1.1.0");
+    EXPECT_EQ(saved["schema_version"], "1.2.0");
     ASSERT_TRUE(saved.contains("models"));
     ASSERT_EQ(saved["models"].size(), 1u);
     EXPECT_EQ(saved["models"][0]["model"], "runtime-model");

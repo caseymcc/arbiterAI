@@ -36,7 +36,7 @@ static const std::string SMALL_MODEL_NAME="provider-test-small";
 /// Registers the GGUF at \p path as llama model \p name with one variant
 /// \p quantization, and points the runtime's models dir at its directory.
 static bool registerModelFile(const std::filesystem::path &file, const std::string &name,
-    const std::string &quantization)
+    const std::string &quantization, const nlohmann::json &extra=nlohmann::json::object())
 {
     nlohmann::json modelJson={
         {"model", name},
@@ -56,6 +56,7 @@ static bool registerModelFile(const std::filesystem::path &file, const std::stri
             {"download", {{"url", ""}, {"sha256", ""}, {"filename", file.filename().string()}}}
         }})}
     };
+    modelJson.update(extra);
     std::string error;
     if(!ModelManager::instance().addModelFromJson(modelJson, error))
     {
@@ -622,6 +623,24 @@ TEST(LlamaGptOssMoeTest, ExpertsOnTheCpuCutTheVram)
     // the device's free memory is printed but not checked: on a unified-memory
     // GPU the host-pinned buffers the experts move to come out of it as well
     ModelRuntime::reset();
+}
+
+TEST_F(LlamaLoadOptionsTest, ADefaultContextIsUsedWhenTheLoadGivesNone)
+{
+    const std::string name="default-context-test";
+    std::filesystem::path file=modelFileFromEnv("NOTHINK_MODEL_PATH");
+    ASSERT_TRUE(registerModelFile(file, name, "Q4_K_M", {{"default_context", 3072}}));
+
+    LogCapture log;
+    ASSERT_EQ(ModelRuntime::instance().loadModel(name, "Q4_K_M"), ErrorCode::Success);
+    EXPECT_EQ(ModelRuntime::instance().getModelState(name)->contextSize, 3072);
+    EXPECT_EQ(log.count("n_ctx                 = 3072"), 1u);
+    ModelRuntime::instance().unloadModel(name);
+
+    // a context the load gives wins
+    ASSERT_EQ(ModelRuntime::instance().loadModel(name, "Q4_K_M", 2048), ErrorCode::Success);
+    EXPECT_EQ(ModelRuntime::instance().getModelState(name)->contextSize, 2048);
+    ModelRuntime::instance().unloadModel(name);
 }
 
 class LlamaConfigInjectionTest : public ::testing::Test {

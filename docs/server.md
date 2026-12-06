@@ -630,17 +630,45 @@ Load a model into VRAM for inference.
 | Parameter | Description |
 |-----------|-------------|
 | `variant` | Quantization variant (e.g., `Q4_K_M`). Omit to auto-select. |
-| `context` | Context size. Omit for model default. |
+| `context` | Context size. Omit for the model config's `default_context`, or else the largest that fits. |
 
 **Request body (optional, JSON; takes precedence over the query string):** `variant`, `context` (or `context_size`), `devices` (array of GPU indices) and `runtime_options` (object). `GET /api/runtime-options` lists the options: each entry has `name`, `label` (a short display name), `type`, `default`, `description`, `apply` (`load` or `live`) and, where they apply, `valid_values`, `minimum` and `maximum`. An option that is not listed, or a value of the wrong type or outside its values or range, is refused with 400 (`code: invalid_runtime_option`). A `runtime_options` value given here overrides the same key in the model config's `runtime_options`, and a key that is absent falls back to the config.
 
-**Runtime options on a loaded model.** Most options (`kv_cache_type_k`/`_v`, `flash_attn`, `n_gpu_layers`, `no_mmap`, …) take effect only when the model is loaded. A load call on a model that is already loaded does not change them. `reasoning_budget` is the exception: such a call resolves it again (model config merged with this call's `runtime_options`), and the new value applies from the next request, with no reload. Leaving the key out returns to the config's value. A request that is already generating keeps the budget it started with.
+**The options** (`GET /api/runtime-options` is the authority; the schema's `runtime_options` and the dashboard's Config tab are built from the same registry, `src/arbiterAI/runtimeOptions.cpp`). All but `reasoning_budget` apply at load:
+
+| Option | Type | Default | Effect (llama.cpp flag) |
+|--------|------|---------|-------------------------|
+| `flash_attn` | boolean | llama.cpp's `auto` | Flash attention on/off (`-fa`). |
+| `kv_cache_type_k`, `kv_cache_type_v` | `f32`, `f16`, `bf16`, `f8_e4m3`, `q8_0`, `q4_0`, `q4_1`, `iq4_nl`, `q5_0`, `q5_1` | `f16` | KV cache types (`-ctk`/`-ctv`), b12977's list. A type the GPU cannot write (`f8_e4m3` on Vulkan, which would make llama.cpp abort the process) is refused at load with `unsupported_option`; with `no_kv_offload` it loads, the cache on the CPU. |
+| `n_gpu_layers` | integer ≥ 0 | 99 (all) | Layers offloaded (`-ngl`): the last N layers go to the GPU, the output layer only when N exceeds the layer count. |
+| `load_mode` | `auto`, `none`, `mmap`, `mlock`, `mmap_mlock`, `direct_io` | `auto` (`none` on a unified-memory GPU) | How the file is loaded (`--load-mode`). |
+| `no_mmap` | boolean | unset | Alias of `load_mode`: `true` is `none`, `false` is `mmap`; `load_mode` wins when both are set. |
+| `n_batch`, `n_ubatch` | integer ≥ 1 | 2048, 512 | Logical and physical batch sizes (`-b`/`-ub`). |
+| `n_threads`, `n_threads_batch` | integer ≥ 1 | all CPU cores | Threads for generation and for prompt processing (`-t`/`-tb`). |
+| `no_kv_offload` | boolean | `false` | Keep the KV cache and KQV ops on the CPU (`-nkvo`). |
+| `split_mode` | `none`, `layer`, `row`, `tensor` | `layer` | How the model is split across GPUs (`-sm`). |
+| `tensor_split` | array of numbers ≥ 0 | even | Share of the model per GPU (`-ts`), e.g. `[3, 1]`. |
+| `main_gpu` | integer ≥ 0 | 0 | The GPU for the whole model with `split_mode: none`, or for KV and intermediate results with `row` (`-mg`). |
+| `override_tensor` | string | none | Tensor buffer overrides (`-ot`): `<tensor name pattern>=<buffer type>`, comma-separated. Patterns are regexes searched in the tensor name; buffer types are the devices' (`CPU`, `Vulkan0`, `CUDA0`, …). An unknown buffer type or an entry without `=` is refused at load with `unsupported_option`. |
+| `cpu_moe` | boolean | `false` | Keep the Mixture-of-Experts weights of every layer on the CPU (`--cpu-moe`). |
+| `n_cpu_moe` | integer ≥ 0 | 0 | Keep those of the first N layers on the CPU (`--n-cpu-moe`). |
+| `swa_full` | boolean | llama.cpp's default | Full-size sliding-window attention cache (`--swa-full`). |
+| `vulkan_no_host_visible_vram` | boolean | `false` | Vulkan: skip the host-visible (BAR) heap, device-local memory only. |
+| `reasoning_budget` | integer ≥ -1 | unlimited | Live: see below. |
+
+`override_tensor`, `cpu_moe` and `n_cpu_moe` are applied in that order. The server log lists the tensors they moved (`Model 'gpt-oss-20b': 144 tensors on overridden buffer types: blk.0.ffn_gate_exps.weight (134 MiB mxfp4) -> Vulkan_Host, …`; a CPU override lands in the GPU backend's pinned host buffer) and the load line prints every effective setting (`ngl=99, load_mode=none, split_mode=layer, …, tensor_overrides=[…], n_batch=2048, …, type_k=f16, …`) and `runtime_options={…}`. Measured on gpt-oss-20b Q4_K_M: the GPU model buffer is 10694 MiB, 5840 MiB with `n_cpu_moe: 12` and 987 MiB with `cpu_moe: true`.
+
+**The fit check and weights kept off the GPU.** With `cpu_moe`, `n_cpu_moe`, an `override_tensor` entry to a `CPU…` buffer type or `n_gpu_layers`, the load's fit check reads the variant's GGUF tensor tables (no weights are read) and places each tensor as llama.cpp does: the VRAM needed is the weights left on the GPU plus the variant's overhead (`min_vram_mb` less the weights), and the moved weights must fit in free RAM. Before the file is downloaded, free VRAM and RAM together are compared with `min_vram_mb`; the check after the download then applies. On a unified-memory GPU the moved weights take the same memory, so they do not make a model fit. The log shows the result (`Fit check of 'm' variant 'Q4_K_M' with weights off the GPU (from the GGUF tensor table): needs 5437 MiB of VRAM and 6851 MiB of RAM for the moved weights: fits`).
+
+**Context.** A load that gives no `context` uses the model config's `default_context` when it has one; otherwise the largest context that fits the free VRAM, capped by the model's training context.
+
+**Runtime options on a loaded model.** Load-time options (`apply: load` in the catalog: everything but `reasoning_budget`) take effect only when the model is loaded, and again when a pinned model's context is recreated (`Ready` → `Loaded`), with the options it first loaded with. A load call on a model that is already loaded does not change them. `reasoning_budget` (`apply: live`) is the exception: such a call resolves it again (model config merged with this call's `runtime_options`), and the new value applies from the next request, with no reload. Leaving the key out returns to the config's value. A request that is already generating keeps the budget it started with.
 
 **`reasoning_budget`** limits the `<think>` block of local llama.cpp models:
 
 | Value | Effect |
 |-------|--------|
-| unset (or negative) | No limit; prompts and output are unchanged. |
+| unset or `-1` | No limit; prompts and output are unchanged. |
 | `0` | Thinking off: an empty `<think>\n\n</think>\n\n` block is appended after the generation prompt (what Qwen3-family templates do for `enable_thinking=false`). |
 | `N` > 0 | After N tokens inside the block (at the next complete UTF-8 character) the server injects `\n</think>\n\n`, and the model goes on to its answer. The injected text appears in the content and the stream, and its tokens count as completion tokens. |
 
@@ -690,6 +718,7 @@ curl -X POST http://localhost:8080/api/models/qwen3-8b/load \
 | `insufficient_ram` | Not enough system RAM | Yes |
 | `context_too_large` | Requested context size exceeds model or hardware limits | Yes |
 | `unsupported_arch` | Model architecture not supported by this llama.cpp build | No |
+| `unsupported_option` | A runtime option the devices cannot honour (a KV cache type the GPU cannot write) or that is malformed (`override_tensor`'s buffer type or syntax); `action: change_runtime_options` | No |
 | `backend_error` | Generic llama.cpp internal error | No |
 | `unknown` | Could not classify the failure | No |
 
@@ -703,6 +732,7 @@ curl -X POST http://localhost:8080/api/models/qwen3-8b/load \
 | `use_smaller_variant` | Try a smaller quantization variant |
 | `update_server` | Update the server to a newer version |
 | `check_logs` | Inspect the `llama_log` field or server logs for details |
+| `change_runtime_options` | Change the runtime option `summary` names |
 
 **`details.recoverable`** is `true` when the caller can take an automated action (re-download, reduce context, switch variant) to resolve the failure. When `false`, human intervention or a server update is required.
 

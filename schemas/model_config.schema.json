@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://arbiterAI/schemas/model-config/v1.1.0",
+  "$id": "https://arbiterAI/schemas/model-config/v1.2.0",
   "title": "ArbiterAI Model Configuration",
   "description": "Schema for model configuration files",
   "type": "object",
@@ -10,7 +10,7 @@
       "type": "string",
       "description": "Version of this configuration schema (absent: the reader's current version)",
       "pattern": "^\\d+\\.\\d+\\.\\d+$",
-      "examples": ["1.0.0", "1.1.0"]
+      "examples": ["1.0.0", "1.1.0", "1.2.0"]
     },
     "models": {
       "type": "array",
@@ -107,6 +107,11 @@
           "context_window": {
             "type": "integer",
             "description": "Context window size in tokens",
+            "minimum": 0
+          },
+          "default_context": {
+            "type": "integer",
+            "description": "Context size to allocate when a load request doesn't give one (0 or absent: the largest that fits the free VRAM, capped by context_scaling.max_context and the model's training context). A context the load gives still wins, up to the hardware/model limit.",
             "minimum": 0
           },
           "max_tokens": {
