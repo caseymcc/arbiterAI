@@ -1,6 +1,6 @@
 {
     "name": "vibevoice-cpp",
-    "version-date": "2025-01-01",
+    "version-date": "2026-07-09",
     "port-version": 0,
     "description": "VibeVoice text-to-speech in C/C++ (ggml)",
     "homepage": "https://github.com/localai-org/vibevoice.cpp",
