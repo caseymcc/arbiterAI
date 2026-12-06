@@ -127,6 +127,20 @@ private:
     std::string m_pending;
 };
 
+/// The request's tool_choice as ChatInputs takes it: "auto", "none",
+/// "required" or a tool's name.  The server keeps an object tool_choice
+/// ({"type": "function", "function": {"name": ...}}) as its JSON text.
+std::string toolChoiceOf(const CompletionRequest &request)
+{
+    if(!request.tool_choice.has_value())
+        return "auto";
+    const std::string &choice=request.tool_choice.value();
+    nlohmann::json parsed=nlohmann::json::parse(choice, nullptr, false);
+    if(parsed.is_object()&&parsed.contains("function")&&parsed["function"].is_object())
+        return parsed["function"].value("name", std::string());
+    return choice;
+}
+
 /// The text streaming API's callback as a delta callback: it gets the content.
 std::function<void(const ChatDelta &)> contentOf(const std::function<void(const std::string &)> &callback)
 {
@@ -231,7 +245,7 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     response.usage.prompt_tokens=promptTokens;
     response.usage.completion_tokens=completionTokens;
     response.usage.total_tokens=promptTokens+completionTokens;
-    response.finishReason=m_lastFinishReason;
+    response.finishReason=reply.toolCalls.empty()?m_lastFinishReason:"tool_calls";
 
     // Record telemetry
     std::optional<LoadedModel> state=runtime.getModelState(request.model);
@@ -991,6 +1005,8 @@ ErrorCode Llama::tokenizePrompt(llama_model *model,
 
         ChatInputs inputs;
         inputs.messages=request.messages;
+        inputs.tools=request.tools.value_or(std::vector<ToolDefinition>());
+        inputs.toolChoice=toolChoiceOf(request);
         inputs.stop=request.stop.value_or(std::vector<std::string>());
         // the template's own way to turn thinking off; the budget sampler
         // still closes a block the template or the model opens anyway

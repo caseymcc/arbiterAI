@@ -577,6 +577,8 @@ void InferenceScheduler::acceleratorLoop(AcceleratorQueue &queue)
                 job->reply=job->chatSession->result();
             else
                 job->reply.content=job->resultText;
+            if(!job->reply.toolCalls.empty())
+                job->finishReason="tool_calls";
         }
 
         auto endTime=std::chrono::steady_clock::now();

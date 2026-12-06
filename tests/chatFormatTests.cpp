@@ -402,6 +402,50 @@ TEST(ChatFormatTest, Qwen3CapturedReplyCutMidThoughtIsAllReasoning)
     EXPECT_EQ(deltas.reasoning, cut.substr(std::string("<think>\n").size()));
 }
 
+TEST(ChatFormatTest, Qwen3CapturedToolCallIsParsedWholeAndStreamed)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    const std::string reply=capturedReply("qwen3-0.6b-weather-toolcall.txt");
+
+    std::unique_ptr<ChatSession> whole=startSession(*format, askWith("What is the weather in Paris right now?", {weatherTool()}));
+    ASSERT_NE(whole, nullptr);
+    ChatParseResult parsed=parseWhole(*whole, reply);
+    ASSERT_EQ(parsed.toolCalls.size(), 1u);
+    EXPECT_EQ(parsed.toolCalls[0].name, "get_weather");
+    EXPECT_EQ(parsed.toolCalls[0].arguments, nlohmann::json({{"city", "Paris"}}));
+    EXPECT_NE(parsed.reasoningContent.find("I should call get_weather"), std::string::npos)<<parsed.reasoningContent;
+    EXPECT_TRUE(parsed.content.empty())<<parsed.content;
+
+    std::unique_ptr<ChatSession> streamed=startSession(*format, askWith("What is the weather in Paris right now?", {weatherTool()}));
+    ASSERT_NE(streamed, nullptr);
+    Streamed deltas=streamByCharacter(*streamed, reply);
+    EXPECT_EQ(deltas.reasoning, parsed.reasoningContent);
+    ASSERT_FALSE(deltas.toolCallDeltas.empty());
+    EXPECT_EQ(deltas.toolCallDeltas.front().toolCallName, "get_weather");
+    std::string arguments;
+    for(const ChatDelta &delta:deltas.toolCallDeltas)
+        arguments+=delta.toolCallArguments;
+    EXPECT_EQ(nlohmann::json::parse(arguments, nullptr, false), parsed.toolCalls[0].arguments)<<arguments;
+}
+
+TEST(ChatFormatTest, Qwen3CapturedToolCallCutInItsArgumentsIsAPartialCall)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    const std::string reply=capturedReply("qwen3-0.6b-weather-toolcall.txt");
+    const std::string cut=reply.substr(0, reply.find("Paris\"}}"));
+
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("What is the weather in Paris right now?", {weatherTool()}));
+    ASSERT_NE(session, nullptr);
+    Streamed deltas;
+    for(char c:cut)
+        collect(deltas, session->feed(std::string(1, c)));
+    ASSERT_FALSE(deltas.toolCallDeltas.empty());
+    EXPECT_EQ(deltas.toolCallDeltas.front().toolCallName, "get_weather");
+    EXPECT_TRUE(deltas.content.empty())<<deltas.content;
+}
+
 // ─── Parsing gpt-oss ─────────────────────────────────────────
 
 TEST(ChatFormatTest, GptOssRendersHarmonyTurns)
@@ -639,6 +683,18 @@ TEST(ChatFormatTest, ToolChoiceNoneGivesNoToolGrammar)
     ASSERT_NE(session, nullptr);
 
     EXPECT_EQ(session->grammar().find("get_weather"), std::string::npos)<<session->grammar();
+}
+
+TEST(ChatFormatTest, ToolChoiceNoneLeavesTheToolsOutOfThePrompt)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ChatInputs inputs=askWith("Weather in Paris?", {weatherTool()});
+    inputs.toolChoice="none";
+    std::unique_ptr<ChatSession> session=startSession(*format, inputs);
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_EQ(session->prompt().find("get_weather"), std::string::npos)<<session->prompt();
 }
 
 TEST(ChatFormatTest, ANamedToolChoiceLimitsTheGrammarToThatTool)

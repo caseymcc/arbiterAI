@@ -1228,6 +1228,158 @@ TEST_F(LlamaChatTemplateTest, StreamedThinkingArrivesAsReasoningDeltas)
         <<"the reasoning comes first";
 }
 
+namespace
+{
+
+ToolDefinition cityTool(const std::string &name, const std::string &description)
+{
+    ToolDefinition tool;
+    tool.name=name;
+    tool.description=description;
+    tool.parametersSchema={
+        {"type", "object"},
+        {"properties", {{"city", {{"type", "string"}, {"description", "The city's name"}}}}},
+        {"required", {"city"}}
+    };
+    return tool;
+}
+
+const std::string WEATHER_PROMPT="What is the weather in Paris right now?";
+
+} // namespace
+
+class LlamaToolCallTest : public LlamaChatTemplateTest {
+protected:
+    void SetUp() override
+    {
+        LlamaChatTemplateTest::SetUp();
+        if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+            GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+        ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    }
+
+    CompletionRequest toolRequest(const std::string &prompt, std::optional<std::string> toolChoice=std::nullopt) const
+    {
+        CompletionRequest request=thinkRequest();
+        request.messages={{"user", prompt}};
+        request.tools=std::vector<ToolDefinition>{cityTool("get_weather", "Get the current weather of a city"),
+            cityTool("get_traffic", "Get the current road traffic of a city")};
+        request.tool_choice=toolChoice;
+        return request;
+    }
+
+    CompletionResponse completeRequest(const CompletionRequest &request)
+    {
+        CompletionResponse response;
+        EXPECT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+        return response;
+    }
+
+    static bool asksForParis(const ToolCall &call)
+    {
+        return call.arguments.is_object()&&call.arguments.contains("city")&&call.arguments["city"].is_string()
+            &&call.arguments["city"].get<std::string>().find("Paris")!=std::string::npos;
+    }
+};
+
+TEST_F(LlamaToolCallTest, ToolsGiveToolCallsWithParsedArguments)
+{
+    CompletionResponse response=completeRequest(toolRequest(WEATHER_PROMPT));
+    ASSERT_EQ(response.toolCalls.size(), 1u)<<response.text;
+    EXPECT_EQ(response.toolCalls[0].name, "get_weather");
+    EXPECT_TRUE(asksForParis(response.toolCalls[0]))<<response.toolCalls[0].arguments.dump();
+    EXPECT_EQ(response.toolCalls[0].id.rfind("call_", 0), 0u)<<response.toolCalls[0].id;
+    EXPECT_EQ(response.finishReason, "tool_calls");
+    EXPECT_EQ(response.text.find("<tool_call>"), std::string::npos)<<response.text;
+
+    std::shared_ptr<InferenceJob> job=schedule(toolRequest(WEATHER_PROMPT));
+    ASSERT_EQ(job->reply.toolCalls.size(), 1u)<<job->resultText;
+    EXPECT_EQ(job->reply.toolCalls[0].name, "get_weather");
+    EXPECT_EQ(job->reply.toolCalls[0].arguments, response.toolCalls[0].arguments);
+    EXPECT_EQ(job->finishReason, "tool_calls");
+}
+
+TEST_F(LlamaToolCallTest, AStreamedToolCallIsNamedOnceThenItsArguments)
+{
+    CompletionResponse whole=completeRequest(toolRequest(WEATHER_PROMPT));
+    ASSERT_EQ(whole.toolCalls.size(), 1u)<<whole.text;
+
+    std::vector<ChatDelta> deltas=streamJob(toolRequest(WEATHER_PROMPT));
+    std::vector<ChatDelta> calls;
+    for(const ChatDelta &delta:deltas)
+    {
+        if(delta.toolCallIndex.has_value())
+            calls.push_back(delta);
+    }
+    ASSERT_FALSE(calls.empty());
+    EXPECT_EQ(calls.front().toolCallName, "get_weather");
+    EXPECT_EQ(calls.front().toolCallId.rfind("call_", 0), 0u)<<calls.front().toolCallId;
+
+    std::string arguments;
+    for(size_t i=0; i<calls.size(); ++i)
+    {
+        EXPECT_EQ(calls[i].toolCallIndex, 0u);
+        if(i>0)
+            EXPECT_TRUE(calls[i].toolCallName.empty()&&calls[i].toolCallId.empty())<<"delta "<<i<<" names the call again";
+        arguments+=calls[i].toolCallArguments;
+    }
+    EXPECT_EQ(nlohmann::json::parse(arguments, nullptr, false), whole.toolCalls[0].arguments)<<arguments;
+}
+
+TEST_F(LlamaToolCallTest, ToolChoiceNoneAnswersWithoutACall)
+{
+    CompletionResponse response=completeRequest(toolRequest(WEATHER_PROMPT, "none"));
+    EXPECT_TRUE(response.toolCalls.empty())<<response.toolCalls.size()<<" calls";
+    EXPECT_FALSE(response.text.empty());
+    EXPECT_EQ(response.text.find("<tool_call>"), std::string::npos)<<response.text;
+    EXPECT_NE(response.finishReason, "tool_calls");
+}
+
+// required, as llama-server's (and OpenAI's) allows some content before the
+// calls, but the reply cannot end without one: Qwen3-0.6B, which answers this
+// itself with auto, then never stops talking and runs to max_tokens.
+TEST_F(LlamaToolCallTest, ToolChoiceRequiredKeepsTheReplyFromEndingWithoutACall)
+{
+    const std::string question="Is Paris a nice city?";
+    CompletionRequest request=toolRequest(question, "auto");
+    request.max_tokens=600;
+    CompletionResponse automatic=completeRequest(request);
+    EXPECT_TRUE(automatic.toolCalls.empty())<<"the model calls a tool unasked: "<<automatic.toolCalls[0].name;
+    EXPECT_EQ(automatic.finishReason, "stop");
+
+    request.tool_choice="required";
+    CompletionResponse required=completeRequest(request);
+    if(required.toolCalls.empty())
+        EXPECT_EQ(required.finishReason, "length")<<"the reply ended without a tool call: "<<required.text;
+    else
+        EXPECT_EQ(required.finishReason, "tool_calls");
+    EXPECT_NE(required.finishReason, "stop");
+}
+
+TEST_F(LlamaToolCallTest, ANamedToolChoiceCallsThatTool)
+{
+    CompletionResponse automatic=completeRequest(toolRequest(WEATHER_PROMPT));
+    ASSERT_EQ(automatic.toolCalls.size(), 1u);
+    ASSERT_EQ(automatic.toolCalls[0].name, "get_weather")<<"unconstrained, the model asks for the weather";
+
+    CompletionResponse named=completeRequest(toolRequest(WEATHER_PROMPT, "get_traffic"));
+    ASSERT_EQ(named.toolCalls.size(), 1u)<<named.text;
+    EXPECT_EQ(named.toolCalls[0].name, "get_traffic");
+    EXPECT_TRUE(asksForParis(named.toolCalls[0]))<<named.toolCalls[0].arguments.dump();
+
+    // the server keeps OpenAI's object form as its JSON text
+    CompletionResponse object=completeRequest(toolRequest(WEATHER_PROMPT,
+        nlohmann::json({{"type", "function"}, {"function", {{"name", "get_traffic"}}}}).dump()));
+    ASSERT_EQ(object.toolCalls.size(), 1u)<<object.text;
+    EXPECT_EQ(object.toolCalls[0].name, "get_traffic");
+}
+
+TEST_F(LlamaToolCallTest, AToolChoiceNamingNoToolIsRefused)
+{
+    CompletionResponse response;
+    EXPECT_EQ(ArbiterAI::instance().completion(toolRequest(WEATHER_PROMPT, "get_time"), response), ErrorCode::InvalidRequest);
+}
+
 TEST_F(LlamaChatTemplateTest, AConfigChatTemplateRendersThePrompt)
 {
     if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))

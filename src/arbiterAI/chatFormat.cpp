@@ -443,6 +443,10 @@ std::unique_ptr<ChatSession> ChatFormat::start(const ChatInputs &inputs, std::st
             error="a grammar or a JSON schema cannot be used with tools";
             return nullptr;
         }
+        // The template would still show the tools, and the model call one in
+        // plain text; tool_choice none means it calls none.
+        if(templateInputs.tool_choice.is_none())
+            templateInputs.tools.clear();
 
         // The jinja environment is not ours and promises no re-entrancy.
         std::lock_guard<std::mutex> lock(m_startMutex);

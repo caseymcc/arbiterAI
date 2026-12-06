@@ -1753,6 +1753,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                 sink.write(roleLine.c_str(), roleLine.length());
 
                 HarmonyStreamParser harmonyParser;
+                bool sawToolCall=false;
                 ErrorCode err=ErrorCode::Success;
                 int usagePromptTokens=0;
                 int usageCompletionTokens=0;
@@ -1822,6 +1823,20 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                                 deltaJson["reasoning_content"]=delta.reasoningContent;
                             if(!delta.content.empty())
                                 deltaJson["content"]=delta.content;
+                            if(delta.toolCallIndex.has_value())
+                            {
+                                // a call's first delta names it, the later ones extend its arguments
+                                nlohmann::json call={{"index", delta.toolCallIndex.value()},
+                                    {"function", {{"arguments", delta.toolCallArguments}}}};
+                                if(!delta.toolCallId.empty())
+                                {
+                                    call["id"]=delta.toolCallId;
+                                    call["type"]="function";
+                                    call["function"]["name"]=delta.toolCallName;
+                                }
+                                deltaJson["tool_calls"]=nlohmann::json::array({call});
+                                sawToolCall=true;
+                            }
                             if(deltaJson.empty()) continue;
                         }
 
@@ -1896,6 +1911,8 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
 
                 if(err!=ErrorCode::Success)
                     finishReason="error";
+                else if(sawToolCall)
+                    finishReason="tool_calls";
                 else if(finishReason.empty())
                     finishReason="stop";
 
@@ -2148,6 +2165,8 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                         });
                     }
                     messageJson["tool_calls"]=toolCallsJson;
+                    if(!arbiterResponse.reasoningContent.empty())
+                        messageJson["reasoning_content"]=arbiterResponse.reasoningContent;
                     if(finishReason=="stop") finishReason="tool_calls";
                 }
                 else
@@ -2280,6 +2299,8 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                 });
             }
             messageJson["tool_calls"]=toolCallsJson;
+            if(!arbiterResponse.reasoningContent.empty())
+                messageJson["reasoning_content"]=arbiterResponse.reasoningContent;
             if(finishReason=="stop") finishReason="tool_calls";
         }
         else
