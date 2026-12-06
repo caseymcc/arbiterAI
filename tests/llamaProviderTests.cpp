@@ -732,22 +732,32 @@ class LlamaSamplingTest : public LlamaReasoningBudgetTest {
 protected:
     CompletionRequest samplingRequest(double temperature, int64_t seed) const
     {
-        CompletionRequest base;
-        base.model=NOTHINK_MODEL_NAME;
-        base.max_tokens=24;
-        base.temperature=temperature;
-        base.messages={{"user", SAMPLING_PROMPT}};
-
-        // through JSON, as the server and ChatClient configs carry it
-        nlohmann::json requestJson=base;
-        requestJson["seed"]=seed;
-        return requestJson.get<CompletionRequest>();
+        CompletionRequest request;
+        request.model=NOTHINK_MODEL_NAME;
+        request.max_tokens=24;
+        request.temperature=temperature;
+        request.seed=seed;
+        request.messages={{"user", SAMPLING_PROMPT}};
+        return request;
     }
 
     std::string complete(double temperature, int64_t seed)
     {
         CompletionResponse response;
         EXPECT_EQ(ArbiterAI::instance().completion(samplingRequest(temperature, seed), response), ErrorCode::Success);
+        return response.text;
+    }
+
+    /// A fresh ChatClient per call: it copies the request's seed into the
+    /// request it builds.
+    std::string chat(double temperature, int64_t seed)
+    {
+        ChatConfig config;
+        config.model=NOTHINK_MODEL_NAME;
+        std::shared_ptr<ChatClient> client=ArbiterAI::instance().createChatClient(config);
+        CompletionRequest request=samplingRequest(temperature, seed);
+        CompletionResponse response;
+        EXPECT_EQ(client->completion(request, response), ErrorCode::Success);
         return response.text;
     }
 
@@ -766,13 +776,16 @@ TEST_F(LlamaSamplingTest, SeedsGiveDifferentCompletionsAtTemperatureOne)
     ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
 
     std::set<std::string> direct;
+    std::set<std::string> viaChatClient;
     std::set<std::string> viaScheduler;
     for(int64_t seed:{1, 2, 3, 4, 5})
     {
         direct.insert(complete(1.0, seed));
+        viaChatClient.insert(chat(1.0, seed));
         viaScheduler.insert(scheduled(1.0, seed));
     }
     EXPECT_GE(direct.size(), 2u)<<*direct.begin();
+    EXPECT_GE(viaChatClient.size(), 2u)<<*viaChatClient.begin();
     EXPECT_GE(viaScheduler.size(), 2u)<<*viaScheduler.begin();
 }
 
@@ -783,6 +796,7 @@ TEST_F(LlamaSamplingTest, SameSeedGivesSameCompletion)
     ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
 
     EXPECT_EQ(complete(1.0, 42), complete(1.0, 42));
+    EXPECT_EQ(chat(1.0, 42), complete(1.0, 42));
     EXPECT_EQ(scheduled(1.0, 42), scheduled(1.0, 42));
 }
 

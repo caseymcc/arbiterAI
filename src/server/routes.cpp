@@ -1678,6 +1678,8 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
 
         if(requestJson.contains("temperature"))
             arbiterRequest.temperature=requestJson.at("temperature").get<double>();
+        if(requestJson.contains("seed"))
+            arbiterRequest.seed=requestJson.at("seed").get<int64_t>();
 
         // Accept both max_tokens and max_completion_tokens
         if(requestJson.contains("max_tokens"))
@@ -1731,7 +1733,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                 arbiterRequest.tool_choice=requestJson.at("tool_choice").dump();
         }
 
-        // n, response_format, logprobs, user, seed: accepted but not used for inference
+        // n, response_format, logprobs, user: accepted but not used for inference
         // (prevents client-side errors from unrecognized parameters)
     }
     catch(const nlohmann::json::exception &e)

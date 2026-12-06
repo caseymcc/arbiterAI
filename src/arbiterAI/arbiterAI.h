@@ -369,6 +369,7 @@ struct CompletionRequest
     std::optional<std::string> api_key;
     std::optional<std::string> provider;
     std::optional<double> top_p;
+    std::optional<int64_t> seed;                                ///< Sampling seed (local models; used when temperature > 0)
     std::optional<double> presence_penalty;
     std::optional<double> frequency_penalty;
     std::optional<std::vector<std::string>> stop;
@@ -391,6 +392,7 @@ inline void to_json(nlohmann::json &j, const CompletionRequest &r)
     if (r.api_key.has_value()) j["api_key"] = r.api_key.value();
     if (r.provider.has_value()) j["provider"] = r.provider.value();
     if (r.top_p.has_value()) j["top_p"] = r.top_p.value();
+    if (r.seed.has_value()) j["seed"] = r.seed.value();
     if (r.presence_penalty.has_value()) j["presence_penalty"] = r.presence_penalty.value();
     if (r.frequency_penalty.has_value()) j["frequency_penalty"] = r.frequency_penalty.value();
     if (r.stop.has_value()) j["stop"] = r.stop.value();
@@ -408,6 +410,7 @@ inline void from_json(const nlohmann::json &j, CompletionRequest &r)
     if (j.contains("api_key")) r.api_key = j.at("api_key").get<std::string>();
     if (j.contains("provider")) r.provider = j.at("provider").get<std::string>();
     if (j.contains("top_p")) r.top_p = j.at("top_p").get<double>();
+    if (j.contains("seed")) r.seed = j.at("seed").get<int64_t>();
     if (j.contains("presence_penalty")) r.presence_penalty = j.at("presence_penalty").get<double>();
     if (j.contains("frequency_penalty")) r.frequency_penalty = j.at("frequency_penalty").get<double>();
     if (j.contains("stop")) r.stop = j.at("stop").get<std::vector<std::string>>();

@@ -211,6 +211,8 @@ CompletionRequest ChatClient::buildRequest(const CompletionRequest& userRequest)
         ? userRequest.top_p
         : m_config.topP;
 
+    fullRequest.seed = userRequest.seed;
+
     fullRequest.presence_penalty = userRequest.presence_penalty.has_value()
         ? userRequest.presence_penalty
         : m_config.presencePenalty;

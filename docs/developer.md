@@ -195,6 +195,7 @@ struct Message {
 | `api_key` | `std::optional<std::string>` | API key override |
 | `provider` | `std::optional<std::string>` | Provider override |
 | `top_p` | `std::optional<double>` | Top-p sampling |
+| `seed` | `std::optional<int64_t>` | Sampling seed (local models, when `temperature` > 0; unset = random) |
 | `presence_penalty` | `std::optional<double>` | Presence penalty |
 | `frequency_penalty` | `std::optional<double>` | Frequency penalty |
 | `stop` | `std::optional<std::vector<std::string>>` | Stop sequences |

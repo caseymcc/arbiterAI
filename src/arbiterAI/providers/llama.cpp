@@ -87,6 +87,33 @@ std::vector<llama_token> tokenizeSpecial(const llama_vocab *vocab, const std::st
     return tokens;
 }
 
+/// The sampler chain both generation loops use: penalties, top_p and temp,
+/// then a seeded dist sampler when the request samples (temperature > 0) and
+/// greedy otherwise (temperature 0 or unset).
+llama_sampler *buildSamplerChain(const CompletionRequest &request)
+{
+    llama_sampler *chain=llama_sampler_chain_init(llama_sampler_chain_default_params());
+
+    llama_sampler_chain_add(chain, llama_sampler_init_penalties(
+        -1,
+        1.0f,
+        request.frequency_penalty.value_or(0.0f),
+        request.presence_penalty.value_or(0.0f)));
+
+    if(request.top_p.has_value())
+        llama_sampler_chain_add(chain, llama_sampler_init_top_p(*request.top_p, 1));
+
+    if(request.temperature.has_value()&&*request.temperature>0.0)
+    {
+        llama_sampler_chain_add(chain, llama_sampler_init_temp(*request.temperature));
+        uint32_t seed=request.seed.has_value()?static_cast<uint32_t>(*request.seed):LLAMA_DEFAULT_SEED;
+        llama_sampler_chain_add(chain, llama_sampler_init_dist(seed));
+    }
+    else
+        llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+    return chain;
+}
+
 /// Forces the end of a thinking block after the token just decoded: decodes
 /// ReasoningBudget::closeText() into the KV cache and the sampler and emits it
 /// like generated text.  Returns how many tokens it added; 0 with
@@ -891,25 +918,7 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
     completionTokens=0;
     std::vector<int32_t> generatedInKv;
 
-    // Set up sampler chain
-    llama_sampler_chain_params samplerParams=llama_sampler_chain_default_params();
-    llama_sampler *samplerChain=llama_sampler_chain_init(samplerParams);
-
-    llama_sampler_chain_add(samplerChain, llama_sampler_init_penalties(
-        -1,
-        1.0f,
-        request.frequency_penalty.value_or(0.0f),
-        request.presence_penalty.value_or(0.0f)));
-
-    if(request.top_p.has_value())
-    {
-        llama_sampler_chain_add(samplerChain, llama_sampler_init_top_p(*request.top_p, 1));
-    }
-    if(request.temperature.has_value()&&*request.temperature>0.0)
-    {
-        llama_sampler_chain_add(samplerChain, llama_sampler_init_temp(*request.temperature));
-    }
-    llama_sampler_chain_add(samplerChain, llama_sampler_init_greedy());
+    llama_sampler *samplerChain=buildSamplerChain(request);
 
     // Accept prompt tokens into sampler
     for(const llama_token &token:tokensList)
@@ -1201,24 +1210,7 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
     completionTokens=0;
     std::vector<int32_t> generatedInKv;
 
-    llama_sampler_chain_params samplerParams=llama_sampler_chain_default_params();
-    llama_sampler *samplerChain=llama_sampler_chain_init(samplerParams);
-
-    llama_sampler_chain_add(samplerChain, llama_sampler_init_penalties(
-        -1,
-        1.0f,
-        request.frequency_penalty.value_or(0.0f),
-        request.presence_penalty.value_or(0.0f)));
-
-    if(request.top_p.has_value())
-    {
-        llama_sampler_chain_add(samplerChain, llama_sampler_init_top_p(*request.top_p, 1));
-    }
-    if(request.temperature.has_value()&&*request.temperature>0.0)
-    {
-        llama_sampler_chain_add(samplerChain, llama_sampler_init_temp(*request.temperature));
-    }
-    llama_sampler_chain_add(samplerChain, llama_sampler_init_greedy());
+    llama_sampler *samplerChain=buildSamplerChain(request);
 
     for(const llama_token &token:promptTokens)
     {

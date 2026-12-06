@@ -16,6 +16,21 @@ protected:
     }
 };
 
+TEST(CompletionRequestJson, SeedRoundTrips)
+{
+    CompletionRequest request;
+    request.model="m";
+    request.seed=-7;
+    nlohmann::json requestJson=request;
+    EXPECT_EQ(requestJson.at("seed"), -7);
+    EXPECT_EQ(requestJson.get<CompletionRequest>().seed, std::optional<int64_t>(-7));
+
+    request.seed.reset();
+    requestJson=request;
+    EXPECT_FALSE(requestJson.contains("seed"));
+    EXPECT_FALSE(requestJson.get<CompletionRequest>().seed.has_value());
+}
+
 //TEST_F(ArbiterAITest, GetDownloadStatus)
 //{
 //    arbiterAI ai;

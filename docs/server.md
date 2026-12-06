@@ -404,6 +404,7 @@ Create a chat completion. Supports both streaming and non-streaming modes.
   "max_tokens": 1024,
   "stream": false,
   "top_p": 1.0,
+  "seed": 42,
   "presence_penalty": 0.0,
   "frequency_penalty": 0.0,
   "stop": ["\n"],
@@ -472,7 +473,8 @@ If `stream_options.include_usage` is `true`, a final chunk with usage statistics
 **Notes:**
 
 - `max_tokens` and `max_completion_tokens` are both accepted (OpenAI compatibility).
-- `n`, `response_format`, `logprobs`, `user`, and `seed` are accepted but ignored.
+- Local (llama) models sample only when `temperature` is above 0; at `temperature: 0` or with no `temperature` they decode greedily. `seed` (integer) fixes the sampling: the same seed and request give the same completion. Without a `seed`, each sampled request gets a random one.
+- `n`, `response_format`, `logprobs` and `user` are accepted but ignored.
 - Tool calling follows the OpenAI `tools` array format.
 
 #### `GET /v1/models`
