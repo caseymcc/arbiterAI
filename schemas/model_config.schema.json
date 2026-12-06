@@ -619,8 +619,8 @@
           },
           "api_format": {
             "type": "string",
-            "description": "Output format produced by the model. When set (e.g. 'harmony'), the server converts the model's native output to standard OpenAI API format so clients don't need to understand the model's native format.",
-            "enum": ["", "harmony"],
+            "description": "An override of how a local model's reply is read, for a model whose chat template is missing or wrong. Unset: the chat template renders the prompt and parses the reply (reasoning_content, tool_calls). 'harmony': our harmony prompt and parser (gpt-oss). 'think_tags': the template renders the prompt, and the reply is split on <think> tags into reasoning_content; no tools or structured output.",
+            "enum": ["", "harmony", "think_tags"],
             "default": ""
           },
           "whisper_options": {

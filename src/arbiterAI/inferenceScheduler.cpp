@@ -573,10 +573,7 @@ void InferenceScheduler::acceleratorLoop(AcceleratorQueue &queue)
         else
         {
             job->finishReason=llamaProvider.lastFinishReason();
-            if(job->chatSession)
-                job->reply=job->chatSession->result();
-            else
-                job->reply.content=job->resultText;
+            job->reply=job->chatSession?job->chatSession->result():Llama::rawReply(job->resultText, *modelInfo);
             if(!job->reply.toolCalls.empty())
                 job->finishReason="tool_calls";
         }

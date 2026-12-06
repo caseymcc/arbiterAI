@@ -1516,6 +1516,148 @@ TEST_F(LlamaStructuredOutputTest, ConflictingConstraintsAreRefused)
     EXPECT_EQ(ArbiterAI::instance().completion(withTools, response), ErrorCode::InvalidRequest);
 }
 
+// ─── gpt-oss: the chat template against api_format harmony ──────────────
+// GPTOSS_MODEL_PATH: unsloth gpt-oss-20b-Q4_K_M.gguf (the default config's
+// Q4_K_M variant; huggingface.co/unsloth/gpt-oss-20b-GGUF, sha256
+// c27536640e410032865dc68781d80a08b98f8db5e93575919af8ccc0568aeb4f; at 11.6 GB
+// it is over mm ref's size limit). The same prompts, once through the GGUF's
+// template and once through api_format harmony, must give the same answer and
+// the same tool call.
+
+class LlamaGptOssTemplateTest : public LlamaChatTemplateTest {
+protected:
+    static constexpr const char *TEMPLATE_NAME="gpt-oss-template-test";
+    static constexpr const char *HARMONY_NAME="gpt-oss-harmony-test";
+
+    void SetUp() override
+    {
+        LlamaChatTemplateTest::SetUp();
+        std::filesystem::path file=modelFileFromEnv("GPTOSS_MODEL_PATH");
+        if(file.empty())
+            GTEST_SKIP()<<"GPTOSS_MODEL_PATH not set or file missing";
+        ASSERT_TRUE(registerModelFile(file, TEMPLATE_NAME, "Q4_K_M", {{"max_output_tokens", 8192}}));
+        ASSERT_TRUE(registerModelFile(file, HARMONY_NAME, "Q4_K_M", {{"max_output_tokens", 8192}, {"api_format", "harmony"}}));
+    }
+
+    /// Runs \p request on \p name alone (the other model is unloaded first).
+    std::shared_ptr<InferenceJob> run(const std::string &name, CompletionRequest request)
+    {
+        ModelRuntime::instance().unloadModel(name==TEMPLATE_NAME?HARMONY_NAME:TEMPLATE_NAME);
+        EXPECT_EQ(ArbiterAI::instance().loadModel(name, "Q4_K_M", 8192), ErrorCode::Success);
+        request.model=name;
+        request.max_tokens=2048;
+        std::shared_ptr<InferenceJob> job=schedule(request);
+        EXPECT_EQ(job->result, ErrorCode::Success)<<job->errorDetail;
+        std::cout<<"GPTOSS "<<name<<" raw: "<<job->resultText<<std::endl;
+        return job;
+    }
+
+    static CompletionRequest weatherRequest()
+    {
+        CompletionRequest request;
+        request.temperature=0.0;
+        request.messages={{"user", WEATHER_PROMPT}};
+        request.tools=std::vector<ToolDefinition>{cityTool("get_weather", "Get the current weather of a city")};
+        return request;
+    }
+};
+
+TEST_F(LlamaGptOssTemplateTest, ReasoningAndAnswerMatchHarmony)
+{
+    CompletionRequest request;
+    request.temperature=0.0;
+    request.messages={{"user", BUDGET_PROMPT}};
+
+    std::shared_ptr<InferenceJob> templated=run(TEMPLATE_NAME, request);
+    EXPECT_FALSE(templated->reply.reasoningContent.empty())<<templated->resultText;
+    EXPECT_NE(templated->reply.content.find("391"), std::string::npos)<<templated->resultText;
+    EXPECT_EQ(templated->reply.content.find("<|"), std::string::npos)<<templated->reply.content;
+    EXPECT_EQ(templated->reply.reasoningContent.find("<|"), std::string::npos)<<templated->reply.reasoningContent;
+
+    // harmony keeps the raw channels for routes.cpp's parser: the same
+    // analysis (reasoning) and final answer
+    std::shared_ptr<InferenceJob> harmony=run(HARMONY_NAME, request);
+    const std::string &raw=harmony->resultText;
+    size_t finalAt=raw.find("<|channel|>final<|message|>");
+    ASSERT_NE(raw.find("<|channel|>analysis<|message|>"), std::string::npos)<<raw;
+    ASSERT_NE(finalAt, std::string::npos)<<raw;
+    EXPECT_NE(raw.find("391", finalAt), std::string::npos)<<raw;
+}
+
+TEST_F(LlamaGptOssTemplateTest, ToolCallMatchesHarmony)
+{
+    std::shared_ptr<InferenceJob> templated=run(TEMPLATE_NAME, weatherRequest());
+    ASSERT_EQ(templated->reply.toolCalls.size(), 1u)<<templated->resultText;
+    EXPECT_EQ(templated->reply.toolCalls[0].name, "get_weather");
+    EXPECT_EQ(templated->reply.toolCalls[0].arguments.value("city", std::string()).find("Paris"), 0u)
+        <<templated->reply.toolCalls[0].arguments.dump();
+    EXPECT_EQ(templated->reply.toolCalls[0].id.rfind("call_", 0), 0u);
+    EXPECT_FALSE(templated->reply.reasoningContent.empty());
+    EXPECT_EQ(templated->finishReason, "tool_calls");
+
+    std::shared_ptr<InferenceJob> harmony=run(HARMONY_NAME, weatherRequest());
+    const std::string &raw=harmony->resultText;
+    size_t call=raw.find("to=functions.get_weather");
+    ASSERT_NE(call, std::string::npos)<<raw;
+    size_t message=raw.find("<|message|>", call);
+    ASSERT_NE(message, std::string::npos)<<raw;
+    std::string arguments=raw.substr(message+11, raw.find("<|call|>", message)-message-11);
+    EXPECT_EQ(nlohmann::json::parse(arguments, nullptr, false), templated->reply.toolCalls[0].arguments)<<arguments;
+}
+
+TEST_F(LlamaGptOssTemplateTest, StreamedDeltasJoinToTheWholeReply)
+{
+    std::shared_ptr<InferenceJob> whole=run(TEMPLATE_NAME, weatherRequest());
+    ASSERT_EQ(whole->reply.toolCalls.size(), 1u)<<whole->resultText;
+
+    CompletionRequest request=weatherRequest();
+    request.model=TEMPLATE_NAME;
+    request.max_tokens=2048;
+    std::string reasoning, arguments, name;
+    for(const ChatDelta &delta:streamJob(request))
+    {
+        reasoning+=delta.reasoningContent;
+        arguments+=delta.toolCallArguments;
+        name+=delta.toolCallName;
+    }
+    EXPECT_EQ(reasoning, whole->reply.reasoningContent);
+    EXPECT_EQ(name, "get_weather");
+    EXPECT_EQ(nlohmann::json::parse(arguments, nullptr, false), whole->reply.toolCalls[0].arguments)<<arguments;
+}
+
+// api_format think_tags: the template renders the prompt, and the reply is
+// split on <think> tags instead of by the template's parser.
+TEST_F(LlamaChatTemplateTest, TheThinkTagsOverrideSplitsTheReplyOnItsTags)
+{
+    std::filesystem::path file=modelFileFromEnv("THINK_MODEL_PATH");
+    if(file.empty())
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    const std::string name="think-tags-test";
+    ASSERT_TRUE(registerModelFile(file, name, "test", {{"api_format", "think_tags"}}));
+    ASSERT_EQ(ArbiterAI::instance().loadModel(name, "test", 4096), ErrorCode::Success);
+    EXPECT_EQ(startSession(name), nullptr)<<"the override parses without the template's session";
+
+    CompletionRequest request=thinkRequest();
+    request.model=name;
+    CompletionResponse response;
+    ASSERT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+    EXPECT_GT(tokenCount(name, response.reasoningContent), 40)<<response.text;
+    EXPECT_EQ(response.text.find("think>"), std::string::npos)<<response.text;
+    EXPECT_NE(response.text.find("391"), std::string::npos)<<response.text;
+
+    std::string reasoning, content;
+    int reasoningDeltas=0;
+    for(const ChatDelta &delta:streamJob(request))
+    {
+        reasoning+=delta.reasoningContent;
+        content+=delta.content;
+        reasoningDeltas+=delta.reasoningContent.empty()?0:1;
+    }
+    EXPECT_GT(reasoningDeltas, 10);
+    EXPECT_EQ(reasoning.find("think>"), std::string::npos)<<reasoning;
+    EXPECT_NE(content.find("391"), std::string::npos)<<content;
+}
+
 TEST_F(LlamaChatTemplateTest, AConfigChatTemplateRendersThePrompt)
 {
     if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))

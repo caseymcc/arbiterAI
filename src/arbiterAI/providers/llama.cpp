@@ -2,6 +2,7 @@
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/llamaSampler.h"
 #include "arbiterAI/chatFormat.h"
+#include "arbiterAI/thinkTags.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/telemetryCollector.h"
 
@@ -56,13 +57,15 @@ std::string tokenPiece(const llama_vocab *vocab, llama_token token, bool special
 /// they are parsed into reasoning, content and tool call deltas, and a stop
 /// string (the request's or the template's) ends the reply; without one (an
 /// api_format override) they go out as raw content, whole UTF-8 characters at
-/// a time, and the request's stop strings are matched on the raw text.
+/// a time (split on <think> tags with api_format think_tags), and the
+/// request's stop strings are matched on the raw text.
 class ReplyWriter
 {
 public:
-    ReplyWriter(ChatSession *session, const CompletionRequest &request, std::string &result,
-        const std::function<void(const ChatDelta &)> &callback):
-        m_session(session), m_request(request), m_result(result), m_callback(callback)
+    ReplyWriter(ChatSession *session, const CompletionRequest &request, const ModelInfo &modelInfo,
+        std::string &result, const std::function<void(const ChatDelta &)> &callback):
+        m_session(session), m_request(request), m_thinkTags(!session&&modelInfo.apiFormat=="think_tags"),
+        m_result(result), m_callback(callback)
     {
     }
 
@@ -80,7 +83,7 @@ public:
         size_t complete=utf8CompleteLen(m_pending);
         if(complete>0)
         {
-            emit({ChatDelta{m_pending.substr(0, complete)}});
+            emitRaw(m_pending.substr(0, complete));
             m_pending.erase(0, complete);
         }
 
@@ -107,11 +110,31 @@ public:
             return;
         }
         if(!m_pending.empty())
-            emit({ChatDelta{m_pending}});
+            emitRaw(m_pending);
         m_pending.clear();
+        if(m_thinkTags)
+        {
+            ChatDelta tail;
+            m_thinkParser.flush(tail.content, tail.reasoningContent);
+            if(!tail.empty())
+                emit({tail});
+        }
     }
 
 private:
+    void emitRaw(const std::string &text)
+    {
+        if(!m_thinkTags)
+        {
+            emit({ChatDelta{text}});
+            return;
+        }
+        ChatDelta delta;
+        m_thinkParser.feed(text, delta.content, delta.reasoningContent);
+        if(!delta.empty())
+            emit({delta});
+    }
+
     void emit(const std::vector<ChatDelta> &deltas)
     {
         if(!m_callback)
@@ -122,6 +145,8 @@ private:
 
     ChatSession *m_session;
     const CompletionRequest &m_request;
+    bool m_thinkTags;
+    ThinkTagStreamParser m_thinkParser;
     std::string &m_result;
     const std::function<void(const ChatDelta &)> &m_callback;
     std::string m_pending;
@@ -191,6 +216,20 @@ std::function<void(const ChatDelta &)> contentOf(const std::function<void(const 
 }
 
 } // namespace
+
+ChatParseResult Llama::rawReply(const std::string &result, const ModelInfo &modelInfo)
+{
+    ChatParseResult reply;
+    if(modelInfo.apiFormat=="think_tags")
+    {
+        ThinkTagParseResult split=parseThinkTags(result);
+        reply.content=split.content;
+        reply.reasoningContent=split.reasoningContent;
+    }
+    else
+        reply.content=result;
+    return reply;
+}
 
 Llama::Llama():
     BaseProvider("llama")
@@ -923,7 +962,7 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
             harmonyCallToken, harmonyReturnToken);
     }
 
-    ReplyWriter writer(session, request, result, deltaCallback);
+    ReplyWriter writer(session, request, modelInfo, result, deltaCallback);
 
     // a break below is a stop; running out of the loop is max_tokens
     m_lastFinishReason="length";
@@ -1012,10 +1051,7 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
         kvRecord->insert(kvRecord->end(), generatedInKv.begin(), generatedInKv.end());
     }
 
-    if(session)
-        reply=session->result();
-    else
-        reply.content=result;
+    reply=session?session->result():rawReply(result, modelInfo);
     return ErrorCode::Success;
 }
 
@@ -1073,7 +1109,9 @@ ErrorCode Llama::tokenizePrompt(llama_model *model,
         }
         formattedPrompt=started->prompt();
         spdlog::debug("[llama] prompt rendered by the chat template (parser: {})", started->formatName());
-        if(session)
+        // api_format think_tags: the template renders the prompt, but its
+        // parser and grammar are not used; the reply is split on <think> tags
+        if(session&&modelInfo.apiFormat.empty())
             *session=std::move(started);
     }
 
@@ -1206,7 +1244,7 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
             harmonyCallToken, harmonyReturnToken);
     }
 
-    ReplyWriter writer(session, request, result, deltaCallback);
+    ReplyWriter writer(session, request, modelInfo, result, deltaCallback);
 
     // a break below is a stop; running out of the loop is max_tokens
     m_lastFinishReason="length";

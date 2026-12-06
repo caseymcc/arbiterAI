@@ -647,6 +647,71 @@ TEST(ChatFormatTest, ACharacterSplitAcrossPiecesIsSentWhole)
     EXPECT_EQ(streamed.content, "caf\xC3\xA9!");
 }
 
+// gpt-oss-20b-Q4_K_M's replies (LlamaGptOssTemplateTest's prompts, temperature 0),
+// with the special tokens rendered as their text.
+
+TEST(ChatFormatTest, GptOssCapturedReplyIsSplitWholeAndStreamed)
+{
+    std::unique_ptr<ChatFormat> format=gptOssFormat();
+    ASSERT_NE(format, nullptr);
+    const std::string reply=capturedReply("gpt-oss-20b-17x23.txt");
+
+    std::unique_ptr<ChatSession> whole=startSession(*format, askWith("What is 17 times 23? Reply with just the number."));
+    ASSERT_NE(whole, nullptr);
+    ChatParseResult parsed=parseWhole(*whole, reply);
+    EXPECT_EQ(parsed.content, "391");
+    EXPECT_NE(parsed.reasoningContent.find("sum=391"), std::string::npos)<<parsed.reasoningContent;
+    EXPECT_EQ(parsed.reasoningContent.find("<|"), std::string::npos)<<parsed.reasoningContent;
+
+    std::unique_ptr<ChatSession> streamed=startSession(*format, askWith("What is 17 times 23? Reply with just the number."));
+    ASSERT_NE(streamed, nullptr);
+    Streamed deltas=streamByCharacter(*streamed, reply);
+    EXPECT_EQ(deltas.reasoning, parsed.reasoningContent);
+    EXPECT_EQ(deltas.content, "391");
+}
+
+TEST(ChatFormatTest, GptOssCapturedReplyCutInTheAnalysisIsAllReasoning)
+{
+    std::unique_ptr<ChatFormat> format=gptOssFormat();
+    ASSERT_NE(format, nullptr);
+    const std::string reply=capturedReply("gpt-oss-20b-17x23.txt");
+    const std::string cut=reply.substr(0, reply.find("<|end|>")/2);
+
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("What is 17 times 23? Reply with just the number."));
+    ASSERT_NE(session, nullptr);
+    Streamed deltas;
+    for(char c:cut)
+        collect(deltas, session->feed(std::string(1, c)));
+    EXPECT_TRUE(deltas.content.empty())<<deltas.content;
+    EXPECT_EQ(deltas.reasoning, cut.substr(std::string("<|channel|>analysis<|message|>").size()));
+}
+
+TEST(ChatFormatTest, GptOssCapturedToolCallIsParsedWholeAndStreamed)
+{
+    std::unique_ptr<ChatFormat> format=gptOssFormat();
+    ASSERT_NE(format, nullptr);
+    const std::string reply=capturedReply("gpt-oss-20b-weather-toolcall.txt");
+
+    std::unique_ptr<ChatSession> whole=startSession(*format, askWith("What is the weather in Paris right now?", {weatherTool()}));
+    ASSERT_NE(whole, nullptr);
+    ChatParseResult parsed=parseWhole(*whole, reply);
+    ASSERT_EQ(parsed.toolCalls.size(), 1u);
+    EXPECT_EQ(parsed.toolCalls[0].name, "get_weather");
+    EXPECT_EQ(parsed.toolCalls[0].arguments, nlohmann::json({{"city", "Paris"}}));
+    EXPECT_FALSE(parsed.toolCalls[0].id.empty());
+    EXPECT_NE(parsed.reasoningContent.find("get_weather"), std::string::npos)<<parsed.reasoningContent;
+
+    std::unique_ptr<ChatSession> streamed=startSession(*format, askWith("What is the weather in Paris right now?", {weatherTool()}));
+    ASSERT_NE(streamed, nullptr);
+    Streamed deltas=streamByCharacter(*streamed, reply);
+    ASSERT_FALSE(deltas.toolCallDeltas.empty());
+    EXPECT_EQ(deltas.toolCallDeltas.front().toolCallName, "get_weather");
+    std::string arguments;
+    for(const ChatDelta &delta:deltas.toolCallDeltas)
+        arguments+=delta.toolCallArguments;
+    EXPECT_EQ(nlohmann::json::parse(arguments, nullptr, false), parsed.toolCalls[0].arguments)<<arguments;
+}
+
 // ─── Constraints ─────────────────────────────────────────────
 
 TEST(ChatFormatTest, NoToolsNoSchemaLeavesTheReplyFree)

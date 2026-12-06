@@ -476,8 +476,9 @@ If `stream_options.include_usage` is `true`, a final chunk with usage statistics
 - `finish_reason` is `"length"` when the output stopped at `max_tokens` (local models, streaming and not), `"stop"` at the end of the answer or a `stop` sequence, and `"tool_calls"` when the model called tools.
 - Sampling on local models: see *Sampling fields* below.
 - Structured output on local models: see *Structured output* below.
+- Reasoning and tool calls on local models: see *Local models: chat template, reasoning and tool calls* below.
 - `n`, `logprobs` and `user` are accepted but ignored.
-- Tool calling follows the OpenAI `tools` array format.
+- Tool calling follows the OpenAI `tools` array format; for local models see below.
 
 **Sampling fields.** Local (llama) models take llama-server's sampling fields, by llama-server's names; cloud
 providers ignore the ones they do not support. A field the request leaves out comes from the model's
@@ -512,6 +513,33 @@ outside the range is left out.
 
 `stop`, `max_tokens` and `cache_prompt` are described above. `seed` and `logit_bias` are not forwarded to cloud
 providers.
+
+**Local models: chat template, reasoning and tool calls.** A local (llama) model's prompt is rendered by its
+own jinja chat template (the GGUF's `tokenizer.chat_template`, or the config's `runtime_options.chat_template`;
+ChatML when it has none), through llama.cpp's `common_chat`, as llama-server does with `--jinja`. The same
+template's parser reads the reply while it streams:
+
+- **`reasoning_content`.** A reasoning block (Qwen3's `<think>…</think>`, gpt-oss's analysis channel, …) goes to
+  `message.reasoning_content`, and while streaming to `delta.reasoning_content` chunks, before the `content`
+  ones. `content` is only the answer.
+- **`tools`** are rendered into the prompt in the template's own format, and a call comes back in
+  `message.tool_calls` with its `arguments` as JSON text and an id (`call_…`, minted when the format has none),
+  with `finish_reason: "tool_calls"`. `reasoning_content` is kept next to `tool_calls`. While streaming, a call's
+  first chunk carries `delta.tool_calls[0]` with `index`, `id`, `type` and `function.name`, and the following
+  chunks `function.arguments` fragments, which join to the call's JSON.
+- **`tool_choice`:** `"auto"` (default) lets the model choose. `"none"` leaves the tools out of the prompt, so the
+  model answers in text. `"required"` makes the reply unable to end without a call; as in llama-server, the model
+  may write some content first. A tool's name, or `{"type": "function", "function": {"name": ...}}`, gives only
+  that tool to choose. A name that matches no tool is refused with 400. The calls are constrained by a grammar
+  built from the tools' parameter schemas.
+- **`max_tokens`** counts every generated token, reasoning included, as in llama-server (and OpenAI's
+  `max_completion_tokens`). A reasoning model given a small `max_tokens` can stop before its answer
+  (`finish_reason: "length"`, empty `content`); `runtime_options.reasoning_budget` caps the reasoning instead.
+- **`api_format`** in the model config is an override for a model whose template is missing or wrong:
+  `"harmony"` keeps ArbiterAI's own harmony prompt and parser for gpt-oss (and gives such a model eight times
+  `max_tokens`, at least 16384, so reasoning does not eat the answer's budget); `"think_tags"` keeps the
+  template's prompt but splits the reply on `<think>` tags, without tools or structured output. Without
+  `api_format`, gpt-oss-20b gives the same `reasoning_content` and `tool_calls` through its own template.
 
 **Structured output.** On local (llama) models these fields become a grammar the sampler follows, as in
 llama-server; cloud providers ignore them.
@@ -703,6 +731,7 @@ Load a model into VRAM for inference.
 | `override_tensor` | string | none | Tensor buffer overrides (`-ot`): `<tensor name pattern>=<buffer type>`, comma-separated. Patterns are regexes searched in the tensor name; buffer types are the devices' (`CPU`, `Vulkan0`, `CUDA0`, …). An unknown buffer type, an entry without `=` or a pattern that is not a valid regex is refused at load with `unsupported_option`. |
 | `cpu_moe` | boolean | `false` | Keep the Mixture-of-Experts weights of every layer on the CPU (`--cpu-moe`). |
 | `n_cpu_moe` | integer ≥ 0 | 0 | Keep those of the first N layers on the CPU (`--n-cpu-moe`). |
+| `chat_template` | string | the GGUF's, else ChatML | A jinja chat template that replaces the GGUF's (`--chat-template`): it renders the prompt and parses reasoning and tool calls (see `POST /v1/chat/completions`). One that does not compile refuses the load. |
 | `swa_full` | boolean | llama.cpp's default | Full-size sliding-window attention cache (`--swa-full`). |
 | `vulkan_no_host_visible_vram` | boolean | `false` | Vulkan: skip the host-visible (BAR) heap, device-local memory only. |
 | `reasoning_budget` | integer ≥ -1 | unlimited | Live: see below. |

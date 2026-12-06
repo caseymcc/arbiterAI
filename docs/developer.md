@@ -436,6 +436,32 @@ architecture b9204 rejected), `VIBEVOICE_MODEL_PATH`, and `WHISPER_MODEL_PATH` w
 (`mm ref get whisper-base-en-jfk`: `ggml-base.en.bin` and whisper.cpp's `jfk.wav`), and `SD_MODEL_PATH`
 (`mm ref get sd-turbo-q4-gguf`: SD-Turbo `sd_turbo_q4_0.gguf`).
 
+#### Chat templates (`ChatFormat`, `ChatSession`)
+
+[`chatFormat.h`](../src/arbiterAI/chatFormat.h) is the private adapter over llama-common's `common_chat`; only
+`chatFormat.cpp` includes `<chat.h>`, and the header forward-declares the llama-common types it names.
+
+- **`ChatFormat`**, one per loaded model (`LoadedModel::chatFormat`, `ModelRuntime::getChatFormat`), built at load
+  by `ChatFormat::create(model, chat_template)`: `runtime_options.chat_template`, else the GGUF's template, else
+  ChatML. A config template that does not compile refuses the load. `ChatFormat::fromTemplate(source)` builds one
+  without a model (no vocab: special tokens are matched as text), for tests.
+- **`ChatSession`**, one per request, from `ChatFormat::start(ChatInputs)` (messages, tools, `tool_choice`, JSON
+  schema, GBNF grammar, `enable_thinking`, stop strings) over `common_chat_session`. It holds the rendered prompt,
+  the generation prompt, the thinking tags, the grammar (`applySampling(common_params_sampling&)`, called by
+  `LlamaSampler`) and the reply's incremental parser: `feed(piece, token)` and `finish()` return `ChatDelta`s
+  (content, reasoning, a tool call's id and name once, then its argument fragments), and `result()` the parsed
+  reply (`ChatParseResult`, tool calls with ids minted when the format has none). It holds back text that may
+  start a stop string, and ends the reply at one (`stopped()`). Refusals (an unknown tool name, a schema with a
+  grammar, either with tools, a schema that is not JSON) are errors, not exceptions.
+- **`Llama::tokenizePrompt`** renders through the session and returns it, unless `api_format` is `harmony` (our
+  `formatHarmonyPrompt`, no session) or `think_tags` (the template's prompt, no session).
+- **Both generation loops** write each token's piece and id through `ReplyWriter` (`providers/llama.cpp`): to the
+  session, or with no session as raw content (split by `ThinkTagStreamParser` for `think_tags`). The deltas go to
+  a `std::function<void(const ChatDelta &)>`: the scheduler pushes them into the job's `TokenChannel`, which the
+  SSE path reads (`reasoning_content`, `content` and `tool_calls` deltas); the text streaming API gets the
+  content. The parsed reply is `CompletionResponse::{text, reasoningContent, toolCalls}` and `InferenceJob::reply`
+  (`Llama::rawReply` without a session).
+
 #### Reasoning budget
 
 `RuntimeOptions::reasoningBudget` (`runtime_options.reasoning_budget`) limits the reasoning block of local llama.cpp

@@ -72,6 +72,10 @@ public:
         std::vector<int32_t> &tokens, std::string &formattedPrompt,
         std::shared_ptr<ChatSession> *session=nullptr);
 
+    /// The reply of a request without a ChatSession (an api_format override):
+    /// \p result as its content, split on <think> tags with api_format think_tags.
+    static ChatParseResult rawReply(const std::string &result, const ModelInfo &modelInfo);
+
     /// Run inference with pre-tokenized prompt (requires inference lock held).
     /// The reply goes through \p session (tokenizePrompt's) into \p deltaCallback;
     /// without a session it goes out as raw content.  \p result is the raw

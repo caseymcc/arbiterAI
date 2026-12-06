@@ -104,6 +104,27 @@ llama.cpp tools may name them:
 - **`finish_reason: "length"`** when a local model's output stops at `max_tokens` (streaming and not); it was always
   `"stop"`.
 
+### Chat templates, tool calls and structured output
+
+Local prompts are rendered by the model's own jinja chat template and replies are parsed by it (llama.cpp's
+`common_chat`, llama-server's `--jinja` path), instead of `llama_chat_apply_template`'s role-and-content rendering.
+
+| field | default | what it does |
+|-------|---------|--------------|
+| `runtime_options.chat_template` (added) | unset: the GGUF's `tokenizer.chat_template`, else ChatML | A jinja chat template that replaces the GGUF's (`--chat-template`). Load-time. One that does not compile refuses the load (`unsupported_option`, "chat_template: …"). |
+| `api_format` (changed) | `""` | Now an override, for a model whose template is missing or wrong. `""` (default): the template renders the prompt and parses `reasoning_content`, `tool_calls` and structured output. `"harmony"`: unchanged, ArbiterAI's harmony prompt and parser (gpt-oss), with its `max_tokens` headroom. `"think_tags"` (new value): the template's prompt, the reply split on `<think>` tags, no tools or structured output. |
+| `runtime_options.reasoning_budget` (changed) | unset | Now llama.cpp's reasoning-budget sampler, with the start and end tags from the template (it was ArbiterAI's injection for vocabularies with single-token `<think>`/`</think>`). `0` also renders the template with thinking off (`enable_thinking` false). A template whose generation prompt already opens the block is closed rather than nested (#917). |
+
+Behaviour a config author may notice:
+- **gpt-oss without `api_format`** goes through its template: the same `reasoning_content` and `tool_calls` as
+  `api_format: harmony` (checked on gpt-oss-20b), but `max_tokens` then counts the analysis channel too, with no
+  ×8 headroom. Before dropping `api_format: harmony` from a config (the config repo's `main` does), give the
+  entry a `max_output_tokens` large enough for reasoning and answer.
+- **Qwen3 and other `<think>` models** return their thinking in `reasoning_content`, no longer inline in
+  `content`.
+- **New request fields** (local models): `response_format`, `json_schema` and `grammar`; `tools` and
+  `tool_choice` now reach every local model, not only `api_format: harmony` ones.
+
 ### How to update a config
 
 Nothing is required for the upgrade. For this version's fields:
@@ -112,5 +133,9 @@ Nothing is required for the upgrade. For this version's fields:
 - Remove any `runtime_options` key not listed above: the schema now refuses the whole model entry for it.
 - For a large MoE on a GPU too small for it, set `n_cpu_moe` (or `cpu_moe`) rather than raising `min_vram_mb`:
   the fit check counts the weights they keep off the GPU.
+- `api_format: harmony` can be dropped from gpt-oss entries (the template gives the same reasoning and tool
+  calls); such an entry sets `compatibility.min_client_version: "0.1.17"`, because older servers need the
+  override. Use `api_format: think_tags` or `runtime_options.chat_template` only for a model whose template is
+  wrong.
 - For a model whose card recommends sampling settings (Qwen3's temperature 0.6, top_k 20, …), put them in
   `runtime_options.sampling`; a model that must stay greedy by default sets `runtime_options.sampling.temperature: 0`.

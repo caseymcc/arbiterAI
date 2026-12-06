@@ -1,0 +1,1 @@
+<|channel|>analysis<|message|>The user asks: "What is 17 times 23? Reply with just the number." So compute 17 * 23. 17*20=340, 17*3=51, sum=391. So answer: 391.<|end|><|start|>assistant<|channel|>final<|message|>391

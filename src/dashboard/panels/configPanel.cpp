@@ -973,7 +973,7 @@ void ConfigPanel::renderModels()
             if(const nlohmann::json *option=findOption(entry.model, entry.variant))
                 m_models[i].apiFormat=text(*option, "api_format");
         }
-        view.apiFormat=addChoice(view.box, "API Format", {{"Standard (OpenAI)", ""}, {"Harmony (auto-convert to OpenAI)", "harmony"}}, entry.apiFormat);
+        view.apiFormat=addChoice(view.box, "API Format", {{"Standard (OpenAI)", ""}, {"Harmony (auto-convert to OpenAI)", "harmony"}, {"Think tags (<think> as reasoning)", "think_tags"}}, entry.apiFormat);
         view.apiFormat->onSelection.addCallback(view.apiFormat, [this, i](gweni::event::Handler &, gweni::event::Info)
         {
             setApiFormat(i, selectedName(m_entries[i].apiFormat));
