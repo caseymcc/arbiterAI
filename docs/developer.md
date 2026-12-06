@@ -163,11 +163,46 @@ enum class ErrorCode {
 ### `Message`
 
 ```cpp
+struct ContentPart {
+    std::string type;               // "text" or "image"
+    std::string text;               // type "text"
+    std::vector<uint8_t> imageData; // type "image": the encoded file (PNG/JPEG bytes)
+    std::string mimeType;           // type "image": e.g. "image/png"
+};
+
 struct Message {
     std::string role;       // "system", "user", "assistant", "tool"
-    std::string content;
+    std::string content;    // the text (of every text part)
+    std::optional<std::string> toolCallId;
+    std::optional<std::vector<ToolCall>> toolCalls;
+    std::optional<std::string> name;
+    std::vector<ContentPart> parts; // empty for text; with an image, every part in order
+
+    bool hasImageParts() const;
 };
 ```
+
+A text message is `{role, content}` as before. A message with images carries all its parts in order in `parts`
+(text and images), and `content` still holds its text, which is what text-only providers read. To send an image
+through `ChatClient` (or `ArbiterAI::completion`), put the PNG or JPEG bytes in an `"image"` part:
+
+```cpp
+Message message;
+message.role="user";
+message.content="What is in this image?";
+message.parts.push_back({"image", "", pngBytes, "image/png"});
+message.parts.push_back({"text", "What is in this image?", {}, ""});
+```
+
+A model whose config has no `"image"` in `input_modalities` refuses it (`ErrorCode::InvalidRequest`); a local
+vision model encodes it with its projector. Cloud providers do not receive image parts.
+
+`contentToParts(json, parts, error)` parses an OpenAI `content` array (`text`, `image_url`, `input_image` parts) into
+`ContentPart`s; only base64 `data:` URIs of image types are decoded, up to `kMaxImagePartBytes` (20 MB), and a
+remote URL is an error (never fetched). `contentToString(json)` is the text alone. A `Message`'s JSON round-trips
+its image parts as `data:` URIs (so `CacheManager`'s key includes them); `from_json` leaves out parts it cannot
+parse, so a caller that must refuse them calls `contentToParts` (the server's `parseChatMessages` does).
+`hasImageContent(messages)` tells whether any message has an image.
 
 ### `ChatConfig` (defined in [`chatClient.h`](../src/arbiterAI/chatClient.h))
 
@@ -337,6 +372,8 @@ enum class DownloadStatus {
 | `maxInputTokens` | `int` | `3072` | Max input tokens |
 | `maxOutputTokens` | `int` | `1024` | Max output tokens |
 | `pricing` | `Pricing` | | Token costs |
+| `inputModalities` | `std::vector<std::string>` | empty (text) | `input_modalities`; `supportsImageInput()` when it has `"image"` |
+| `variants[].mmproj` | `std::optional<VariantDownload>` | | The variant's projector (`mmproj`), with `mmprojFileSizeMb`; `getDownloadFiles()` lists it after the model's files (`getAllFiles()`) |
 
 **`DownloadMetadata`:**
 
@@ -461,6 +498,28 @@ architecture b9204 rejected), `VIBEVOICE_MODEL_PATH`, and `WHISPER_MODEL_PATH` w
   SSE path reads (`reasoning_content`, `content` and `tool_calls` deltas); the text streaming API gets the
   content. The parsed reply is `CompletionResponse::{text, reasoningContent, toolCalls}` and `InferenceJob::reply`
   (`Llama::rawReply` without a session).
+
+#### Vision (`MultimodalPrompt`)
+
+libmtmd (`mtmd.h`, `mtmd-helper.h`) is used from `modelRuntime.cpp` and `providers/llama.cpp` only.
+
+- **Load:** a variant with an `mmproj` gets `LoadedModel::mtmdCtx` (`ModelRuntime::getMtmdContext`) from
+  `mtmd_init_from_file`, with `mmproj_use_gpu`, `image_min_tokens`, `image_max_tokens` and `n_threads`; freed with
+  the model. libmtmd's helpers call a `hash_sha256_hex` that no installed llama.cpp archive defines;
+  `mtmdHash.cpp` supplies it beside the build-info objects.
+- **Tokenize:** `Llama::tokenizeMultimodalPrompt` (on the scheduler's tokenizer thread, like `tokenizePrompt`)
+  puts the media marker where each image part was, renders the prompt through the same `renderPrompt` (chat
+  template session, or harmony), decodes the images with `mtmd_helper_bitmap_init_from_buf` (its id is the file's
+  SHA-256) and runs `mtmd_tokenize`. The `MultimodalPrompt` it fills owns the chunks, and holds the KV record of
+  the prompt (`kvRecord()`: a text chunk's tokens; for an image's cells, negative ids from its hash,
+  `imageRecordIds`), the images' spans in it and the text tokens (for the sampler).
+- **Prefill:** `runInferenceWithTokens(..., multimodal)` evaluates the chunks on an explicit `seq_id`: text chunks
+  by `llama_decode`, image chunks by `mtmd_helper_eval_chunk_single` (b12977's helper returns a wrong
+  `new_n_past` for text chunks, so it is not used for them). `multimodalReuseLength` decides the `cache_prompt`
+  prefix: `kvPrefixReuseLength` over the records, cut back to the start of an image it ends inside, and with
+  M-RoPE (`mtmd_decode_use_mrope`) to the first image, where positions stop being cell indices.
+- `Llama::runInference` (the direct path of `ArbiterAI::completion` and `ChatClient`) tokenizes and then calls
+  `runInferenceWithTokens`, so both paths share one loop.
 
 #### Reasoning budget
 

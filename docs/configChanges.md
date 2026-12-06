@@ -9,7 +9,7 @@ it: older servers ignore fields they don't know.
 
 ---
 
-## 0.1.17: llama.cpp b9204 → b12977, runtime options from one registry, sampling
+## 0.1.17: llama.cpp b9204 → b12977, runtime options from one registry, sampling, chat templates, vision
 
 **llama.cpp build:** b12977 (v1.1.1, 2026-12-04, ggml 1.2.0). VibeVoice is built against the same ggml.
 
@@ -125,6 +125,33 @@ Behaviour a config author may notice:
 - **New request fields** (local models): `response_format`, `json_schema` and `grammar`; `tools` and
   `tool_choice` now reach every local model, not only `api_format: harmony` ones.
 
+### Vision models (images through libmtmd)
+
+| field | default | what it does |
+|-------|---------|--------------|
+| `input_modalities` (model, added) | absent: `["text"]` | The content a model accepts: `["text", "image"]` for a vision model. A request with an image to a model without `"image"` is refused with 400; `GET /v1/models` lists it. Values: `text`, `image`. |
+| `variants[].mmproj` (added) | absent | `{url, sha256, filename, file_size_mb}`: the variant's projector GGUF. It downloads with the variant (and counts in its progress and storage quota) and loads beside the model; a variant that names one is no longer skipped as a projector by its filename. `url` may be empty and `sha256` empty, as for `download`. |
+| `runtime_options.mmproj_use_gpu` (added) | `true` | The projector on the GPU; `false` runs the image encoder on the CPU (`--no-mmproj-offload`). Load-time. |
+| `runtime_options.image_min_tokens` / `image_max_tokens` (added) | the mmproj's | Tokens per image for dynamic-resolution models (`--image-min-tokens`/`--image-max-tokens`), integers ≥ 1. Load-time. |
+| `variants[].min_vram_mb` (changed) | | Counts the model alone for a variant with an `mmproj`: the fit check adds the projector's `file_size_mb` when it is on the GPU (or on a unified-memory GPU). A config that included the projector in `min_vram_mb` may lower it by `file_size_mb`. |
+
+Behaviour a config author may notice:
+- **A vision model needs both** `"image"` in `input_modalities` and an `mmproj` on each variant: the first lets
+  images through the server's check, the second loads the projector. A projector that fails to load fails the
+  model's load (`backend_error`, "Failed to load the projector (mmproj) …").
+- **The load log** shows the projector: `Model 'm' projector loaded: <path> (on the GPU, image tokens 1024..the mmproj's, M-RoPE yes)`.
+- **`cache_prompt`** never reuses KV cells of another image (the KV record holds each image's SHA-256); on
+  M-RoPE models (Qwen-VL) reuse stops at the first image.
+
+### Default configs (`arbiterAI_config`)
+
+The submodule moves to the config repo's `main` with this version: it adds Qwen3-VL-32B-Thinking and
+Qwen-Image-Bench (vision: `input_modalities`, `mmproj`, `default_context`, `mmproj_use_gpu`, Qwen3-VL's
+`image_min_tokens: 1024`) and drops `api_format: harmony` from gpt-oss-20b (whose `max_output_tokens` is 32768).
+All three set `compatibility.min_client_version: "0.1.17"`. Checked on b12977: Qwen3-VL-32B-Thinking Q4_K_M loads
+its projector and answers about an image; gpt-oss-20b Q4_K_M gives `reasoning_content` and a `tool_calls` call
+through its template.
+
 ### How to update a config
 
 Nothing is required for the upgrade. For this version's fields:
@@ -137,5 +164,9 @@ Nothing is required for the upgrade. For this version's fields:
   calls); such an entry sets `compatibility.min_client_version: "0.1.17"`, because older servers need the
   override. Use `api_format: think_tags` or `runtime_options.chat_template` only for a model whose template is
   wrong.
+- A vision model sets `input_modalities: ["text", "image"]`, an `mmproj` on each variant (with its
+  `file_size_mb`, which the fit check adds to `min_vram_mb`), and `compatibility.min_client_version: "0.1.17"`:
+  an older server would load it text-only and answer image requests from the text alone. Set `image_min_tokens`
+  for models that need more tokens per image than the mmproj's default (Qwen-VL: 1024 for grounding and OCR).
 - For a model whose card recommends sampling settings (Qwen3's temperature 0.6, top_k 20, …), put them in
   `runtime_options.sampling`; a model that must stay greedy by default sets `runtime_options.sampling.temperature: 0`.

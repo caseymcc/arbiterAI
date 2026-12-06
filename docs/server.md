@@ -541,6 +541,35 @@ template's parser reads the reply while it streams:
   template's prompt but splits the reply on `<think>` tags, without tools or structured output. Without
   `api_format`, gpt-oss-20b gives the same `reasoning_content` and `tool_calls` through its own template.
 
+**Images (vision models).** A user message's `content` may be an array of parts that mixes text and images,
+streaming or not:
+
+```json
+{"role": "user", "content": [
+  {"type": "text", "text": "What is in this image?"},
+  {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}}
+]}
+```
+
+The Responses-API spelling `{"type": "input_image", "image_url": "data:image/jpeg;base64,..."}` is accepted
+too. An image must be a base64 `data:` URI of an image type (PNG or JPEG; other formats stb_image reads may
+decode), at most 20 MB decoded. It goes to a local (llama) model whose config lists `"image"` in
+`input_modalities` and whose variant has an `mmproj`: the projector (libmtmd) encodes it in place of the part,
+and the prompt is rendered by the model's chat template as for text (reasoning, tools and structured output
+apply). Refused with 400 before any model loads:
+
+| Request | `code` | message |
+|---------|--------|---------|
+| an `http(s)` (or any non-`data:`) image URL; it is never fetched by the server | `invalid_content` | `only data: image URLs are supported (remote image URLs are not fetched)` |
+| an image to a model without `"image"` in `input_modalities` (cloud models included) | `unsupported_content` | `Model 'm' does not accept image input (its input_modalities has no "image")` |
+| an image over 20 MB decoded | `invalid_content` | `image exceeds the maximum accepted size of 20 MB` |
+| a `data:` URI that is not base64, not an image type, malformed or empty | `invalid_content` | says which |
+
+An image that the projector cannot decode is refused with 400 when the request reaches the model.
+`cache_prompt` keeps an image's KV cells only for the same image (the record holds its SHA-256): a request with
+the same text and another image reuses at most the text before the image, and on M-RoPE models (Qwen-VL) the
+reuse always stops at the first image. `usage.prompt_tokens` counts the image's tokens.
+
 **Structured output.** On local (llama) models these fields become a grammar the sampler follows, as in
 llama-server; cloud providers ignore them.
 
@@ -559,7 +588,7 @@ parse.
 
 #### `GET /v1/models`
 
-List all available models.
+List the loaded models.
 
 **Response:**
 
@@ -568,14 +597,19 @@ List all available models.
   "object": "list",
   "data": [
     {
-      "id": "gpt-4",
+      "id": "Qwen3-VL-32B-Thinking",
       "object": "model",
       "created": 1711000000,
-      "owned_by": "openai"
+      "owned_by": "arbiterai",
+      "context_length": 65536,
+      "max_completion_tokens": 32768,
+      "input_modalities": ["text", "image"]
     }
   ]
 }
 ```
+
+`input_modalities` is the model config's, `["text"]` when it sets none; `GET /v1/models/:id` has it too.
 
 #### `GET /v1/models/:id`
 
@@ -733,6 +767,8 @@ Load a model into VRAM for inference.
 | `cpu_moe` | boolean | `false` | Keep the Mixture-of-Experts weights of every layer on the CPU (`--cpu-moe`). |
 | `n_cpu_moe` | integer ≥ 0 | 0 | Keep those of the first N layers on the CPU (`--n-cpu-moe`). |
 | `chat_template` | string | the GGUF's, else ChatML | A jinja chat template that replaces the GGUF's (`--chat-template`): it renders the prompt and parses reasoning and tool calls (see `POST /v1/chat/completions`). One that does not compile refuses the load. |
+| `mmproj_use_gpu` | boolean | `true` | Vision models: the projector (the variant's `mmproj`) on the GPU; `false` runs the image encoder on the CPU (`--no-mmproj-offload`). |
+| `image_min_tokens`, `image_max_tokens` | integer ≥ 1 | the mmproj's | Vision models with dynamic resolution: the fewest and most tokens an image is encoded to (`--image-min-tokens`/`--image-max-tokens`). Qwen-VL wants 1024 or more for grounding and OCR. |
 | `swa_full` | boolean | llama.cpp's default | Full-size sliding-window attention cache (`--swa-full`). |
 | `vulkan_no_host_visible_vram` | boolean | `false` | Vulkan: skip the host-visible (BAR) heap, device-local memory only. |
 | `reasoning_budget` | integer ≥ -1 | unlimited | Live: see below. |
@@ -741,6 +777,12 @@ Load a model into VRAM for inference.
 `override_tensor`, `cpu_moe` and `n_cpu_moe` are applied in that order. The server log lists the tensors they moved (`Model 'gpt-oss-20b': 144 tensors on overridden buffer types: blk.0.ffn_gate_exps.weight (134 MiB mxfp4) -> Vulkan_Host, …`; a CPU override lands in the GPU backend's pinned host buffer) and the load line prints every effective setting (`ngl=99, load_mode=none, split_mode=layer, …, tensor_overrides=[…], n_batch=2048, …, type_k=f16, …`) and `runtime_options={…}`. Measured on gpt-oss-20b Q4_K_M: the GPU model buffer is 10694 MiB, 5840 MiB with `n_cpu_moe: 12` and 987 MiB with `cpu_moe: true`.
 
 **The fit check and weights kept off the GPU.** With `cpu_moe`, `n_cpu_moe`, an `override_tensor` entry to a `CPU…` buffer type or an `n_gpu_layers` that leaves layers off the GPU, the load's fit check reads the variant's GGUF tensor tables (no weights are read) and places each tensor as llama.cpp does: the VRAM needed is the weights left on the GPU plus the variant's overhead (`min_vram_mb` less the weights), and the moved weights must fit in free RAM. Before the file is downloaded, free VRAM and RAM together are compared with `min_vram_mb` (not for `n_gpu_layers` alone: its effect takes the file's layer count); the check after the download then applies. On a unified-memory GPU the moved weights take the same memory, so they do not make a model fit. The log shows the result (`Fit check of 'm' variant 'Q4_K_M' with weights off the GPU (from the GGUF tensor table): needs 5437 MiB of VRAM and 6851 MiB of RAM for the moved weights: fits`).
+
+**Vision models.** A variant's `mmproj` (the projector GGUF) downloads with the variant, its bytes in the
+variant's download progress, and loads beside the model; a projector that fails to load fails the model's load.
+The log shows it: `Model 'm' projector loaded: <path> (on the GPU, image tokens 1024..the mmproj's, M-RoPE yes)`.
+The fit check adds the projector's `file_size_mb` to `min_vram_mb` when it is on the GPU (or on a unified-memory
+GPU), so `min_vram_mb` counts the model alone.
 
 **Context.** A load that gives no `context` uses the model config's `default_context` when it has one; otherwise the largest context that fits the free VRAM, capped by the model's training context.
 

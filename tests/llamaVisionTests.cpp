@@ -508,5 +508,96 @@ TEST_F(LlamaVisionColourTest, SmolVlmNamesTheColourOfAnImage)
     EXPECT_EQ(log.find(" 1 of 1 images)"), std::string::npos)<<log;
 }
 
+// ─── the default configs' entries (arbiterAI_config) ─────────────────────
+// The files are the configs' own downloads (over mm ref's 2 GB limit):
+// QWEN3VL_32B_DIR: a directory with the Q4_K_M variant's Qwen3VL-32B-Thinking-Q4_K_M.gguf
+//   and mmproj-Qwen3VL-32B-Thinking-Q8_0.gguf (huggingface Qwen/Qwen3-VL-32B-Thinking-GGUF);
+// GPTOSS_MODEL_PATH: gpt-oss-20b-Q4_K_M.gguf (huggingface unsloth/gpt-oss-20b-GGUF).
+
+class LlamaDefaultConfigTest : public LlamaVisionTest {
+protected:
+    void SetUp() override
+    {
+        ModelRuntime::reset();
+        ModelManager::reset();
+        ModelManager::instance().setConfigSync(false);
+        ASSERT_EQ(ArbiterAI::instance().initialize({std::filesystem::path(ARBITERAI_SOURCE_DIR)/"arbiterAI_config"/"configs"/"defaults"}),
+            ErrorCode::Success);
+    }
+
+    void TearDown() override
+    {
+        LlamaVisionTest::TearDown();
+        ModelManager::reset();
+    }
+};
+
+TEST_F(LlamaDefaultConfigTest, Qwen3Vl32bThinkingLoadsItsProjectorAndAnswersAboutAnImage)
+{
+    const char *dir=std::getenv("QWEN3VL_32B_DIR");
+    if(!dir||!std::filesystem::exists(std::filesystem::path(dir)/"Qwen3VL-32B-Thinking-Q4_K_M.gguf"))
+        GTEST_SKIP()<<"QWEN3VL_32B_DIR not set or its files missing";
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo("Qwen3-VL-32B-Thinking");
+    ASSERT_TRUE(info.has_value());
+    EXPECT_TRUE(info->supportsImageInput());
+    ModelRuntime::instance().setModelsDir(dir);
+
+    LogCapture log;
+    ASSERT_EQ(ModelRuntime::instance().loadModel("Qwen3-VL-32B-Thinking", "Q4_K_M", 16384), ErrorCode::Success);
+    EXPECT_NE(log.text().find("Model 'Qwen3-VL-32B-Thinking' projector loaded: "), std::string::npos);
+    EXPECT_NE(log.text().find("image tokens 1024.."), std::string::npos);
+
+    CompletionRequest colour;
+    colour.model="Qwen3-VL-32B-Thinking";
+    colour.temperature=0.0;
+    colour.max_tokens=4096;
+    colour.messages={imageMessage("What colour is this image? Answer with one word.", solidPng(64, 230, 20, 20))};
+    std::shared_ptr<InferenceJob> job=schedule(colour);
+    ASSERT_EQ(job->result, ErrorCode::Success)<<job->errorDetail;
+    std::cout<<"QWEN3VL reasoning: "<<job->reply.reasoningContent<<"\nQWEN3VL content: "<<job->reply.content<<std::endl;
+    EXPECT_FALSE(job->reply.reasoningContent.empty());
+    EXPECT_NE(lower(job->reply.content).find("red"), std::string::npos)<<job->resultText;
+}
+
+TEST_F(LlamaDefaultConfigTest, GptOss20bWithoutApiFormatReasonsAndCallsTools)
+{
+    std::filesystem::path file=modelFileFromEnv("GPTOSS_MODEL_PATH");
+    if(file.empty())
+        GTEST_SKIP()<<"GPTOSS_MODEL_PATH not set or file missing";
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo("gpt-oss-20b");
+    ASSERT_TRUE(info.has_value());
+    EXPECT_TRUE(info->apiFormat.empty());
+    ModelRuntime::instance().setModelsDir(file.parent_path().string());
+    ASSERT_EQ(ModelRuntime::instance().loadModel("gpt-oss-20b", "Q4_K_M", 8192), ErrorCode::Success);
+
+    CompletionRequest question;
+    question.model="gpt-oss-20b";
+    question.temperature=0.0;
+    question.max_tokens=2048;
+    question.messages={{"user", "What is 17 times 23? Answer with the number."}};
+    std::shared_ptr<InferenceJob> answer=schedule(question);
+    ASSERT_EQ(answer->result, ErrorCode::Success)<<answer->errorDetail;
+    std::cout<<"GPTOSS reasoning: "<<answer->reply.reasoningContent<<"\nGPTOSS content: "<<answer->reply.content<<std::endl;
+    EXPECT_FALSE(answer->reply.reasoningContent.empty());
+    EXPECT_NE(answer->reply.content.find("391"), std::string::npos)<<answer->resultText;
+    EXPECT_EQ(answer->reply.content.find("<|"), std::string::npos)<<answer->reply.content;
+
+    ToolDefinition weather;
+    weather.name="get_weather";
+    weather.description="Get the current weather of a city";
+    weather.parametersSchema={{"type", "object"}, {"properties", {{"city", {{"type", "string"}}}}}, {"required", {"city"}}};
+    CompletionRequest call=question;
+    call.messages={{"user", "What is the weather in Paris right now?"}};
+    call.tools=std::vector<ToolDefinition>{weather};
+    std::shared_ptr<InferenceJob> called=schedule(call);
+    ASSERT_EQ(called->result, ErrorCode::Success)<<called->errorDetail;
+    std::cout<<"GPTOSS tool call: "<<(called->reply.toolCalls.empty()?std::string("none"):called->reply.toolCalls[0].arguments.dump())<<std::endl;
+    ASSERT_EQ(called->reply.toolCalls.size(), 1u)<<called->resultText;
+    EXPECT_EQ(called->reply.toolCalls[0].name, "get_weather");
+    EXPECT_EQ(called->reply.toolCalls[0].arguments.value("city", std::string()).find("Paris"), 0u);
+    EXPECT_FALSE(called->reply.reasoningContent.empty());
+    EXPECT_EQ(called->finishReason, "tool_calls");
+}
+
 } // namespace arbiterAI
 
