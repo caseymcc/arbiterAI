@@ -1144,6 +1144,157 @@ TEST_F(LlamaSamplingTest, TemperatureZeroIgnoresTheSeed)
     }
 }
 
+// ─── llama-server's sampling fields ──────────────────────────────────────
+// NOTHINK_MODEL_PATH (Qwen2.5-1.5B-Instruct): each field changes what the
+// sampler picks, on both generation loops.
+
+static const std::string REPETITION_PROMPT="Write the sentence \"the cat sat on the mat\" thirty times on one line, separated by commas.";
+static const std::string REPEATED_PHRASE="the cat sat on the mat";
+
+class LlamaSamplingFieldsTest : public LlamaSamplingTest {
+protected:
+    void SetUp() override
+    {
+        LlamaSamplingTest::SetUp();
+        if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+            GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+        ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    }
+
+    CompletionResponse completeRequest(const CompletionRequest &request)
+    {
+        CompletionResponse response;
+        EXPECT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+        return response;
+    }
+
+    std::string chatRequest(const CompletionRequest &request)
+    {
+        ChatConfig config;
+        config.model=NOTHINK_MODEL_NAME;
+        std::shared_ptr<ChatClient> client=ArbiterAI::instance().createChatClient(config);
+        CompletionRequest copy=request;
+        CompletionResponse response;
+        EXPECT_EQ(client->completion(copy, response), ErrorCode::Success);
+        return response.text;
+    }
+
+    std::string scheduledRequest(const CompletionRequest &request)
+    {
+        std::shared_ptr<InferenceJob> job=schedule(request);
+        EXPECT_EQ(job->result, ErrorCode::Success);
+        return job->resultText;
+    }
+
+    CompletionRequest repetitionRequest() const
+    {
+        CompletionRequest request=samplingRequest(0.0, 1);
+        request.max_tokens=200;
+        request.messages={{"user", REPETITION_PROMPT}};
+        return request;
+    }
+
+    static int occurrences(const std::string &text, const std::string &phrase)
+    {
+        std::string lower=text;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
+        int count=0;
+        for(size_t at=lower.find(phrase); at!=std::string::npos; at=lower.find(phrase, at+phrase.size()))
+            ++count;
+        return count;
+    }
+};
+
+TEST_F(LlamaSamplingFieldsTest, TopKOneMatchesTemperatureZero)
+{
+    const std::string greedy=complete(0.0, 1);
+    for(int64_t seed:{1, 2, 3})
+    {
+        CompletionRequest request=samplingRequest(1.5, seed);
+        request.top_k=1;
+        EXPECT_EQ(completeRequest(request).text, greedy)<<"seed "<<seed;
+        EXPECT_EQ(chatRequest(request), greedy)<<"seed "<<seed;
+        EXPECT_EQ(scheduledRequest(request), greedy)<<"seed "<<seed;
+    }
+}
+
+TEST_F(LlamaSamplingFieldsTest, LogitBiasOnTheGreedyFirstTokenChangesIt)
+{
+    CompletionRequest request=samplingRequest(0.0, 1);
+    request.max_tokens=1;
+    const std::string first=completeRequest(request).text;
+    llama_token token=0;
+    const llama_vocab *vocab=llama_model_get_vocab(ModelRuntime::instance().getLlamaModel(NOTHINK_MODEL_NAME));
+    ASSERT_EQ(llama_tokenize(vocab, first.c_str(), first.size(), &token, 1, false, false), 1)<<first;
+
+    request.logit_bias=std::map<std::string, double>{{std::to_string(token), -100.0}};
+    std::string biased=completeRequest(request).text;
+    EXPECT_NE(biased, first);
+    EXPECT_EQ(scheduledRequest(request), biased);
+    EXPECT_EQ(chatRequest(request), biased);
+}
+
+/// completion_tokens leaves out control tokens, which print nothing: the KV
+/// cache past the prompt holds every token generated.
+TEST_F(LlamaSamplingFieldsTest, IgnoreEosRunsToMaxTokens)
+{
+    CompletionRequest request=samplingRequest(0.0, 1);
+    request.max_tokens=40;
+    request.messages={{"user", "Reply with just the word yes."}};
+    std::vector<int32_t> *kv=ModelRuntime::instance().kvCacheTokens(NOTHINK_MODEL_NAME);
+    ASSERT_NE(kv, nullptr);
+
+    CompletionResponse stopped=completeRequest(request);
+    ASSERT_LT(static_cast<int>(kv->size())-stopped.usage.prompt_tokens, 40)<<stopped.text;
+
+    request.ignore_eos=true;
+    CompletionResponse full=completeRequest(request);
+    EXPECT_EQ(static_cast<int>(kv->size())-full.usage.prompt_tokens, 40)<<full.text;
+    EXPECT_EQ(scheduledRequest(request), full.text);
+    EXPECT_EQ(static_cast<int>(kv->size())-full.usage.prompt_tokens, 40);
+}
+
+/// llama.cpp's chain always ends in a seeded dist sampler: an order without
+/// temperature samples at temperature 1, whatever the request's temperature.
+TEST_F(LlamaSamplingFieldsTest, SamplersWithoutTemperatureIgnoreTheTemperature)
+{
+    std::set<std::string> outputs;
+    for(int64_t seed:{1, 2, 3, 4, 5})
+    {
+        CompletionRequest cold=samplingRequest(0.3, seed);
+        cold.samplers=std::vector<std::string>{"top_k", "top_p", "min_p"};
+        CompletionRequest hot=cold;
+        hot.temperature=2.0;
+        std::string text=completeRequest(cold).text;
+        EXPECT_EQ(completeRequest(hot).text, text)<<"seed "<<seed;
+        EXPECT_EQ(scheduledRequest(hot), text)<<"seed "<<seed;
+        outputs.insert(text);
+    }
+    EXPECT_GE(outputs.size(), 2u)<<*outputs.begin();
+}
+
+TEST_F(LlamaSamplingFieldsTest, RepeatPenaltyReducesRepetition)
+{
+    CompletionRequest request=repetitionRequest();
+    int plain=occurrences(completeRequest(request).text, REPEATED_PHRASE);
+
+    request.repeat_penalty=1.5;
+    std::string penalized=completeRequest(request).text;
+    EXPECT_LT(occurrences(penalized, REPEATED_PHRASE), plain)<<penalized;
+    EXPECT_EQ(scheduledRequest(request), penalized);
+}
+
+TEST_F(LlamaSamplingFieldsTest, DryReducesRepetition)
+{
+    CompletionRequest request=repetitionRequest();
+    int plain=occurrences(completeRequest(request).text, REPEATED_PHRASE);
+
+    request.dry_multiplier=0.8;
+    std::string penalized=completeRequest(request).text;
+    EXPECT_LT(occurrences(penalized, REPEATED_PHRASE), plain)<<penalized;
+    EXPECT_EQ(scheduledRequest(request), penalized);
+}
+
 // ─── an architecture newer than b9204 ────────────────────────────────────
 // LFM3_MODEL_PATH: LFM3-1.7B-Q4_K_M (mm ref lfm3-1.7b-gguf), architecture
 // lfm3, which llama.cpp b9204 rejects as unsupported_arch.

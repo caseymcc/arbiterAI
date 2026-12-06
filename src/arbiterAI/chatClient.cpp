@@ -239,6 +239,29 @@ CompletionRequest ChatClient::buildRequest(const CompletionRequest& userRequest)
         ? userRequest.cache_prompt
         : m_config.cachePrompt;
 
+    fullRequest.logit_bias = userRequest.logit_bias;
+    fullRequest.top_k = userRequest.top_k;
+    fullRequest.min_p = userRequest.min_p;
+    fullRequest.typical_p = userRequest.typical_p;
+    fullRequest.top_n_sigma = userRequest.top_n_sigma;
+    fullRequest.min_keep = userRequest.min_keep;
+    fullRequest.repeat_penalty = userRequest.repeat_penalty;
+    fullRequest.repeat_last_n = userRequest.repeat_last_n;
+    fullRequest.ignore_eos = userRequest.ignore_eos;
+    fullRequest.dry_multiplier = userRequest.dry_multiplier;
+    fullRequest.dry_base = userRequest.dry_base;
+    fullRequest.dry_allowed_length = userRequest.dry_allowed_length;
+    fullRequest.dry_penalty_last_n = userRequest.dry_penalty_last_n;
+    fullRequest.dry_sequence_breakers = userRequest.dry_sequence_breakers;
+    fullRequest.xtc_probability = userRequest.xtc_probability;
+    fullRequest.xtc_threshold = userRequest.xtc_threshold;
+    fullRequest.mirostat = userRequest.mirostat;
+    fullRequest.mirostat_tau = userRequest.mirostat_tau;
+    fullRequest.mirostat_eta = userRequest.mirostat_eta;
+    fullRequest.dynatemp_range = userRequest.dynatemp_range;
+    fullRequest.dynatemp_exponent = userRequest.dynatemp_exponent;
+    fullRequest.samplers = userRequest.samplers;
+
     return fullRequest;
 }
 

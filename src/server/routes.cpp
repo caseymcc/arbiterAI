@@ -1653,6 +1653,21 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
         if(requestJson.contains("cache_prompt"))
             arbiterRequest.cache_prompt=requestJson.at("cache_prompt").get<bool>();
 
+        // llama-server's sampling fields; logit_bias is OpenAI's map of token id to bias
+        samplingFieldsFromJson(requestJson, arbiterRequest);
+        if(arbiterRequest.logit_bias.has_value())
+        {
+            for(const std::pair<const std::string, double> &entry:*arbiterRequest.logit_bias)
+            {
+                if(entry.first.empty()||entry.first.find_first_not_of("0123456789")!=std::string::npos)
+                {
+                    res.status=400;
+                    res.set_content(errorJson("logit_bias key '"+entry.first+"' is not a token id", "invalid_request_error", "logit_bias", "invalid_request").dump(), "application/json");
+                    return;
+                }
+            }
+        }
+
         // Parse tools in OpenAI format: [{type: "function", function: {...}}]
         if(requestJson.contains("tools"))
         {

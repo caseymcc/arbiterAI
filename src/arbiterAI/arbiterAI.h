@@ -375,11 +375,88 @@ struct CompletionRequest
     std::optional<std::vector<std::string>> stop;
     std::optional<std::vector<ToolDefinition>> tools;  ///< Available tools for the model
     std::optional<std::string> tool_choice;            ///< Tool selection mode: "auto", "none", or specific tool name
-    std::optional<std::map<std::string, double>> logit_bias;  ///< Token ID to bias value
+    std::optional<std::map<std::string, double>> logit_bias;  ///< Token ID to bias value (local models; OpenAI's map form)
+
+    // llama-server's sampling fields: local (llama) models only, cloud providers ignore them
+    std::optional<int> top_k;
+    std::optional<double> min_p;
+    std::optional<double> typical_p;
+    std::optional<double> top_n_sigma;
+    std::optional<int> min_keep;
+    std::optional<double> repeat_penalty;
+    std::optional<int> repeat_last_n;
+    std::optional<bool> ignore_eos;
+    std::optional<double> dry_multiplier;
+    std::optional<double> dry_base;
+    std::optional<int> dry_allowed_length;
+    std::optional<int> dry_penalty_last_n;
+    std::optional<std::vector<std::string>> dry_sequence_breakers;
+    std::optional<double> xtc_probability;
+    std::optional<double> xtc_threshold;
+    std::optional<int> mirostat;                                ///< 0 off, 1 mirostat, 2 mirostat 2.0
+    std::optional<double> mirostat_tau;
+    std::optional<double> mirostat_eta;
+    std::optional<double> dynatemp_range;
+    std::optional<double> dynatemp_exponent;
+    std::optional<std::vector<std::string>> samplers;           ///< Order of the sampler chain, by llama-server's names
     std::optional<int> timeout_ms;                              ///< Per-request HTTP timeout in milliseconds (0 or absent = 300s default)
     std::optional<int> low_speed_time_s;                        ///< Low-speed abort threshold in seconds (0 = disabled, absent = 60s default)
     std::optional<bool> cache_prompt;                           ///< llama.cpp server extension: reuse the KV cache for the common prompt prefix. Only sent when set — OpenAI itself rejects unknown arguments.
 };
+
+/// Writes the sampling fields of \p r that are set, under llama-server's names.
+inline void samplingFieldsToJson(nlohmann::json &j, const CompletionRequest &r)
+{
+    if (r.logit_bias.has_value()) j["logit_bias"] = r.logit_bias.value();
+    if (r.top_k.has_value()) j["top_k"] = r.top_k.value();
+    if (r.min_p.has_value()) j["min_p"] = r.min_p.value();
+    if (r.typical_p.has_value()) j["typical_p"] = r.typical_p.value();
+    if (r.top_n_sigma.has_value()) j["top_n_sigma"] = r.top_n_sigma.value();
+    if (r.min_keep.has_value()) j["min_keep"] = r.min_keep.value();
+    if (r.repeat_penalty.has_value()) j["repeat_penalty"] = r.repeat_penalty.value();
+    if (r.repeat_last_n.has_value()) j["repeat_last_n"] = r.repeat_last_n.value();
+    if (r.ignore_eos.has_value()) j["ignore_eos"] = r.ignore_eos.value();
+    if (r.dry_multiplier.has_value()) j["dry_multiplier"] = r.dry_multiplier.value();
+    if (r.dry_base.has_value()) j["dry_base"] = r.dry_base.value();
+    if (r.dry_allowed_length.has_value()) j["dry_allowed_length"] = r.dry_allowed_length.value();
+    if (r.dry_penalty_last_n.has_value()) j["dry_penalty_last_n"] = r.dry_penalty_last_n.value();
+    if (r.dry_sequence_breakers.has_value()) j["dry_sequence_breakers"] = r.dry_sequence_breakers.value();
+    if (r.xtc_probability.has_value()) j["xtc_probability"] = r.xtc_probability.value();
+    if (r.xtc_threshold.has_value()) j["xtc_threshold"] = r.xtc_threshold.value();
+    if (r.mirostat.has_value()) j["mirostat"] = r.mirostat.value();
+    if (r.mirostat_tau.has_value()) j["mirostat_tau"] = r.mirostat_tau.value();
+    if (r.mirostat_eta.has_value()) j["mirostat_eta"] = r.mirostat_eta.value();
+    if (r.dynatemp_range.has_value()) j["dynatemp_range"] = r.dynatemp_range.value();
+    if (r.dynatemp_exponent.has_value()) j["dynatemp_exponent"] = r.dynatemp_exponent.value();
+    if (r.samplers.has_value()) j["samplers"] = r.samplers.value();
+}
+
+/// Reads llama-server's sampling fields that \p j holds into \p r.
+inline void samplingFieldsFromJson(const nlohmann::json &j, CompletionRequest &r)
+{
+    if (j.contains("logit_bias")) r.logit_bias = j.at("logit_bias").get<std::map<std::string, double>>();
+    if (j.contains("top_k")) r.top_k = j.at("top_k").get<int>();
+    if (j.contains("min_p")) r.min_p = j.at("min_p").get<double>();
+    if (j.contains("typical_p")) r.typical_p = j.at("typical_p").get<double>();
+    if (j.contains("top_n_sigma")) r.top_n_sigma = j.at("top_n_sigma").get<double>();
+    if (j.contains("min_keep")) r.min_keep = j.at("min_keep").get<int>();
+    if (j.contains("repeat_penalty")) r.repeat_penalty = j.at("repeat_penalty").get<double>();
+    if (j.contains("repeat_last_n")) r.repeat_last_n = j.at("repeat_last_n").get<int>();
+    if (j.contains("ignore_eos")) r.ignore_eos = j.at("ignore_eos").get<bool>();
+    if (j.contains("dry_multiplier")) r.dry_multiplier = j.at("dry_multiplier").get<double>();
+    if (j.contains("dry_base")) r.dry_base = j.at("dry_base").get<double>();
+    if (j.contains("dry_allowed_length")) r.dry_allowed_length = j.at("dry_allowed_length").get<int>();
+    if (j.contains("dry_penalty_last_n")) r.dry_penalty_last_n = j.at("dry_penalty_last_n").get<int>();
+    if (j.contains("dry_sequence_breakers")) r.dry_sequence_breakers = j.at("dry_sequence_breakers").get<std::vector<std::string>>();
+    if (j.contains("xtc_probability")) r.xtc_probability = j.at("xtc_probability").get<double>();
+    if (j.contains("xtc_threshold")) r.xtc_threshold = j.at("xtc_threshold").get<double>();
+    if (j.contains("mirostat")) r.mirostat = j.at("mirostat").get<int>();
+    if (j.contains("mirostat_tau")) r.mirostat_tau = j.at("mirostat_tau").get<double>();
+    if (j.contains("mirostat_eta")) r.mirostat_eta = j.at("mirostat_eta").get<double>();
+    if (j.contains("dynatemp_range")) r.dynatemp_range = j.at("dynatemp_range").get<double>();
+    if (j.contains("dynatemp_exponent")) r.dynatemp_exponent = j.at("dynatemp_exponent").get<double>();
+    if (j.contains("samplers")) r.samplers = j.at("samplers").get<std::vector<std::string>>();
+}
 
 inline void to_json(nlohmann::json &j, const CompletionRequest &r)
 {
@@ -399,6 +476,7 @@ inline void to_json(nlohmann::json &j, const CompletionRequest &r)
     if (r.tools.has_value()) j["tools"] = r.tools.value();
     if (r.tool_choice.has_value()) j["tool_choice"] = r.tool_choice.value();
     if (r.cache_prompt.has_value()) j["cache_prompt"] = r.cache_prompt.value();
+    samplingFieldsToJson(j, r);
 }
 
 inline void from_json(const nlohmann::json &j, CompletionRequest &r)
@@ -417,6 +495,7 @@ inline void from_json(const nlohmann::json &j, CompletionRequest &r)
     if (j.contains("tools")) r.tools = j.at("tools").get<std::vector<ToolDefinition>>();
     if (j.contains("tool_choice")) r.tool_choice = j.at("tool_choice").get<std::string>();
     if (j.contains("cache_prompt")) r.cache_prompt = j.at("cache_prompt").get<bool>();
+    samplingFieldsFromJson(j, r);
 }
 
 /**
