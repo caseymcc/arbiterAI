@@ -73,6 +73,12 @@ ErrorCode ChatClient::completion(const CompletionRequest& request, CompletionRes
 {
     std::lock_guard<std::mutex> lock(m_mutex);
 
+    // Images only go to a model whose config lists "image" in input_modalities
+    if (hasImageContent(request.messages) && !m_modelInfo.supportsImageInput())
+    {
+        return ErrorCode::InvalidRequest;
+    }
+
     // Build the full request with session context
     CompletionRequest fullRequest = buildRequest(request);
 
@@ -133,6 +139,12 @@ ErrorCode ChatClient::completion(const CompletionRequest& request, CompletionRes
 ErrorCode ChatClient::streamingCompletion(const CompletionRequest& request, StreamCallback callback)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+
+    // Images only go to a model whose config lists "image" in input_modalities
+    if (hasImageContent(request.messages) && !m_modelInfo.supportsImageInput())
+    {
+        return ErrorCode::InvalidRequest;
+    }
 
     // Build the full request with session context
     CompletionRequest fullRequest = buildRequest(request);

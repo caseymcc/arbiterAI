@@ -126,6 +126,8 @@ find_package(httplib CONFIG REQUIRED)
 set(arbiterai_src
     ./src/arbiterAI/arbiterAI.h
     ./src/arbiterAI/arbiterAI.cpp
+    ./src/arbiterAI/base64.h
+    ./src/arbiterAI/base64.cpp
     ./src/arbiterAI/chatClient.h
     ./src/arbiterAI/chatClient.cpp
     ./src/arbiterAI/cacheManager.h
@@ -347,7 +349,10 @@ endif()
         tests/updateApplierTests.cpp
         tests/autoUpdateTests.cpp
         tests/processEndTests.cpp
+        tests/contentPartsTests.cpp
+        tests/chatRequestTests.cpp
         src/server/drainController.cpp
+        src/server/chatRequest.cpp
     )
 
     if(ARBITERAI_ENABLE_LLAMA)
@@ -478,6 +483,8 @@ add_executable(arbiterAI-server
     src/server/main.cpp
     src/server/routes.h
     src/server/routes.cpp
+    src/server/chatRequest.h
+    src/server/chatRequest.cpp
     src/server/drainController.h
     src/server/drainController.cpp
 )

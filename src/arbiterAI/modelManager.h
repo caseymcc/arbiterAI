@@ -124,12 +124,14 @@ struct ModelInfo
     std::vector<std::string> backendPriority;   // Ordered preference: ["vulkan", "rocm", "cuda"]
     std::vector<std::string> disabledBackends;  // Backends to exclude (model-level override)
     std::string apiFormat;                      // API output format: "" (default/openai) or "harmony"
+    std::vector<std::string> inputModalities;   // Accepted input content types (input_modalities); empty = text only
     nlohmann::json whisperOptions;              // Engine-specific whisper (STT) defaults (whisper_options)
     nlohmann::json sdOptions;                   // Engine-specific stable-diffusion (image) defaults (sd_options)
     nlohmann::json sherpaOptions;               // sherpa-onnx STT model spec (sherpa_options)
 
     bool isCompatible(const std::string &clientVersion) const;
     bool isSchemaCompatible(const std::string &schemaVersion) const;
+    bool supportsImageInput() const;
 };
 
 /// GPU architecture backend configuration entry.

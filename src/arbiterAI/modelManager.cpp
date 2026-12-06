@@ -35,6 +35,11 @@ bool ModelInfo::isSchemaCompatible(const std::string &schemaVersion) const
            ModelManager::compareVersions(schemaVersion, configVersion) <= 0;
 }
 
+bool ModelInfo::supportsImageInput() const
+{
+    return std::find(inputModalities.begin(), inputModalities.end(), "image")!=inputModalities.end();
+}
+
 std::vector<VariantDownload> ModelVariant::getAllFiles() const
 {
     if(!files.empty())
@@ -404,6 +409,18 @@ bool ModelManager::parseModelInfo(const nlohmann::json &modelJson, ModelInfo &in
         info.apiFormat=modelJson["api_format"].get<std::string>();
     }
 
+    // Input modalities (accepted content types; absent = text only)
+    if(modelJson.contains("input_modalities")&&modelJson["input_modalities"].is_array())
+    {
+        for(const auto &im:modelJson["input_modalities"])
+        {
+            if(im.is_string())
+            {
+                info.inputModalities.push_back(im.get<std::string>());
+            }
+        }
+    }
+
     // Context to allocate when a load doesn't give one
     if(modelJson.contains("default_context")&&modelJson["default_context"].is_number_integer())
     {
@@ -675,6 +692,8 @@ void ModelManager::mergeModelInfo(ModelInfo &existing, const ModelInfo &source, 
         existing.configVersion=source.configVersion;
     if(sourceJson.contains("api_format"))
         existing.apiFormat=source.apiFormat;
+    if(sourceJson.contains("input_modalities"))
+        existing.inputModalities=source.inputModalities;
     if(sourceJson.contains("default_context"))
         existing.defaultContext=source.defaultContext;
     if(sourceJson.contains("whisper_options"))
@@ -1046,6 +1065,11 @@ nlohmann::json ModelManager::modelInfoToJson(const ModelInfo &info)
     if(!info.apiFormat.empty())
     {
         j["api_format"]=info.apiFormat;
+    }
+
+    if(!info.inputModalities.empty())
+    {
+        j["input_modalities"]=info.inputModalities;
     }
 
     if(info.defaultContext>0)

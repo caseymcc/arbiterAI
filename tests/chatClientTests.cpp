@@ -1,6 +1,8 @@
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/chatClient.h"
+#include "arbiterAI/cacheManager.h"
 #include "arbiterAI/modelManager.h"
+#include "arbiterAI/providers/mock.h"
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
@@ -149,6 +151,72 @@ TEST_F(ChatClientTest, CompletionRequestWithTools)
     ASSERT_TRUE(request.tools.has_value());
     ASSERT_EQ(request.tools->size(), 1);
     EXPECT_EQ(request.tools->at(0).name, "get_weather");
+}
+
+namespace
+{
+
+Message imageMessage(const std::string &text)
+{
+    Message message;
+    message.role="user";
+    message.content=text;
+
+    ContentPart textPart;
+    textPart.type="text";
+    textPart.text=text;
+    message.parts.push_back(textPart);
+
+    ContentPart imagePart;
+    imagePart.type="image";
+    imagePart.mimeType="image/png";
+    imagePart.imageData={0x89, 'P', 'N', 'G'};
+    message.parts.push_back(imagePart);
+    return message;
+}
+
+ModelInfo mockModel(const std::vector<std::string> &inputModalities)
+{
+    ModelInfo info;
+    info.model="mock-model";
+    info.provider="mock";
+    info.inputModalities=inputModalities;
+    return info;
+}
+
+} // namespace
+
+TEST(ChatClientImageTest, RefusesImagesForTextOnlyModel)
+{
+    ChatConfig config;
+    config.model="mock-model";
+    ChatClient client(config, std::make_shared<Mock>(), mockModel({}));
+
+    CompletionRequest request;
+    request.messages={imageMessage("<echo>seen</echo>")};
+
+    CompletionResponse response;
+    EXPECT_EQ(client.completion(request, response), ErrorCode::InvalidRequest);
+    EXPECT_EQ(client.streamingCompletion(request, [](const std::string &, bool) {}), ErrorCode::InvalidRequest);
+    EXPECT_TRUE(client.getHistory().empty());
+}
+
+TEST(ChatClientImageTest, SendsImagesToVisionModelAndKeepsThemInHistory)
+{
+    ChatConfig config;
+    config.model="mock-model";
+    ChatClient client(config, std::make_shared<Mock>(), mockModel({"text", "image"}));
+
+    CompletionRequest request;
+    request.messages={imageMessage("<echo>seen</echo>")};
+
+    CompletionResponse response;
+    ASSERT_EQ(client.completion(request, response), ErrorCode::Success);
+    EXPECT_EQ(response.text, "seen");
+
+    std::vector<Message> history=client.getHistory();
+    ASSERT_GE(history.size(), 1u);
+    EXPECT_TRUE(history.front().hasImageParts());
 }
 
 } // namespace arbiterAI

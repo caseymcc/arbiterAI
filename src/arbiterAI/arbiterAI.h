@@ -23,6 +23,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "arbiterAI/base64.h"
+
 namespace arbiterAI
 {
 
@@ -248,15 +250,16 @@ inline void from_json(const nlohmann::json &j, ToolCall &t)
     if (j.contains("arguments")) t.arguments = j.at("arguments");
 }
 
-/**
- * @struct Message
- * @brief Represents a single message in a conversation
- *
- * Supports all OpenAI message roles:
- * - "system"/"user": standard messages with content
- * - "assistant": may include tool_calls when the model invokes tools
- * - "tool": includes tool_call_id linking the result back to a specific tool call
- */
+/// A single element of an OpenAI multi-part `content` array.
+/// Text parts carry `text`; image parts carry the decoded image file bytes
+/// (PNG/JPEG as delivered, not a raw bitmap) and the declared mime type.
+struct ContentPart
+{
+    std::string type;               ///< "text" or "image"
+    std::string text;               ///< type=="text"
+    std::vector<uint8_t> imageData; ///< type=="image": encoded image bytes
+    std::string mimeType;           ///< type=="image": e.g. "image/png"
+};
 
 /// Extract text from an OpenAI `content` field.
 /// The spec allows content as either a plain string or an array of content
@@ -293,6 +296,134 @@ inline std::string contentToString(const nlohmann::json &contentJson)
     return {};
 }
 
+/// Maximum decoded size accepted for a single inline image.
+constexpr size_t kMaxImagePartBytes=20*1024*1024;
+
+/// Parse an OpenAI `content` array into typed parts.
+/// Handles both content-part spellings for images:
+///   {"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}
+///   {"type":"input_image","image_url":"data:image/png;base64,..."}
+/// Only `data:` URIs are decoded: remote URLs are refused rather than
+/// fetched, since fetching them server-side is an SSRF surface.
+/// Returns false and sets `error` on remote, malformed or oversized images.
+inline bool contentToParts(const nlohmann::json &contentJson,
+    std::vector<ContentPart> &parts, std::string &error)
+{
+    parts.clear();
+
+    if(!contentJson.is_array())
+        return true;
+
+    for(const nlohmann::json &part:contentJson)
+    {
+        if(part.is_string())
+        {
+            ContentPart textPart;
+            textPart.type="text";
+            textPart.text=part.get<std::string>();
+            parts.push_back(std::move(textPart));
+            continue;
+        }
+        if(!part.is_object() || !part.contains("type") || !part.at("type").is_string())
+            continue;
+
+        std::string type=part.at("type").get<std::string>();
+
+        if(type == "text" && part.contains("text") && part.at("text").is_string())
+        {
+            ContentPart textPart;
+            textPart.type="text";
+            textPart.text=part.at("text").get<std::string>();
+            parts.push_back(std::move(textPart));
+            continue;
+        }
+
+        if(type != "image_url" && type != "input_image")
+            continue;
+
+        // image_url is an object for chat completions, a bare string for the
+        // Responses-API spelling.
+        std::string url;
+        if(part.contains("image_url"))
+        {
+            const nlohmann::json &imageUrl=part.at("image_url");
+            if(imageUrl.is_string())
+                url=imageUrl.get<std::string>();
+            else if(imageUrl.is_object() && imageUrl.contains("url") && imageUrl.at("url").is_string())
+                url=imageUrl.at("url").get<std::string>();
+        }
+
+        if(url.empty())
+        {
+            error="image content part is missing an image_url";
+            return false;
+        }
+
+        if(url.compare(0, 5, "data:") != 0)
+        {
+            error="only data: image URLs are supported (remote image URLs are not fetched)";
+            return false;
+        }
+
+        size_t comma=url.find(',');
+        if(comma == std::string::npos)
+        {
+            error="malformed data: URL in image content part";
+            return false;
+        }
+
+        std::string header=url.substr(5, comma-5);
+        if(header.find(";base64") == std::string::npos)
+        {
+            error="data: image URLs must be base64-encoded";
+            return false;
+        }
+
+        ContentPart imagePart;
+        imagePart.type="image";
+        imagePart.mimeType=header.substr(0, header.find(';'));
+
+        if(imagePart.mimeType.compare(0, 6, "image/") != 0)
+        {
+            error="data: URL in image content part is not an image (got '"+imagePart.mimeType+"')";
+            return false;
+        }
+
+        if(!base64Decode(url.substr(comma+1), imagePart.imageData))
+        {
+            error="failed to base64-decode image data";
+            return false;
+        }
+        if(imagePart.imageData.empty())
+        {
+            error="image content part decoded to zero bytes";
+            return false;
+        }
+        if(imagePart.imageData.size() > kMaxImagePartBytes)
+        {
+            error="image exceeds the maximum accepted size of "
+                +std::to_string(kMaxImagePartBytes/(1024*1024))+" MB";
+            return false;
+        }
+
+        parts.push_back(std::move(imagePart));
+    }
+
+    return true;
+}
+
+/**
+ * @struct Message
+ * @brief Represents a single message in a conversation
+ *
+ * Supports all OpenAI message roles:
+ * - "system"/"user": standard messages with content
+ * - "assistant": may include tool_calls when the model invokes tools
+ * - "tool": includes tool_call_id linking the result back to a specific tool call
+ *
+ * `content` is always the flattened text. `parts` is filled only when the
+ * message carries an image, and then holds every part in order.
+ */
 struct Message
 {
     std::string role;
@@ -300,21 +431,64 @@ struct Message
     std::optional<std::string> toolCallId;
     std::optional<std::vector<ToolCall>> toolCalls;
     std::optional<std::string> name;
+    std::vector<ContentPart> parts;
+
+    bool hasImageParts() const
+    {
+        for(const ContentPart &part:parts)
+        {
+            if(part.type == "image")
+                return true;
+        }
+        return false;
+    }
 };
+
+/// True when any message in the conversation carries an image part.
+inline bool hasImageContent(const std::vector<Message> &messages)
+{
+    for(const Message &m:messages)
+    {
+        if(m.hasImageParts())
+            return true;
+    }
+    return false;
+}
 
 inline void to_json(nlohmann::json &j, const Message &m)
 {
     j=nlohmann::json{{"role", m.role}, {"content", m.content}};
+    if(m.hasImageParts())
+    {
+        nlohmann::json content=nlohmann::json::array();
+        for(const ContentPart &part:m.parts)
+        {
+            if(part.type == "image")
+                content.push_back({{"type", "image_url"}, {"image_url",
+                    {{"url", "data:"+part.mimeType+";base64,"+base64Encode(part.imageData)}}}});
+            else
+                content.push_back({{"type", "text"}, {"text", part.text}});
+        }
+        j["content"]=content;
+    }
     if(m.toolCallId.has_value()) j["tool_call_id"]=m.toolCallId.value();
     if(m.toolCalls.has_value()) j["tool_calls"]=m.toolCalls.value();
     if(m.name.has_value()) j["name"]=m.name.value();
 }
 
+/// Image parts that fail to parse are left out here (content keeps the
+/// text); a caller that must refuse them uses contentToParts directly.
 inline void from_json(const nlohmann::json &j, Message &m)
 {
     j.at("role").get_to(m.role);
     if(j.contains("content") && !j.at("content").is_null())
+    {
         m.content=contentToString(j.at("content"));
+
+        std::string error;
+        if(!contentToParts(j.at("content"), m.parts, error) || !m.hasImageParts())
+            m.parts.clear();
+    }
     if(j.contains("tool_call_id"))
         m.toolCallId=j.at("tool_call_id").get<std::string>();
     if(j.contains("tool_calls"))

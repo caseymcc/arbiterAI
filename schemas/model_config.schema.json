@@ -45,6 +45,16 @@
             "enum": ["chat", "embedding", "transcription", "speech", "image"],
             "default": "chat"
           },
+          "input_modalities": {
+            "type": "array",
+            "description": "Content types this model accepts as input. Unset: text only. Vision-language models add \"image\" (and need a variant mmproj); a request with an image to a model without it is refused with a 400. Listed on /v1/models.",
+            "items": {
+              "type": "string",
+              "enum": ["text", "image"]
+            },
+            "uniqueItems": true,
+            "default": ["text"]
+          },
           "api_base": {
             "type": "string",
             "description": "Custom API endpoint URL"

@@ -392,6 +392,31 @@ TEST_F(ModelManagerConfigInjectionTest, DefaultContextIsReadWrittenAndMerged)
     EXPECT_FALSE(ModelManager::instance().addModelFromJson({{"model", "bad-default-context"}, {"provider", "mock"}, {"default_context", -1}}, error));
 }
 
+TEST_F(ModelManagerConfigInjectionTest, InputModalitiesAreReadWrittenAndMerged)
+{
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson({{"model", "vision"}, {"provider", "mock"},
+        {"input_modalities", {"text", "image"}}}, error))<<error;
+
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo("vision");
+    ASSERT_TRUE(info.has_value());
+    EXPECT_TRUE(info->supportsImageInput());
+    EXPECT_EQ(ModelManager::modelInfoToJson(info.value())["input_modalities"], nlohmann::json({"text", "image"}));
+
+    // an update without the field keeps it
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson({{"model", "vision"}, {"provider", "mock"}, {"ranking", 60}}, error))<<error;
+    EXPECT_TRUE(ModelManager::instance().getModelInfo("vision")->supportsImageInput());
+
+    // unset: text only, absent from the JSON
+    std::optional<ModelInfo> existing=ModelManager::instance().getModelInfo("existing-model");
+    ASSERT_TRUE(existing.has_value());
+    EXPECT_FALSE(existing->supportsImageInput());
+    EXPECT_FALSE(ModelManager::modelInfoToJson(existing.value()).contains("input_modalities"));
+
+    EXPECT_FALSE(ModelManager::instance().addModelFromJson({{"model", "bad-modality"}, {"provider", "mock"},
+        {"input_modalities", {"video"}}}, error));
+}
+
 TEST_F(ModelManagerConfigInjectionTest, AddModelFromJson_InvalidSchema)
 {
     // Missing required 'provider' field
