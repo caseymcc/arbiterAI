@@ -3,6 +3,7 @@
 #include <ggml.h>
 #include <spdlog/spdlog.h>
 
+#include <map>
 #include <sstream>
 #include <thread>
 
@@ -107,7 +108,40 @@ std::string deviceWithoutKvCacheType(ggml_type type, ggml_backend_dev_t *devices
     return unsupported;
 }
 
-llama_model_params buildModelParams(const RuntimeOptions &options, std::vector<float> &tensorSplit)
+const char *const MoeExpertsPattern="\\.ffn_(up|down|gate|gate_up)_(ch|)exps";
+
+bool tensorOverrides(const RuntimeOptions &options, std::vector<TensorOverride> &overrides, std::string &error)
+{
+    overrides.clear();
+    if(options.overrideTensor.has_value())
+    {
+        std::istringstream list(options.overrideTensor.value());
+        std::string item;
+        while(std::getline(list, item, ','))
+        {
+            const size_t equals=item.find('=');
+            if(equals==std::string::npos||equals==0||equals+1==item.size())
+            {
+                error="override_tensor entry '"+item+"' is not <tensor name pattern>=<buffer type>";
+                return false;
+            }
+            overrides.push_back({item.substr(0, equals), item.substr(equals+1)});
+        }
+    }
+
+    if(options.cpuMoe.value_or(false))
+    {
+        overrides.push_back({MoeExpertsPattern, "CPU"});
+    }
+    else
+    {
+        for(int layer=0; layer<options.nCpuMoe.value_or(0); ++layer)
+            overrides.push_back({"blk\\."+std::to_string(layer)+MoeExpertsPattern, "CPU"});
+    }
+    return true;
+}
+
+llama_model_params buildModelParams(const RuntimeOptions &options, LlamaModelStorage &storage)
 {
     llama_model_params params=llama_model_default_params();
     params.n_gpu_layers=options.nGpuLayers.value_or(99);
@@ -123,16 +157,48 @@ llama_model_params buildModelParams(const RuntimeOptions &options, std::vector<f
     if(options.mainGpu.has_value())
         params.main_gpu=options.mainGpu.value();
 
-    tensorSplit.clear();
+    storage.tensorSplit.clear();
     if(options.tensorSplit.has_value())
     {
         const size_t maxDevices=llama_max_devices();
         if(options.tensorSplit->size()>maxDevices)
             spdlog::warn("tensor_split has {} entries, llama.cpp takes {}: the rest are ignored", options.tensorSplit->size(), maxDevices);
-        tensorSplit.assign(maxDevices, 0.0f);
+        storage.tensorSplit.assign(maxDevices, 0.0f);
         for(size_t i=0; i<maxDevices&&i<options.tensorSplit->size(); ++i)
-            tensorSplit[i]=static_cast<float>((*options.tensorSplit)[i]);
-        params.tensor_split=tensorSplit.data();
+            storage.tensorSplit[i]=static_cast<float>((*options.tensorSplit)[i]);
+        params.tensor_split=storage.tensorSplit.data();
+    }
+
+    storage.error.clear();
+    storage.bufferOverrides.clear();
+    if(!tensorOverrides(options, storage.overrides, storage.error))
+        return params;
+    if(!storage.overrides.empty())
+    {
+        // the buffer types by name, as upstream's --override-tensor finds them
+        std::map<std::string, ggml_backend_buffer_type_t> bufferTypes;
+        for(size_t i=0; i<ggml_backend_dev_count(); ++i)
+        {
+            ggml_backend_buffer_type_t type=ggml_backend_dev_buffer_type(ggml_backend_dev_get(i));
+            if(type)
+                bufferTypes[ggml_backend_buft_name(type)]=type;
+        }
+        for(const TensorOverride &item:storage.overrides)
+        {
+            auto type=bufferTypes.find(item.bufferType);
+            if(type==bufferTypes.end())
+            {
+                std::string known;
+                for(const auto &[name, buffer]:bufferTypes)
+                    known+=(known.empty()?"":", ")+name;
+                storage.error="unknown buffer type '"+item.bufferType+"' in the tensor overrides (this host has: "+known+")";
+                storage.bufferOverrides.clear();
+                return params;
+            }
+            storage.bufferOverrides.push_back({item.pattern.c_str(), type->second});
+        }
+        storage.bufferOverrides.push_back({nullptr, nullptr});
+        params.tensor_buft_overrides=storage.bufferOverrides.data();
     }
     return params;
 }
@@ -199,6 +265,10 @@ std::string describeModelParams(const llama_model_params &model)
     {
         out<<"auto";
     }
+    out<<", tensor_overrides=[";
+    for(const llama_model_tensor_buft_override *item=model.tensor_buft_overrides; item&&item->pattern; ++item)
+        out<<(item==model.tensor_buft_overrides?"":", ")<<item->pattern<<"="<<ggml_backend_buft_name(item->buft);
+    out<<"]";
     return out.str();
 }
 

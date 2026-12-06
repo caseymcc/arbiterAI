@@ -268,6 +268,11 @@
             "additionalProperties": false,
             "description": "Runtime options for llama.cpp model loading and inference. Applied as defaults; can be overridden at load time via the API. Generated from the option registry (src/arbiterAI/runtimeOptions.cpp).",
             "properties": {
+              "cpu_moe": {
+                "default": false,
+                "description": "Keep the Mixture of Experts weights of every layer in the CPU (--cpu-moe). Applied after override_tensor.",
+                "type": "boolean"
+              },
               "flash_attn": {
                 "description": "Enable or disable flash attention (-fa). Some models crash with it enabled.",
                 "type": "boolean"
@@ -330,6 +335,12 @@
                 "minimum": 1,
                 "type": "integer"
               },
+              "n_cpu_moe": {
+                "default": 0,
+                "description": "Keep the Mixture of Experts weights of the first N layers in the CPU (--n-cpu-moe). cpu_moe covers them all.",
+                "minimum": 0,
+                "type": "integer"
+              },
               "n_gpu_layers": {
                 "default": 99,
                 "description": "Number of layers to offload to GPU (-ngl). 99 offloads all layers.",
@@ -362,7 +373,7 @@
                 "type": "boolean"
               },
               "override_tensor": {
-                "description": "Tensor override pattern (-ot). Advanced: route specific tensors to CPU/GPU.",
+                "description": "Tensor buffer overrides (-ot): <tensor name pattern>=<buffer type>, comma-separated, e.g. \"ffn_.*_exps=CPU\". The buffer types are the devices' (CPU, Vulkan0, CUDA0, ...).",
                 "type": "string"
               },
               "reasoning_budget": {

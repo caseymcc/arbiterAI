@@ -39,6 +39,23 @@ static void refreshInferenceOptions(const std::string &model, LoadedModel &entry
     entry.activeOptions=updated;
 }
 
+/// llama.cpp names each tensor a buffer override moved at debug level
+/// ("tensor blk.0.ffn_up_exps.weight (2 MiB q8_0) buffer type overridden to
+/// CPU_REPACK"); the server log gets them at info, in one line.
+static void logOverriddenTensors(const std::string &model, const std::string &logOutput)
+{
+    static const std::regex overriddenRe(R"(tensor (\S+) \(([^)]*)\) buffer type overridden to (\S+))");
+    std::string moved;
+    int count=0;
+    for(std::sregex_iterator it(logOutput.begin(), logOutput.end(), overriddenRe), end; it!=end; ++it)
+    {
+        moved+=(moved.empty()?"":", ")+(*it)[1].str()+" ("+(*it)[2].str()+") -> "+(*it)[3].str();
+        ++count;
+    }
+    if(count>0)
+        spdlog::info("Model '{}': {} tensors on overridden buffer types: {}", model, count, moved);
+}
+
 ModelRuntime &ModelRuntime::instance()
 {
     static ModelRuntime runtime;
@@ -1756,8 +1773,19 @@ ErrorCode ModelRuntime::loadLlamaModel(
         // Start capturing llama.cpp log output for diagnostics
         beginLlamaLogCapture();
 
-        std::vector<float> tensorSplit;
-        llama_model_params mparams=buildModelParams(options, tensorSplit);
+        LlamaModelStorage modelStorage;
+        llama_model_params mparams=buildModelParams(options, modelStorage);
+        if(!modelStorage.error.empty())
+        {
+            endLlamaLogCapture();
+            m_lastLoadError=LoadErrorDetail{};
+            m_lastLoadError.reason=LoadFailureReason::UnsupportedOption;
+            m_lastLoadError.summary=modelStorage.error;
+            m_lastLoadError.suggestion="Fix override_tensor: <tensor name pattern>=<buffer type>, with a buffer type this host has.";
+            m_lastLoadError.action="change_runtime_options";
+            spdlog::error("Not loading model '{}': {}", model, m_lastLoadError.summary);
+            return ErrorCode::ModelLoadError;
+        }
 
         // On UMA/iGPU systems (e.g. AMD APUs), mmap causes model tensors to be
         // imported as host-visible "CPU_Mapped" buffers via VK_EXT_external_memory_host
@@ -2094,6 +2122,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
 
         // Parse per-device buffer allocations from llama.cpp log output
         parseDeviceAllocations(entry, capturedLog);
+        logOverriddenTensors(model, capturedLog);
 
         spdlog::info("llama.cpp model loaded: {} (context={}, maxContext={}, {}, backend_filter={}) runtime_options={}",
             model, entry.contextSize, entry.maxContextSize,

@@ -31,7 +31,7 @@ std::vector<RuntimeOptionSpec> buildRegistry()
     specs.push_back({"n_gpu_layers", "GPU Layers", &RuntimeOptions::nGpuLayers, RuntimeOptionApply::LoadTime, 99, {}, 0, {},
         "Number of layers to offload to GPU (-ngl). 99 offloads all layers."});
     specs.push_back({"override_tensor", "Tensor Override", &RuntimeOptions::overrideTensor, RuntimeOptionApply::LoadTime, nullptr, {}, {}, {},
-        "Tensor override pattern (-ot). Advanced: route specific tensors to CPU/GPU."});
+        "Tensor buffer overrides (-ot): <tensor name pattern>=<buffer type>, comma-separated, e.g. \"ffn_.*_exps=CPU\". The buffer types are the devices' (CPU, Vulkan0, CUDA0, ...)."});
     specs.push_back({"vulkan_no_host_visible_vram", "No Host-Visible VRAM", &RuntimeOptions::vulkanNoHostVisibleVram, RuntimeOptionApply::LoadTime, false, {}, {}, {},
         "Vulkan only: skip the host-visible (BAR-mapped) VRAM heap and allocate device-local memory only (GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM)."});
     specs.push_back({"n_batch", "Batch Size", &RuntimeOptions::nBatch, RuntimeOptionApply::LoadTime, 2048, {}, 1, {},
@@ -54,6 +54,10 @@ std::vector<RuntimeOptionSpec> buildRegistry()
         "Proportion of the model offloaded to each GPU (-ts), e.g. [3, 1]."});
     specs.push_back({"main_gpu", "Main GPU", &RuntimeOptions::mainGpu, RuntimeOptionApply::LoadTime, 0, {}, 0, {},
         "The GPU, among those the model loads on, for the whole model with split_mode none, or for intermediate results and KV with row (-mg)."});
+    specs.push_back({"cpu_moe", "MoE Experts on CPU", &RuntimeOptions::cpuMoe, RuntimeOptionApply::LoadTime, false, {}, {}, {},
+        "Keep the Mixture of Experts weights of every layer in the CPU (--cpu-moe). Applied after override_tensor."});
+    specs.push_back({"n_cpu_moe", "MoE Layers on CPU", &RuntimeOptions::nCpuMoe, RuntimeOptionApply::LoadTime, 0, {}, 0, {},
+        "Keep the Mixture of Experts weights of the first N layers in the CPU (--n-cpu-moe). cpu_moe covers them all."});
 
     return specs;
 }

@@ -10,6 +10,7 @@
 #include "arbiterAI/llamaParams.h"
 
 #include <llama.h>
+#include <ggml-backend.h>
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/ringbuffer_sink.h>
 #include <nlohmann/json.hpp>
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <regex>
 #include <set>
 #include <string>
 
@@ -372,7 +374,7 @@ TEST_F(LlamaLoadOptionsTest, EveryLoadOptionShowsInRuntimeOptionsAndTheLoadLog)
     EXPECT_EQ(runtimeOptionsToJson(state->activeOptions), runtimeOptionsToJson(options));
 
     // our load line
-    EXPECT_EQ(log.count("ngl=99, load_mode=mmap, split_mode=none, main_gpu=0, tensor_split=[1], n_ctx=4096, n_batch=1024, "
+    EXPECT_EQ(log.count("ngl=99, load_mode=mmap, split_mode=none, main_gpu=0, tensor_split=[1], tensor_overrides=[], n_ctx=4096, n_batch=1024, "
         "n_ubatch=256, n_threads=3, n_threads_batch=5, flash_attn=enabled, type_k=q8_0, type_v=q8_0, swa_full=true, kv_offload=false"), 1u);
     EXPECT_EQ(log.count("runtime_options="+runtimeOptionsToJson(options).dump()), 1u);
     // llama.cpp's own
@@ -453,6 +455,170 @@ TEST_F(LlamaLoadOptionsTest, EveryKvCacheTypeLoadsOrIsRefused)
         ModelRuntime::instance().unloadModel(MODEL_NAME);
     }
     std::cout<<refused<<" of "<<spec->validValues.size()<<" types refused on the GPU"<<std::endl;
+}
+
+/// The MiB of model weights llama.cpp put in GPU memory, from its
+/// "<buffer> model buffer size = N MiB" lines: every buffer but the CPU's and
+/// the host-pinned ones (e.g. Vulkan_Host), which are system RAM.
+static double gpuModelMib(const std::string &log)
+{
+    static const std::regex bufferRe(R"(load_tensors:\s+(\S+) model buffer size\s*=\s*([\d.]+) MiB)");
+    double total=0.0;
+    for(std::sregex_iterator it(log.begin(), log.end(), bufferRe), end; it!=end; ++it)
+    {
+        const std::string buffer=(*it)[1].str();
+        if(buffer.find("CPU")==std::string::npos&&buffer.find("_Host")==std::string::npos)
+            total+=std::stod((*it)[2].str());
+    }
+    return total;
+}
+
+// stories15M_MOE (MOE_MODEL_PATH; ggml-org/stories15M_MOE, mm ref stories15m-moe):
+// 6 layers of 4 experts, each with ffn_gate_exps, ffn_up_exps and ffn_down_exps.
+class LlamaMoeOverrideTest : public ::testing::Test {
+protected:
+    static constexpr const char *Model="moe-test";
+
+    void SetUp() override
+    {
+        ModelRuntime::reset();
+        ArbiterAI::instance().initialize({"tests/config"});
+        std::filesystem::path file=modelFileFromEnv("MOE_MODEL_PATH");
+        if(file.empty())
+            GTEST_SKIP()<<"MOE_MODEL_PATH not set or file missing";
+        ASSERT_TRUE(registerModelFile(file, Model, "Q8_0"));
+    }
+
+    void TearDown() override
+    {
+        ModelRuntime::reset();
+    }
+
+    /// loads with \p options, \return the load's log; unloads after
+    std::string load(const RuntimeOptions &options)
+    {
+        LogCapture log;
+        EXPECT_EQ(ModelRuntime::instance().loadModel(Model, "Q8_0", 256, options), ErrorCode::Success);
+        std::optional<LoadedModel> state=ModelRuntime::instance().getModelState(Model);
+        if(state.has_value())
+            EXPECT_EQ(runtimeOptionsToJson(state->activeOptions), runtimeOptionsToJson(options));
+        ModelRuntime::instance().unloadModel(Model);
+        return log.text();
+    }
+};
+
+TEST_F(LlamaMoeOverrideTest, CpuMoeMovesEveryExpertTensorOffTheGpu)
+{
+    const std::string baseline=load(RuntimeOptions());
+    RuntimeOptions options;
+    options.cpuMoe=true;
+    const std::string moved=load(options);
+    std::cout<<moved<<std::endl;
+
+    EXPECT_EQ(baseline.find("tensors on overridden buffer types"), std::string::npos);
+    EXPECT_NE(moved.find("Model 'moe-test': 18 tensors on overridden buffer types: "), std::string::npos);
+    for(const char *tensor:{"blk.0.ffn_gate_exps.weight", "blk.5.ffn_up_exps.weight", "blk.5.ffn_down_exps.weight"})
+        EXPECT_NE(moved.find(std::string(tensor)+" ("), std::string::npos)<<tensor;
+    EXPECT_NE(moved.find("tensor_overrides=[\\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU]"), std::string::npos);
+
+    std::cout<<"GPU model buffers: "<<gpuModelMib(baseline)<<" MiB without, "<<gpuModelMib(moved)<<" MiB with cpu_moe"<<std::endl;
+    EXPECT_LT(gpuModelMib(moved), gpuModelMib(baseline)*0.6);
+}
+
+TEST_F(LlamaMoeOverrideTest, NCpuMoeMovesTheFirstLayersExperts)
+{
+    const std::string baseline=load(RuntimeOptions());
+    RuntimeOptions options;
+    options.nCpuMoe=2;
+    const std::string moved=load(options);
+
+    EXPECT_NE(moved.find("Model 'moe-test': 6 tensors on overridden buffer types: "), std::string::npos);
+    EXPECT_NE(moved.find("blk.1.ffn_down_exps.weight ("), std::string::npos);
+    EXPECT_EQ(moved.find("blk.2.ffn_down_exps.weight ("), std::string::npos);
+    EXPECT_LT(gpuModelMib(moved), gpuModelMib(baseline));
+
+    RuntimeOptions all;
+    all.cpuMoe=true;
+    EXPECT_GT(gpuModelMib(moved), gpuModelMib(load(all)));
+}
+
+TEST_F(LlamaMoeOverrideTest, OverrideTensorMovesTheMatchingTensors)
+{
+    RuntimeOptions options;
+    options.overrideTensor="blk\\.0\\.attn_.*=CPU";
+    const std::string moved=load(options);
+
+    EXPECT_NE(moved.find("blk.0.attn_q.weight ("), std::string::npos);
+    EXPECT_NE(moved.find("blk.0.attn_output.weight ("), std::string::npos);
+    EXPECT_EQ(moved.find("blk.1.attn_q.weight ("), std::string::npos);
+    EXPECT_EQ(moved.find("ffn_up_exps.weight ("), std::string::npos);
+}
+
+TEST_F(LlamaMoeOverrideTest, AnUnknownBufferTypeIsRefused)
+{
+    RuntimeOptions options;
+    options.overrideTensor="blk\\.0\\..*=NoSuchBuffer0";
+    EXPECT_EQ(ModelRuntime::instance().loadModel(Model, "Q8_0", 256, options), ErrorCode::ModelLoadError);
+    LoadErrorDetail error=ModelRuntime::instance().getLastLoadError();
+    EXPECT_EQ(error.reason, LoadFailureReason::UnsupportedOption);
+    EXPECT_NE(error.summary.find("unknown buffer type 'NoSuchBuffer0'"), std::string::npos)<<error.summary;
+}
+
+/// free memory of every GPU ggml sees, in MiB
+static double gpuFreeMib()
+{
+    double total=0.0;
+    for(size_t i=0; i<ggml_backend_dev_count(); ++i)
+    {
+        ggml_backend_dev_t device=ggml_backend_dev_get(i);
+        if(ggml_backend_dev_type(device)!=GGML_BACKEND_DEVICE_TYPE_GPU&&ggml_backend_dev_type(device)!=GGML_BACKEND_DEVICE_TYPE_IGPU)
+            continue;
+        size_t free=0, all=0;
+        ggml_backend_dev_memory(device, &free, &all);
+        total+=static_cast<double>(free)/(1024.0*1024.0);
+    }
+    return total;
+}
+
+// A real MoE from the default configs (GPTOSS_MODEL_PATH: unsloth gpt-oss-20b
+// Q4_K_M, mm ref gpt-oss-20b-q4km): the VRAM its weights take with every
+// expert on the GPU, with those of the first 12 of 24 layers on the CPU, and
+// with all of them there.
+TEST(LlamaGptOssMoeTest, ExpertsOnTheCpuCutTheVram)
+{
+    ModelRuntime::reset();
+    ArbiterAI::instance().initialize({"tests/config"});
+    std::filesystem::path file=modelFileFromEnv("GPTOSS_MODEL_PATH");
+    if(file.empty())
+        GTEST_SKIP()<<"GPTOSS_MODEL_PATH not set or file missing";
+    ASSERT_TRUE(registerModelFile(file, "gpt-oss-moe-test", "Q4_K_M"));
+
+    RuntimeOptions half;
+    half.nCpuMoe=12;
+    RuntimeOptions all;
+    all.cpuMoe=true;
+    std::vector<double> buffers;
+    std::vector<double> used;
+    for(const RuntimeOptions &options:{RuntimeOptions(), half, all})
+    {
+        const double freeBefore=gpuFreeMib();
+        LogCapture log;
+        ASSERT_EQ(ModelRuntime::instance().loadModel("gpt-oss-moe-test", "Q4_K_M", 4096, options), ErrorCode::Success);
+        used.push_back(freeBefore-gpuFreeMib());
+        buffers.push_back(gpuModelMib(log.text()));
+        const std::string text=log.text();
+        const size_t moved=text.find("tensors on overridden buffer types");
+        std::cout<<"MOE "<<runtimeOptionsToJson(options).dump()<<": GPU model buffers "<<buffers.back()
+            <<" MiB, GPU memory used by the load "<<used.back()<<" MiB; "
+            <<(moved==std::string::npos?std::string("no overrides"):text.substr(text.rfind("Model '", moved), 160))<<std::endl;
+        ModelRuntime::instance().unloadModel("gpt-oss-moe-test");
+    }
+    EXPECT_LT(buffers[1], buffers[0]);
+    EXPECT_LT(buffers[2], buffers[1]);
+    EXPECT_LT(buffers[2], buffers[0]*0.3);
+    // the device's free memory is printed but not checked: on a unified-memory
+    // GPU the host-pinned buffers the experts move to come out of it as well
+    ModelRuntime::reset();
 }
 
 class LlamaConfigInjectionTest : public ::testing::Test {

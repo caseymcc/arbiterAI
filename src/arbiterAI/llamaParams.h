@@ -12,11 +12,37 @@
 namespace arbiterAI
 {
 
+/// One tensor buffer override: the tensors whose name matches \p pattern
+/// (std::regex_search, as llama.cpp) go to buffer type \p bufferType ("CPU",
+/// "Vulkan0", ...: ggml_backend_buft_name of a device's buffer type).
+struct TensorOverride {
+    std::string pattern;
+    std::string bufferType;
+};
+
+/// upstream's expert-weight pattern (common.h LLM_FFN_EXPS_REGEX, b12977)
+extern const char *const MoeExpertsPattern;
+
+/// The overrides the options ask for, in order: override_tensor
+/// ("pattern=BUFFER,pattern=BUFFER"), then cpu_moe (every layer's experts on
+/// the CPU) or n_cpu_moe (those of layers 0..N-1), built as upstream's
+/// --cpu-moe / --n-cpu-moe. \return false with \p error for a malformed
+/// override_tensor.
+bool tensorOverrides(const RuntimeOptions &options, std::vector<TensorOverride> &overrides, std::string &error);
+
+/// What llama_model_params point at; it must outlive them.
+struct LlamaModelStorage {
+    std::vector<float> tensorSplit;
+    std::vector<TensorOverride> overrides;
+    std::vector<llama_model_tensor_buft_override> bufferOverrides;
+    /// why the options cannot be applied (an unknown buffer type); empty when they can
+    std::string error;
+};
+
 /// The llama.cpp model params the runtime options set: n_gpu_layers, load_mode
-/// (or its no_mmap alias), split_mode, main_gpu and tensor_split. The params
-/// point at \p tensorSplit, which must outlive them. Devices, buffer overrides
-/// and the unified-memory load mode are the caller's.
-llama_model_params buildModelParams(const RuntimeOptions &options, std::vector<float> &tensorSplit);
+/// (or its no_mmap alias), split_mode, main_gpu, tensor_split and the tensor
+/// buffer overrides. Devices and the unified-memory load mode are the caller's.
+llama_model_params buildModelParams(const RuntimeOptions &options, LlamaModelStorage &storage);
 
 /// The llama.cpp context params of a context of \p contextSize tokens: flash_attn,
 /// the KV cache types, swa_full, n_batch, n_ubatch, the thread counts and

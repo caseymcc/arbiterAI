@@ -33,6 +33,8 @@ struct RuntimeOptions {
     std::optional<std::string> splitMode;
     std::optional<std::vector<double>> tensorSplit;
     std::optional<int> mainGpu;
+    std::optional<bool> cpuMoe;
+    std::optional<int> nCpuMoe;
 
     /// Merge another set of options on top of this one (override only non-empty fields).
     void mergeFrom(const RuntimeOptions &other);

@@ -85,7 +85,7 @@
     {
       "apply": "load",
       "default": null,
-      "description": "Tensor override pattern (-ot). Advanced: route specific tensors to CPU/GPU.",
+      "description": "Tensor buffer overrides (-ot): <tensor name pattern>=<buffer type>, comma-separated, e.g. \"ffn_.*_exps=CPU\". The buffer types are the devices' (CPU, Vulkan0, CUDA0, ...).",
       "label": "Tensor Override",
       "name": "override_tensor",
       "type": "string"
@@ -189,6 +189,23 @@
       "label": "Main GPU",
       "minimum": 0,
       "name": "main_gpu",
+      "type": "integer"
+    },
+    {
+      "apply": "load",
+      "default": false,
+      "description": "Keep the Mixture of Experts weights of every layer in the CPU (--cpu-moe). Applied after override_tensor.",
+      "label": "MoE Experts on CPU",
+      "name": "cpu_moe",
+      "type": "boolean"
+    },
+    {
+      "apply": "load",
+      "default": 0,
+      "description": "Keep the Mixture of Experts weights of the first N layers in the CPU (--n-cpu-moe). cpu_moe covers them all.",
+      "label": "MoE Layers on CPU",
+      "minimum": 0,
+      "name": "n_cpu_moe",
       "type": "integer"
     }
   ],
