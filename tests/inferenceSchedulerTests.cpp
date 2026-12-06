@@ -16,31 +16,31 @@ TEST(TokenChannelTest, PushPopOrder)
 {
     TokenChannel channel;
 
-    channel.push("alpha");
-    channel.push("beta");
+    channel.push(ChatDelta{"alpha"});
+    channel.push(ChatDelta{"beta"});
 
-    std::string token;
+    ChatDelta token;
     ASSERT_TRUE(channel.pop(token, std::chrono::milliseconds(100)));
-    EXPECT_EQ(token, "alpha");
+    EXPECT_EQ(token.content, "alpha");
 
     ASSERT_TRUE(channel.pop(token, std::chrono::milliseconds(100)));
-    EXPECT_EQ(token, "beta");
+    EXPECT_EQ(token.content, "beta");
 }
 
 TEST(TokenChannelTest, PopDrainsAfterFinish)
 {
     TokenChannel channel;
 
-    channel.push("alpha");
-    channel.push("beta");
+    channel.push(ChatDelta{"alpha"});
+    channel.push(ChatDelta{"beta"});
     channel.finish(ErrorCode::Success);
 
-    std::string token;
+    ChatDelta token;
     ASSERT_TRUE(channel.pop(token, std::chrono::milliseconds(100)));
-    EXPECT_EQ(token, "alpha");
+    EXPECT_EQ(token.content, "alpha");
 
     ASSERT_TRUE(channel.pop(token, std::chrono::milliseconds(100)));
-    EXPECT_EQ(token, "beta");
+    EXPECT_EQ(token.content, "beta");
 
     EXPECT_FALSE(channel.pop(token, std::chrono::milliseconds(100)));
     EXPECT_TRUE(channel.isDone());
@@ -53,7 +53,7 @@ TEST(TokenChannelTest, PopTimeoutKeepsAlive)
 
     // No tokens and not finished — pop times out but reports the
     // channel as still alive (caller uses this to send keepalives).
-    std::string token;
+    ChatDelta token;
     EXPECT_TRUE(channel.pop(token, std::chrono::milliseconds(50)));
     EXPECT_TRUE(token.empty());
     EXPECT_FALSE(channel.isDone());
@@ -65,7 +65,7 @@ TEST(TokenChannelTest, FinishStoresResult)
 
     channel.finish(ErrorCode::NetworkError);
 
-    std::string token;
+    ChatDelta token;
     EXPECT_FALSE(channel.pop(token, std::chrono::milliseconds(100)));
     EXPECT_TRUE(channel.isDone());
     EXPECT_EQ(channel.getResult(), ErrorCode::NetworkError);
@@ -81,7 +81,7 @@ TEST(TokenChannelTest, CancelWakesConsumer)
         channel.cancel();
     });
 
-    std::string token;
+    ChatDelta token;
     bool alive=channel.pop(token, std::chrono::seconds(5));
     canceller.join();
 
@@ -94,9 +94,9 @@ TEST(TokenChannelTest, PushAfterCancelIsDropped)
     TokenChannel channel;
 
     channel.cancel();
-    channel.push("alpha");
+    channel.push(ChatDelta{"alpha"});
 
-    std::string token;
+    ChatDelta token;
     EXPECT_FALSE(channel.pop(token, std::chrono::milliseconds(100)));
 }
 
@@ -109,7 +109,7 @@ TEST(TokenChannelTest, ConcurrentProducerConsumer)
     {
         for(int i=0; i<tokenCount; i++)
         {
-            channel.push("tok"+std::to_string(i));
+            channel.push(ChatDelta{"tok"+std::to_string(i)});
         }
         channel.finish(ErrorCode::Success);
     });
@@ -119,7 +119,7 @@ TEST(TokenChannelTest, ConcurrentProducerConsumer)
 
     while(idlePolls<100)
     {
-        std::string token;
+        ChatDelta token;
         if(!channel.pop(token, std::chrono::milliseconds(100)))
         {
             break;
@@ -213,7 +213,7 @@ TEST_F(InferenceSchedulerTest, StreamingFailureFinishesChannel)
 
     while(idlePolls<100)
     {
-        std::string token;
+        ChatDelta token;
         if(!job->channel->pop(token, std::chrono::milliseconds(100)))
         {
             finished=true;

@@ -5,6 +5,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <iomanip>
 #include <random>
 #include <sstream>
@@ -112,6 +113,17 @@ std::string generateToolCallId()
     return out.str();
 }
 
+/// Length of the longest suffix of \p text that is a proper prefix of \p stop.
+size_t stopPrefixLength(const std::string &text, const std::string &stop)
+{
+    for(size_t length=std::min(text.size(), stop.size()-1); length>0; --length)
+    {
+        if(text.compare(text.size()-length, length, stop, 0, length)==0)
+            return length;
+    }
+    return 0;
+}
+
 } // namespace
 
 // ── ChatSession ───────────────────────────────────────────────
@@ -161,9 +173,28 @@ void ChatSession::applySampling(common_params_sampling &sampling) const
 
 std::vector<ChatDelta> ChatSession::feed(const std::string &piece, llama_token token)
 {
-    if(m_finished)
+    if(m_finished||m_stopped||piece.empty())
         return {};
-    return update(true, piece, token);
+
+    m_heldText+=piece;
+    m_heldTokens.push_back(token);
+    m_heldTokens.resize(m_heldText.size(), LLAMA_TOKEN_NULL);
+
+    size_t stop=std::string::npos;
+    for(const std::string &text:m_stops)
+        stop=std::min(stop, m_heldText.find(text));
+    if(stop!=std::string::npos)
+    {
+        m_stopped=true;
+        m_heldText.resize(stop);
+        m_heldTokens.resize(stop);
+        return release(stop, true);
+    }
+
+    size_t length=m_heldText.size();
+    for(const std::string &text:m_stops)
+        length=std::min(length, m_heldText.size()-stopPrefixLength(m_heldText, text));
+    return release(length, true);
 }
 
 std::vector<ChatDelta> ChatSession::finish()
@@ -171,26 +202,32 @@ std::vector<ChatDelta> ChatSession::finish()
     if(m_finished)
         return {};
     m_finished=true;
-    return update(false, std::string(), LLAMA_TOKEN_NULL);
+    return release(m_heldText.size(), false);
 }
 
-std::vector<ChatDelta> ChatSession::update(bool partial, const std::string &piece, llama_token token)
+std::vector<ChatDelta> ChatSession::release(size_t length, bool partial)
 {
     std::vector<ChatDelta> deltas;
+    if(length==0&&partial)
+        return deltas;
+
+    common_chat_input chunk;
+    chunk.text=m_heldText.substr(0, length);
+    chunk.tokens.assign(m_heldTokens.begin(), m_heldTokens.begin()+length);
+    m_heldText.erase(0, length);
+    m_heldTokens.erase(m_heldTokens.begin(), m_heldTokens.begin()+length);
+
     if(m_failed)
     {
         // The parser gave up earlier: the rest of the reply is passed on as content.
-        if(!piece.empty())
-            deltas.push_back(ChatDelta{piece});
+        m_unparsed+=chunk.text;
+        if(!chunk.text.empty())
+            deltas.push_back(ChatDelta{chunk.text});
         return deltas;
     }
 
     common_chat_msg previous=m_session->msg();
     previous.set_tool_call_ids(m_toolCallIds, generateToolCallId);
-
-    common_chat_input chunk;
-    if(!piece.empty())
-        chunk.append(piece, token);
 
     common_chat_msg current;
     std::vector<common_chat_msg_diff> diffs;
@@ -205,8 +242,9 @@ std::vector<ChatDelta> ChatSession::update(bool partial, const std::string &piec
         // Better an unsplit reply than a lost one.
         spdlog::warn("[chat] failed to parse the model's output ({}); passing the rest on as content", e.what());
         m_failed=true;
-        if(!piece.empty())
-            deltas.push_back(ChatDelta{piece});
+        m_unparsed=chunk.text;
+        if(!chunk.text.empty())
+            deltas.push_back(ChatDelta{chunk.text});
         return deltas;
     }
 
@@ -268,7 +306,7 @@ ChatParseResult ChatSession::result() const
     message.set_tool_call_ids(ids, generateToolCallId);
 
     ChatParseResult result;
-    result.content=message.content;
+    result.content=message.content+m_unparsed;
     result.reasoningContent=message.reasoning_content;
 
     for(const common_chat_tool_call &call:message.tool_calls)
@@ -402,6 +440,11 @@ std::unique_ptr<ChatSession> ChatFormat::start(const ChatInputs &inputs, std::st
 
     session->m_prompt=session->m_session->prompt().str();
     session->m_userGrammar=inputs.grammar;
+    session->m_stops=inputs.stop;
+    for(const std::string &stop:session->additionalStops())
+        session->m_stops.push_back(stop);
+    session->m_stops.erase(std::remove(session->m_stops.begin(), session->m_stops.end(), std::string()),
+        session->m_stops.end());
     return session;
 }
 

@@ -350,6 +350,58 @@ TEST(ChatFormatTest, Qwen3StreamedToolCallIsAnnouncedOnceThenItsArguments)
     EXPECT_EQ(streamed.reasoning, "I should look up the weather.\n");
 }
 
+namespace
+{
+
+/// A reply Qwen3-0.6B-Q8_0 gave (LlamaChatTemplateTest's prompt, temperature 0).
+std::string capturedReply(const std::string &name)
+{
+    std::ifstream file(std::string(ARBITERAI_TEST_DATA_DIR)+"/chatOutputs/"+name, std::ios::binary);
+    std::stringstream text;
+    text<<file.rdbuf();
+    EXPECT_FALSE(text.str().empty())<<"missing captured reply "<<name;
+    return text.str();
+}
+
+} // namespace
+
+TEST(ChatFormatTest, Qwen3CapturedReplyIsSplitWholeAndStreamed)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    const std::string reply=capturedReply("qwen3-0.6b-17x23.txt");
+    const size_t close=reply.find("</think>");
+    ASSERT_NE(close, std::string::npos);
+    const std::string thought=reply.substr(std::string("<think>\n").size(), close-std::string("<think>\n").size());
+    const std::string answer=reply.substr(close+std::string("</think>\n\n").size());
+
+    std::unique_ptr<ChatSession> whole=startSession(*format, askWith("What is 17 times 23? Reply with just the number."));
+    ASSERT_NE(whole, nullptr);
+    ChatParseResult parsed=parseWhole(*whole, reply);
+    EXPECT_EQ(parsed.reasoningContent, thought);
+    EXPECT_EQ(parsed.content, answer);
+
+    std::unique_ptr<ChatSession> streamed=startSession(*format, askWith("What is 17 times 23? Reply with just the number."));
+    ASSERT_NE(streamed, nullptr);
+    Streamed deltas=streamByCharacter(*streamed, reply);
+    EXPECT_EQ(deltas.reasoning, thought);
+    EXPECT_EQ(deltas.content, answer);
+}
+
+TEST(ChatFormatTest, Qwen3CapturedReplyCutMidThoughtIsAllReasoning)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    const std::string reply=capturedReply("qwen3-0.6b-17x23.txt");
+    const std::string cut=reply.substr(0, reply.find("</think>")/2);
+
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("What is 17 times 23? Reply with just the number."));
+    ASSERT_NE(session, nullptr);
+    Streamed deltas=streamByCharacter(*session, cut);
+    EXPECT_TRUE(deltas.content.empty())<<deltas.content;
+    EXPECT_EQ(deltas.reasoning, cut.substr(std::string("<think>\n").size()));
+}
+
 // ─── Parsing gpt-oss ─────────────────────────────────────────
 
 TEST(ChatFormatTest, GptOssRendersHarmonyTurns)
@@ -418,6 +470,69 @@ TEST(ChatFormatTest, GptOssStreamedToolCallMatchesTheWholeParse)
     for(const ChatDelta &delta:streamed.toolCallDeltas)
         arguments+=delta.toolCallArguments;
     EXPECT_EQ(nlohmann::json::parse(arguments), nlohmann::json({{"city", "Paris"}}))<<arguments;
+}
+
+// ─── Stop strings and held-back text ─────────────────────────
+
+TEST(ChatFormatTest, AStopStringEndsTheReplyAndIsLeftOut)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ChatInputs inputs=askWith("Count");
+    inputs.stop={"END"};
+    std::unique_ptr<ChatSession> session=startSession(*format, inputs);
+    ASSERT_NE(session, nullptr);
+
+    Streamed streamed=streamByCharacter(*session, "one two END three");
+    EXPECT_TRUE(session->stopped());
+    EXPECT_EQ(streamed.content, "one two ");
+    EXPECT_EQ(session->result().content, "one two ");
+}
+
+TEST(ChatFormatTest, TheStartOfAStopStringIsHeldBackUntilItIsKnown)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ChatInputs inputs=askWith("Count");
+    inputs.stop={"END"};
+    std::unique_ptr<ChatSession> session=startSession(*format, inputs);
+    ASSERT_NE(session, nullptr);
+
+    Streamed streamed;
+    collect(streamed, session->feed("one EN"));
+    EXPECT_EQ(streamed.content, "one ")<<"\"EN\" may be the start of the stop string";
+    collect(streamed, session->feed("ough"));
+    EXPECT_EQ(streamed.content, "one ENough");
+    EXPECT_FALSE(session->stopped());
+}
+
+TEST(ChatFormatTest, HeldBackTextIsSentWhenTheReplyEnds)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ChatInputs inputs=askWith("Count");
+    inputs.stop={"END"};
+    std::unique_ptr<ChatSession> session=startSession(*format, inputs);
+    ASSERT_NE(session, nullptr);
+
+    Streamed streamed;
+    collect(streamed, session->feed("one E"));
+    collect(streamed, session->finish());
+    EXPECT_EQ(streamed.content, "one E");
+}
+
+TEST(ChatFormatTest, ACharacterSplitAcrossPiecesIsSentWhole)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("Say caf\xC3\xA9"));
+    ASSERT_NE(session, nullptr);
+
+    Streamed streamed;
+    collect(streamed, session->feed("caf\xC3"));
+    EXPECT_EQ(streamed.content, "caf");
+    collect(streamed, session->feed("\xA9!"));
+    EXPECT_EQ(streamed.content, "caf\xC3\xA9!");
 }
 
 // ─── Constraints ─────────────────────────────────────────────

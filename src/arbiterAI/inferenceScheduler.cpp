@@ -15,13 +15,13 @@ namespace arbiterAI
 
 // ── TokenChannel ──────────────────────────────────────────────
 
-void TokenChannel::push(const std::string &token)
+void TokenChannel::push(const ChatDelta &delta)
 {
     if(m_cancelled.load()) return;
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_tokens.push(token);
+        m_tokens.push(delta);
     }
     m_cv.notify_one();
 }
@@ -36,7 +36,7 @@ void TokenChannel::finish(ErrorCode result)
     m_cv.notify_all();
 }
 
-bool TokenChannel::pop(std::string &token, std::chrono::milliseconds timeout)
+bool TokenChannel::pop(ChatDelta &delta, std::chrono::milliseconds timeout)
 {
     std::unique_lock<std::mutex> lock(m_mutex);
 
@@ -57,7 +57,7 @@ bool TokenChannel::pop(std::string &token, std::chrono::milliseconds timeout)
 
     if(!m_tokens.empty())
     {
-        token=std::move(m_tokens.front());
+        delta=std::move(m_tokens.front());
         m_tokens.pop();
         return true;
     }
@@ -404,10 +404,12 @@ void InferenceScheduler::tokenizerLoop()
         Llama llamaProvider;
         job->reasoningBudget=Llama::reasoningBudgetFor(job->request, *modelInfo);
         ErrorCode tokenizeResult=llamaProvider.tokenizePrompt(
-            llamaModel, job->request, *modelInfo, job->reasoningBudget, job->tokens, job->formattedPrompt);
+            llamaModel, job->request, *modelInfo, job->reasoningBudget, job->tokens, job->formattedPrompt,
+            &job->chatSession);
 
         if(tokenizeResult!=ErrorCode::Success)
         {
+            job->errorDetail=llamaProvider.lastErrorDetail();
             finishJob(job, tokenizeResult);
             continue;
         }
@@ -533,13 +535,13 @@ void InferenceScheduler::acceleratorLoop(AcceleratorQueue &queue)
         }
 
         // Build stream callback that pushes to channel
-        std::function<void(const std::string &)> streamCallback=nullptr;
+        std::function<void(const ChatDelta &)> deltaCallback=nullptr;
         if(job->streaming&&job->channel)
         {
-            streamCallback=[&job](const std::string &token)
+            deltaCallback=[&job](const ChatDelta &delta)
             {
                 if(job->channel->isCancelled()) return;
-                job->channel->push(token);
+                job->channel->push(delta);
                 job->completionTokens.fetch_add(1);
             };
         }
@@ -556,10 +558,10 @@ void InferenceScheduler::acceleratorLoop(AcceleratorQueue &queue)
         Llama llamaProvider;
         ErrorCode code=llamaProvider.runInferenceWithTokens(
             llamaModel, llamaCtx, job->request, *modelInfo,
-            job->tokens, job->reasoningBudget, job->resultText,
+            job->tokens, job->reasoningBudget, job->chatSession.get(), job->resultText,
             job->promptTokens, completionTokens,
             job->promptTimeMs, job->generationTimeMs,
-            streamCallback, abortCheck);
+            deltaCallback, abortCheck);
 
         runtime.endInference(job->request.model);
         job->completionTokens.store(completionTokens);
@@ -571,6 +573,10 @@ void InferenceScheduler::acceleratorLoop(AcceleratorQueue &queue)
         else
         {
             job->finishReason=llamaProvider.lastFinishReason();
+            if(job->chatSession)
+                job->reply=job->chatSession->result();
+            else
+                job->reply.content=job->resultText;
         }
 
         auto endTime=std::chrono::steady_clock::now();

@@ -300,8 +300,9 @@ TEST_F(LlamaProviderTest, ModelSwitching)
     CompletionResponse response2;
     ErrorCode result2=client->completion(request2, response2);
 
+    // Qwen3 may still be thinking at 32 tokens: its reply is then all reasoning
     EXPECT_EQ(result2, ErrorCode::Success);
-    EXPECT_FALSE(response2.text.empty());
+    EXPECT_FALSE(response2.text.empty()&&response2.reasoningContent.empty());
     EXPECT_EQ(response2.provider, "llama");
     EXPECT_EQ(response2.model, SMALL_MODEL_NAME);
 
@@ -952,12 +953,12 @@ TEST_F(LlamaReasoningBudgetTest, ZeroTurnsThinkingOffOnALoadedModel)
         GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
     ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
     CompletionResponse thinking=complete(THINK_MODEL_NAME);
-    EXPECT_NE(thinking.text.find("<think>"), std::string::npos)<<thinking.text;
+    EXPECT_FALSE(thinking.reasoningContent.empty())<<thinking.text;
 
     // applied live: no reload between the two requests
     ASSERT_EQ(load(THINK_MODEL_NAME, 0), ErrorCode::Success);
     CompletionResponse off=complete(THINK_MODEL_NAME);
-    EXPECT_EQ(off.text.find("<think>"), std::string::npos)<<off.text;
+    EXPECT_TRUE(off.reasoningContent.empty())<<off.reasoningContent;
     EXPECT_EQ(off.text.find("</think>"), std::string::npos)<<off.text;
     EXPECT_NE(off.text.find("391"), std::string::npos)<<off.text;
     EXPECT_LT(off.usage.completion_tokens*4, thinking.usage.completion_tokens)
@@ -986,16 +987,11 @@ TEST_F(LlamaReasoningBudgetTest, CapClosesTheBlockThenAnswers)
     const int cap=32;
     ASSERT_EQ(load(THINK_MODEL_NAME, cap), ErrorCode::Success);
 
+    // the template's parser splits the capped block from the answer
     CompletionResponse capped=complete(THINK_MODEL_NAME);
-    const size_t open=capped.text.find("<think>");
-    const size_t close=capped.text.find(ReasoningBudget::closeText());
-    ASSERT_NE(open, std::string::npos)<<capped.text;
-    ASSERT_NE(close, std::string::npos)<<capped.text;
-    EXPECT_EQ(capped.text.find("</think>", close+ReasoningBudget::closeText().size()), std::string::npos)<<capped.text;
-
-    const std::string thought=capped.text.substr(open+ReasoningBudget::openTag().size(), close-open-ReasoningBudget::openTag().size());
-    EXPECT_NEAR(tokenCount(THINK_MODEL_NAME, thought), cap, 4)<<thought;
-    EXPECT_FALSE(capped.text.substr(close+ReasoningBudget::closeText().size()).empty())<<capped.text;
+    EXPECT_NEAR(tokenCount(THINK_MODEL_NAME, capped.reasoningContent), cap, 4)<<capped.reasoningContent;
+    EXPECT_FALSE(capped.text.empty())<<capped.reasoningContent;
+    EXPECT_EQ(capped.text.find("</think>"), std::string::npos)<<capped.text;
 
     // the injected close is counted: completion tokens are what the KV cache
     // holds beyond the prompt
@@ -1007,7 +1003,8 @@ TEST_F(LlamaReasoningBudgetTest, CapClosesTheBlockThenAnswers)
 
     // the scheduler runs the other generation loop (runInferenceWithTokens)
     std::shared_ptr<InferenceJob> job=schedule(THINK_MODEL_NAME);
-    EXPECT_EQ(job->resultText, capped.text);
+    EXPECT_EQ(job->reply.content, capped.text);
+    EXPECT_EQ(job->reply.reasoningContent, capped.reasoningContent);
 }
 
 TEST_F(LlamaReasoningBudgetTest, TemplateMarkersAreTokenizedAsControlTokens)
@@ -1051,6 +1048,132 @@ TEST_F(LlamaReasoningBudgetTest, ModelWithoutThinkTokensIgnoresTheBudget)
         EXPECT_EQ(response.usage.prompt_tokens, unset.usage.prompt_tokens)<<"budget "<<budget;
         EXPECT_EQ(response.usage.completion_tokens, unset.usage.completion_tokens)<<"budget "<<budget;
     }
+}
+
+// ─── chat templates on a real model ─────────────────────────────────────
+// THINK_MODEL_PATH (Qwen3-0.6B): the GGUF's jinja template renders the prompt
+// and its parser splits the <think> block into reasoning_content.
+
+class LlamaChatTemplateTest : public LlamaReasoningBudgetTest {
+protected:
+    /// BUDGET_PROMPT with room for Qwen3's whole thought and the answer.
+    CompletionRequest thinkRequest() const
+    {
+        CompletionRequest request=LlamaReasoningBudgetTest::request(THINK_MODEL_NAME);
+        request.max_tokens=2048;
+        return request;
+    }
+
+    CompletionResponse completeThinking()
+    {
+        CompletionResponse response;
+        EXPECT_EQ(ArbiterAI::instance().completion(thinkRequest(), response), ErrorCode::Success);
+        return response;
+    }
+
+    /// The deltas of a streaming job, as the server's SSE path reads them.
+    std::vector<ChatDelta> streamJob(const CompletionRequest &request)
+    {
+        InferenceScheduler &scheduler=InferenceScheduler::instance();
+        if(!scheduler.isRunning())
+            scheduler.initialize({});
+        std::shared_ptr<InferenceJob> job=scheduler.submit(request, true);
+        std::vector<ChatDelta> deltas;
+        ChatDelta delta;
+        while(job->channel->pop(delta, std::chrono::milliseconds(500)))
+        {
+            if(!delta.empty())
+                deltas.push_back(delta);
+            delta=ChatDelta();
+        }
+        EXPECT_EQ(job->channel->getResult(), ErrorCode::Success);
+        return deltas;
+    }
+};
+
+TEST_F(LlamaChatTemplateTest, ThinkingArrivesAsReasoningContent)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    CompletionResponse response=completeThinking();
+    EXPECT_FALSE(response.reasoningContent.empty());
+    EXPECT_EQ(response.reasoningContent.find("<think>"), std::string::npos)<<response.reasoningContent;
+    EXPECT_EQ(response.text.find("think>"), std::string::npos)<<response.text;
+    EXPECT_NE(response.text.find("391"), std::string::npos)<<response.text;
+
+    std::shared_ptr<InferenceJob> job=schedule(thinkRequest());
+    EXPECT_NE(job->resultText.find("</think>"), std::string::npos)<<"the raw reply: "<<job->resultText;
+    EXPECT_EQ(job->reply.reasoningContent, response.reasoningContent);
+    EXPECT_EQ(job->reply.content, response.text);
+}
+
+TEST_F(LlamaChatTemplateTest, StreamedThinkingArrivesAsReasoningDeltas)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    CompletionResponse whole=completeThinking();
+
+    std::vector<ChatDelta> deltas=streamJob(thinkRequest());
+    std::string reasoning, content;
+    int reasoningDeltas=0;
+    size_t firstContent=deltas.size();
+    for(size_t i=0; i<deltas.size(); ++i)
+    {
+        reasoning+=deltas[i].reasoningContent;
+        content+=deltas[i].content;
+        if(!deltas[i].reasoningContent.empty())
+            ++reasoningDeltas;
+        if(!deltas[i].content.empty()&&firstContent==deltas.size())
+            firstContent=i;
+    }
+    EXPECT_GT(reasoningDeltas, 10)<<"the reasoning is streamed as it is generated";
+    EXPECT_EQ(reasoning, whole.reasoningContent);
+    EXPECT_EQ(content, whole.text);
+    ASSERT_LT(firstContent, deltas.size());
+    EXPECT_TRUE(deltas[firstContent].reasoningContent.empty()&&firstContent>0&&!deltas[0].reasoningContent.empty())
+        <<"the reasoning comes first";
+}
+
+TEST_F(LlamaChatTemplateTest, AConfigChatTemplateRendersThePrompt)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    RuntimeOptions options;
+    options.chatTemplate="{% for message in messages %}<|im_start|>{{ message.role }}\nQ: {{ message.content }}<|im_end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n<think>\n\n</think>\n\n{% endif %}";
+    ASSERT_EQ(ArbiterAI::instance().loadModel(THINK_MODEL_NAME, "test", 4096, &options), ErrorCode::Success);
+
+    llama_model *model=ModelRuntime::instance().getLlamaModel(THINK_MODEL_NAME);
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(THINK_MODEL_NAME);
+    ASSERT_TRUE(info.has_value());
+    Llama llama;
+    ReasoningBudget budget;
+    std::vector<int32_t> tokens;
+    std::string formatted;
+    ASSERT_EQ(llama.tokenizePrompt(model, request(THINK_MODEL_NAME), *info, budget, tokens, formatted), ErrorCode::Success);
+    EXPECT_EQ(formatted, "<|im_start|>user\nQ: "+BUDGET_PROMPT+"<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+
+    // the config's template closes the block, so the model answers without thinking
+    CompletionResponse response=complete(THINK_MODEL_NAME);
+    EXPECT_TRUE(response.reasoningContent.empty())<<response.reasoningContent;
+    EXPECT_NE(response.text.find("391"), std::string::npos)<<response.text;
+}
+
+TEST_F(LlamaChatTemplateTest, AChatTemplateThatDoesNotCompileRefusesTheLoad)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    RuntimeOptions options;
+    options.chatTemplate="{% for message in messages %}";
+    EXPECT_EQ(ArbiterAI::instance().loadModel(THINK_MODEL_NAME, "test", 4096, &options), ErrorCode::ModelLoadError);
+
+    LoadErrorDetail detail=ModelRuntime::instance().getLastLoadError();
+    EXPECT_EQ(detail.reason, LoadFailureReason::UnsupportedOption);
+    EXPECT_NE(detail.summary.find("chat_template"), std::string::npos)<<detail.summary;
+    EXPECT_EQ(ModelRuntime::instance().getLlamaModel(THINK_MODEL_NAME), nullptr);
 }
 
 // ─── sampling on a real model ────────────────────────────────────────────
@@ -1323,7 +1446,7 @@ TEST_F(LlamaSamplingFieldsTest, FinishReasonIsLengthAtTheCapAndStopOtherwise)
 
     // the streaming job, as the server's SSE path runs it
     std::shared_ptr<InferenceJob> streamed=InferenceScheduler::instance().submit(request, true);
-    std::string token;
+    ChatDelta token;
     while(streamed->channel->pop(token, std::chrono::milliseconds(500)))
         ;
     EXPECT_EQ(streamed->channel->getResult(), ErrorCode::Success);

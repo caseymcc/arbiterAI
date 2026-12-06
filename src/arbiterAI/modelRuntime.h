@@ -19,6 +19,7 @@
 #include <sstream>
 #include <thread>
 #include <condition_variable>
+#include <memory>
 
 // Forward declarations for llama.cpp types
 struct llama_model;
@@ -26,6 +27,8 @@ struct llama_context;
 
 namespace arbiterAI
 {
+
+class ChatFormat;
 
 enum class ModelState {
     Unloaded,
@@ -90,6 +93,7 @@ struct LoadedModel {
     llama_context *llamaCtx=nullptr;
     RuntimeOptions activeOptions; // llama.cpp options active for this loaded model
     ThinkTokens thinkTokens; // single-token <think>/</think> ids, invalid when the vocab has none
+    std::shared_ptr<ChatFormat> chatFormat; // the chat template (chat_template, else the GGUF's, else ChatML)
     std::vector<int32_t> kvCacheTokens; // tokens currently in llamaCtx's KV cache (seq 0), for cache_prompt prefix reuse
 };
 
@@ -226,6 +230,10 @@ public:
     /// Get the llama_context handle for a loaded local model.
     /// Returns nullptr if not loaded or not a local model.
     llama_context *getLlamaContext(const std::string &model) const;
+
+    /// The chat template of a loaded model, which renders its prompts and
+    /// parses its replies; nullptr unless the model is loaded.
+    std::shared_ptr<ChatFormat> getChatFormat(const std::string &model) const;
 
     /// Access the KV-cache token record for a loaded model (nullptr if not
     /// loaded).  Mirrors the tokens decoded into the context's KV cache on

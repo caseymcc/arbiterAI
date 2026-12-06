@@ -1,6 +1,7 @@
 #include "arbiterAI/providers/llama.h"
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/llamaSampler.h"
+#include "arbiterAI/chatFormat.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/telemetryCollector.h"
 
@@ -43,34 +44,100 @@ size_t utf8CompleteLen(const std::string &s)
     return complete;
 }
 
-/// Wraps a streaming callback so it never emits a partial multi-byte UTF-8
-/// character. Model tokens can split a character across token boundaries (or emit
-/// a llama.cpp byte-fallback token); emitting that as a streaming delta yields
-/// invalid UTF-8. Complete characters are forwarded immediately; an incomplete
-/// tail is buffered until the next token completes it, and any residue is flushed
-/// on destruction (end of generation).
-class Utf8StreamBuffer
+/// The text of \p token; \p special renders control tokens as their text.
+std::string tokenPiece(const llama_vocab *vocab, llama_token token, bool special)
+{
+    char piece[128];
+    int len=llama_token_to_piece(vocab, token, piece, sizeof(piece), 0, special);
+    return len>0?std::string(piece, len):std::string();
+}
+
+/// Takes the generated pieces of one reply.  With the request's ChatSession
+/// they are parsed into reasoning, content and tool call deltas, and a stop
+/// string (the request's or the template's) ends the reply; without one (an
+/// api_format override) they go out as raw content, whole UTF-8 characters at
+/// a time, and the request's stop strings are matched on the raw text.
+class ReplyWriter
 {
 public:
-    explicit Utf8StreamBuffer(const std::function<void(const std::string &)> &cb) : m_cb(cb) {}
-    ~Utf8StreamBuffer() { if(m_cb && !m_pending.empty()) m_cb(m_pending); }
-
-    void feed(const std::string &text)
+    ReplyWriter(ChatSession *session, const CompletionRequest &request, std::string &result,
+        const std::function<void(const ChatDelta &)> &callback):
+        m_session(session), m_request(request), m_result(result), m_callback(callback)
     {
-        if(!m_cb) return;
-        m_pending+=text;
-        size_t n=utf8CompleteLen(m_pending);
-        if(n>0)
+    }
+
+    /// Writes the piece of \p token; true when a stop string ended the reply.
+    bool write(const std::string &piece, llama_token token)
+    {
+        m_result+=piece;
+        if(m_session)
         {
-            m_cb(m_pending.substr(0, n));
-            m_pending.erase(0, n);
+            emit(m_session->feed(piece, token));
+            return m_session->stopped();
         }
+
+        m_pending+=piece;
+        size_t complete=utf8CompleteLen(m_pending);
+        if(complete>0)
+        {
+            emit({ChatDelta{m_pending.substr(0, complete)}});
+            m_pending.erase(0, complete);
+        }
+
+        if(!m_request.stop.has_value())
+            return false;
+        for(const std::string &stopWord:*m_request.stop)
+        {
+            if(m_result.size()>=stopWord.size()&&
+                m_result.compare(m_result.size()-stopWord.size(), stopWord.size(), stopWord)==0)
+            {
+                m_result.resize(m_result.size()-stopWord.size());
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The end of the reply: parses it as complete, or sends what is held back.
+    void finish()
+    {
+        if(m_session)
+        {
+            emit(m_session->finish());
+            return;
+        }
+        if(!m_pending.empty())
+            emit({ChatDelta{m_pending}});
+        m_pending.clear();
     }
 
 private:
-    const std::function<void(const std::string &)> &m_cb;
+    void emit(const std::vector<ChatDelta> &deltas)
+    {
+        if(!m_callback)
+            return;
+        for(const ChatDelta &delta:deltas)
+            m_callback(delta);
+    }
+
+    ChatSession *m_session;
+    const CompletionRequest &m_request;
+    std::string &m_result;
+    const std::function<void(const ChatDelta &)> &m_callback;
     std::string m_pending;
 };
+
+/// The text streaming API's callback as a delta callback: it gets the content.
+std::function<void(const ChatDelta &)> contentOf(const std::function<void(const std::string &)> &callback)
+{
+    if(!callback)
+        return nullptr;
+    return [callback](const ChatDelta &delta)
+    {
+        if(!delta.content.empty())
+            callback(delta.content);
+    };
+}
 
 /// Tokenize text that may hold special tokens (no BOS added).
 std::vector<llama_token> tokenizeSpecial(const llama_vocab *vocab, const std::string &text)
@@ -94,7 +161,7 @@ std::vector<llama_token> tokenizeSpecial(const llama_vocab *vocab, const std::st
 /// decodeResult set when llama_decode failed.
 int injectThinkClose(llama_context *ctx, const llama_vocab *vocab, LlamaSampler &sampler,
     llama_batch &batch, int &nCur, std::vector<int32_t> &generatedInKv,
-    std::string &result, Utf8StreamBuffer &streamBuf, int &completionTokens, int &decodeResult)
+    ReplyWriter &writer, int &completionTokens, int &decodeResult)
 {
     std::vector<llama_token> close=tokenizeSpecial(vocab, ReasoningBudget::closeText());
     int count=static_cast<int>(close.size());
@@ -118,9 +185,8 @@ int injectThinkClose(llama_context *ctx, const llama_vocab *vocab, LlamaSampler 
     {
         sampler.accept(token, true);
         generatedInKv.push_back(token);
+        writer.write(tokenPiece(vocab, token, true), token);
     }
-    result+=ReasoningBudget::closeText();
-    streamBuf.feed(ReasoningBudget::closeText());
     completionTokens+=count;
     return count;
 }
@@ -203,13 +269,14 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     std::chrono::steady_clock::time_point startTime=std::chrono::steady_clock::now();
 
     std::string resultText;
+    ChatParseResult reply;
     int promptTokens=0;
     int completionTokens=0;
     double promptTimeMs=0.0;
     double generationTimeMs=0.0;
 
     ErrorCode code=runInference(llamaModel, llamaCtx, request, model,
-        resultText, promptTokens, completionTokens, promptTimeMs, generationTimeMs, nullptr);
+        resultText, reply, promptTokens, completionTokens, promptTimeMs, generationTimeMs, nullptr);
 
     std::chrono::steady_clock::time_point endTime=std::chrono::steady_clock::now();
     double totalTimeMs=std::chrono::duration<double, std::milli>(endTime-startTime).count();
@@ -226,7 +293,9 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     spdlog::info("[llama] inference complete: prompt={} tokens ({:.1f}ms), gen={} tokens ({:.1f}ms), total={:.1f}ms",
         promptTokens, promptTimeMs, completionTokens, generationTimeMs, totalTimeMs);
 
-    response.text=resultText;
+    response.text=reply.content;
+    response.reasoningContent=reply.reasoningContent;
+    response.toolCalls=reply.toolCalls;
     response.provider="llama";
     response.model=request.model;
     response.usage.prompt_tokens=promptTokens;
@@ -305,13 +374,14 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     std::chrono::steady_clock::time_point startTime=std::chrono::steady_clock::now();
 
     std::string resultText;
+    ChatParseResult reply;
     int promptTokens=0;
     int completionTokens=0;
     double promptTimeMs=0.0;
     double generationTimeMs=0.0;
 
     ErrorCode code=runInference(llamaModel, llamaCtx, request, *modelInfo,
-        resultText, promptTokens, completionTokens, promptTimeMs, generationTimeMs, callback);
+        resultText, reply, promptTokens, completionTokens, promptTimeMs, generationTimeMs, contentOf(callback));
 
     std::chrono::steady_clock::time_point endTime=std::chrono::steady_clock::now();
     double totalTimeMs=std::chrono::duration<double, std::milli>(endTime-startTime).count();
@@ -490,63 +560,6 @@ ErrorCode Llama::getAvailableModels(std::vector<std::string> &models)
         }
     }
     return ErrorCode::Success;
-}
-
-std::string Llama::applyTemplate(llama_model *model,
-    const std::vector<Message> &messages) const
-{
-    // Build llama_chat_message array
-    std::vector<llama_chat_message> chatMessages;
-    chatMessages.reserve(messages.size());
-    for(const Message &msg:messages)
-    {
-        chatMessages.push_back({msg.role.c_str(), msg.content.c_str()});
-    }
-
-    // Get the chat template from the model metadata
-    const char *tmpl=llama_model_chat_template(model, nullptr);
-
-    if(!tmpl)
-    {
-        spdlog::warn("Chat template not found in model metadata, using ChatML fallback");
-        std::string result;
-        for(const Message &msg:messages)
-        {
-            result+="<|im_start|>"+msg.role+"\n"+msg.content+"<|im_end|>\n";
-        }
-        result+="<|im_start|>assistant\n";
-        return result;
-    }
-
-    // First call to get required buffer size
-    int32_t len=llama_chat_apply_template(
-        tmpl,
-        chatMessages.data(), chatMessages.size(),
-        true,
-        nullptr, 0);
-
-    if(len<0)
-    {
-        spdlog::warn("llama_chat_apply_template failed, using ChatML fallback");
-        std::string result;
-        for(const Message &msg:messages)
-        {
-            result+="<|im_start|>"+msg.role+"\n"+msg.content+"<|im_end|>\n";
-        }
-        result+="<|im_start|>assistant\n";
-        return result;
-    }
-
-    std::string result(len+1, '\0');
-
-    llama_chat_apply_template(
-        tmpl,
-        chatMessages.data(), chatMessages.size(),
-        true,
-        result.data(), result.size());
-
-    result.resize(len);
-    return result;
 }
 
 std::string Llama::formatHarmonyPrompt(const CompletionRequest &request,
@@ -812,9 +825,9 @@ static int prepareKvCache(llama_context *ctx, const CompletionRequest &request,
 
 ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
     const CompletionRequest &request, const ModelInfo &modelInfo,
-    std::string &result, int &promptTokens, int &completionTokens,
+    std::string &result, ChatParseResult &reply, int &promptTokens, int &completionTokens,
     double &promptTimeMs, double &generationTimeMs,
-    std::function<void(const std::string &)> streamCallback)
+    std::function<void(const ChatDelta &)> deltaCallback)
 {
     const llama_vocab *vocab=llama_model_get_vocab(model);
     bool harmonyMode=(modelInfo.apiFormat=="harmony");
@@ -822,11 +835,13 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
 
     std::string prompt;
     std::vector<llama_token> tokensList;
-    ErrorCode tokenizeResult=tokenizePrompt(model, request, modelInfo, budget, tokensList, prompt);
+    std::shared_ptr<ChatSession> chatSession;
+    ErrorCode tokenizeResult=tokenizePrompt(model, request, modelInfo, budget, tokensList, prompt, &chatSession);
     if(tokenizeResult!=ErrorCode::Success)
     {
         return tokenizeResult;
     }
+    ChatSession *session=chatSession.get();
     int nTokens=static_cast<int>(tokensList.size());
     promptTokens=nTokens;
 
@@ -927,7 +942,7 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
             harmonyCallToken, harmonyReturnToken);
     }
 
-    Utf8StreamBuffer streamBuf(streamCallback);
+    ReplyWriter writer(session, request, result, deltaCallback);
 
     // a break below is a stop; running out of the loop is max_tokens
     m_lastFinishReason="length";
@@ -945,10 +960,7 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
             {
                 // Append the special token text so the output parser can detect it
                 if(nextToken==harmonyCallToken)
-                {
-                    result+="<|call|>";
-                    streamBuf.feed("<|call|>");
-                }
+                    writer.write("<|call|>", nextToken);
                 completionTokens++;
                 m_lastFinishReason="stop";
                 break;
@@ -966,40 +978,20 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
             break;
         }
 
-        // Convert token to text — use special=true for harmony to preserve special token text
-        char piece[128];
-        int len=llama_token_to_piece(vocab, nextToken, piece, sizeof(piece), 0, harmonyMode);
-        std::string tokenText;
-        if(len>0)
+        // special: the template's parser (and harmony's) reads control tokens' text
+        std::string tokenText=tokenPiece(vocab, nextToken, harmonyMode||session);
+        bool stopFound=false;
+        if(!tokenText.empty())
         {
-            tokenText.assign(piece, len);
-            result+=tokenText;
             completionTokens++;
-
-            streamBuf.feed(tokenText);
+            stopFound=writer.write(tokenText, nextToken);
         }
         bool closeThinking=budget.observe(nextToken, tokenText);
 
-        // Check stop sequences
-        if(request.stop.has_value())
+        if(stopFound)
         {
-            bool stopFound=false;
-            for(const std::string &stopWord:*request.stop)
-            {
-                if(result.size()>=stopWord.size()&&
-                    result.substr(result.size()-stopWord.size())==stopWord)
-                {
-                    // Remove the stop sequence from result
-                    result.resize(result.size()-stopWord.size());
-                    stopFound=true;
-                    break;
-                }
-            }
-            if(stopFound)
-            {
-                m_lastFinishReason="stop";
-                break;
-            }
+            m_lastFinishReason="stop";
+            break;
         }
 
         // Prepare next batch
@@ -1027,7 +1019,7 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
         if(closeThinking)
         {
             i+=injectThinkClose(ctx, vocab, sampler, batch, nCur, generatedInKv,
-                result, streamBuf, completionTokens, decodeResult);
+                writer, completionTokens, decodeResult);
             if(decodeResult!=0)
             {
                 spdlog::error("[llama] llama_decode failed injecting the reasoning_budget close (pos={}, result={})",
@@ -1043,6 +1035,8 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
         }
     }
 
+    writer.finish();
+
     std::chrono::steady_clock::time_point genEnd=std::chrono::steady_clock::now();
     generationTimeMs=std::chrono::duration<double, std::milli>(genEnd-genStart).count();
 
@@ -1056,6 +1050,10 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
         kvRecord->insert(kvRecord->end(), generatedInKv.begin(), generatedInKv.end());
     }
 
+    if(session)
+        reply=session->result();
+    else
+        reply.content=result;
     return ErrorCode::Success;
 }
 
@@ -1071,7 +1069,8 @@ ReasoningBudget Llama::reasoningBudgetFor(const CompletionRequest &request,
 ErrorCode Llama::tokenizePrompt(llama_model *model,
     const CompletionRequest &request, const ModelInfo &modelInfo,
     ReasoningBudget &budget,
-    std::vector<int32_t> &tokens, std::string &formattedPrompt)
+    std::vector<int32_t> &tokens, std::string &formattedPrompt,
+    std::shared_ptr<ChatSession> *session)
 {
     const llama_vocab *vocab=llama_model_get_vocab(model);
     bool harmonyMode=(modelInfo.apiFormat=="harmony");
@@ -1082,7 +1081,28 @@ ErrorCode Llama::tokenizePrompt(llama_model *model,
     }
     else
     {
-        formattedPrompt=applyTemplate(model, request.messages);
+        std::shared_ptr<ChatFormat> format=ModelRuntime::instance().getChatFormat(request.model);
+        if(!format)
+        {
+            m_lastErrorDetail="the model has no chat template loaded";
+            return ErrorCode::ModelNotLoaded;
+        }
+
+        ChatInputs inputs;
+        inputs.messages=request.messages;
+        inputs.stop=request.stop.value_or(std::vector<std::string>());
+
+        std::string error;
+        std::shared_ptr<ChatSession> started=format->start(inputs, error);
+        if(!started)
+        {
+            m_lastErrorDetail=error;
+            return ErrorCode::InvalidRequest;
+        }
+        formattedPrompt=started->prompt();
+        spdlog::debug("[llama] prompt rendered by the chat template (parser: {})", started->formatName());
+        if(session)
+            *session=std::move(started);
     }
 
     // the template's turn markers (<|im_start|>, ...) are control tokens
@@ -1116,10 +1136,10 @@ ErrorCode Llama::tokenizePrompt(llama_model *model,
 
 ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
     const CompletionRequest &request, const ModelInfo &modelInfo,
-    const std::vector<int32_t> &promptTokens, ReasoningBudget budget,
+    const std::vector<int32_t> &promptTokens, ReasoningBudget budget, ChatSession *session,
     std::string &result, int &promptTokenCount, int &completionTokens,
     double &promptTimeMs, double &generationTimeMs,
-    std::function<void(const std::string &)> streamCallback,
+    std::function<void(const ChatDelta &)> deltaCallback,
     std::function<bool()> shouldAbort)
 {
     const llama_vocab *vocab=llama_model_get_vocab(model);
@@ -1223,7 +1243,7 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
             harmonyCallToken, harmonyReturnToken);
     }
 
-    Utf8StreamBuffer streamBuf(streamCallback);
+    ReplyWriter writer(session, request, result, deltaCallback);
 
     // a break below is a stop; running out of the loop is max_tokens
     m_lastFinishReason="length";
@@ -1247,10 +1267,7 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
             if(nextToken==harmonyCallToken||nextToken==harmonyReturnToken)
             {
                 if(nextToken==harmonyCallToken)
-                {
-                    result+="<|call|>";
-                    streamBuf.feed("<|call|>");
-                }
+                    writer.write("<|call|>", nextToken);
                 completionTokens++;
                 m_lastFinishReason="stop";
                 break;
@@ -1267,37 +1284,20 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
             break;
         }
 
-        char piece[128];
-        int len=llama_token_to_piece(vocab, nextToken, piece, sizeof(piece), 0, harmonyMode);
-        std::string tokenText;
-        if(len>0)
+        // special: the template's parser (and harmony's) reads control tokens' text
+        std::string tokenText=tokenPiece(vocab, nextToken, harmonyMode||session);
+        bool stopFound=false;
+        if(!tokenText.empty())
         {
-            tokenText.assign(piece, len);
-            result+=tokenText;
             completionTokens++;
-
-            streamBuf.feed(tokenText);
+            stopFound=writer.write(tokenText, nextToken);
         }
         bool closeThinking=budget.observe(nextToken, tokenText);
 
-        if(request.stop.has_value())
+        if(stopFound)
         {
-            bool stopFound=false;
-            for(const std::string &stopWord:*request.stop)
-            {
-                if(result.size()>=stopWord.size()&&
-                    result.substr(result.size()-stopWord.size())==stopWord)
-                {
-                    result.resize(result.size()-stopWord.size());
-                    stopFound=true;
-                    break;
-                }
-            }
-            if(stopFound)
-            {
-                m_lastFinishReason="stop";
-                break;
-            }
+            m_lastFinishReason="stop";
+            break;
         }
 
         batch.n_tokens=1;
@@ -1324,7 +1324,7 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
         if(closeThinking)
         {
             i+=injectThinkClose(ctx, vocab, sampler, batch, nCur, generatedInKv,
-                result, streamBuf, completionTokens, decodeResult);
+                writer, completionTokens, decodeResult);
             if(decodeResult!=0)
             {
                 spdlog::error("[llama] llama_decode failed injecting the reasoning_budget close (pos={}, result={})",
@@ -1339,6 +1339,8 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
                 budget.thinkingTokens());
         }
     }
+
+    writer.finish();
 
     std::chrono::steady_clock::time_point genEnd=std::chrono::steady_clock::now();
     generationTimeMs=std::chrono::duration<double, std::milli>(genEnd-genStart).count();
@@ -1389,8 +1391,9 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     spdlog::info("[llama] streaming: pre-tokenizing prompt for model '{}'", request.model);
     std::vector<int32_t> tokens;
     std::string formattedPrompt;
+    std::shared_ptr<ChatSession> session;
     ReasoningBudget budget=reasoningBudgetFor(request, *modelInfo);
-    ErrorCode tokenizeResult=tokenizePrompt(llamaModel, request, *modelInfo, budget, tokens, formattedPrompt);
+    ErrorCode tokenizeResult=tokenizePrompt(llamaModel, request, *modelInfo, budget, tokens, formattedPrompt, &session);
     if(tokenizeResult!=ErrorCode::Success)
     {
         return tokenizeResult;
@@ -1431,7 +1434,8 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     double generationTimeMs=0.0;
 
     ErrorCode code=runInferenceWithTokens(llamaModel, llamaCtx, request, *modelInfo,
-        tokens, budget, resultText, promptTokens, completionTokens, promptTimeMs, generationTimeMs, callback);
+        tokens, budget, session.get(), resultText, promptTokens, completionTokens, promptTimeMs, generationTimeMs,
+        contentOf(callback));
 
     std::chrono::steady_clock::time_point endTime=std::chrono::steady_clock::now();
     double totalTimeMs=std::chrono::duration<double, std::milli>(endTime-startTime).count();

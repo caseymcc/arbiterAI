@@ -36,6 +36,8 @@ struct ChatDelta {
     std::string toolCallId;
     std::string toolCallName;
     std::string toolCallArguments;
+
+    bool empty() const { return content.empty()&&reasoningContent.empty()&&!toolCallIndex.has_value(); }
 };
 
 /// What a request gives the template besides its messages.
@@ -50,6 +52,8 @@ struct ChatInputs {
     /// a GBNF grammar the reply must follow
     std::string grammar;
     bool enableThinking=true;
+    /// strings that end the reply, besides the template's own
+    std::vector<std::string> stop;
 };
 
 /**
@@ -97,11 +101,18 @@ public:
 
     /// Feeds the next generated piece and returns what it changed.  \p token
     /// is the piece's token, LLAMA_TOKEN_NULL for text that has none; formats
-    /// marked by special tokens (gpt-oss) only match the real tokens.
+    /// marked by special tokens (gpt-oss) only match the real tokens.  Text
+    /// that may be the start of a stop string is held back until the next
+    /// piece tells (the parser holds back a split UTF-8 character itself).
     std::vector<ChatDelta> feed(const std::string &piece, llama_token token=LLAMA_TOKEN_NULL);
 
-    /// Parses the whole reply as complete and returns what that changed.
-    /// Feeding or finishing after that changes nothing.
+    /// Whether a stop string (the request's or the template's) has ended the
+    /// reply; the stop string and what follows it are not part of the reply,
+    /// and later pieces are ignored.
+    bool stopped() const { return m_stopped; }
+
+    /// Parses the whole reply as complete, held-back text included, and
+    /// returns what that changed.  Feeding or finishing after that changes nothing.
     std::vector<ChatDelta> finish();
 
     /// The reply parsed so far, tool calls with their ids.
@@ -111,11 +122,19 @@ private:
     friend class ChatFormat;
     ChatSession();
 
-    std::vector<ChatDelta> update(bool partial, const std::string &piece, llama_token token);
+    /// Parses the first \p length bytes of the held-back text as the next part of the reply.
+    std::vector<ChatDelta> release(size_t length, bool partial);
 
     std::unique_ptr<common_chat_session> m_session;
     std::string m_prompt;
     std::string m_userGrammar;
+    std::vector<std::string> m_stops;
+    /// generated text not parsed yet, with the token of each piece on its first byte
+    std::string m_heldText;
+    std::vector<llama_token> m_heldTokens;
+    bool m_stopped=false;
+    /// the reply after the parser failed, passed on as content
+    std::string m_unparsed;
     std::vector<std::string> m_toolCallIds;
     std::set<size_t> m_announcedToolCalls;
     bool m_failed=false;

@@ -1766,8 +1766,8 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                     // Read tokens from the channel, sending keepalive while queued
                     while(true)
                     {
-                        std::string token;
-                        bool alive=job->channel->pop(token, std::chrono::milliseconds(500));
+                        ChatDelta delta;
+                        bool alive=job->channel->pop(delta, std::chrono::milliseconds(500));
 
                         if(!alive)
                         {
@@ -1775,7 +1775,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                             break;
                         }
 
-                        if(token.empty())
+                        if(delta.empty())
                         {
                             // Timeout — send keepalive based on current stage
                             InferenceStage stage=job->stage.load();
@@ -1806,16 +1806,23 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                             continue;
                         }
 
-                        // Emit token via SSE
-                        std::string emitContent;
+                        // Emit the delta via SSE: the chat template's parser split
+                        // reasoning from content; with api_format harmony the
+                        // content is raw and parsed here
+                        nlohmann::json deltaJson=nlohmann::json::object();
                         if(harmonyMode)
                         {
-                            emitContent=harmonyParser.feed(token);
+                            std::string emitContent=harmonyParser.feed(delta.content);
                             if(emitContent.empty()) continue;
+                            deltaJson["content"]=emitContent;
                         }
                         else
                         {
-                            emitContent=token;
+                            if(!delta.reasoningContent.empty())
+                                deltaJson["reasoning_content"]=delta.reasoningContent;
+                            if(!delta.content.empty())
+                                deltaJson["content"]=delta.content;
+                            if(deltaJson.empty()) continue;
                         }
 
                         nlohmann::json sseChunk={
@@ -1826,7 +1833,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                             {"system_fingerprint", nullptr},
                             {"choices", {{
                                 {"index", 0},
-                                {"delta", {{"content", emitContent}}},
+                                {"delta", deltaJson},
                                 {"finish_reason", nullptr}
                             }}}
                         };
@@ -2058,7 +2065,9 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
 
                 if(err==ErrorCode::Success)
                 {
-                    arbiterResponse.text=job->resultText;
+                    arbiterResponse.text=job->reply.content;
+                    arbiterResponse.reasoningContent=job->reply.reasoningContent;
+                    arbiterResponse.toolCalls=job->reply.toolCalls;
                     arbiterResponse.provider="llama";
                     arbiterResponse.model=arbiterRequest.model;
                     arbiterResponse.usage.prompt_tokens=job->promptTokens;

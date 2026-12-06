@@ -3,6 +3,7 @@
 
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/providers/reasoningBudget.h"
+#include "arbiterAI/chatFormat.h"
 
 #include <string>
 #include <vector>
@@ -32,18 +33,20 @@ enum class InferenceStage
     Cancelled           // Cancelled by client disconnect
 };
 
-/// Thread-safe channel for streaming tokens from accelerator to HTTP thread.
+/// Thread-safe channel for streaming the reply from accelerator to HTTP thread:
+/// the deltas of the request's ChatSession, or raw content with api_format harmony.
 class TokenChannel {
 public:
-    /// Push a token/chunk. Called by accelerator thread.
-    void push(const std::string &token);
+    /// Push a delta. Called by accelerator thread.
+    void push(const ChatDelta &delta);
 
     /// Signal that generation is complete.
     void finish(ErrorCode result);
 
-    /// Block until a token is available or finished.
-    /// Returns false when the channel is finished (no more tokens).
-    bool pop(std::string &token, std::chrono::milliseconds timeout=std::chrono::milliseconds(500));
+    /// Block until a delta is available or finished; on a timeout \p delta is
+    /// left as it was and true is returned.
+    /// Returns false when the channel is finished (no more deltas).
+    bool pop(ChatDelta &delta, std::chrono::milliseconds timeout=std::chrono::milliseconds(500));
 
     /// Check if the channel is done (finished or error).
     bool isDone() const;
@@ -59,7 +62,7 @@ public:
 private:
     mutable std::mutex m_mutex;
     std::condition_variable m_cv;
-    std::queue<std::string> m_tokens;
+    std::queue<ChatDelta> m_tokens;
     std::atomic<bool> m_done{false};
     std::atomic<bool> m_cancelled{false};
     ErrorCode m_result=ErrorCode::Success;
@@ -97,8 +100,13 @@ struct InferenceJob {
     /// reasoning_budget read when the job was tokenized; kept for its whole run.
     ReasoningBudget reasoningBudget;
 
-    /// Result for non-streaming requests.
+    /// The rendered prompt's parser of the reply; null with api_format harmony.
+    std::shared_ptr<ChatSession> chatSession;
+
+    /// Result for non-streaming requests: the raw generated text, and the
+    /// reply parsed from it (content is the raw text with api_format harmony).
     std::string resultText;
+    ChatParseResult reply;
     int promptTokens=0;
     double promptTimeMs=0.0;
     double generationTimeMs=0.0;

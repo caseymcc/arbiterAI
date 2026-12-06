@@ -5,6 +5,7 @@
 #include "arbiterAI/storageManager.h"
 #include "arbiterAI/providers/llama.h"
 #include "arbiterAI/llamaParams.h"
+#include "arbiterAI/chatFormat.h"
 
 #include <llama.h>
 #include <ggml.h>
@@ -2160,9 +2161,32 @@ ErrorCode ModelRuntime::loadLlamaModel(
         std::string capturedLog=m_llamaLogCapture.str();
         endLlamaLogCapture();
 
+        std::string templateError;
+        std::shared_ptr<ChatFormat> chatFormat=ChatFormat::create(llamaModel, options.chatTemplate.value_or(""), templateError);
+        if(!chatFormat&&options.chatTemplate.has_value())
+        {
+            m_lastLoadError=LoadErrorDetail{};
+            m_lastLoadError.reason=LoadFailureReason::UnsupportedOption;
+            m_lastLoadError.summary="chat_template: "+templateError;
+            m_lastLoadError.suggestion="Fix the jinja of runtime_options.chat_template, or remove it to use the GGUF's template.";
+            m_lastLoadError.action="change_runtime_options";
+            spdlog::error("Not loading model '{}': {}", model, m_lastLoadError.summary);
+            llama_free(llamaCtx);
+            llama_model_free(llamaModel);
+            return ErrorCode::ModelLoadError;
+        }
+        if(!chatFormat)
+        {
+            spdlog::warn("Model '{}': {}; using ChatML", model, templateError);
+            chatFormat=ChatFormat::create(llamaModel, "chatml", templateError);
+        }
+        spdlog::info("Model '{}' chat template: {}", model,
+            options.chatTemplate.has_value()?"chat_template":chatFormat&&chatFormat->explicitTemplate()?"the GGUF's":"ChatML");
+
         LoadedModel &entry=m_models[model];
         entry.llamaModel=llamaModel;
         entry.llamaCtx=llamaCtx;
+        entry.chatFormat=std::move(chatFormat);
         entry.maxContextSize=nativeContext;
         entry.contextSize=static_cast<int>(llama_n_ctx(llamaCtx));
 
@@ -2193,6 +2217,8 @@ ErrorCode ModelRuntime::loadLlamaModel(
 
 void ModelRuntime::freeLlamaModel(LoadedModel &entry)
 {
+    // the templates hold the model's vocab
+    entry.chatFormat.reset();
     if(entry.llamaCtx)
     {
         llama_free(entry.llamaCtx);
@@ -2298,6 +2324,16 @@ llama_context *ModelRuntime::getLlamaContext(const std::string &model) const
     {
         return it->second.llamaCtx;
     }
+    return nullptr;
+}
+
+std::shared_ptr<ChatFormat> ModelRuntime::getChatFormat(const std::string &model) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it!=m_models.end()&&it->second.state==ModelState::Loaded)
+        return it->second.chatFormat;
     return nullptr;
 }
 
