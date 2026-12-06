@@ -162,6 +162,8 @@ set(arbiterai_src
     ./src/arbiterAI/providers/mock.cpp
     ./src/arbiterAI/providers/reasoningBudget.h
     ./src/arbiterAI/providers/reasoningBudget.cpp
+    ./src/arbiterAI/thinkTags.h
+    ./src/arbiterAI/thinkTags.cpp
    ./src/arbiterAI/providers/openrouter.h
    ./src/arbiterAI/providers/openrouter.cpp
 )
@@ -174,6 +176,8 @@ if(ARBITERAI_ENABLE_LLAMA)
         ./src/arbiterAI/llamaParams.cpp
         ./src/arbiterAI/llamaSampler.h
         ./src/arbiterAI/llamaSampler.cpp
+        ./src/arbiterAI/chatFormat.h
+        ./src/arbiterAI/chatFormat.cpp
         ./src/arbiterAI/inferenceScheduler.h
         ./src/arbiterAI/inferenceScheduler.cpp
         ./src/arbiterAI/providers/llama.h
@@ -330,6 +334,7 @@ endif()
         tests/providerTests.cpp
         tests/mockProviderTests.cpp
         tests/reasoningBudgetTests.cpp
+        tests/thinkTagsTests.cpp
         tests/runtimeOptionsTests.cpp
         tests/hardwareDetectorTests.cpp
         tests/telemetryCollectorTests.cpp
@@ -353,6 +358,7 @@ endif()
             tests/modelRuntimeTests.cpp
             tests/llamaParamsTests.cpp
             tests/llamaSamplerTests.cpp
+            tests/chatFormatTests.cpp
             tests/llamaProviderTests.cpp
             tests/inferenceSchedulerTests.cpp
         )

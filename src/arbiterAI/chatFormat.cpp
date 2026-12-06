@@ -1,0 +1,408 @@
+#include "arbiterAI/chatFormat.h"
+
+#include <chat.h>
+#include <spdlog/spdlog.h>
+
+#include <nlohmann/json.hpp>
+
+#include <iomanip>
+#include <random>
+#include <sstream>
+
+namespace arbiterAI
+{
+
+namespace
+{
+
+/// Image parts are not passed: the multimodal path renders its own media markers.
+std::vector<common_chat_msg> toCommonMessages(const std::vector<Message> &messages)
+{
+    std::vector<common_chat_msg> result;
+    result.reserve(messages.size());
+
+    for(const Message &message:messages)
+    {
+        common_chat_msg converted;
+        converted.role=message.role;
+        converted.content=message.content;
+
+        if(message.toolCallId.has_value())
+            converted.tool_call_id=message.toolCallId.value();
+        if(message.name.has_value())
+            converted.tool_name=message.name.value();
+        if(message.toolCalls.has_value())
+        {
+            for(const ToolCall &call:message.toolCalls.value())
+            {
+                common_chat_tool_call convertedCall;
+                convertedCall.id=call.id;
+                convertedCall.name=call.name;
+                convertedCall.arguments=call.arguments.is_string()
+                    ?call.arguments.get<std::string>()
+                    :call.arguments.dump();
+                converted.tool_calls.push_back(std::move(convertedCall));
+            }
+        }
+        result.push_back(std::move(converted));
+    }
+    return result;
+}
+
+/// The tool's parameters schema: parametersSchema, else one built from its parameters.
+nlohmann::json toolParameters(const ToolDefinition &tool)
+{
+    if(!tool.parametersSchema.is_null())
+        return tool.parametersSchema;
+
+    nlohmann::json properties=nlohmann::json::object();
+    nlohmann::json required=nlohmann::json::array();
+    for(const ToolParameter &parameter:tool.parameters)
+    {
+        nlohmann::json property={{"type", parameter.type}};
+        if(!parameter.description.empty())
+            property["description"]=parameter.description;
+        if(!parameter.schema.is_null())
+            property.merge_patch(parameter.schema);
+        properties[parameter.name]=property;
+        if(parameter.required)
+            required.push_back(parameter.name);
+    }
+
+    nlohmann::json schema={{"type", "object"}, {"properties", properties}};
+    if(!required.empty())
+        schema["required"]=required;
+    return schema;
+}
+
+std::vector<common_chat_tool> toCommonTools(const std::vector<ToolDefinition> &tools)
+{
+    std::vector<common_chat_tool> result;
+    result.reserve(tools.size());
+
+    for(const ToolDefinition &tool:tools)
+    {
+        common_chat_tool converted;
+        converted.name=tool.name;
+        converted.description=tool.description;
+        converted.parameters=toolParameters(tool).dump();
+        result.push_back(std::move(converted));
+    }
+    return result;
+}
+
+/// tool_choice as OpenAI writes it: a mode, or {"type": "function", ...} naming one tool.
+common_json toolChoiceJson(const std::string &toolChoice)
+{
+    if(toolChoice.empty())
+        return "auto";
+    if(toolChoice=="auto"||toolChoice=="none"||toolChoice=="required")
+        return toolChoice;
+    return {{"type", "function"}, {"function", {{"name", toolChoice}}}};
+}
+
+/// Some formats carry no tool call id (harmony among them), but clients match
+/// a tool result to its call by id, so one is minted.
+std::string generateToolCallId()
+{
+    static thread_local std::mt19937_64 rng{std::random_device{}()};
+
+    std::ostringstream out;
+    out<<"call_"<<std::hex<<std::setw(16)<<std::setfill('0')<<rng();
+    return out.str();
+}
+
+} // namespace
+
+// ── ChatSession ───────────────────────────────────────────────
+
+ChatSession::ChatSession()=default;
+
+ChatSession::~ChatSession()=default;
+
+const std::string &ChatSession::generationPrompt() const
+{
+    return m_session->generation_prompt();
+}
+
+const std::string &ChatSession::thinkingStartTag() const
+{
+    return m_session->thinking_start_tag();
+}
+
+const std::vector<std::string> &ChatSession::thinkingEndTags() const
+{
+    return m_session->thinking_end_tags();
+}
+
+const std::vector<std::string> &ChatSession::additionalStops() const
+{
+    return m_session->additional_stops();
+}
+
+const std::string &ChatSession::grammar() const
+{
+    return m_session->grammar().empty()?m_userGrammar:m_session->grammar();
+}
+
+std::string ChatSession::formatName() const
+{
+    return common_chat_format_name(m_session->format());
+}
+
+void ChatSession::applySampling(common_params_sampling &sampling) const
+{
+    // The template turns tools and schemas into its grammar; a raw grammar is
+    // the request's own and constrains the reply as written.
+    if(!m_userGrammar.empty())
+        sampling.grammar={COMMON_GRAMMAR_TYPE_USER, m_userGrammar};
+    m_session->apply_sampling(sampling);
+}
+
+std::vector<ChatDelta> ChatSession::feed(const std::string &piece, llama_token token)
+{
+    if(m_finished)
+        return {};
+    return update(true, piece, token);
+}
+
+std::vector<ChatDelta> ChatSession::finish()
+{
+    if(m_finished)
+        return {};
+    m_finished=true;
+    return update(false, std::string(), LLAMA_TOKEN_NULL);
+}
+
+std::vector<ChatDelta> ChatSession::update(bool partial, const std::string &piece, llama_token token)
+{
+    std::vector<ChatDelta> deltas;
+    if(m_failed)
+    {
+        // The parser gave up earlier: the rest of the reply is passed on as content.
+        if(!piece.empty())
+            deltas.push_back(ChatDelta{piece});
+        return deltas;
+    }
+
+    common_chat_msg previous=m_session->msg();
+    previous.set_tool_call_ids(m_toolCallIds, generateToolCallId);
+
+    common_chat_input chunk;
+    if(!piece.empty())
+        chunk.append(piece, token);
+
+    common_chat_msg current;
+    std::vector<common_chat_msg_diff> diffs;
+    try
+    {
+        current=partial?m_session->feed(chunk):m_session->finish(chunk);
+        current.set_tool_call_ids(m_toolCallIds, generateToolCallId);
+        diffs=common_chat_msg_diff::compute_diffs(previous, current);
+    }
+    catch(const std::exception &e)
+    {
+        // Better an unsplit reply than a lost one.
+        spdlog::warn("[chat] failed to parse the model's output ({}); passing the rest on as content", e.what());
+        m_failed=true;
+        if(!piece.empty())
+            deltas.push_back(ChatDelta{piece});
+        return deltas;
+    }
+
+    // A tool call is announced (id and name) once its name is complete: when
+    // its arguments start, another part of the reply follows, or the reply ends.
+    auto announcePending=[&](size_t except)
+    {
+        for(size_t i=0; i<current.tool_calls.size(); ++i)
+        {
+            if(i==except||m_announcedToolCalls.count(i)||current.tool_calls[i].name.empty())
+                continue;
+            ChatDelta header;
+            header.toolCallIndex=i;
+            header.toolCallId=current.tool_calls[i].id;
+            header.toolCallName=current.tool_calls[i].name;
+            deltas.push_back(std::move(header));
+            m_announcedToolCalls.insert(i);
+        }
+    };
+
+    for(common_chat_msg_diff &diff:diffs)
+    {
+        if(diff.tool_call_index==std::string::npos)
+        {
+            announcePending(std::string::npos);
+            ChatDelta delta;
+            delta.content=std::move(diff.content_delta);
+            delta.reasoningContent=std::move(diff.reasoning_content_delta);
+            deltas.push_back(std::move(delta));
+            continue;
+        }
+
+        size_t index=diff.tool_call_index;
+        announcePending(index);
+        if(diff.tool_call_delta.arguments.empty()&&(partial||m_announcedToolCalls.count(index)))
+            continue;
+
+        ChatDelta delta;
+        delta.toolCallIndex=index;
+        delta.toolCallArguments=std::move(diff.tool_call_delta.arguments);
+        if(!m_announcedToolCalls.count(index))
+        {
+            delta.toolCallId=current.tool_calls[index].id;
+            delta.toolCallName=current.tool_calls[index].name;
+            m_announcedToolCalls.insert(index);
+        }
+        deltas.push_back(std::move(delta));
+    }
+
+    if(!partial)
+        announcePending(std::string::npos);
+    return deltas;
+}
+
+ChatParseResult ChatSession::result() const
+{
+    common_chat_msg message=m_session->msg();
+    std::vector<std::string> ids=m_toolCallIds;
+    message.set_tool_call_ids(ids, generateToolCallId);
+
+    ChatParseResult result;
+    result.content=message.content;
+    result.reasoningContent=message.reasoning_content;
+
+    for(const common_chat_tool_call &call:message.tool_calls)
+    {
+        ToolCall converted;
+        converted.id=call.id;
+        converted.name=call.name;
+        converted.arguments=nlohmann::json::parse(call.arguments, nullptr, false);
+        if(converted.arguments.is_discarded())
+            converted.arguments=call.arguments;
+        result.toolCalls.push_back(std::move(converted));
+    }
+    return result;
+}
+
+// ── ChatFormat ────────────────────────────────────────────────
+
+void ChatFormat::TemplatesDeleter::operator()(common_chat_templates *templates) const
+{
+    common_chat_templates_free(templates);
+}
+
+ChatFormat::ChatFormat()=default;
+
+ChatFormat::~ChatFormat()=default;
+
+std::unique_ptr<ChatFormat> ChatFormat::create(const llama_model *model, const std::string &chatTemplate,
+    std::string &error)
+{
+    if(!model)
+    {
+        error="no model";
+        return nullptr;
+    }
+
+    std::unique_ptr<ChatFormat> format(new ChatFormat());
+    try
+    {
+        format->m_templates.reset(common_chat_templates_init(model, chatTemplate).release());
+    }
+    catch(const std::exception &e)
+    {
+        error=std::string("the chat template does not compile: ")+e.what();
+        return nullptr;
+    }
+    format->m_vocab=llama_model_get_vocab(model);
+    return format;
+}
+
+std::unique_ptr<ChatFormat> ChatFormat::fromTemplate(const std::string &chatTemplate, std::string &error,
+    const std::string &bosToken, const std::string &eosToken)
+{
+    if(chatTemplate.empty())
+    {
+        error="no chat template";
+        return nullptr;
+    }
+
+    std::unique_ptr<ChatFormat> format(new ChatFormat());
+    try
+    {
+        format->m_templates.reset(common_chat_templates_init(nullptr, chatTemplate, bosToken, eosToken).release());
+    }
+    catch(const std::exception &e)
+    {
+        error=std::string("the chat template does not compile: ")+e.what();
+        return nullptr;
+    }
+    return format;
+}
+
+bool ChatFormat::explicitTemplate() const
+{
+    return common_chat_templates_was_explicit(m_templates.get());
+}
+
+std::string ChatFormat::source() const
+{
+    return common_chat_templates_source(m_templates.get());
+}
+
+std::unique_ptr<ChatSession> ChatFormat::start(const ChatInputs &inputs, std::string &error) const
+{
+    common_chat_templates_inputs templateInputs;
+    templateInputs.messages=toCommonMessages(inputs.messages);
+    templateInputs.tools=toCommonTools(inputs.tools);
+    templateInputs.parallel_tool_calls=inputs.parallelToolCalls;
+    templateInputs.reasoning_format=COMMON_REASONING_FORMAT_DEEPSEEK;
+    templateInputs.enable_thinking=inputs.enableThinking;
+    templateInputs.grammar=inputs.grammar;
+
+    if(!inputs.jsonSchema.empty())
+    {
+        nlohmann::json schema=nlohmann::json::parse(inputs.jsonSchema, nullptr, false);
+        if(schema.is_discarded())
+        {
+            error="the JSON schema is not JSON";
+            return nullptr;
+        }
+        if(schema.is_object()&&schema.empty())
+            schema["type"]="object";
+        templateInputs.json_schema=schema.dump();
+    }
+    if(!templateInputs.json_schema.empty()&&!inputs.grammar.empty())
+    {
+        error="a JSON schema and a grammar cannot be used together";
+        return nullptr;
+    }
+
+    std::unique_ptr<ChatSession> session(new ChatSession());
+    try
+    {
+        templateInputs.tool_choice=common_chat_tool_choice_parse_oaicompat(toolChoiceJson(inputs.toolChoice),
+            templateInputs.tools);
+        if(!templateInputs.tools.empty()&&!templateInputs.tool_choice.is_none()
+            &&(!templateInputs.grammar.empty()||!templateInputs.json_schema.empty()))
+        {
+            error="a grammar or a JSON schema cannot be used with tools";
+            return nullptr;
+        }
+
+        // The jinja environment is not ours and promises no re-entrancy.
+        std::lock_guard<std::mutex> lock(m_startMutex);
+        session->m_session=std::make_unique<common_chat_session>(m_templates.get(), m_vocab, templateInputs);
+    }
+    catch(const std::exception &e)
+    {
+        error=std::string("the chat template could not be applied: ")+e.what();
+        return nullptr;
+    }
+
+    session->m_prompt=session->m_session->prompt().str();
+    session->m_userGrammar=inputs.grammar;
+    return session;
+}
+
+} // namespace arbiterAI
