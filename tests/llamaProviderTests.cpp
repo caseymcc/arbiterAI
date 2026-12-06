@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <iostream>
 #include <set>
 #include <string>
 
@@ -805,6 +806,35 @@ TEST_F(LlamaSamplingTest, TemperatureZeroIgnoresTheSeed)
         EXPECT_EQ(complete(0.0, seed), greedy)<<"seed "<<seed;
         EXPECT_EQ(scheduled(0.0, seed), greedy)<<"seed "<<seed;
     }
+}
+
+// ─── an architecture newer than b9204 ────────────────────────────────────
+// LFM3_MODEL_PATH: LFM3-1.7B-Q4_K_M (mm ref lfm3-1.7b-gguf), architecture
+// lfm3, which llama.cpp b9204 rejects as unsupported_arch.
+
+static const std::string NEW_ARCH_MODEL_NAME="new-arch-test";
+
+class LlamaNewArchitectureTest : public LlamaReasoningBudgetTest {};
+
+TEST_F(LlamaNewArchitectureTest, Lfm3LoadsAndAnswers)
+{
+    if(!useModel("LFM3_MODEL_PATH", NEW_ARCH_MODEL_NAME))
+        GTEST_SKIP()<<"LFM3_MODEL_PATH not set or file missing";
+    ErrorCode loaded=load(NEW_ARCH_MODEL_NAME, std::nullopt);
+    LoadErrorDetail error=ModelRuntime::instance().getLastLoadError();
+    ASSERT_EQ(loaded, ErrorCode::Success)<<loadFailureReasonToString(error.reason)<<": "<<error.summary;
+
+    CompletionRequest request;
+    request.model=NEW_ARCH_MODEL_NAME;
+    request.max_tokens=64;
+    request.temperature=0.0;
+    request.messages={{"user", "What is 2+2? Answer with just the number."}};
+    CompletionResponse response;
+    ASSERT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+    size_t thinkEnd=response.text.rfind("</think>");
+    std::string answer=thinkEnd==std::string::npos?response.text:response.text.substr(thinkEnd+8);
+    EXPECT_NE(answer.find('4'), std::string::npos)<<response.text;
+    std::cout<<"lfm3 answered: "<<response.text<<std::endl;
 }
 
 } // namespace arbiterAI
