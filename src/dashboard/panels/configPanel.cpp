@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <sstream>
 
 namespace arbiterAI
 {
@@ -105,6 +107,14 @@ std::string intOption(const nlohmann::json &options, const std::string &key)
     return std::to_string(options[key].get<int>());
 }
 
+/// \p value without trailing zeros: 3, 0.75
+std::string formatNumber(double value)
+{
+    std::ostringstream out;
+    out<<value;
+    return out.str();
+}
+
 /// a saved option as the text a row shows; empty when unset
 std::string optionText(const nlohmann::json &options, const std::string &key)
 {
@@ -115,6 +125,13 @@ std::string optionText(const nlohmann::json &options, const std::string &key)
         return value.get<std::string>();
     if(value.is_boolean())
         return value.get<bool>()?"true":"false";
+    if(value.is_array())
+    {
+        std::string list;
+        for(const nlohmann::json &item:value)
+            list+=(list.empty()?"":",")+formatNumber(item.is_number()?item.get<double>():0.0);
+        return list;
+    }
     return value.dump();
 }
 
@@ -127,6 +144,31 @@ std::string defaultLabel(const nlohmann::json &option)
     if(value.is_boolean())
         return std::string("Default (")+(value.get<bool>()?"Enabled":"Disabled")+")";
     return "Default ("+(value.is_string()?value.get<std::string>():value.dump())+")";
+}
+
+/// \p text as numbers separated by "," or "/" (llama.cpp's -ts); false for
+/// anything else
+bool numberList(const std::string &text, std::vector<double> &values)
+{
+    values.clear();
+    std::string item;
+    std::istringstream in(text);
+    while(std::getline(in, item, ','))
+    {
+        std::istringstream parts(item);
+        std::string part;
+        while(std::getline(parts, part, '/'))
+        {
+            part.erase(0, part.find_first_not_of(' '));
+            part.erase(part.find_last_not_of(' ')+1);
+            char *end=nullptr;
+            const double value=std::strtod(part.c_str(), &end);
+            if(part.empty() || *end!='\0')
+                return false;
+            values.push_back(value);
+        }
+    }
+    return !values.empty();
 }
 
 /// \p text as a whole number; false for anything else
@@ -613,6 +655,18 @@ std::string ConfigPanel::setRuntimeOption(size_t index, const std::string &optio
         if(spec->contains("maximum") && parsed>(*spec)["maximum"].get<long long>())
             return "at most "+(*spec)["maximum"].dump();
         options[option]=parsed;
+    }
+    else if(type=="array")
+    {
+        std::vector<double> numbers;
+        if(!numberList(value, numbers))
+            return "numbers separated by commas";
+        for(double number:numbers)
+        {
+            if(spec->contains("minimum") && number<(*spec)["minimum"].get<double>())
+                return "numbers of at least "+(*spec)["minimum"].dump();
+        }
+        options[option]=numbers;
     }
     else
     {

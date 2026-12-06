@@ -7,8 +7,11 @@
 #include "arbiterAI/telemetryCollector.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/inferenceScheduler.h"
+#include "arbiterAI/llamaParams.h"
 
 #include <llama.h>
+#include <spdlog/spdlog.h>
+#include <spdlog/sinks/ringbuffer_sink.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <chrono>
@@ -306,6 +309,151 @@ TEST_F(LlamaProviderTest, ModelSwitching)
 // ─── Config injection tests ──────────────────────────────────────────────
 
 static const std::string INJECTED_MODEL_NAME="injected-qwen-test";
+
+/// The server log lines (ours and llama.cpp's, which are forwarded as
+/// "[llama] ...") while it lives.
+class LogCapture {
+public:
+    LogCapture():m_sink(std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(20000))
+    {
+        m_sink->set_pattern("%v");
+        spdlog::default_logger()->sinks().push_back(m_sink);
+    }
+    ~LogCapture()
+    {
+        std::vector<spdlog::sink_ptr> &sinks=spdlog::default_logger()->sinks();
+        sinks.erase(std::remove(sinks.begin(), sinks.end(), m_sink), sinks.end());
+    }
+    std::string text() const
+    {
+        std::string all;
+        for(const std::string &line:m_sink->last_formatted())
+            all+=line;
+        return all;
+    }
+    /// how many times \p needle occurs
+    size_t count(const std::string &needle) const
+    {
+        const std::string all=text();
+        size_t found=0;
+        for(size_t at=all.find(needle); at!=std::string::npos; at=all.find(needle, at+1))
+            ++found;
+        return found;
+    }
+
+private:
+    std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> m_sink;
+};
+
+class LlamaLoadOptionsTest : public LlamaProviderTest {};
+
+TEST_F(LlamaLoadOptionsTest, EveryLoadOptionShowsInRuntimeOptionsAndTheLoadLog)
+{
+    RuntimeOptions options;
+    options.nBatch=1024;
+    options.nUbatch=256;
+    options.nThreads=3;
+    options.nThreadsBatch=5;
+    options.loadMode="mmap";
+    options.noKvOffload=true;
+    options.splitMode="none";
+    options.mainGpu=0;
+    options.tensorSplit=std::vector<double>{1.0};
+    options.flashAttn=true;
+    options.kvCacheTypeK="q8_0";
+    options.kvCacheTypeV="q8_0";
+
+    LogCapture log;
+    ASSERT_EQ(ModelRuntime::instance().loadModel(MODEL_NAME, "Q4_K_M", 4096, options), ErrorCode::Success);
+    std::cout<<log.text()<<std::endl;
+
+    std::optional<LoadedModel> state=ModelRuntime::instance().getModelState(MODEL_NAME);
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(runtimeOptionsToJson(state->activeOptions), runtimeOptionsToJson(options));
+
+    // our load line
+    EXPECT_EQ(log.count("ngl=99, load_mode=mmap, split_mode=none, main_gpu=0, tensor_split=[1], n_ctx=4096, n_batch=1024, "
+        "n_ubatch=256, n_threads=3, n_threads_batch=5, flash_attn=enabled, type_k=q8_0, type_v=q8_0, swa_full=true, kv_offload=false"), 1u);
+    EXPECT_EQ(log.count("runtime_options="+runtimeOptionsToJson(options).dump()), 1u);
+    // llama.cpp's own
+    EXPECT_EQ(log.count("(load_mode = mmap)"), 1u);
+    EXPECT_EQ(log.count("n_batch               = 1024"), 1u);
+    EXPECT_EQ(log.count("n_ubatch              = 256"), 1u);
+    EXPECT_EQ(log.count("flash_attn            = enabled"), 1u);
+    EXPECT_EQ(log.count("K (q8_0)"), 1u);
+    EXPECT_EQ(log.count("V (q8_0)"), 1u);
+    EXPECT_EQ(log.count("llama_kv_cache:        CPU KV buffer size"), 1u);
+}
+
+TEST_F(LlamaLoadOptionsTest, PinnedUnloadAndLoadKeepFlashAttnAndKvTypes)
+{
+    RuntimeOptions options;
+    options.flashAttn=true;
+    options.kvCacheTypeK="q8_0";
+    options.kvCacheTypeV="q8_0";
+    options.nUbatch=256;
+
+    LogCapture log;
+    ASSERT_EQ(ModelRuntime::instance().loadModel(MODEL_NAME, "Q4_K_M", 4096, options), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().pinModel(MODEL_NAME), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().unloadModel(MODEL_NAME), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().getModelState(MODEL_NAME)->state, ModelState::Ready);
+
+    ASSERT_EQ(ModelRuntime::instance().loadModel(MODEL_NAME, "Q4_K_M", 4096), ErrorCode::Success);
+    std::cout<<log.text()<<std::endl;
+    std::optional<LoadedModel> state=ModelRuntime::instance().getModelState(MODEL_NAME);
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->state, ModelState::Loaded);
+    EXPECT_EQ(runtimeOptionsToJson(state->activeOptions), runtimeOptionsToJson(options));
+
+    // the first context and the recreated one alike
+    EXPECT_EQ(log.count("Recreating the llama context of model '"+MODEL_NAME+"'"), 1u);
+    EXPECT_EQ(log.count("flash_attn            = enabled"), 2u);
+    EXPECT_EQ(log.count("n_ubatch              = 256"), 2u);
+    EXPECT_EQ(log.count("K (q8_0)"), 2u);
+    EXPECT_EQ(log.count("V (q8_0)"), 2u);
+    EXPECT_EQ(log.count("flash_attn=enabled, type_k=q8_0, type_v=q8_0"), 2u);
+    ModelRuntime::instance().unpinModel(MODEL_NAME);
+}
+
+// Each listed type loads, or, where the GPU cannot write it (f8_e4m3 on Vulkan,
+// which llama.cpp would abort the process on), is refused; with the KV cache on
+// the CPU it loads.
+TEST_F(LlamaLoadOptionsTest, EveryKvCacheTypeLoadsOrIsRefused)
+{
+    const RuntimeOptionSpec *spec=findRuntimeOption("kv_cache_type_k");
+    ASSERT_NE(spec, nullptr);
+    int refused=0;
+    for(const std::string &type:spec->validValues)
+    {
+        RuntimeOptions options;
+        options.flashAttn=true;
+        options.kvCacheTypeK=type;
+        options.kvCacheTypeV=type;
+        const bool gpuWrites=deviceWithoutKvCacheType(kvCacheType(type), nullptr).empty();
+
+        LogCapture log;
+        ErrorCode result=ModelRuntime::instance().loadModel(MODEL_NAME, "Q4_K_M", 2048, options);
+        if(gpuWrites)
+        {
+            EXPECT_EQ(result, ErrorCode::Success)<<type;
+            EXPECT_EQ(log.count("K ("+type+")"), 1u)<<type;
+        }
+        else
+        {
+            ++refused;
+            EXPECT_EQ(result, ErrorCode::ModelLoadError)<<type;
+            EXPECT_EQ(ModelRuntime::instance().getLastLoadError().reason, LoadFailureReason::UnsupportedOption)<<type;
+            std::cout<<type<<": "<<ModelRuntime::instance().getLastLoadError().summary<<std::endl;
+
+            options.noKvOffload=true;
+            EXPECT_EQ(ModelRuntime::instance().loadModel(MODEL_NAME, "Q4_K_M", 2048, options), ErrorCode::Success)<<type;
+            EXPECT_EQ(log.count("K ("+type+")"), 1u)<<type;
+        }
+        ModelRuntime::instance().unloadModel(MODEL_NAME);
+    }
+    std::cout<<refused<<" of "<<spec->validValues.size()<<" types refused on the GPU"<<std::endl;
+}
 
 class LlamaConfigInjectionTest : public ::testing::Test {
 protected:

@@ -45,7 +45,8 @@ enum class LoadFailureReason {
     ContextTooLarge,    // requested context exceeds model or hardware limits
     UnsupportedArch,    // model architecture not supported by this llama.cpp build
     BackendError,       // llama.cpp internal error
-    VulkanDeviceLost    // Vulkan device lost — GPU driver reset or hung pipeline
+    VulkanDeviceLost,   // Vulkan device lost — GPU driver reset or hung pipeline
+    UnsupportedOption   // a runtime option the chosen devices cannot honour (e.g. a KV cache type)
 };
 
 /// Convert a LoadFailureReason to a stable, snake_case string for API responses.

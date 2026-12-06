@@ -4,6 +4,7 @@
 #include "arbiterAI/telemetryCollector.h"
 #include "arbiterAI/storageManager.h"
 #include "arbiterAI/providers/llama.h"
+#include "arbiterAI/llamaParams.h"
 
 #include <llama.h>
 #include <ggml.h>
@@ -18,7 +19,7 @@
 namespace arbiterAI
 {
 
-/// Re-resolves the options that apply per request (today reasoning_budget) on
+/// Re-resolves the live options (the registry's RuntimeOptionApply::Live) on
 /// a model that is already loaded: the model config merged with this load
 /// call's override.  Load-time options keep the values the model loaded with.
 static void refreshInferenceOptions(const std::string &model, LoadedModel &entry,
@@ -31,29 +32,11 @@ static void refreshInferenceOptions(const std::string &model, LoadedModel &entry
     RuntimeOptions resolved=modelInfo->runtimeOptions;
     resolved.mergeFrom(optionsOverride);
 
-    if(resolved.reasoningBudget!=entry.activeOptions.reasoningBudget)
-    {
-        spdlog::info("Model '{}': reasoning_budget is now {}", model,
-            resolved.reasoningBudget.has_value()?std::to_string(resolved.reasoningBudget.value()):"unset");
-    }
-    entry.activeOptions.reasoningBudget=resolved.reasoningBudget;
-}
-
-/// Map a string KV cache type name to the corresponding ggml_type enum value.
-/// Returns GGML_TYPE_COUNT if the string is not recognized.
-static ggml_type parseGgmlType(const std::string &name)
-{
-    if(name=="f32")  return GGML_TYPE_F32;
-    if(name=="f16")  return GGML_TYPE_F16;
-    if(name=="bf16") return GGML_TYPE_BF16;
-    if(name=="q8_0") return GGML_TYPE_Q8_0;
-    if(name=="q4_0") return GGML_TYPE_Q4_0;
-    if(name=="q4_1") return GGML_TYPE_Q4_1;
-    if(name=="q5_0") return GGML_TYPE_Q5_0;
-    if(name=="q5_1") return GGML_TYPE_Q5_1;
-
-    spdlog::warn("Unknown ggml type '{}', ignoring", name);
-    return GGML_TYPE_COUNT;
+    RuntimeOptions updated=entry.activeOptions;
+    updated.takeLiveOptions(resolved);
+    if(runtimeOptionsToJson(updated)!=runtimeOptionsToJson(entry.activeOptions))
+        spdlog::info("Model '{}': runtime_options are now {}", model, runtimeOptionsToJson(updated).dump());
+    entry.activeOptions=updated;
 }
 
 ModelRuntime &ModelRuntime::instance()
@@ -204,6 +187,7 @@ const char *loadFailureReasonToString(LoadFailureReason reason)
         case LoadFailureReason::UnsupportedArch:   return "unsupported_arch";
         case LoadFailureReason::BackendError:      return "backend_error";
         case LoadFailureReason::VulkanDeviceLost:  return "vulkan_device_lost";
+        case LoadFailureReason::UnsupportedOption: return "unsupported_option";
         default:                                   return "unknown";
     }
 }
@@ -432,10 +416,11 @@ ErrorCode ModelRuntime::loadModel(
             // If llama model is in RAM but context was freed, recreate context
             if(it->second.llamaModel&&!it->second.llamaCtx)
             {
-                llama_context_params cparams=llama_context_default_params();
-                cparams.n_ctx=it->second.contextSize;
-                cparams.n_threads=std::thread::hardware_concurrency();
-                cparams.n_threads_batch=std::thread::hardware_concurrency();
+                // the options the model loaded with, as a fresh load builds them
+                llama_context_params cparams=buildContextParams(it->second.activeOptions,
+                    static_cast<uint32_t>(it->second.contextSize));
+                spdlog::info("Recreating the llama context of model '{}' ({})", model,
+                    describeLlamaParams(llama_model_default_params(), cparams));
 
                 it->second.llamaCtx=llama_init_from_model(it->second.llamaModel, cparams);
                 if(!it->second.llamaCtx)
@@ -1771,21 +1756,16 @@ ErrorCode ModelRuntime::loadLlamaModel(
         // Start capturing llama.cpp log output for diagnostics
         beginLlamaLogCapture();
 
-        llama_model_params mparams=llama_model_default_params();
-        mparams.n_gpu_layers=options.nGpuLayers.value_or(99);
-
-        // Unset keeps upstream's auto mode, which maps the file unless a
-        // device lacks mmap support.
-        if(options.noMmap.has_value())
-            mparams.load_mode=options.noMmap.value()?LLAMA_LOAD_MODE_NONE:LLAMA_LOAD_MODE_MMAP;
+        std::vector<float> tensorSplit;
+        llama_model_params mparams=buildModelParams(options, tensorSplit);
 
         // On UMA/iGPU systems (e.g. AMD APUs), mmap causes model tensors to be
         // imported as host-visible "CPU_Mapped" buffers via VK_EXT_external_memory_host
         // instead of being allocated as device-local memory. This bypasses the Vulkan
         // backend's normal allocation path and results in dramatically slower GPU access.
         // Auto-disable mmap when any active GPU is a unified-memory device, unless
-        // the user explicitly set no_mmap=false.
-        if(!options.noMmap.has_value())
+        // the user explicitly set load_mode (or its no_mmap alias).
+        if(!options.resolvedLoadMode().has_value())
         {
             std::vector<GpuInfo> gpus=HardwareDetector::instance().getGpus();
 
@@ -1990,6 +1970,28 @@ ErrorCode ModelRuntime::loadLlamaModel(
             }
         }
 
+        // llama.cpp aborts the process on a KV cache its devices cannot write
+        // (f8_e4m3 on Vulkan): refuse such a load instead
+        if(!options.noKvOffload.value_or(false)&&mparams.n_gpu_layers!=0)
+        {
+            for(const std::optional<std::string> &type:{options.kvCacheTypeK, options.kvCacheTypeV})
+            {
+                if(!type.has_value()||kvCacheType(type.value())==GGML_TYPE_COUNT)
+                    continue;
+                std::string device=deviceWithoutKvCacheType(kvCacheType(type.value()), mparams.devices);
+                if(device.empty())
+                    continue;
+                endLlamaLogCapture();
+                m_lastLoadError=LoadErrorDetail{};
+                m_lastLoadError.reason=LoadFailureReason::UnsupportedOption;
+                m_lastLoadError.summary="KV cache type '"+type.value()+"' is not supported by "+device;
+                m_lastLoadError.suggestion="Choose another kv_cache_type_k/kv_cache_type_v, or set no_kv_offload to keep the KV cache on the CPU.";
+                m_lastLoadError.action="change_runtime_options";
+                spdlog::error("Not loading model '{}': {}", model, m_lastLoadError.summary);
+                return ErrorCode::ModelLoadError;
+            }
+        }
+
         llama_model *llamaModel=llama_model_load_from_file(filePath.c_str(), mparams);
         if(!llamaModel)
         {
@@ -2042,41 +2044,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
             actualContext=maxHardwareContext;
         }
 
-        llama_context_params cparams=llama_context_default_params();
-        cparams.n_ctx=static_cast<uint32_t>(actualContext);
-        cparams.n_threads=std::thread::hardware_concurrency();
-        cparams.n_threads_batch=std::thread::hardware_concurrency();
-
-        // Apply runtime options to context params
-        if(options.flashAttn.has_value())
-        {
-            cparams.flash_attn_type=options.flashAttn.value()
-                ?LLAMA_FLASH_ATTN_TYPE_ENABLED
-                :LLAMA_FLASH_ATTN_TYPE_DISABLED;
-        }
-
-        if(options.kvCacheTypeK.has_value())
-        {
-            ggml_type kType=parseGgmlType(options.kvCacheTypeK.value());
-            if(kType!=GGML_TYPE_COUNT)
-            {
-                cparams.type_k=kType;
-            }
-        }
-
-        if(options.kvCacheTypeV.has_value())
-        {
-            ggml_type vType=parseGgmlType(options.kvCacheTypeV.value());
-            if(vType!=GGML_TYPE_COUNT)
-            {
-                cparams.type_v=vType;
-            }
-        }
-
-        if(options.swaFull.has_value())
-        {
-            cparams.swa_full=options.swaFull.value();
-        }
+        llama_context_params cparams=buildContextParams(options, static_cast<uint32_t>(actualContext));
 
         llama_context *llamaCtx=llama_init_from_model(llamaModel, cparams);
         if(!llamaCtx)
@@ -2127,11 +2095,9 @@ ErrorCode ModelRuntime::loadLlamaModel(
         // Parse per-device buffer allocations from llama.cpp log output
         parseDeviceAllocations(entry, capturedLog);
 
-        spdlog::info("llama.cpp model loaded: {} (context={}, maxContext={}, ngl={}, flash_attn={}, load_mode={}, backend_filter={})",
+        spdlog::info("llama.cpp model loaded: {} (context={}, maxContext={}, {}, backend_filter={}) runtime_options={}",
             model, entry.contextSize, entry.maxContextSize,
-            options.nGpuLayers.value_or(99),
-            options.flashAttn.has_value()?(options.flashAttn.value()?"enabled":"disabled"):"auto",
-            llama_load_mode_name(mparams.load_mode),
+            describeLlamaParams(mparams, cparams),
             backendPriority.empty()?"all":[&]()
             {
                 std::string s;
@@ -2141,7 +2107,8 @@ ErrorCode ModelRuntime::loadLlamaModel(
                     s+=p;
                 }
                 return s;
-            }());
+            }(),
+            runtimeOptionsToJson(options).dump());
         return ErrorCode::Success;
     }
 

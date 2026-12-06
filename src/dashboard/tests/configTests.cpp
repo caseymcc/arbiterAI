@@ -261,13 +261,15 @@ nlohmann::json editEveryRuntimeOption(ConfigPanel &panel, size_t index)
         }
         else
         {
-            value=type=="integer"?"7":"blk\\.0\\.ffn_up.*=CPU";
+            value=type=="integer"?"7":(type=="array"?"3,1":"blk\\.0\\.ffn_up.*=CPU");
             entry.runtimeFields.at(name)->setText(value);
         }
         if(type=="boolean")
             expected[name]=value=="true";
         else if(type=="integer")
             expected[name]=std::stoi(value);
+        else if(type=="array")
+            expected[name]={3.0, 1.0};
         else
             expected[name]=value;
     }
@@ -278,8 +280,8 @@ TEST_F(ConfigTest, RuntimeOptionRowsComeFromTheCatalog)
 {
     nlohmann::json catalog=loadFixture("runtimeOptions.json");
     // an option the dashboard has never heard of gets a row too
-    catalog["runtime_options"].push_back({{"name", "n_batch"}, {"label", "Batch Size"}, {"type", "integer"},
-        {"apply", "load"}, {"description", "Logical batch size."}, {"default", 2048}, {"minimum", 1}});
+    catalog["runtime_options"].push_back({{"name", "future_option"}, {"label", "Future Option"}, {"type", "integer"},
+        {"apply", "load"}, {"description", "An option a later server adds."}, {"default", 2048}, {"minimum", 1}});
     m_data.setJson("/api/runtime-options", catalog);
     start("/dashboard/config");
 
@@ -310,8 +312,8 @@ TEST_F(ConfigTest, RuntimeOptionRowsComeFromTheCatalog)
             }
         }
     }
-    EXPECT_EQ(config().entries()[0].runtimeFields.at("n_batch")->getText(), "");
-    EXPECT_EQ(config().entries()[0].runtimeFields.at("n_batch")->getPlaceholder(), "Default (2048)");
+    EXPECT_EQ(config().entries()[0].runtimeFields.at("future_option")->getText(), "");
+    EXPECT_EQ(config().entries()[0].runtimeFields.at("future_option")->getPlaceholder(), "Default (2048)");
     EXPECT_EQ(rowLabel(config().entries()[0].runtimeChoices.at("kv_cache_type_k")), "KV Cache (K)");
 }
 
@@ -356,6 +358,26 @@ TEST_F(ConfigTest, AnInvalidNumberIsNotSavedAndShowsWhy)
 
     layers->setText("");
     EXPECT_FALSE(saved().contains("n_gpu_layers"));
+}
+
+TEST_F(ConfigTest, ATensorSplitIsSavedAsAListOfNumbers)
+{
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    saved["startup_models"][1]["runtime_options"]["tensor_split"]={0.75, 0.25};
+    m_data.setJson("/api/server/config", saved);
+    start("/dashboard/config");
+    gweni::controls::TextBox *split=config().entries()[1].runtimeFields.at("tensor_split");
+    EXPECT_EQ(split->getText(), "0.75,0.25");
+    auto options=[this]() { return config().configBody()["startup_models"][1]["runtime_options"]; };
+
+    split->setText("3/1, 2");
+    EXPECT_EQ(options()["tensor_split"], nlohmann::json({3.0, 1.0, 2.0}));
+
+    split->setText("3,x");
+    EXPECT_EQ(options()["tensor_split"], nlohmann::json({3.0, 1.0, 2.0}));
+    EXPECT_EQ(split->getToolTipText(), "Tensor Split must be numbers separated by commas");
+    split->setText("1,-1");
+    EXPECT_EQ(split->getToolTipText(), "Tensor Split must be numbers of at least 0");
 }
 
 TEST_F(ConfigTest, AMissingCatalogSaysSoAndIsAskedAgain)

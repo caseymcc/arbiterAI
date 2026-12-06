@@ -24,9 +24,25 @@ struct RuntimeOptions {
     std::optional<int> nGpuLayers;
     std::optional<std::string> overrideTensor;
     std::optional<bool> vulkanNoHostVisibleVram;
+    std::optional<int> nBatch;
+    std::optional<int> nUbatch;
+    std::optional<int> nThreads;
+    std::optional<int> nThreadsBatch;
+    std::optional<std::string> loadMode;
+    std::optional<bool> noKvOffload;
+    std::optional<std::string> splitMode;
+    std::optional<std::vector<double>> tensorSplit;
+    std::optional<int> mainGpu;
 
     /// Merge another set of options on top of this one (override only non-empty fields).
     void mergeFrom(const RuntimeOptions &other);
+    /// Take \p other's value of every live option (set or unset); load-time
+    /// options keep theirs.
+    void takeLiveOptions(const RuntimeOptions &other);
+
+    /// load_mode, or the no_mmap alias (true: "none", false: "mmap") when
+    /// load_mode is unset; nullopt when neither is set.
+    std::optional<std::string> resolvedLoadMode() const;
 };
 
 enum class RuntimeOptionApply
@@ -38,7 +54,8 @@ enum class RuntimeOptionApply
 using RuntimeOptionField=std::variant<
     std::optional<bool> RuntimeOptions::*,
     std::optional<int> RuntimeOptions::*,
-    std::optional<std::string> RuntimeOptions::*>;
+    std::optional<std::string> RuntimeOptions::*,
+    std::optional<std::vector<double>> RuntimeOptions::*>;
 
 struct RuntimeOptionSpec {
     std::string name;                       ///< JSON name
@@ -47,11 +64,11 @@ struct RuntimeOptionSpec {
     RuntimeOptionApply apply;
     nlohmann::json defaultValue;            ///< null: llama.cpp / the model decides
     std::vector<std::string> validValues;   ///< strings only; empty = any
-    std::optional<int> minimum;             ///< integers only
-    std::optional<int> maximum;             ///< integers only
+    std::optional<int> minimum;             ///< integers, and each number of a list
+    std::optional<int> maximum;             ///< integers, and each number of a list
     std::string description;
 
-    /// JSON Schema type name: "boolean", "integer" or "string".
+    /// JSON Schema type name: "boolean", "integer", "string" or "array" (of numbers).
     std::string typeName() const;
 };
 

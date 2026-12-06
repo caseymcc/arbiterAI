@@ -24,6 +24,8 @@ nlohmann::json sampleOptions()
             sample[spec.name]=true;
         else if(type=="integer")
             sample[spec.name]=spec.minimum.value_or(0)+1;
+        else if(type=="array")
+            sample[spec.name]={0.75, 0.25};
         else
             sample[spec.name]=spec.validValues.empty()?"sample":spec.validValues.back();
     }
@@ -110,7 +112,12 @@ TEST_F(RuntimeOptionsRegistryTest, InvalidValuesAreRejected)
     std::vector<nlohmann::json> invalid={
         {{"flash_attn", "yes"}},
         {{"kv_cache_type_k", "q9_9"}},
-        {{"reasoning_budget", -1}},
+        {{"reasoning_budget", -2}},
+        {{"load_mode", "mmap+mlock"}},
+        {{"tensor_split", {1, "x"}}},
+        {{"tensor_split", {1, -0.5}}},
+        {{"tensor_split", 3}},
+        {{"n_batch", 0}},
         {{"n_gpu_layers", 1.5}},
         {{"override_tensor", 3}}
     };
@@ -131,6 +138,39 @@ TEST_F(RuntimeOptionsRegistryTest, ValidOptionsSurviveAnInvalidNeighbour)
     EXPECT_FALSE(parseRuntimeOptions({{"flash_attn", false}, {"unlisted_option", 1}}, opts, errors));
     ASSERT_EQ(errors.size(), 1u);
     EXPECT_EQ(opts.flashAttn, std::optional<bool>(false));
+}
+
+TEST_F(RuntimeOptionsRegistryTest, NoMmapIsAnAliasOfLoadModeAndLoadModeWins)
+{
+    RuntimeOptions opts;
+    EXPECT_EQ(opts.resolvedLoadMode(), std::nullopt);
+    opts.noMmap=true;
+    EXPECT_EQ(opts.resolvedLoadMode(), std::optional<std::string>("none"));
+    opts.noMmap=false;
+    EXPECT_EQ(opts.resolvedLoadMode(), std::optional<std::string>("mmap"));
+    opts.loadMode="mlock";
+    EXPECT_EQ(opts.resolvedLoadMode(), std::optional<std::string>("mlock"));
+}
+
+TEST_F(RuntimeOptionsRegistryTest, TakeLiveOptionsLeavesTheLoadTimeOptions)
+{
+    RuntimeOptions active;
+    active.flashAttn=true;
+    active.nBatch=1024;
+    active.reasoningBudget=4096;
+
+    RuntimeOptions resolved;
+    resolved.flashAttn=false;
+    resolved.nBatch=256;
+    active.takeLiveOptions(resolved);
+    EXPECT_EQ(active.flashAttn, std::optional<bool>(true));
+    EXPECT_EQ(active.nBatch, std::optional<int>(1024));
+    // a live option the new resolution leaves unset is unset
+    EXPECT_EQ(active.reasoningBudget, std::nullopt);
+
+    resolved.reasoningBudget=0;
+    active.takeLiveOptions(resolved);
+    EXPECT_EQ(active.reasoningBudget, std::optional<int>(0));
 }
 
 TEST_F(RuntimeOptionsRegistryTest, CatalogListsEveryRegisteredOption)

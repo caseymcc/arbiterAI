@@ -19,9 +19,11 @@
         "f32",
         "f16",
         "bf16",
+        "f8_e4m3",
         "q8_0",
         "q4_0",
         "q4_1",
+        "iq4_nl",
         "q5_0",
         "q5_1"
       ]
@@ -37,17 +39,19 @@
         "f32",
         "f16",
         "bf16",
+        "f8_e4m3",
         "q8_0",
         "q4_0",
         "q4_1",
+        "iq4_nl",
         "q5_0",
         "q5_1"
       ]
     },
     {
       "apply": "load",
-      "default": false,
-      "description": "Disable memory-mapped file I/O (--no-mmap). Required for some models/systems.",
+      "default": null,
+      "description": "Alias of load_mode (--no-mmap): true is load_mode none, false is mmap. load_mode wins when both are set.",
       "label": "No mmap",
       "name": "no_mmap",
       "type": "boolean"
@@ -55,9 +59,9 @@
     {
       "apply": "live",
       "default": null,
-      "description": "Token budget for the <think> block of local models with single-token <think>/</think> (a no-op for other models and harmony). Unset: unlimited; 0: thinking off; N: the block is closed after N tokens. Applies live on a load call to a loaded model.",
+      "description": "Token budget for the <think> block of local models with single-token <think>/</think> (a no-op for other models and harmony). Unset or -1: unlimited; 0: thinking off; N: the block is closed after N tokens. Applies live on a load call to a loaded model.",
       "label": "Reasoning Budget",
-      "minimum": 0,
+      "minimum": -1,
       "name": "reasoning_budget",
       "type": "integer"
     },
@@ -93,6 +97,99 @@
       "label": "No Host-Visible VRAM",
       "name": "vulkan_no_host_visible_vram",
       "type": "boolean"
+    },
+    {
+      "apply": "load",
+      "default": 2048,
+      "description": "Logical maximum batch size (-b): the most prompt tokens submitted in one decode call.",
+      "label": "Batch Size",
+      "minimum": 1,
+      "name": "n_batch",
+      "type": "integer"
+    },
+    {
+      "apply": "load",
+      "default": 512,
+      "description": "Physical maximum batch size (-ub): the most tokens computed at once. Larger uses more compute buffer memory.",
+      "label": "Micro-batch Size",
+      "minimum": 1,
+      "name": "n_ubatch",
+      "type": "integer"
+    },
+    {
+      "apply": "load",
+      "default": null,
+      "description": "CPU threads for generation (-t). Unset: all CPU cores.",
+      "label": "Threads",
+      "minimum": 1,
+      "name": "n_threads",
+      "type": "integer"
+    },
+    {
+      "apply": "load",
+      "default": null,
+      "description": "CPU threads for prompt and batch processing (-tb). Unset: all CPU cores.",
+      "label": "Batch Threads",
+      "minimum": 1,
+      "name": "n_threads_batch",
+      "type": "integer"
+    },
+    {
+      "apply": "load",
+      "default": null,
+      "description": "How the model file is loaded (--load-mode): auto (mmap unless a device lacks it), none, mmap, mlock (keep in RAM), mmap_mlock, direct_io. Unset: auto, except that a unified-memory GPU uses none.",
+      "label": "Load Mode",
+      "name": "load_mode",
+      "type": "string",
+      "valid_values": [
+        "auto",
+        "none",
+        "mmap",
+        "mlock",
+        "mmap_mlock",
+        "direct_io"
+      ]
+    },
+    {
+      "apply": "load",
+      "default": false,
+      "description": "Keep the KV cache and the KQV ops on the CPU (-nkvo).",
+      "label": "No KV Offload",
+      "name": "no_kv_offload",
+      "type": "boolean"
+    },
+    {
+      "apply": "load",
+      "default": "layer",
+      "description": "How the model is split across several GPUs (-sm): none (main_gpu only), layer, row, tensor (experimental).",
+      "label": "Split Mode",
+      "name": "split_mode",
+      "type": "string",
+      "valid_values": [
+        "none",
+        "layer",
+        "row",
+        "tensor"
+      ]
+    },
+    {
+      "apply": "load",
+      "default": null,
+      "description": "Proportion of the model offloaded to each GPU (-ts), e.g. [3, 1].",
+      "items": "number",
+      "label": "Tensor Split",
+      "minimum": 0,
+      "name": "tensor_split",
+      "type": "array"
+    },
+    {
+      "apply": "load",
+      "default": 0,
+      "description": "The GPU, among those the model loads on, for the whole model with split_mode none, or for intermediate results and KV with row (-mg).",
+      "label": "Main GPU",
+      "minimum": 0,
+      "name": "main_gpu",
+      "type": "integer"
     }
   ],
   "backend_priority": {

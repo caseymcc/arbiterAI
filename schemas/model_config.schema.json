@@ -279,9 +279,11 @@
                   "f32",
                   "f16",
                   "bf16",
+                  "f8_e4m3",
                   "q8_0",
                   "q4_0",
                   "q4_1",
+                  "iq4_nl",
                   "q5_0",
                   "q5_1"
                 ],
@@ -294,13 +296,39 @@
                   "f32",
                   "f16",
                   "bf16",
+                  "f8_e4m3",
                   "q8_0",
                   "q4_0",
                   "q4_1",
+                  "iq4_nl",
                   "q5_0",
                   "q5_1"
                 ],
                 "type": "string"
+              },
+              "load_mode": {
+                "description": "How the model file is loaded (--load-mode): auto (mmap unless a device lacks it), none, mmap, mlock (keep in RAM), mmap_mlock, direct_io. Unset: auto, except that a unified-memory GPU uses none.",
+                "enum": [
+                  "auto",
+                  "none",
+                  "mmap",
+                  "mlock",
+                  "mmap_mlock",
+                  "direct_io"
+                ],
+                "type": "string"
+              },
+              "main_gpu": {
+                "default": 0,
+                "description": "The GPU, among those the model loads on, for the whole model with split_mode none, or for intermediate results and KV with row (-mg).",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "n_batch": {
+                "default": 2048,
+                "description": "Logical maximum batch size (-b): the most prompt tokens submitted in one decode call.",
+                "minimum": 1,
+                "type": "integer"
               },
               "n_gpu_layers": {
                 "default": 99,
@@ -308,9 +336,29 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "no_mmap": {
+              "n_threads": {
+                "description": "CPU threads for generation (-t). Unset: all CPU cores.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "n_threads_batch": {
+                "description": "CPU threads for prompt and batch processing (-tb). Unset: all CPU cores.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "n_ubatch": {
+                "default": 512,
+                "description": "Physical maximum batch size (-ub): the most tokens computed at once. Larger uses more compute buffer memory.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "no_kv_offload": {
                 "default": false,
-                "description": "Disable memory-mapped file I/O (--no-mmap). Required for some models/systems.",
+                "description": "Keep the KV cache and the KQV ops on the CPU (-nkvo).",
+                "type": "boolean"
+              },
+              "no_mmap": {
+                "description": "Alias of load_mode (--no-mmap): true is load_mode none, false is mmap. load_mode wins when both are set.",
                 "type": "boolean"
               },
               "override_tensor": {
@@ -318,13 +366,32 @@
                 "type": "string"
               },
               "reasoning_budget": {
-                "description": "Token budget for the <think> block of local models with single-token <think>/</think> (a no-op for other models and harmony). Unset: unlimited; 0: thinking off; N: the block is closed after N tokens. Applies live on a load call to a loaded model.",
-                "minimum": 0,
+                "description": "Token budget for the <think> block of local models with single-token <think>/</think> (a no-op for other models and harmony). Unset or -1: unlimited; 0: thinking off; N: the block is closed after N tokens. Applies live on a load call to a loaded model.",
+                "minimum": -1,
                 "type": "integer"
+              },
+              "split_mode": {
+                "default": "layer",
+                "description": "How the model is split across several GPUs (-sm): none (main_gpu only), layer, row, tensor (experimental).",
+                "enum": [
+                  "none",
+                  "layer",
+                  "row",
+                  "tensor"
+                ],
+                "type": "string"
               },
               "swa_full": {
                 "description": "Use full-size sliding window attention cache (--swa-full).",
                 "type": "boolean"
+              },
+              "tensor_split": {
+                "description": "Proportion of the model offloaded to each GPU (-ts), e.g. [3, 1].",
+                "items": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "type": "array"
               },
               "vulkan_no_host_visible_vram": {
                 "default": false,

@@ -170,6 +170,8 @@ if(ARBITERAI_ENABLE_LLAMA)
     list(APPEND arbiterai_src
         ./src/arbiterAI/modelRuntime.h
         ./src/arbiterAI/modelRuntime.cpp
+        ./src/arbiterAI/llamaParams.h
+        ./src/arbiterAI/llamaParams.cpp
         ./src/arbiterAI/inferenceScheduler.h
         ./src/arbiterAI/inferenceScheduler.cpp
         ./src/arbiterAI/providers/llama.h
@@ -330,6 +332,7 @@ endif()
     if(ARBITERAI_ENABLE_LLAMA)
         target_sources(arbiterai_tests PRIVATE
             tests/modelRuntimeTests.cpp
+            tests/llamaParamsTests.cpp
             tests/llamaProviderTests.cpp
             tests/inferenceSchedulerTests.cpp
         )
