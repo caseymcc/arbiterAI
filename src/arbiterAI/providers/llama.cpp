@@ -7,8 +7,11 @@
 #include "arbiterAI/telemetryCollector.h"
 
 #include <llama.h>
+#include <mtmd.h>
+#include <mtmd-helper.h>
 #include <spdlog/spdlog.h>
 
+#include <atomic>
 #include <chrono>
 #include <algorithm>
 #include <mutex>
@@ -864,218 +867,37 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
     double &promptTimeMs, double &generationTimeMs,
     std::function<void(const ChatDelta &)> deltaCallback)
 {
-    const llama_vocab *vocab=llama_model_get_vocab(model);
-    bool harmonyMode=(modelInfo.apiFormat=="harmony");
     std::optional<int> reasoningBudget=ModelRuntime::instance().getActiveOptions(request.model).reasoningBudget;
 
     std::string prompt;
     std::vector<llama_token> tokensList;
+    MultimodalPrompt multimodal;
     std::shared_ptr<ChatSession> chatSession;
-    ErrorCode tokenizeResult=tokenizePrompt(model, request, modelInfo, reasoningBudget, tokensList, prompt, &chatSession);
+    ErrorCode tokenizeResult=hasImageContent(request.messages)
+        ?tokenizeMultimodalPrompt(model, ModelRuntime::instance().getMtmdContext(request.model), request, modelInfo,
+            reasoningBudget, multimodal, prompt, &chatSession)
+        :tokenizePrompt(model, request, modelInfo, reasoningBudget, tokensList, prompt, &chatSession);
     if(tokenizeResult!=ErrorCode::Success)
     {
         return tokenizeResult;
     }
-    ChatSession *session=chatSession.get();
-    int nTokens=static_cast<int>(tokensList.size());
-    promptTokens=nTokens;
 
-    std::vector<int32_t> *kvRecord=ModelRuntime::instance().kvCacheTokens(request.model);
-    int reusedTokens=prepareKvCache(ctx, request, tokensList, kvRecord);
-
-    int nBatch=static_cast<int>(llama_n_batch(ctx));
-    llama_batch batch=llama_batch_init(std::max(nBatch, 512), 0, 1);
-
-    // Process prompt (timed) — chunk into n_batch-sized pieces, skipping any
-    // prefix already in the KV cache
-    std::chrono::steady_clock::time_point promptStart=std::chrono::steady_clock::now();
-
-    for(int start=reusedTokens; start<nTokens; start+=nBatch)
+    ErrorCode code=runInferenceWithTokens(model, ctx, request, modelInfo,
+        multimodal.valid()?multimodal.textTokens():tokensList, reasoningBudget, chatSession.get(),
+        result, promptTokens, completionTokens, promptTimeMs, generationTimeMs, deltaCallback,
+        nullptr, multimodal.valid()?&multimodal:nullptr);
+    if(code!=ErrorCode::Success)
     {
-        int chunkSize=std::min(nBatch, nTokens-start);
-        bool isLastChunk=(start+chunkSize>=nTokens);
-
-        batch.n_tokens=chunkSize;
-        for(int32_t i=0; i<chunkSize; i++)
-        {
-            batch.token[i]=tokensList[start+i];
-            batch.pos[i]=start+i;
-            batch.n_seq_id[i]=1;
-            batch.seq_id[i][0]=0;
-            batch.logits[i]=0;
-        }
-        // Only request logits for the very last token of the prompt
-        if(isLastChunk)
-        {
-            batch.logits[chunkSize-1]=1;
-        }
-
-        int decodeResult=llama_decode(ctx, batch);
-        if(decodeResult!=0)
-        {
-            spdlog::error("[llama] llama_decode failed during prompt processing (chunk at offset {}, chunkSize={}, totalTokens={}, result={})",
-                start, chunkSize, nTokens, decodeResult);
-            m_lastErrorDetail="llama backend failed to process the prompt (llama_decode result="
-                +std::to_string(decodeResult)+", "+std::to_string(nTokens)
-                +" prompt tokens) — the context may exceed the model/hardware limit or the GPU backend errored";
-            llama_batch_free(batch);
-            return ErrorCode::GenerationError;
-        }
+        return code;
     }
 
-    std::chrono::steady_clock::time_point promptEnd=std::chrono::steady_clock::now();
-    promptTimeMs=std::chrono::duration<double, std::milli>(promptEnd-promptStart).count();
-
-    int maxOutputTokens=request.max_tokens.value_or(modelInfo.maxOutputTokens);
-
-    // Harmony mode models use internal reasoning tokens that are hidden from the client.
-    // The client's max_tokens should apply to visible output, so we need extra headroom
-    // for the analysis channel. Apply a multiplier to ensure the model can complete both
-    // reasoning and the final response.
-    if(harmonyMode)
-    {
-        int minHarmonyTokens=std::max(maxOutputTokens*8, 16384);
-        maxOutputTokens=std::min(minHarmonyTokens, modelInfo.maxOutputTokens>0?modelInfo.maxOutputTokens:131072);
-    }
-
-    int nCur=nTokens;
-    completionTokens=0;
-    std::vector<int32_t> generatedInKv;
-
-    LlamaSampler sampler(model, request, ModelRuntime::instance().getActiveOptions(request.model), session, reasoningBudget);
-    if(!sampler.valid())
-    {
-        m_lastErrorDetail=sampler.error();
-        llama_batch_free(batch);
-        return ErrorCode::InvalidRequest;
-    }
-
-    for(const llama_token &token:tokensList)
-    {
-        sampler.accept(token, false);
-    }
-
-    // Generation loop (timed)
-    std::chrono::steady_clock::time_point genStart=std::chrono::steady_clock::now();
-
-    // For harmony mode, look up special stop token IDs
-    llama_token harmonyCallToken=-1;
-    llama_token harmonyReturnToken=-1;
-    if(harmonyMode)
-    {
-        // Try to find <|call|> and <|return|> tokens by tokenizing them
-        llama_token buf[4];
-        int n;
-
-        n=llama_tokenize(vocab, "<|call|>", 8, buf, 4, false, true);
-        if(n==1) harmonyCallToken=buf[0];
-
-        n=llama_tokenize(vocab, "<|return|>", 10, buf, 4, false, true);
-        if(n==1) harmonyReturnToken=buf[0];
-
-        spdlog::debug("[llama] harmony stop tokens: <|call|>={}, <|return|>={}",
-            harmonyCallToken, harmonyReturnToken);
-    }
-
-    ReplyWriter writer(session, request, modelInfo, result, deltaCallback);
-
-    // a break below is a stop; running out of the loop is max_tokens
-    m_lastFinishReason="length";
-    for(int i=0; i<maxOutputTokens; ++i)
-    {
-        llama_token nextToken=sampler.sample(ctx);
-        sampler.accept(nextToken, true);
-
-        // Check harmony-specific stop tokens BEFORE generic EOG check,
-        // because <|return|> and <|call|> are marked as EOG in the vocab
-        // but we need to handle them specially in harmony mode.
-        if(harmonyMode)
-        {
-            if(nextToken==harmonyCallToken||nextToken==harmonyReturnToken)
-            {
-                // Append the special token text so the output parser can detect it
-                if(nextToken==harmonyCallToken)
-                    writer.write("<|call|>", nextToken);
-                completionTokens++;
-                m_lastFinishReason="stop";
-                break;
-            }
-        }
-
-        // Check for end of sequence (skip harmony-handled tokens)
-        if(llama_vocab_is_eog(vocab, nextToken))
-        {
-            if(harmonyMode)
-            {
-                spdlog::info("[llama] harmony EOG hit: token={}", nextToken);
-            }
-            m_lastFinishReason="stop";
-            break;
-        }
-
-        // special: the template's parser (and harmony's) reads control tokens' text
-        std::string tokenText=tokenPiece(vocab, nextToken, harmonyMode||session);
-        bool stopFound=false;
-        if(!tokenText.empty())
-        {
-            completionTokens++;
-            stopFound=writer.write(tokenText, nextToken);
-        }
-
-        if(stopFound)
-        {
-            m_lastFinishReason="stop";
-            break;
-        }
-
-        // Prepare next batch
-        batch.n_tokens=1;
-        batch.token[0]=nextToken;
-        batch.pos[0]=nCur;
-        batch.n_seq_id[0]=1;
-        batch.seq_id[0][0]=0;
-        batch.logits[0]=1;
-        nCur++;
-
-        int decodeResult=llama_decode(ctx, batch);
-        if(decodeResult!=0)
-        {
-            spdlog::error("[llama] llama_decode failed during generation (token #{}, pos={}, result={})",
-                i, nCur-1, decodeResult);
-            m_lastErrorDetail="llama backend failed during token generation (llama_decode result="
-                +std::to_string(decodeResult)+" at position "+std::to_string(nCur-1)
-                +") — likely a GPU/backend error or the context was exhausted";
-            llama_batch_free(batch);
-            return ErrorCode::GenerationError;
-        }
-        generatedInKv.push_back(nextToken);
-    }
-
-    writer.finish();
-
-    std::chrono::steady_clock::time_point genEnd=std::chrono::steady_clock::now();
-    generationTimeMs=std::chrono::duration<double, std::milli>(genEnd-genStart).count();
-
-    llama_batch_free(batch);
-
-    // Record what now sits in the KV cache so the next cache_prompt request
-    // can reuse the common prefix
-    if(kvRecord)
-    {
-        *kvRecord=tokensList;
-        kvRecord->insert(kvRecord->end(), generatedInKv.begin(), generatedInKv.end());
-    }
-
-    reply=session?session->result():rawReply(result, modelInfo);
+    reply=chatSession?chatSession->result():rawReply(result, modelInfo);
     return ErrorCode::Success;
 }
 
-ErrorCode Llama::tokenizePrompt(llama_model *model,
-    const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
-    std::vector<int32_t> &tokens, std::string &formattedPrompt,
-    std::shared_ptr<ChatSession> *session)
+ErrorCode Llama::renderPrompt(const CompletionRequest &request, const ModelInfo &modelInfo,
+    std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session)
 {
-    const llama_vocab *vocab=llama_model_get_vocab(model);
     bool harmonyMode=(modelInfo.apiFormat=="harmony");
 
     if(harmonyMode)
@@ -1128,6 +950,21 @@ ErrorCode Llama::tokenizePrompt(llama_model *model,
         if(session&&modelInfo.apiFormat.empty())
             *session=std::move(started);
     }
+    return ErrorCode::Success;
+}
+
+ErrorCode Llama::tokenizePrompt(llama_model *model,
+    const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
+    std::vector<int32_t> &tokens, std::string &formattedPrompt,
+    std::shared_ptr<ChatSession> *session)
+{
+    const llama_vocab *vocab=llama_model_get_vocab(model);
+
+    ErrorCode rendered=renderPrompt(request, modelInfo, reasoningBudget, formattedPrompt, session);
+    if(rendered!=ErrorCode::Success)
+    {
+        return rendered;
+    }
 
     // the template's turn markers (<|im_start|>, ...) are control tokens
     tokens.resize(formattedPrompt.size()+256);
@@ -1149,27 +986,344 @@ ErrorCode Llama::tokenizePrompt(llama_model *model,
     return ErrorCode::Success;
 }
 
+std::vector<int32_t> imageRecordIds(const std::string &hashHex, size_t nTokens)
+{
+    // 8 pieces of 7 hex digits cover 224 of the hash's 256 bits
+    constexpr size_t pieceDigits=7;
+    constexpr size_t pieces=8;
+    static std::atomic<int32_t> nextUnique{0};
+
+    std::vector<int32_t> ids(nTokens);
+    const bool hashed=hashHex.size()>=pieces*pieceDigits
+        &&hashHex.find_first_not_of("0123456789abcdefABCDEF")==std::string::npos;
+    for(size_t i=0; i<nTokens; ++i)
+    {
+        if(hashed)
+        {
+            int32_t piece=static_cast<int32_t>(std::stoul(hashHex.substr((i%pieces)*pieceDigits, pieceDigits), nullptr, 16));
+            ids[i]=-1-piece;
+        }
+        else
+        {
+            // below every hash-derived id (-1 .. -2^28)
+            ids[i]=-(1<<28)-1-(nextUnique.fetch_add(1)&0x3fffffff);
+        }
+    }
+    return ids;
+}
+
+int multimodalReuseLength(const std::vector<int32_t> &cached, const std::vector<int32_t> &record,
+    const std::vector<ImageSpan> &imageSpans, bool mrope)
+{
+    int reused=kvPrefixReuseLength(cached, record);
+    for(const ImageSpan &span:imageSpans)
+    {
+        if(reused<=span.first)
+            break;
+        if(mrope||reused<span.second)
+            reused=span.first;
+    }
+    return reused;
+}
+
+MultimodalPrompt::~MultimodalPrompt()
+{
+    if(m_chunks)
+        mtmd_input_chunks_free(m_chunks);
+}
+
+void MultimodalPrompt::reset(mtmd_context *ctx, mtmd_input_chunks *chunks)
+{
+    if(m_chunks&&m_chunks!=chunks)
+        mtmd_input_chunks_free(m_chunks);
+    m_ctx=ctx;
+    m_chunks=chunks;
+
+    m_kvRecord.clear();
+    m_imageSpans.clear();
+    m_textTokens.clear();
+    if(!m_chunks)
+        return;
+
+    for(size_t i=0; i<mtmd_input_chunks_size(m_chunks); ++i)
+    {
+        const mtmd_input_chunk *chunk=mtmd_input_chunks_get(m_chunks, i);
+        if(mtmd_input_chunk_get_type(chunk)==MTMD_INPUT_CHUNK_TYPE_TEXT)
+        {
+            size_t nTokens=0;
+            const llama_token *tokens=mtmd_input_chunk_get_tokens_text(chunk, &nTokens);
+            m_kvRecord.insert(m_kvRecord.end(), tokens, tokens+nTokens);
+            m_textTokens.insert(m_textTokens.end(), tokens, tokens+nTokens);
+            continue;
+        }
+        const char *id=mtmd_input_chunk_get_id(chunk);
+        std::vector<int32_t> ids=imageRecordIds(id?id:"", mtmd_input_chunk_get_n_tokens(chunk));
+        int start=static_cast<int>(m_kvRecord.size());
+        m_kvRecord.insert(m_kvRecord.end(), ids.begin(), ids.end());
+        m_imageSpans.emplace_back(start, static_cast<int>(m_kvRecord.size()));
+    }
+}
+
+ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmdCtx,
+    const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
+    MultimodalPrompt &prompt, std::string &formattedPrompt,
+    std::shared_ptr<ChatSession> *session)
+{
+    (void)model;
+    if(!mtmdCtx)
+    {
+        m_lastErrorDetail="model '"+modelInfo.model+"' has no projector (mmproj) loaded, so it cannot read images";
+        return ErrorCode::InvalidRequest;
+    }
+
+    // mtmd_tokenize pairs the Nth marker with the Nth image, so each image
+    // part becomes the marker and the marker is taken out of the text
+    const std::string marker=mtmd_default_marker();
+    auto withoutMarker=[&marker](std::string text)
+    {
+        for(size_t at=text.find(marker); at!=std::string::npos; at=text.find(marker, at))
+            text.erase(at, marker.size());
+        return text;
+    };
+
+    CompletionRequest marked=request;
+    std::vector<const ContentPart *> images;
+    for(size_t m=0; m<marked.messages.size(); ++m)
+    {
+        Message &message=marked.messages[m];
+        if(message.parts.empty())
+        {
+            message.content=withoutMarker(message.content);
+            continue;
+        }
+        std::string content;
+        for(const ContentPart &part:request.messages[m].parts)
+        {
+            if(part.type=="image")
+            {
+                if(!content.empty()&&content.back()!='\n')
+                    content+='\n';
+                content+=marker+"\n";
+                images.push_back(&part);
+            }
+            else
+            {
+                content+=withoutMarker(part.text);
+            }
+        }
+        message.content=content;
+        message.parts.clear();
+    }
+
+    ErrorCode rendered=renderPrompt(marked, modelInfo, reasoningBudget, formattedPrompt, session);
+    if(rendered!=ErrorCode::Success)
+    {
+        return rendered;
+    }
+
+    std::vector<mtmd_bitmap *> bitmaps;
+    auto freeBitmaps=[&bitmaps]()
+    {
+        for(mtmd_bitmap *bitmap:bitmaps)
+            mtmd_bitmap_free(bitmap);
+    };
+    for(const ContentPart *image:images)
+    {
+        // the bitmap's id is the image's SHA-256, which the KV record carries
+        mtmd_helper_bitmap_wrapper decoded=mtmd_helper_bitmap_init_from_buf(mtmdCtx,
+            image->imageData.data(), image->imageData.size(), false, mtmd_helper_init_opt_default());
+        if(decoded.video_ctx)
+        {
+            mtmd_helper_video_free(decoded.video_ctx);
+            if(decoded.bitmap)
+                mtmd_bitmap_free(decoded.bitmap);
+            decoded.bitmap=nullptr;
+        }
+        if(!decoded.bitmap||mtmd_bitmap_is_audio(decoded.bitmap))
+        {
+            if(decoded.bitmap)
+                mtmd_bitmap_free(decoded.bitmap);
+            freeBitmaps();
+            m_lastErrorDetail="could not decode an image ("+image->mimeType+", "
+                +std::to_string(image->imageData.size())+" bytes): send a PNG or JPEG";
+            return ErrorCode::InvalidRequest;
+        }
+        bitmaps.push_back(decoded.bitmap);
+    }
+
+    mtmd_input_text text;
+    text.text=formattedPrompt.c_str();
+    text.text_len=formattedPrompt.size();
+    text.add_special=true;
+    // the template's turn markers are control tokens
+    text.parse_special=true;
+
+    mtmd_input_chunks *chunks=mtmd_input_chunks_init();
+    int32_t tokenized=mtmd_tokenize(mtmdCtx, chunks, &text,
+        const_cast<const mtmd_bitmap **>(bitmaps.data()), bitmaps.size());
+    freeBitmaps();
+    if(tokenized!=0)
+    {
+        mtmd_input_chunks_free(chunks);
+        m_lastErrorDetail=tokenized==1
+            ?"the prompt's image markers do not match its "+std::to_string(images.size())+" images"
+            :"the projector could not preprocess an image";
+        spdlog::error("[llama] mtmd_tokenize failed (result={}): {}", tokenized, m_lastErrorDetail);
+        return tokenized==1?ErrorCode::GenerationError:ErrorCode::InvalidRequest;
+    }
+
+    prompt.reset(mtmdCtx, chunks);
+    spdlog::info("[llama] multimodal prompt: {} chunks, {} images, {} KV cells ({} text tokens)",
+        mtmd_input_chunks_size(chunks), images.size(), prompt.kvRecord().size(), prompt.textTokens().size());
+    return ErrorCode::Success;
+}
+
+ErrorCode Llama::prefillMultimodal(llama_context *ctx, const CompletionRequest &request,
+    const MultimodalPrompt &prompt, std::vector<int32_t> *kvRecord, int32_t seqId,
+    const std::function<bool()> &shouldAbort, int &nPast)
+{
+    llama_memory_t mem=llama_get_memory(ctx);
+    const std::vector<int32_t> &record=prompt.kvRecord();
+    const bool mrope=mtmd_decode_use_mrope(prompt.context());
+
+    int reused=0;
+    if(request.cache_prompt.value_or(false)&&kvRecord&&!kvRecord->empty())
+        reused=multimodalReuseLength(*kvRecord, record, prompt.imageSpans(), mrope);
+
+    if(reused>0&&llama_memory_seq_rm(mem, seqId, reused, -1))
+    {
+        size_t imagesReused=std::count_if(prompt.imageSpans().begin(), prompt.imageSpans().end(),
+            [reused](const ImageSpan &span) { return span.second<=reused; });
+        spdlog::info("[llama] cache_prompt: reusing {} of {} prompt cells from KV cache ({} of {} images)",
+            reused, record.size(), imagesReused, prompt.imageSpans().size());
+    }
+    else
+    {
+        if(reused>0)
+            spdlog::warn("[llama] cache_prompt: partial KV erase unsupported — full prefill");
+        else if(request.cache_prompt.value_or(false))
+            spdlog::info("[llama] cache_prompt: no KV prefix to reuse for this multimodal prompt");
+        llama_memory_seq_rm(mem, seqId, -1, -1);
+        reused=0;
+    }
+    if(kvRecord)
+        kvRecord->clear();
+
+    const int nBatch=static_cast<int>(llama_n_batch(ctx));
+    llama_batch batch=llama_batch_init(nBatch, 0, 1);
+    mtmd_input_chunks *chunks=prompt.chunks();
+    const size_t chunkCount=mtmd_input_chunks_size(chunks);
+
+    nPast=reused;
+    int offset=0;
+    for(size_t c=0; c<chunkCount; ++c)
+    {
+        const mtmd_input_chunk *chunk=mtmd_input_chunks_get(chunks, c);
+        const int nTokens=static_cast<int>(mtmd_input_chunk_get_n_tokens(chunk));
+        const bool lastChunk=(c+1==chunkCount);
+        const int chunkStart=offset;
+        offset+=nTokens;
+        if(offset<=reused)
+            continue;
+
+        if(shouldAbort&&shouldAbort())
+        {
+            spdlog::info("[llama] inference aborted during prompt processing (chunk {} of {})", c, chunkCount);
+            llama_batch_free(batch);
+            return ErrorCode::Cancelled;
+        }
+
+        if(mtmd_input_chunk_get_type(chunk)!=MTMD_INPUT_CHUNK_TYPE_TEXT)
+        {
+            // multimodalReuseLength never ends inside an image
+            llama_pos newPast=0;
+            int32_t evaluated=mtmd_helper_eval_chunk_single(prompt.context(), ctx, chunk, nPast, seqId,
+                nBatch, lastChunk, &newPast);
+            if(evaluated!=0)
+            {
+                m_lastErrorDetail="the image encoder or llama_decode failed on an image (mtmd_helper_eval_chunk_single result="
+                    +std::to_string(evaluated)+", "+std::to_string(nTokens)+" image tokens at position "+std::to_string(nPast)+")";
+                spdlog::error("[llama] {}", m_lastErrorDetail);
+                llama_batch_free(batch);
+                return ErrorCode::GenerationError;
+            }
+            nPast=static_cast<int>(newPast);
+            continue;
+        }
+
+        size_t textCount=0;
+        const llama_token *tokens=mtmd_input_chunk_get_tokens_text(chunk, &textCount);
+        for(int start=std::max(0, reused-chunkStart); start<nTokens; start+=nBatch)
+        {
+            int count=std::min(nBatch, nTokens-start);
+            batch.n_tokens=count;
+            for(int i=0; i<count; ++i)
+            {
+                batch.token[i]=tokens[start+i];
+                batch.pos[i]=nPast+i;
+                batch.n_seq_id[i]=1;
+                batch.seq_id[i][0]=seqId;
+                batch.logits[i]=0;
+            }
+            if(lastChunk&&start+count>=nTokens)
+                batch.logits[count-1]=1;
+
+            int decodeResult=llama_decode(ctx, batch);
+            if(decodeResult!=0)
+            {
+                m_lastErrorDetail="llama backend failed to process the prompt (llama_decode result="
+                    +std::to_string(decodeResult)+" at position "+std::to_string(nPast)
+                    +") — the context may exceed the model/hardware limit or the GPU backend errored";
+                spdlog::error("[llama] {}", m_lastErrorDetail);
+                llama_batch_free(batch);
+                return ErrorCode::GenerationError;
+            }
+            nPast+=count;
+        }
+    }
+
+    llama_batch_free(batch);
+    return ErrorCode::Success;
+}
+
 ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
     const CompletionRequest &request, const ModelInfo &modelInfo,
     const std::vector<int32_t> &promptTokens, std::optional<int> reasoningBudget, ChatSession *session,
     std::string &result, int &promptTokenCount, int &completionTokens,
     double &promptTimeMs, double &generationTimeMs,
     std::function<void(const ChatDelta &)> deltaCallback,
-    std::function<bool()> shouldAbort)
+    std::function<bool()> shouldAbort,
+    const MultimodalPrompt *multimodal)
 {
     const llama_vocab *vocab=llama_model_get_vocab(model);
     bool harmonyMode=(modelInfo.apiFormat=="harmony");
+    // the sequence this request's KV cells are on
+    const llama_seq_id seqId=0;
+    const bool multimodalPrompt=multimodal&&multimodal->valid();
 
     int nTokens=static_cast<int>(promptTokens.size());
-    promptTokenCount=nTokens;
+    promptTokenCount=multimodalPrompt?static_cast<int>(multimodal->kvRecord().size()):nTokens;
 
     std::vector<int32_t> *kvRecord=ModelRuntime::instance().kvCacheTokens(request.model);
-    int reusedTokens=prepareKvCache(ctx, request, promptTokens, kvRecord);
+    int reusedTokens=multimodalPrompt?nTokens:prepareKvCache(ctx, request, promptTokens, kvRecord);
 
     int nBatch=static_cast<int>(llama_n_batch(ctx));
     llama_batch batch=llama_batch_init(std::max(nBatch, 512), 0, 1);
 
     std::chrono::steady_clock::time_point promptStart=std::chrono::steady_clock::now();
+
+    // the position of the next token: with M-RoPE an image takes fewer
+    // positions than KV cells
+    int nCur=nTokens;
+    if(multimodalPrompt)
+    {
+        ErrorCode prefilled=prefillMultimodal(ctx, request, *multimodal, kvRecord, seqId, shouldAbort, nCur);
+        if(prefilled!=ErrorCode::Success)
+        {
+            llama_batch_free(batch);
+            return prefilled;
+        }
+    }
 
     for(int start=reusedTokens; start<nTokens; start+=nBatch)
     {
@@ -1190,7 +1344,7 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
             batch.token[i]=promptTokens[start+i];
             batch.pos[i]=start+i;
             batch.n_seq_id[i]=1;
-            batch.seq_id[i][0]=0;
+            batch.seq_id[i][0]=seqId;
             batch.logits[i]=0;
         }
         if(isLastChunk)
@@ -1222,7 +1376,6 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
         maxOutputTokens=std::min(minHarmonyTokens, modelInfo.maxOutputTokens>0?modelInfo.maxOutputTokens:131072);
     }
 
-    int nCur=nTokens;
     completionTokens=0;
     std::vector<int32_t> generatedInKv;
 
@@ -1318,7 +1471,7 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
         batch.token[0]=nextToken;
         batch.pos[0]=nCur;
         batch.n_seq_id[0]=1;
-        batch.seq_id[0][0]=0;
+        batch.seq_id[0][0]=seqId;
         batch.logits[0]=1;
         nCur++;
 
@@ -1347,7 +1500,7 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
     // can reuse the common prefix
     if(kvRecord)
     {
-        *kvRecord=promptTokens;
+        *kvRecord=multimodalPrompt?multimodal->kvRecord():promptTokens;
         kvRecord->insert(kvRecord->end(), generatedInKv.begin(), generatedInKv.end());
     }
 

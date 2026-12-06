@@ -237,10 +237,14 @@ if(ARBITERAI_ENABLE_LLAMA)
     # llama.cpp compiles its generated build-info into an OBJECT library, whose
     # objects never reach the installed libllama-common.a.  Supplying them from
     # a separate archive keeps the definitions out of libarbiterai.a, which the
-    # linker has already passed by the time it needs them.
-    add_library(arbiterai_llama_buildinfo STATIC ./src/arbiterAI/llamaBuildInfo.cpp)
+    # linker has already passed by the time it needs them.  libmtmd's helpers
+    # lack their SHA-256 function the same way.
+    add_library(arbiterai_llama_buildinfo STATIC
+        ./src/arbiterAI/llamaBuildInfo.cpp
+        ./src/arbiterAI/mtmdHash.cpp)
     target_include_directories(arbiterai_llama_buildinfo PRIVATE
         ${LLAMA_COMMON_INCLUDE_DIR}
+        ${PICOSHA2_INCLUDE_DIRS}
         ${CMAKE_CURRENT_BINARY_DIR}/generated)
     set_property(TARGET arbiterai_llama_buildinfo PROPERTY POSITION_INDEPENDENT_CODE ON)
 endif()
@@ -264,7 +268,7 @@ target_include_directories(arbiterai
 
 if(ARBITERAI_ENABLE_LLAMA)
     target_include_directories(arbiterai PUBLIC ${LLAMA_INCLUDE_DIRS})
-    target_include_directories(arbiterai PRIVATE ${LLAMA_COMMON_INCLUDE_DIR})
+    target_include_directories(arbiterai PRIVATE ${LLAMA_COMMON_INCLUDE_DIR} ${MTMD_INCLUDE_DIR})
     target_compile_definitions(arbiterai PUBLIC ARBITERAI_ENABLE_LLAMA=1)
 endif()
 
@@ -294,6 +298,8 @@ target_link_libraries(arbiterai
     PUBLIC
         cpr::cpr
         nlohmann_json::nlohmann_json
+        # libmtmd is static and calls into llama and ggml, so it comes first
+        $<$<BOOL:${ARBITERAI_ENABLE_LLAMA}>:${MTMD_LIBRARY}>
         $<$<BOOL:${ARBITERAI_ENABLE_LLAMA}>:${LLAMA_COMMON_LIBRARY}>
         # Must follow llama-common: it references these symbols, and a static
         # archive only resolves against libraries listed after it.
@@ -362,6 +368,7 @@ endif()
             tests/llamaSamplerTests.cpp
             tests/chatFormatTests.cpp
             tests/llamaProviderTests.cpp
+            tests/llamaVisionTests.cpp
             tests/inferenceSchedulerTests.cpp
         )
         target_compile_definitions(arbiterai_tests PRIVATE

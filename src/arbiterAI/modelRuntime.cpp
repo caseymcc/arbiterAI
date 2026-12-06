@@ -8,6 +8,7 @@
 #include "arbiterAI/chatFormat.h"
 
 #include <llama.h>
+#include <mtmd.h>
 #include <ggml.h>
 #include <ggml-backend.h>
 #include <spdlog/spdlog.h>
@@ -665,8 +666,9 @@ ErrorCode ModelRuntime::loadModel(
                 std::vector<std::string> effectiveBackendPriority=resolveBackendPriority(*modelInfo);
 
                 std::string filePath=m_modelsDir+primaryFilename;
+                std::string mmprojPath=selectedVar->hasMmproj()?m_modelsDir+selectedVar->mmproj->filename:"";
                 ErrorCode loadResult=loadLlamaModel(model, filePath, entry.contextSize, entry.gpuIndices,
-                    fit.maxContextSize, resolvedOptions, effectiveBackendPriority);
+                    fit.maxContextSize, resolvedOptions, effectiveBackendPriority, mmprojPath);
                 if(loadResult!=ErrorCode::Success)
                 {
                     m_models.erase(model);
@@ -1703,7 +1705,8 @@ ErrorCode ModelRuntime::loadLlamaModel(
     const std::vector<int> &gpuIndices,
     int maxHardwareContext,
     const RuntimeOptions &options,
-    const std::vector<std::string> &backendPriority)
+    const std::vector<std::string> &backendPriority,
+    const std::string &mmprojPath)
 {
     // Apply Vulkan environment variable overrides before backend init.
     // These are read by ggml-vulkan.cpp via getenv() during device initialization.
@@ -2184,9 +2187,51 @@ ErrorCode ModelRuntime::loadLlamaModel(
         spdlog::info("Model '{}' chat template: {}", model,
             options.chatTemplate.has_value()?"chat_template":chatFormat&&chatFormat->explicitTemplate()?"the GGUF's":"ChatML");
 
+        // The projector of a vision model: without it the model would answer
+        // an image request from the text alone, so a failure fails the load
+        mtmd_context *mtmdCtx=nullptr;
+        if(!mmprojPath.empty())
+        {
+            mtmd_context_params mtmdParams=mtmd_context_params_default();
+            mtmdParams.use_gpu=options.mmprojUseGpu.value_or(true);
+            mtmdParams.print_timings=false;
+            if(options.nThreads.has_value())
+                mtmdParams.n_threads=options.nThreads.value();
+            if(options.imageMinTokens.has_value())
+                mtmdParams.image_min_tokens=options.imageMinTokens.value();
+            if(options.imageMaxTokens.has_value())
+                mtmdParams.image_max_tokens=options.imageMaxTokens.value();
+
+            mtmdCtx=mtmd_init_from_file(mmprojPath.c_str(), llamaModel, mtmdParams);
+            if(!mtmdCtx||!mtmd_support_vision(mtmdCtx))
+            {
+                m_lastLoadError=LoadErrorDetail{};
+                m_lastLoadError.reason=LoadFailureReason::BackendError;
+                m_lastLoadError.summary=mtmdCtx
+                    ?"The projector "+mmprojPath+" has no vision encoder"
+                    :"Failed to load the projector (mmproj) "+mmprojPath;
+                m_lastLoadError.suggestion="Check that the variant's mmproj downloaded fully and belongs to this model. "
+                    "If the GPU backend fails on the image encoder, set runtime_options.mmproj_use_gpu to false.";
+                m_lastLoadError.action="redownload";
+                m_lastLoadError.recoverable=true;
+                spdlog::error("Not loading model '{}': {}", model, m_lastLoadError.summary);
+                if(mtmdCtx)
+                    mtmd_free(mtmdCtx);
+                llama_free(llamaCtx);
+                llama_model_free(llamaModel);
+                return ErrorCode::ModelLoadError;
+            }
+            spdlog::info("Model '{}' projector loaded: {} (on {}, image tokens {}..{}, M-RoPE {})", model, mmprojPath,
+                mtmdParams.use_gpu?"the GPU":"the CPU",
+                mtmdParams.image_min_tokens>0?std::to_string(mtmdParams.image_min_tokens):"the mmproj's",
+                mtmdParams.image_max_tokens>0?std::to_string(mtmdParams.image_max_tokens):"the mmproj's",
+                mtmd_decode_use_mrope(mtmdCtx)?"yes":"no");
+        }
+
         LoadedModel &entry=m_models[model];
         entry.llamaModel=llamaModel;
         entry.llamaCtx=llamaCtx;
+        entry.mtmdCtx=mtmdCtx;
         entry.chatFormat=std::move(chatFormat);
         entry.maxContextSize=nativeContext;
         entry.contextSize=static_cast<int>(llama_n_ctx(llamaCtx));
@@ -2218,8 +2263,13 @@ ErrorCode ModelRuntime::loadLlamaModel(
 
 void ModelRuntime::freeLlamaModel(LoadedModel &entry)
 {
-    // the templates hold the model's vocab
+    // the templates hold the model's vocab, the projector the model
     entry.chatFormat.reset();
+    if(entry.mtmdCtx)
+    {
+        mtmd_free(entry.mtmdCtx);
+        entry.mtmdCtx=nullptr;
+    }
     if(entry.llamaCtx)
     {
         llama_free(entry.llamaCtx);
@@ -2324,6 +2374,18 @@ llama_context *ModelRuntime::getLlamaContext(const std::string &model) const
     if(it!=m_models.end()&&it->second.state==ModelState::Loaded)
     {
         return it->second.llamaCtx;
+    }
+    return nullptr;
+}
+
+mtmd_context *ModelRuntime::getMtmdContext(const std::string &model) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it!=m_models.end()&&it->second.state==ModelState::Loaded)
+    {
+        return it->second.mtmdCtx;
     }
     return nullptr;
 }

@@ -282,8 +282,8 @@
                   "properties": {
                     "url": {
                       "type": "string",
-                      "format": "uri",
-                      "description": "Download URL"
+                      "anyOf": [{"const": ""}, {"format": "uri"}],
+                      "description": "Download URL (empty: the file is provided locally)"
                     },
                     "sha256": {
                       "type": "string",

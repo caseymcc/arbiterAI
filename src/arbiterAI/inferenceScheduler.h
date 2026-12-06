@@ -3,6 +3,7 @@
 
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/chatFormat.h"
+#include "arbiterAI/providers/llama.h"
 
 #include <string>
 #include <vector>
@@ -93,9 +94,13 @@ struct InferenceJob {
     std::chrono::steady_clock::time_point tokenizeStartTime;
     std::chrono::steady_clock::time_point inferenceStartTime;
 
-    /// Pre-tokenized prompt tokens (filled by tokenizer thread).
+    /// Pre-tokenized prompt tokens (filled by tokenizer thread); with images,
+    /// the text tokens of multimodal.
     std::vector<int32_t> tokens;
     std::string formattedPrompt;
+
+    /// The prompt's text and image chunks when the request carries images.
+    MultimodalPrompt multimodal;
 
     /// reasoning_budget read when the job was tokenized; kept for its whole run.
     std::optional<int> reasoningBudget;

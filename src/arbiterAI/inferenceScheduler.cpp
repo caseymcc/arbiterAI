@@ -403,9 +403,21 @@ void InferenceScheduler::tokenizerLoop()
         // Tokenize — this only reads llama_model/vocab (thread-safe, no context needed)
         Llama llamaProvider;
         job->reasoningBudget=runtime.getActiveOptions(job->request.model).reasoningBudget;
-        ErrorCode tokenizeResult=llamaProvider.tokenizePrompt(
-            llamaModel, job->request, *modelInfo, job->reasoningBudget, job->tokens, job->formattedPrompt,
-            &job->chatSession);
+        ErrorCode tokenizeResult=ErrorCode::Success;
+        if(hasImageContent(job->request.messages))
+        {
+            tokenizeResult=llamaProvider.tokenizeMultimodalPrompt(
+                llamaModel, runtime.getMtmdContext(job->request.model), job->request, *modelInfo,
+                job->reasoningBudget, job->multimodal, job->formattedPrompt, &job->chatSession);
+            if(tokenizeResult==ErrorCode::Success)
+                job->tokens=job->multimodal.textTokens();
+        }
+        else
+        {
+            tokenizeResult=llamaProvider.tokenizePrompt(
+                llamaModel, job->request, *modelInfo, job->reasoningBudget, job->tokens, job->formattedPrompt,
+                &job->chatSession);
+        }
 
         if(tokenizeResult!=ErrorCode::Success)
         {
@@ -556,17 +568,28 @@ void InferenceScheduler::acceleratorLoop(AcceleratorQueue &queue)
         int completionTokens=0;
 
         Llama llamaProvider;
-        ErrorCode code=llamaProvider.runInferenceWithTokens(
-            llamaModel, llamaCtx, job->request, *modelInfo,
-            job->tokens, job->reasoningBudget, job->chatSession.get(), job->resultText,
-            job->promptTokens, completionTokens,
-            job->promptTimeMs, job->generationTimeMs,
-            deltaCallback, abortCheck);
+        ErrorCode code=ErrorCode::Success;
+        if(job->multimodal.valid()&&runtime.getMtmdContext(job->request.model)!=job->multimodal.context())
+        {
+            // the model was reloaded after the images were tokenized
+            code=ErrorCode::ModelNotLoaded;
+            job->errorDetail="model '"+job->request.model+"' was reloaded while the request waited; send it again";
+        }
+        else
+        {
+            code=llamaProvider.runInferenceWithTokens(
+                llamaModel, llamaCtx, job->request, *modelInfo,
+                job->tokens, job->reasoningBudget, job->chatSession.get(), job->resultText,
+                job->promptTokens, completionTokens,
+                job->promptTimeMs, job->generationTimeMs,
+                deltaCallback, abortCheck,
+                job->multimodal.valid()?&job->multimodal:nullptr);
+        }
 
         runtime.endInference(job->request.model);
         job->completionTokens.store(completionTokens);
 
-        if(code!=ErrorCode::Success)
+        if(code!=ErrorCode::Success&&job->errorDetail.empty())
         {
             job->errorDetail=llamaProvider.lastErrorDetail();
         }

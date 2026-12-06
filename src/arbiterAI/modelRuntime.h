@@ -23,6 +23,7 @@
 // Forward declarations for llama.cpp types
 struct llama_model;
 struct llama_context;
+struct mtmd_context;
 
 namespace arbiterAI
 {
@@ -90,6 +91,7 @@ struct LoadedModel {
     bool pinned=false;
     llama_model *llamaModel=nullptr;
     llama_context *llamaCtx=nullptr;
+    mtmd_context *mtmdCtx=nullptr; // the variant's projector (vision models), null otherwise
     RuntimeOptions activeOptions; // llama.cpp options active for this loaded model
     std::shared_ptr<ChatFormat> chatFormat; // the chat template (chat_template, else the GGUF's, else ChatML)
     std::vector<int32_t> kvCacheTokens; // tokens currently in llamaCtx's KV cache (seq 0), for cache_prompt prefix reuse
@@ -228,9 +230,14 @@ public:
     /// parses its replies; nullptr unless the model is loaded.
     std::shared_ptr<ChatFormat> getChatFormat(const std::string &model) const;
 
+    /// The projector (libmtmd) context of a loaded vision model; nullptr
+    /// unless the model is loaded and its variant has an mmproj.
+    mtmd_context *getMtmdContext(const std::string &model) const;
+
     /// Access the KV-cache token record for a loaded model (nullptr if not
     /// loaded).  Mirrors the tokens decoded into the context's KV cache on
-    /// sequence 0 so cache_prompt requests can reuse the common prefix.
+    /// sequence 0 so cache_prompt requests can reuse the common prefix; an
+    /// image's positions hold ids derived from its hash (MultimodalPrompt).
     /// Callers must hold the inference mutex while reading or mutating it.
     std::vector<int32_t> *kvCacheTokens(const std::string &model);
 
@@ -304,6 +311,7 @@ private:
     /// @param options           Resolved runtime options to apply.
     /// @param backendPriority   Ordered backend preference (e.g. ["vulkan","rocm"]).
     ///                          Empty = use all available backends (default).
+    /// @param mmprojPath        The variant's projector, loaded beside the model; empty: none.
     ErrorCode loadLlamaModel(
         const std::string &model,
         const std::string &filePath,
@@ -311,7 +319,8 @@ private:
         const std::vector<int> &gpuIndices,
         int maxHardwareContext=0,
         const RuntimeOptions &options=RuntimeOptions{},
-        const std::vector<std::string> &backendPriority={});
+        const std::vector<std::string> &backendPriority={},
+        const std::string &mmprojPath="");
 
     /// Free llama.cpp resources for a model.
     void freeLlamaModel(LoadedModel &entry);
