@@ -61,6 +61,8 @@ std::vector<RuntimeOptionSpec> buildRegistry()
         "Keep the Mixture of Experts weights of every layer in the CPU (--cpu-moe). Applied after override_tensor."});
     specs.push_back({"n_cpu_moe", "MoE Layers on CPU", &RuntimeOptions::nCpuMoe, RuntimeOptionApply::LoadTime, 0, {}, 0, {},
         "Keep the Mixture of Experts weights of the first N layers in the CPU (--n-cpu-moe). cpu_moe covers them all."});
+    specs.push_back({"chat_template", "Chat Template", &RuntimeOptions::chatTemplate, RuntimeOptionApply::LoadTime, nullptr, {}, {}, {},
+        "A jinja chat template that replaces the GGUF's (--chat-template), for a model whose own is missing or wrong. Unset: the GGUF's tokenizer.chat_template, else ChatML. The template renders the prompt and decides how reasoning and tool calls are parsed from the reply."});
 
     // The sampling group: per-model defaults of llama-server's request fields.
     // A request's field wins, then this, then the GGUF's general.sampling.*

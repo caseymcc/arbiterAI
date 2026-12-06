@@ -209,6 +209,14 @@
       "type": "integer"
     },
     {
+      "apply": "load",
+      "default": null,
+      "description": "A jinja chat template that replaces the GGUF's (--chat-template), for a model whose own is missing or wrong. Unset: the GGUF's tokenizer.chat_template, else ChatML. The template renders the prompt and decides how reasoning and tool calls are parsed from the reply.",
+      "label": "Chat Template",
+      "name": "chat_template",
+      "type": "string"
+    },
+    {
       "apply": "live",
       "default": 0.8,
       "description": "Sampling temperature; 0 samples greedily. Applies when a request sends none. Unset: the GGUF's general.sampling value, else the default.",

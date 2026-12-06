@@ -273,6 +273,10 @@
             "additionalProperties": false,
             "description": "Runtime options for llama.cpp model loading and inference. Applied as defaults; can be overridden at load time via the API. Generated from the option registry (src/arbiterAI/runtimeOptions.cpp).",
             "properties": {
+              "chat_template": {
+                "description": "A jinja chat template that replaces the GGUF's (--chat-template), for a model whose own is missing or wrong. Unset: the GGUF's tokenizer.chat_template, else ChatML. The template renders the prompt and decides how reasoning and tool calls are parsed from the reply.",
+                "type": "string"
+              },
               "cpu_moe": {
                 "default": false,
                 "description": "Keep the Mixture of Experts weights of every layer in the CPU (--cpu-moe). Applied after override_tensor.",

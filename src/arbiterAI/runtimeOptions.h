@@ -35,6 +35,7 @@ struct RuntimeOptions {
     std::optional<int> mainGpu;
     std::optional<bool> cpuMoe;
     std::optional<int> nCpuMoe;
+    std::optional<std::string> chatTemplate;
 
     // the "sampling" group: per-model defaults of llama-server's request fields
     std::optional<double> temperature;
