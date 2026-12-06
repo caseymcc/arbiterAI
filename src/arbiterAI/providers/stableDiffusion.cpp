@@ -4,7 +4,7 @@
 #include <zlib.h>
 
 #include <spdlog/spdlog.h>
-#include <cstdlib>
+#include <cstdio>
 #include <cstring>
 
 namespace arbiterAI
@@ -113,7 +113,7 @@ StableDiffusion::~StableDiffusion()
     for(auto &entry:m_contexts)
     {
         if(entry.second)
-            free_sd_ctx(entry.second);
+            sd_ctx_free(entry.second);
     }
     m_contexts.clear();
 }
@@ -150,16 +150,18 @@ sd_ctx_t *StableDiffusion::acquireContext(const std::string &modelPath)
     if(it!=m_contexts.end())
         return it->second;
 
-    sd_ctx_params_t params;
-    sd_ctx_params_init(&params);
-    params.model_path=modelPath.c_str();
-
-    sd_ctx_t *ctx=new_sd_ctx(&params);
-    if(!ctx)
+    // Context creation is lazy: the model is read on the first generation.
+    sd_ctx_opt_t *params=sd_ctx_opt_create();
+    sd_ctx_t *ctx=nullptr;
+    if(!params
+        || sd_opt_set_string(params, "model_path", modelPath.c_str())!=SD_STATUS_OK
+        || sd_ctx_create(params, &ctx)!=SD_STATUS_OK)
     {
-        spdlog::warn("StableDiffusion provider: failed to load model from '{}'", modelPath);
+        spdlog::warn("StableDiffusion provider: failed to create a context for '{}': {}", modelPath, sd_get_last_error());
+        sd_opt_free(params);
         return nullptr;
     }
+    sd_opt_free(params);
 
     m_contexts.emplace(modelPath, ctx);
     return ctx;
@@ -197,42 +199,50 @@ ErrorCode StableDiffusion::generateImage(const ImageGenerationRequest &request,
     if(!ctx)
         return ErrorCode::ModelLoadError;
 
-    sd_img_gen_params_t gp;
-    sd_img_gen_params_init(&gp);
-    gp.prompt=request.prompt.c_str();
+    sd_img_gen_opt_t *gp=sd_img_gen_opt_create();
     std::string negative=request.negativePrompt.value_or("");
-    gp.negative_prompt=negative.c_str();
-    gp.width=width;
-    gp.height=height;
-    gp.batch_count=request.n.value_or(1);
-    gp.seed=request.seed.value_or(-1);
-    if(request.steps.has_value() && request.steps.value()>0)
-        gp.sample_params.sample_steps=request.steps.value();
-    else if(defaultSteps>0)
-        gp.sample_params.sample_steps=defaultSteps;
-    if(haveOpts && model.sdOptions.contains("cfg_scale"))
-        gp.sample_params.guidance.txt_cfg=model.sdOptions.value("cfg_scale", gp.sample_params.guidance.txt_cfg);
-
-    sd_image_t *images=nullptr;
-    int numImages=0;
-
+    int steps=request.steps.has_value() && request.steps.value()>0 ? request.steps.value() : defaultSteps;
+    bool set=gp
+        && sd_opt_set_string(gp, "prompt", request.prompt.c_str())==SD_STATUS_OK
+        && sd_opt_set_string(gp, "negative_prompt", negative.c_str())==SD_STATUS_OK
+        && sd_opt_set_int(gp, "width", width)==SD_STATUS_OK
+        && sd_opt_set_int(gp, "height", height)==SD_STATUS_OK
+        && sd_opt_set_int(gp, "batch_count", request.n.value_or(1))==SD_STATUS_OK
+        && sd_opt_set_int(gp, "seed", request.seed.value_or(-1))==SD_STATUS_OK
+        && (steps<=0 || sd_opt_set_int(gp, "sample.steps", steps)==SD_STATUS_OK)
+        && (!haveOpts || !model.sdOptions.contains("cfg_scale")
+            || sd_opt_set_float(gp, "sample.guidance.txt_cfg", model.sdOptions.value("cfg_scale", 0.0))==SD_STATUS_OK);
+    if(!set)
     {
-        // generate_image is not reentrant on a shared context — serialize.
-        std::lock_guard<std::mutex> lock(m_inferenceMutex);
-        bool ok=generate_image(ctx, &gp, &images, &numImages);
-        if(!ok || !images || numImages<=0)
-        {
-            spdlog::warn("StableDiffusion provider: generate_image failed for '{}'", model.model);
-            if(images)
-                free(images);
-            return ErrorCode::GenerationError;
-        }
+        spdlog::warn("StableDiffusion provider: invalid generation options for '{}': {}", model.model, sd_get_last_error());
+        sd_opt_free(gp);
+        return ErrorCode::InvalidRequest;
     }
 
-    for(int i=0; i<numImages; ++i)
+    sd_result_t *result=nullptr;
+    sd_status_t status;
     {
-        const sd_image_t &img=images[i];
-        std::vector<uint8_t> png=encodePng(img.width, img.height, img.channel, img.data);
+        // sd_generate_image is not reentrant on a shared context — serialize.
+        std::lock_guard<std::mutex> lock(m_inferenceMutex);
+        status=sd_generate_image(ctx, gp, &result);
+    }
+    sd_opt_free(gp);
+    if(status!=SD_STATUS_OK)
+    {
+        spdlog::warn("StableDiffusion provider: sd_generate_image failed for '{}': {}", model.model, sd_get_last_error());
+        return status==SD_STATUS_LOAD_FAILED ? ErrorCode::ModelLoadError : ErrorCode::GenerationError;
+    }
+
+    // Images are U8 tensors of shape [channels, width, height], channels interleaved.
+    for(size_t i=0; i<sd_result_get_image_count(result); ++i)
+    {
+        const sd_tensor_t *img=sd_result_get_image(result, i);
+        if(!img || sd_tensor_rank(img)!=3)
+            continue;
+        std::vector<uint8_t> png=encodePng(static_cast<uint32_t>(sd_tensor_dim(img, 1)),
+            static_cast<uint32_t>(sd_tensor_dim(img, 2)),
+            static_cast<uint32_t>(sd_tensor_dim(img, 0)),
+            static_cast<const uint8_t *>(sd_tensor_data(img)));
         if(!png.empty())
         {
             GeneratedImage out;
@@ -240,11 +250,8 @@ ErrorCode StableDiffusion::generateImage(const ImageGenerationRequest &request,
             out.revisedPrompt=request.prompt;
             response.images.push_back(std::move(out));
         }
-        // sd allocates each image's pixel buffer with malloc.
-        if(img.data)
-            free(img.data);
     }
-    free(images);
+    sd_result_free(result);
 
     if(response.images.empty())
         return ErrorCode::GenerationError;

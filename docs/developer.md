@@ -387,9 +387,15 @@ Besides `llama` and `ggml` (Vulkan), the port installs:
   and names like `common.h` and `chat.h` are too generic for the include root). It is private to arbiterAI:
   include it only from `.cpp` files in `src/arbiterAI/`, never from a public header.
 - **`mtmd`** (`libmtmd.a`, `mtmd.h`, `mtmd-helper.h`), built through upstream's standalone `LLAMA_BUILD_MTMD`.
+- **ggml's private `ggml-impl.h` and `ggml-backend-impl.h`** under `include/ggml-private/`, for stable-diffusion.cpp.
 
 Neither is in llama's CMake export set: `CMakeLists.txt` finds them with `find_path`/`find_library`
 (`LLAMA_COMMON_*`, `MTMD_*`). Tools, server, app, UI, OpenSSL and subprocess support are off.
+
+The port carries one patch, `0001-ggml-default-GGML_MAX_NAME-to-160.patch`: ggml's tensor names hold 160 bytes
+instead of 64, because stable-diffusion.cpp's tensor names are longer and it asserts `GGML_MAX_NAME >= 160`. It
+changes the default in `ggml.h`, so the library and everything compiled against the installed header agree on the
+layout of `ggml_tensor`.
 
 VibeVoice ([`vcpkg/custom_ports/vibevoice-cpp`](../vcpkg/custom_ports/vibevoice-cpp)) is pinned to a commit and built
 against this ggml (`VIBEVOICE_USE_SYSTEM_GGML`). Our changes for the ggml 1.x API are `.patch` files in the port.
@@ -399,6 +405,14 @@ whisper.cpp ([`vcpkg/custom_ports/whisper-cpp`](../vcpkg/custom_ports/whisper-cp
 ggml 1.2 yet). It is built against this ggml through upstream's `WHISPER_USE_SYSTEM_GGML`, so it compiles against the
 installed ggml headers and builds none of its bundled ggml. It needs no patches on ggml 1.2.0.
 
+stable-diffusion.cpp ([`vcpkg/custom_ports/stable-diffusion-cpp`](../vcpkg/custom_ports/stable-diffusion-cpp), off
+by default: `ARBITERAI_ENABLE_STABLE_DIFFUSION`) is pinned to the release tag **`master-1202-825c96f`** (2026-12-06).
+It bundles a patched ggml fork; we build it against this ggml instead (`SD_USE_SYSTEM_GGML`) in its upstream-ggml mode
+(`SD_USE_UPSTREAM_GGML`), which reads graph internals from the private headers above. That mode leaves out the fork's
+backend extensions: sd converts FP8 weights to F16 at load time and has no INT8 tensorwise/convrot. sd needs no patches.
+Its C API is the key/value one (`sd_ctx_create`, `sd_opt_set_*`, `sd_generate_image`); `providers/stableDiffusion.cpp`
+uses it.
+
 Load-failure classification (`ModelRuntime::classifyLoadFailure`) and the buffer sizes in `/api/models/loaded`
 (`ModelRuntime::parseDeviceAllocations`) scrape llama.cpp's log text. Their tests run on real b12977 logs in
 [`tests/data/llamaLogs/b12977`](../tests/data/llamaLogs/b12977). When the build changes, capture its text again.
@@ -406,7 +420,8 @@ Load-failure classification (`ModelRuntime::classifyLoadFailure`) and the buffer
 Real-model tests take their GGUFs from environment variables and skip without them:
 `NOTHINK_MODEL_PATH` (Qwen2.5-1.5B-Instruct), `THINK_MODEL_PATH` (Qwen3-0.6B), `LFM3_MODEL_PATH` (LFM3-1.7B, an
 architecture b9204 rejected), `VIBEVOICE_MODEL_PATH`, and `WHISPER_MODEL_PATH` with `WHISPER_AUDIO_PATH`
-(`mm ref get whisper-base-en-jfk`: `ggml-base.en.bin` and whisper.cpp's `jfk.wav`).
+(`mm ref get whisper-base-en-jfk`: `ggml-base.en.bin` and whisper.cpp's `jfk.wav`), and `SD_MODEL_PATH`
+(`mm ref get sd-turbo-q4-gguf`: SD-Turbo `sd_turbo_q4_0.gguf`).
 
 #### Reasoning budget (`<think>` models)
 
