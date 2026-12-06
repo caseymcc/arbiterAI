@@ -473,9 +473,42 @@ If `stream_options.include_usage` is `true`, a final chunk with usage statistics
 **Notes:**
 
 - `max_tokens` and `max_completion_tokens` are both accepted (OpenAI compatibility).
-- Local (llama) models sample only when `temperature` is above 0; at `temperature: 0` or with no `temperature` they decode greedily. `seed` (integer) fixes the sampling: the same seed and request give the same completion. Without a `seed`, each sampled request gets a random one.
+- `finish_reason` is `"length"` when the output stopped at `max_tokens` (local models, streaming and not), `"stop"` at the end of the answer or a `stop` sequence, and `"tool_calls"` when the model called tools.
+- Sampling on local models: see *Sampling fields* below.
 - `n`, `response_format`, `logprobs` and `user` are accepted but ignored.
 - Tool calling follows the OpenAI `tools` array format.
+
+**Sampling fields.** Local (llama) models take llama-server's sampling fields, by llama-server's names; cloud
+providers ignore the ones they do not support. A field the request leaves out comes from the model's
+`runtime_options.sampling` (see *The options* under `POST /api/models/:name/load`), else from the GGUF's
+`general.sampling.*` metadata (temperature, top_k, top_p, min_p, xtc_probability, xtc_threshold,
+repeat_penalty, repeat_last_n, mirostat, mirostat_tau, mirostat_eta and the sampler order, as llama.cpp reads
+them), else from llama.cpp's default below.
+
+| Field | Default | Effect | Honoured by |
+|-------|---------|--------|-------------|
+| `temperature` | 0.8 | 0 (or less) decodes greedily. With none from the request, the config or the GGUF, local models sample at 0.8, as llama-server does. | all |
+| `top_p` | 0.95 | Keep the likeliest tokens whose probabilities add up to P; 1 is off. | all |
+| `presence_penalty`, `frequency_penalty` | 0 | Penalties on the last `repeat_last_n` tokens: once per token, and per occurrence. | llama, OpenAI, DeepSeek, OpenRouter |
+| `seed` | random | The same seed and request give the same completion. | llama |
+| `logit_bias` | none | `{"<token id>": bias}` (OpenAI's map form); -100 bans a token. A key that is not a token id is refused with 400; an id outside the model's vocabulary is ignored. | llama |
+| `top_k` | 40 | Keep the K likeliest tokens; 0 keeps all. | llama |
+| `min_p` | 0.05 | Drop tokens less likely than P times the likeliest; 0 is off. | llama |
+| `typical_p` | 1 | Locally typical sampling; 1 is off. | llama |
+| `top_n_sigma` | -1 | Keep the tokens within n standard deviations of the top logit; -1 is off. | llama |
+| `min_keep` | 0 | The fewest tokens each sampler keeps. | llama |
+| `repeat_penalty` | 1 | Penalty on the tokens of the last `repeat_last_n`; 1 is off. | llama |
+| `repeat_last_n` | 64 | The window of the penalties; 0 is off, -1 the model's training context. | llama |
+| `ignore_eos` | `false` | Ban the end-of-generation tokens: the output runs to `max_tokens`. | llama |
+| `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n` | 0, 1.75, 2, 64 | DRY ("don't repeat yourself"): a penalty of multiplier × base^(length − allowed length) on tokens that extend a repeated sequence; multiplier 0 is off; window -1 is the training context. | llama |
+| `dry_sequence_breakers` | `["\n", ":", "\"", "*"]` | Strings that end a repeated sequence for DRY. | llama |
+| `xtc_probability`, `xtc_threshold` | 0, 0.1 | XTC ("exclude top choices"): with this probability, drop the tokens above the threshold but the least likely of them; probability 0 is off. | llama |
+| `mirostat`, `mirostat_tau`, `mirostat_eta` | 0, 5, 0.1 | Mirostat 1 or 2 (0 off) with its target entropy and learning rate; it replaces top_k, top_p, min_p, typical_p and XTC. | llama |
+| `dynatemp_range`, `dynatemp_exponent` | 0, 1 | Dynamic temperature: varies by up to the range with the entropy; 0 is off. | llama |
+| `samplers` | `["penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature"]` | The chain, in order; a sampler left out does not run. Names outside this list are refused with 400. A seeded random pick always ends the chain, so an order without `temperature` samples at temperature 1, not greedily. | llama |
+
+`stop`, `max_tokens` and `cache_prompt` are described above. `seed` and `logit_bias` are not forwarded to cloud
+providers.
 
 #### `GET /v1/models`
 
@@ -634,7 +667,7 @@ Load a model into VRAM for inference.
 
 **Request body (optional, JSON; takes precedence over the query string):** `variant`, `context` (or `context_size`), `devices` (array of GPU indices) and `runtime_options` (object). `GET /api/runtime-options` lists the options: each entry has `name`, `label` (a short display name), `type`, `default`, `description`, `apply` (`load` or `live`) and, where they apply, `valid_values`, `minimum` and `maximum`. An option that is not listed, or a value of the wrong type or outside its values or range, is refused with 400 (`code: invalid_runtime_option`). A `runtime_options` value given here overrides the same key in the model config's `runtime_options`, and a key that is absent falls back to the config.
 
-**The options** (`GET /api/runtime-options` is the authority; the schema's `runtime_options` and the dashboard's Config tab are built from the same registry, `src/arbiterAI/runtimeOptions.cpp`). All but `reasoning_budget` apply at load:
+**The options** (`GET /api/runtime-options` is the authority; the schema's `runtime_options` and the dashboard's Config tab are built from the same registry, `src/arbiterAI/runtimeOptions.cpp`). All but `reasoning_budget` and the `sampling` object apply at load:
 
 | Option | Type | Default | Effect (llama.cpp flag) |
 |--------|------|---------|-------------------------|
@@ -655,6 +688,7 @@ Load a model into VRAM for inference.
 | `swa_full` | boolean | llama.cpp's default | Full-size sliding-window attention cache (`--swa-full`). |
 | `vulkan_no_host_visible_vram` | boolean | `false` | Vulkan: skip the host-visible (BAR) heap, device-local memory only. |
 | `reasoning_budget` | integer ≥ -1 | unlimited | Live: see below. |
+| `sampling` | object | none | Live: the model's defaults of the request's sampling fields, by the same names (`{"temperature": 0.6, "top_k": 20}`); see *Sampling fields* under `POST /v1/chat/completions`. Catalog entries carry `"group": "sampling"`. |
 
 `override_tensor`, `cpu_moe` and `n_cpu_moe` are applied in that order. The server log lists the tensors they moved (`Model 'gpt-oss-20b': 144 tensors on overridden buffer types: blk.0.ffn_gate_exps.weight (134 MiB mxfp4) -> Vulkan_Host, …`; a CPU override lands in the GPU backend's pinned host buffer) and the load line prints every effective setting (`ngl=99, load_mode=none, split_mode=layer, …, tensor_overrides=[…], n_batch=2048, …, type_k=f16, …`) and `runtime_options={…}`. Measured on gpt-oss-20b Q4_K_M: the GPU model buffer is 10694 MiB, 5840 MiB with `n_cpu_moe: 12` and 987 MiB with `cpu_moe: true`.
 
@@ -662,7 +696,7 @@ Load a model into VRAM for inference.
 
 **Context.** A load that gives no `context` uses the model config's `default_context` when it has one; otherwise the largest context that fits the free VRAM, capped by the model's training context.
 
-**Runtime options on a loaded model.** Load-time options (`apply: load` in the catalog: everything but `reasoning_budget`) take effect only when the model is loaded, and again when a pinned model's context is recreated (`Ready` → `Loaded`), with the options it first loaded with. A load call on a model that is already loaded does not change them. `reasoning_budget` (`apply: live`) is the exception: such a call resolves it again (model config merged with this call's `runtime_options`), and the new value applies from the next request, with no reload. Leaving the key out returns to the config's value. A request that is already generating keeps the budget it started with.
+**Runtime options on a loaded model.** Load-time options (`apply: load` in the catalog: everything but `reasoning_budget` and `sampling`) take effect only when the model is loaded, and again when a pinned model's context is recreated (`Ready` → `Loaded`), with the options it first loaded with. A load call on a model that is already loaded does not change them. `reasoning_budget` and the `sampling` options (`apply: live`) are the exception: such a call resolves them again (model config merged with this call's `runtime_options`), and the new values apply from the next request, with no reload. Leaving the key out returns to the config's value. A request that is already generating keeps the budget it started with.
 
 **`reasoning_budget`** limits the `<think>` block of local llama.cpp models:
 

@@ -9,7 +9,7 @@ it: older servers ignore fields they don't know.
 
 ---
 
-## 0.1.17: llama.cpp b9204 → b12977, runtime options from one registry
+## 0.1.17: llama.cpp b9204 → b12977, runtime options from one registry, sampling
 
 **llama.cpp build:** b12977 (v1.1.1, 2026-12-04, ggml 1.2.0). VibeVoice is built against the same ggml.
 
@@ -38,6 +38,18 @@ Every field is read first by 0.1.17; a config that uses one sets `compatibility.
 | `runtime_options.cpu_moe` | `false` | Every layer's MoE expert weights on the CPU (`--cpu-moe`). |
 | `runtime_options.n_cpu_moe` | 0 | The first N layers' MoE expert weights on the CPU (`--n-cpu-moe`). |
 | `runtime_options.vulkan_no_host_visible_vram` | `false` | Was read only from the server config; now also from model configs and allowed by the schema. |
+| `runtime_options.sampling` | absent | The model's defaults of a request's sampling fields, by the request's names (below). A request's field wins, then this, then the GGUF's `general.sampling.*`, then llama.cpp's default. Live: a load call on a loaded model changes it. Also in the server config's `startup_models[].runtime_options` and the Config tab. |
+| `runtime_options.sampling.temperature` | 0.8 | 0 is greedy. |
+| `runtime_options.sampling.top_k` / `top_p` / `min_p` | 40 / 0.95 / 0.05 | |
+| `runtime_options.sampling.typical_p` / `top_n_sigma` / `min_keep` | 1 / -1 / 0 | Off at the defaults. |
+| `runtime_options.sampling.repeat_penalty` / `repeat_last_n` | 1 / 64 | `repeat_last_n` -1: the training context. |
+| `runtime_options.sampling.presence_penalty` / `frequency_penalty` | 0 / 0 | Range -2 to 2. |
+| `runtime_options.sampling.dry_multiplier` / `dry_base` / `dry_allowed_length` / `dry_penalty_last_n` | 0 / 1.75 / 2 / 64 | DRY; off at multiplier 0. |
+| `runtime_options.sampling.dry_sequence_breakers` | `["\n", ":", "\"", "*"]` | |
+| `runtime_options.sampling.xtc_probability` / `xtc_threshold` | 0 / 0.1 | XTC; off at probability 0. |
+| `runtime_options.sampling.mirostat` / `mirostat_tau` / `mirostat_eta` | 0 / 5 / 0.1 | `mirostat` 0, 1 or 2. |
+| `runtime_options.sampling.dynatemp_range` / `dynatemp_exponent` | 0 / 1 | |
+| `runtime_options.sampling.samplers` | `["penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature"]` | The chain's order; only these names. |
 
 ### Config fields changed
 
@@ -74,6 +86,22 @@ llama.cpp tools may name them:
 - **Load failures:** a truncated GGUF reports `file_corrupt` (was `backend_error`), and a context beyond the
   model's training context that fails to allocate reports `context_too_large` (was `insufficient_vram`).
 - **New architectures:** GGUFs that b9204 rejected with `unsupported_arch` load now; LFM3 (`lfm3`) is one.
+- **An unset `temperature` now samples on local models.** A request without one used to decode greedily; it now
+  takes `runtime_options.sampling.temperature`, else the GGUF's `general.sampling.temp`, else 0.8 (llama-server's
+  behaviour). A request without a `seed` then gets a random one, so its output varies from call to call. Send
+  `temperature: 0`, or set `runtime_options.sampling.temperature: 0` on the model, to keep greedy output.
+- **Unset sampling fields take llama.cpp's defaults** on local models: top_k 40, top_p 0.95 (was off), min_p
+  0.05 and the full sampler chain above. Greedy output (`temperature: 0`) is unchanged by them.
+- **GGUF sampling metadata applies.** A GGUF that carries `general.sampling.*` (temp, top_k, top_p, min_p, XTC,
+  repeat penalty and window, mirostat, the sampler sequence) now gets those values for the fields that neither the
+  request nor the config sets.
+- **New request fields** (`POST /v1/chat/completions`, local models): llama-server's `top_k`, `min_p`, `typical_p`,
+  `top_n_sigma`, `min_keep`, `repeat_penalty`, `repeat_last_n`, `ignore_eos`, `logit_bias` (now applied), DRY, XTC,
+  mirostat, dynatemp and `samplers` (see `server.md`). A `logit_bias` key that is not a token id, or a `samplers`
+  name outside the list, is refused with 400. An order without `temperature` samples at temperature 1: llama.cpp's
+  chain always ends in a seeded random pick.
+- **`finish_reason: "length"`** when a local model's output stops at `max_tokens` (streaming and not); it was always
+  `"stop"`.
 
 ### How to update a config
 
@@ -83,3 +111,5 @@ Nothing is required for the upgrade. For this version's fields:
 - Remove any `runtime_options` key not listed above: the schema now refuses the whole model entry for it.
 - For a large MoE on a GPU too small for it, set `n_cpu_moe` (or `cpu_moe`) rather than raising `min_vram_mb`:
   the fit check counts the weights they keep off the GPU.
+- For a model whose card recommends sampling settings (Qwen3's temperature 0.6, top_k 20, …), put them in
+  `runtime_options.sampling`; a model that must stay greedy by default sets `runtime_options.sampling.temperature: 0`.

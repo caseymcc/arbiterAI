@@ -190,17 +190,28 @@ struct Message {
 |-------|------|-------------|
 | `model` | `std::string` | Model identifier |
 | `messages` | `std::vector<Message>` | Conversation messages |
-| `temperature` | `std::optional<double>` | Sampling temperature |
+| `temperature` | `std::optional<double>` | Sampling temperature (local models: unset samples at the config's, the GGUF's or 0.8; 0 is greedy) |
 | `max_tokens` | `std::optional<int>` | Maximum tokens |
 | `api_key` | `std::optional<std::string>` | API key override |
 | `provider` | `std::optional<std::string>` | Provider override |
 | `top_p` | `std::optional<double>` | Top-p sampling |
-| `seed` | `std::optional<int64_t>` | Sampling seed (local models, when `temperature` > 0; unset = random) |
+| `seed` | `std::optional<int64_t>` | Sampling seed (local models; unset = random) |
 | `presence_penalty` | `std::optional<double>` | Presence penalty |
 | `frequency_penalty` | `std::optional<double>` | Frequency penalty |
 | `stop` | `std::optional<std::vector<std::string>>` | Stop sequences |
 | `tools` | `std::optional<std::vector<ToolDefinition>>` | Available tools |
 | `tool_choice` | `std::optional<std::string>` | Tool selection mode |
+| `logit_bias` | `std::optional<std::map<std::string, double>>` | Token id (as a string) → bias (local models) |
+| `cache_prompt` | `std::optional<bool>` | Reuse the KV cache for the common prompt prefix |
+
+llama-server's sampling fields, all `std::optional`, honoured by local (llama) models and ignored by cloud
+providers: `top_k`, `min_p`, `typical_p`, `top_n_sigma`, `min_keep`, `repeat_penalty`, `repeat_last_n`,
+`ignore_eos`, `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n`, `dry_sequence_breakers`,
+`xtc_probability`, `xtc_threshold`, `mirostat`, `mirostat_tau`, `mirostat_eta`, `dynatemp_range`,
+`dynatemp_exponent` and `samplers`. Their names, meanings and defaults are llama-server's
+([`server.md`](server.md), *Sampling fields*). The JSON form uses the same names (`samplingFieldsToJson` /
+`samplingFieldsFromJson` in `arbiterAI.h`, shared with the server's request parser), and `ChatClient` copies
+each of them from the request it is given.
 
 ### `CompletionResponse`
 
@@ -212,7 +223,7 @@ struct Message {
 | `provider` | `std::string` | Provider used |
 | `cost` | `double` | Estimated cost |
 | `toolCalls` | `std::vector<ToolCall>` | Tool calls from model |
-| `finishReason` | `std::string` | Reason completion finished |
+| `finishReason` | `std::string` | Reason completion finished: `stop`, `length` (local models at `max_tokens`), `tool_calls` |
 | `fromCache` | `bool` | Whether served from cache |
 
 ### `Usage`
@@ -433,9 +444,39 @@ architecture b9204 rejected), `VIBEVOICE_MODEL_PATH`, and `WHISPER_MODEL_PATH` w
 
 It applies only to models whose vocabulary has `<think>` and `</think>` as single tokens; `ModelRuntime` detects them at load and stores the ids in `LoadedModel::thinkTokens`. A request reads the budget and the ids through `ModelRuntime::getReasoningBudget`, which copies nothing else (the KV token record is written by the generating thread). Generation starts inside a block only when the prompt ends with `<think>`. Other models and `api_format: harmony` models ignore it for every value, and the load logs that once.
 
-The value comes from `LoadedModel::activeOptions`, read once when each request starts. `ArbiterAI::loadModel(model, variant, context, &options)` on a model that is already loaded re-resolves only `reasoningBudget` (model config merged with `options`), so a change applies live from the next request. Passing no key returns to the config's value. A call with `optionsOverride == nullptr` (every inference makes one to ensure the model is loaded) leaves it alone. Load-time options (KV types, flash attention, GPU layers, …) are not changed on a loaded model.
+The value comes from `LoadedModel::activeOptions`, read once when each request starts. `ArbiterAI::loadModel(model, variant, context, &options)` on a model that is already loaded re-resolves only the live options, `reasoningBudget` and the `sampling` group (model config merged with `options`), so a change applies live from the next request. Passing no key returns to the config's value. A call with `optionsOverride == nullptr` (every inference makes one to ensure the model is loaded) leaves it alone. Load-time options (KV types, flash attention, GPU layers, …) are not changed on a loaded model.
 
 Templated prompts are tokenized with special-token parsing, so the template's turn markers (`<|im_start|>`, …) are control tokens.
+
+#### Sampling (`LlamaSampler`)
+
+Both generation loops (`runInference`, `runInferenceWithTokens`) sample through
+[`LlamaSampler`](../src/arbiterAI/llamaSampler.h), which wraps llama-common's `common_sampler`
+(`common_sampler_init` / `_sample` / `_accept`), the sampler llama-server uses. It is the only code that includes
+`<sampling.h>`; its header forward-declares `common_sampler`. Prompt tokens are accepted as not generated, sampled
+and injected tokens as generated. Linking `libllama-common.a` needs the build-info symbols upstream compiles into
+an OBJECT library and never archives; [`llamaBuildInfo.cpp`](../src/arbiterAI/llamaBuildInfo.cpp) defines them in
+`arbiterai_llama_buildinfo`, linked after llama-common.
+
+Each field of a request is resolved by `withSamplingDefaults(request, activeOptions, ggufSamplingDefaults(model))`,
+highest first:
+
+1. the request's field;
+2. the loaded model's `runtime_options.sampling` (`LoadedModel::activeOptions`: the model config merged with the
+   load call's; live, so a load call on a loaded model changes it);
+3. the GGUF's `general.sampling.*` values (`llama_model_meta_key` `LLAMA_MODEL_META_KEY_SAMPLING_*`: temp, top_k,
+   top_p, min_p, xtc_probability, xtc_threshold, penalty_repeat, penalty_last_n, mirostat, mirostat_tau,
+   mirostat_eta, and the `;`-separated sequence);
+4. llama.cpp's default (`common_params_sampling`); an unset temperature samples at 0.8.
+
+The `sampling` group of the option registry (`SamplingGroup` in `runtimeOptions.h`) declares the per-model fields
+once, by the request's names, with llama.cpp's defaults: the schema, the catalog (`"group": "sampling"`) and the
+dashboard's Config tab come from it, and `LlamaSamplingDefaultsTest.RegistryDefaultsAreLlamaCpps` checks the
+defaults and sampler names against `common_params_sampling`. `logit_bias` keys outside the vocabulary are ignored
+with a warning; `ignore_eos` adds a -inf bias on every end-of-generation token. Both loops set
+`Llama::lastFinishReason()`: `"length"` when they reach `max_tokens`, `"stop"` at an end-of-generation token, a
+harmony stop token or a stop sequence; `completion()` returns it and the scheduler copies it to
+`InferenceJob::finishReason`.
 
 ### Testing Provider
 
