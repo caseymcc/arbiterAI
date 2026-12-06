@@ -528,7 +528,7 @@ TEST(ChatFormatTest, ASchemaThatIsNotJsonIsRefused)
     inputs.jsonSchema="{type: object";
     std::string error;
     EXPECT_EQ(format->start(inputs, error), nullptr);
-    EXPECT_FALSE(error.empty());
+    EXPECT_NE(error.find("JSON schema"), std::string::npos)<<error;
 }
 
 TEST(ChatFormatTest, ASchemaAndAGrammarTogetherAreRefused)
