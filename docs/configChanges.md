@@ -97,8 +97,9 @@ llama.cpp tools may name them:
   request nor the config sets.
 - **New request fields** (`POST /v1/chat/completions`, local models): llama-server's `top_k`, `min_p`, `typical_p`,
   `top_n_sigma`, `min_keep`, `repeat_penalty`, `repeat_last_n`, `ignore_eos`, `logit_bias` (now applied), DRY, XTC,
-  mirostat, dynatemp and `samplers` (see `server.md`). A `logit_bias` key that is not a token id, or a `samplers`
-  name outside the list, is refused with 400. An order without `temperature` samples at temperature 1: llama.cpp's
+  mirostat, dynatemp and `samplers` (see `server.md`). A `logit_bias` key that is not a token id, or a field outside
+  its range or valid values (a `samplers` name outside the list, `mirostat` 3), is refused with 400. The
+  `repeat_last_n` and `dry_penalty_last_n` windows take at most the model's training context. An order without `temperature` samples at temperature 1: llama.cpp's
   chain always ends in a seeded random pick.
 - **`finish_reason: "length"`** when a local model's output stops at `max_tokens` (streaming and not); it was always
   `"stop"`.

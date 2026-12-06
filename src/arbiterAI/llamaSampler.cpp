@@ -82,7 +82,7 @@ common_params_sampling samplingParams(const llama_model *model, const Completion
     if(request.repeat_penalty.has_value())
         params.penalty_repeat=static_cast<float>(*request.repeat_penalty);
     if(request.repeat_last_n.has_value())
-        params.penalty_last_n=*request.repeat_last_n==-1?llama_model_n_ctx_train(model):*request.repeat_last_n;
+        params.penalty_last_n=historyWindow(*request.repeat_last_n, llama_model_n_ctx_train(model));
     if(request.dry_multiplier.has_value())
         params.dry_multiplier=static_cast<float>(*request.dry_multiplier);
     if(request.dry_base.has_value())
@@ -90,7 +90,7 @@ common_params_sampling samplingParams(const llama_model *model, const Completion
     if(request.dry_allowed_length.has_value())
         params.dry_allowed_length=*request.dry_allowed_length;
     if(request.dry_penalty_last_n.has_value())
-        params.dry_penalty_last_n=*request.dry_penalty_last_n==-1?llama_model_n_ctx_train(model):*request.dry_penalty_last_n;
+        params.dry_penalty_last_n=historyWindow(*request.dry_penalty_last_n, llama_model_n_ctx_train(model));
     if(request.dry_sequence_breakers.has_value())
         params.dry_sequence_breakers=*request.dry_sequence_breakers;
     if(request.xtc_probability.has_value())
@@ -164,10 +164,18 @@ RuntimeOptions ggufSamplingDefaults(const std::function<std::optional<std::strin
     defaults.mirostatTau=parseNumber(value(LLAMA_MODEL_META_KEY_SAMPLING_MIROSTAT_TAU));
     defaults.mirostatEta=parseNumber(value(LLAMA_MODEL_META_KEY_SAMPLING_MIROSTAT_ETA));
 
+    RuntimeOptions checked;
+    std::vector<std::string> errors;
+    if(!parseRuntimeOptions(runtimeOptionsToJson(defaults), checked, errors))
+    {
+        for(const std::string &error:errors)
+            spdlog::warn("[llama] GGUF general.sampling: {}, left out", error);
+    }
+
     std::optional<std::string> sequence=value(LLAMA_MODEL_META_KEY_SAMPLING_SEQUENCE);
     if(sequence.has_value()&&!sequence->empty())
-        defaults.samplers=string_split<std::string>(*sequence, ';');
-    return defaults;
+        checked.samplers=string_split<std::string>(*sequence, ';');
+    return checked;
 }
 
 RuntimeOptions ggufSamplingDefaults(const llama_model *model)
@@ -215,6 +223,13 @@ CompletionRequest withSamplingDefaults(const CompletionRequest &request, const R
     return resolved;
 }
 
+int32_t historyWindow(int window, int32_t trainContext)
+{
+    if(window==-1||window>trainContext)
+        return trainContext;
+    return window;
+}
+
 nlohmann::json llamaSamplingDefaults()
 {
     const common_params_sampling params;
@@ -243,11 +258,23 @@ bool isLlamaSamplerName(const std::string &name)
     return types.size()==1&&std::find(chainSamplerTypes().begin(), chainSamplerTypes().end(), types[0])!=chainSamplerTypes().end();
 }
 
-LlamaSampler::LlamaSampler(const llama_model *model, const CompletionRequest &request, const RuntimeOptions &config)
+LlamaSampler::LlamaSampler(const llama_model *model, const CompletionRequest &request, const RuntimeOptions &config):
+    m_sampler(nullptr)
 {
+    nlohmann::json fields;
+    samplingFieldsToJson(fields, request);
+    std::vector<std::string> errors;
+    if(!checkSamplingFields(fields, errors))
+    {
+        m_error=errors.front();
+        return;
+    }
+
     common_params_sampling params=samplingParams(model, withSamplingDefaults(request, config, ggufSamplingDefaults(model)));
     m_sampler=common_sampler_init(model, params);
-    if(m_sampler)
+    if(!m_sampler)
+        m_error="llama.cpp refused the request's sampling parameters";
+    else
         spdlog::debug("[llama] sampler chain: {}", common_sampler_print(m_sampler));
 }
 

@@ -20,7 +20,8 @@ namespace arbiterAI
 /// xtc_threshold, repeat_penalty, repeat_last_n, mirostat, mirostat_tau,
 /// mirostat_eta and samplers (general.sampling.sequence, ';'-separated).
 /// \p metadata returns a key's value as llama_model_meta_val_str prints it,
-/// nullopt when the GGUF lacks it; a value that does not parse is left out.
+/// nullopt when the GGUF lacks it; a value that does not parse, or is outside
+/// the registry's range, is left out.
 RuntimeOptions ggufSamplingDefaults(const std::function<std::optional<std::string>(const std::string &key)> &metadata);
 RuntimeOptions ggufSamplingDefaults(const llama_model *model);
 
@@ -29,6 +30,10 @@ RuntimeOptions ggufSamplingDefaults(const llama_model *model);
 /// llama.cpp's default when the sampler is built.
 CompletionRequest withSamplingDefaults(const CompletionRequest &request, const RuntimeOptions &config,
     const RuntimeOptions &gguf);
+
+/// A penalty window (repeat_last_n, dry_penalty_last_n): -1, and anything past
+/// \p trainContext, is \p trainContext; llama.cpp allocates the window up front.
+int32_t historyWindow(int window, int32_t trainContext);
 
 /// llama.cpp's defaults of the sampling group, by the registry's names.
 nlohmann::json llamaSamplingDefaults();
@@ -50,8 +55,10 @@ public:
     LlamaSampler(const LlamaSampler &)=delete;
     LlamaSampler &operator=(const LlamaSampler &)=delete;
 
-    /// false when common_sampler_init refused the parameters
+    /// false when a request field is outside its range or valid values, or
+    /// common_sampler_init refused the parameters; error() says which
     bool valid() const { return m_sampler!=nullptr; }
+    const std::string &error() const { return m_error; }
 
     /// Samples the next token from the logits at \p idx of the last decode.
     llama_token sample(llama_context *ctx, int idx=-1);
@@ -62,6 +69,7 @@ public:
 
 private:
     common_sampler *m_sampler;
+    std::string m_error;
 };
 
 } // namespace arbiterAI

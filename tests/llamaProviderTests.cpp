@@ -1235,6 +1235,16 @@ TEST_F(LlamaSamplingFieldsTest, LogitBiasOnTheGreedyFirstTokenChangesIt)
     EXPECT_EQ(chatRequest(request), biased);
 }
 
+/// llama.cpp aborts on a mirostat other than 0, 1 or 2: the request is refused first.
+TEST_F(LlamaSamplingFieldsTest, MirostatOutsideItsRangeIsRefused)
+{
+    CompletionRequest request=samplingRequest(0.0, 1);
+    request.mirostat=3;
+    CompletionResponse response;
+    EXPECT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::InvalidRequest);
+    EXPECT_EQ(schedule(request)->result, ErrorCode::InvalidRequest);
+}
+
 /// completion_tokens leaves out control tokens, which print nothing: the KV
 /// cache past the prompt holds every token generated.
 TEST_F(LlamaSamplingFieldsTest, IgnoreEosRunsToMaxTokens)

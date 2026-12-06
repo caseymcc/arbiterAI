@@ -346,6 +346,24 @@ bool parseRuntimeOptions(const nlohmann::json &j, RuntimeOptions &opts, std::vec
     return errors.size()==errorCount;
 }
 
+bool checkSamplingFields(const nlohmann::json &fields, std::vector<std::string> &errors)
+{
+    size_t errorCount=errors.size();
+    RuntimeOptions parsed;
+
+    for(auto it=fields.begin(); it!=fields.end(); ++it)
+    {
+        const RuntimeOptionSpec *spec=findRuntimeOption(it.key());
+        if(!spec||spec->group!=SamplingGroup)
+            continue;
+
+        std::string error;
+        if(!parseOption(*spec, it.value(), parsed, error))
+            errors.push_back(error);
+    }
+    return errors.size()==errorCount;
+}
+
 nlohmann::json runtimeOptionsToJson(const RuntimeOptions &opts)
 {
     nlohmann::json j=nlohmann::json::object();

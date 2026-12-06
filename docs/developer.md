@@ -211,7 +211,9 @@ providers: `top_k`, `min_p`, `typical_p`, `top_n_sigma`, `min_keep`, `repeat_pen
 `dynatemp_exponent` and `samplers`. Their names, meanings and defaults are llama-server's
 ([`server.md`](server.md), *Sampling fields*). The JSON form uses the same names (`samplingFieldsToJson` /
 `samplingFieldsFromJson` in `arbiterAI.h`, shared with the server's request parser), and `ChatClient` copies
-each of them from the request it is given.
+each of them from the request it is given. `checkSamplingFields` (`runtimeOptions.h`) checks them against the
+sampling group's ranges and valid values: the server answers 400, and the llama provider returns
+`ErrorCode::InvalidRequest` with the message.
 
 ### `CompletionResponse`
 

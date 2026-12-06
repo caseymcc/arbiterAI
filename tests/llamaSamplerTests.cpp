@@ -179,6 +179,52 @@ TEST(LlamaSamplingDefaultsTest, GgufValuesThatDoNotParseAreLeftOut)
     EXPECT_EQ(runtimeOptionsToJson(gguf), nlohmann::json::object());
 }
 
+TEST(LlamaSamplingDefaultsTest, GgufValuesOutsideTheRangeAreLeftOut)
+{
+    std::map<std::string, std::string> metadata={
+        {"general.sampling.mirostat", "3"},
+        {"general.sampling.top_p", "1.500000"},
+        {"general.sampling.penalty_last_n", "-2"},
+        {"general.sampling.top_k", "20"}
+    };
+    RuntimeOptions gguf=ggufSamplingDefaults([&metadata](const std::string &key) -> std::optional<std::string>
+    {
+        auto it=metadata.find(key);
+        if(it==metadata.end())
+            return std::nullopt;
+        return it->second;
+    });
+    EXPECT_EQ(runtimeOptionsToJson(gguf), nlohmann::json({{"sampling", {{"top_k", 20}}}}));
+}
+
+TEST(LlamaSamplingDefaultsTest, RequestFieldsOutsideTheRegistryAreRefused)
+{
+    nlohmann::json valid={
+        {"mirostat", 2}, {"repeat_last_n", -1}, {"dry_penalty_last_n", 128}, {"samplers", {"top_k", "temperature"}},
+        {"logit_bias", {{"15", -100.0}}}, {"ignore_eos", true}
+    };
+    std::vector<std::string> errors;
+    EXPECT_TRUE(checkSamplingFields(valid, errors))<<(errors.empty()?"":errors.front());
+
+    for(const nlohmann::json &invalid:{
+        nlohmann::json{{"mirostat", 3}}, nlohmann::json{{"repeat_last_n", -2}}, nlohmann::json{{"dry_penalty_last_n", -5}},
+        nlohmann::json{{"samplers", {"top_k", "bogus"}}}, nlohmann::json{{"top_k", "many"}}})
+    {
+        errors.clear();
+        EXPECT_FALSE(checkSamplingFields(invalid, errors))<<invalid.dump();
+        ASSERT_EQ(errors.size(), 1u)<<invalid.dump();
+        EXPECT_NE(errors.front().find(invalid.begin().key()), std::string::npos)<<errors.front();
+    }
+}
+
+TEST(LlamaSamplingDefaultsTest, HistoryWindowIsAtMostTheTrainingContext)
+{
+    EXPECT_EQ(historyWindow(64, 4096), 64);
+    EXPECT_EQ(historyWindow(0, 4096), 0);
+    EXPECT_EQ(historyWindow(-1, 4096), 4096);
+    EXPECT_EQ(historyWindow(500000000, 4096), 4096);
+}
+
 /// The registry's defaults are llama.cpp's: an unset field gets the default the
 /// catalog and the schema show.
 TEST(LlamaSamplingDefaultsTest, RegistryDefaultsAreLlamaCpps)

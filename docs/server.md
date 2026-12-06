@@ -483,7 +483,9 @@ providers ignore the ones they do not support. A field the request leaves out co
 `runtime_options.sampling` (see *The options* under `POST /api/models/:name/load`), else from the GGUF's
 `general.sampling.*` metadata (temperature, top_k, top_p, min_p, xtc_probability, xtc_threshold,
 repeat_penalty, repeat_last_n, mirostat, mirostat_tau, mirostat_eta and the sampler order, as llama.cpp reads
-them), else from llama.cpp's default below.
+them), else from llama.cpp's default below. A llama-only field (`top_k` … `samplers`) of the wrong type, or
+outside the range or valid values `GET /api/runtime-options` lists for it, is refused with 400; a GGUF value
+outside the range is left out.
 
 | Field | Default | Effect | Honoured by |
 |-------|---------|--------|-------------|
@@ -498,9 +500,9 @@ them), else from llama.cpp's default below.
 | `top_n_sigma` | -1 | Keep the tokens within n standard deviations of the top logit; -1 is off. | llama |
 | `min_keep` | 0 | The fewest tokens each sampler keeps. | llama |
 | `repeat_penalty` | 1 | Penalty on the tokens of the last `repeat_last_n`; 1 is off. | llama |
-| `repeat_last_n` | 64 | The window of the penalties; 0 is off, -1 the model's training context. | llama |
+| `repeat_last_n` | 64 | The window of the penalties; 0 is off, -1 the model's training context, which is also the most it takes. | llama |
 | `ignore_eos` | `false` | Ban the end-of-generation tokens: the output runs to `max_tokens`. | llama |
-| `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n` | 0, 1.75, 2, 64 | DRY ("don't repeat yourself"): a penalty of multiplier × base^(length − allowed length) on tokens that extend a repeated sequence; multiplier 0 is off; window -1 is the training context. | llama |
+| `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n` | 0, 1.75, 2, 64 | DRY ("don't repeat yourself"): a penalty of multiplier × base^(length − allowed length) on tokens that extend a repeated sequence; multiplier 0 is off; window -1 is the training context, which is also the most it takes. | llama |
 | `dry_sequence_breakers` | `["\n", ":", "\"", "*"]` | Strings that end a repeated sequence for DRY. | llama |
 | `xtc_probability`, `xtc_threshold` | 0, 0.1 | XTC ("exclude top choices"): with this probability, drop the tokens above the threshold but the least likely of them; probability 0 is off. | llama |
 | `mirostat`, `mirostat_tau`, `mirostat_eta` | 0, 5, 0.1 | Mirostat 1 or 2 (0 off) with its target entropy and learning rate; it replaces top_k, top_p, min_p, typical_p and XTC. | llama |

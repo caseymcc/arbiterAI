@@ -123,6 +123,11 @@ const RuntimeOptionSpec *findRuntimeOption(const std::string &name);
 /// options are still set. Returns true when errors is empty.
 bool parseRuntimeOptions(const nlohmann::json &j, RuntimeOptions &opts, std::vector<std::string> &errors);
 
+/// Check a request's sampling fields (samplingFieldsToJson's object) against
+/// the sampling group's types, ranges and valid values; fields outside the
+/// group are not checked. Returns true when errors is empty.
+bool checkSamplingFields(const nlohmann::json &fields, std::vector<std::string> &errors);
+
 /// The set options as a runtime_options object (unset options are left out;
 /// the sampling group's go in a "sampling" object).
 nlohmann::json runtimeOptionsToJson(const RuntimeOptions &opts);
