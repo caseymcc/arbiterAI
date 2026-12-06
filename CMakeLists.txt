@@ -172,6 +172,8 @@ if(ARBITERAI_ENABLE_LLAMA)
         ./src/arbiterAI/modelRuntime.cpp
         ./src/arbiterAI/llamaParams.h
         ./src/arbiterAI/llamaParams.cpp
+        ./src/arbiterAI/llamaSampler.h
+        ./src/arbiterAI/llamaSampler.cpp
         ./src/arbiterAI/inferenceScheduler.h
         ./src/arbiterAI/inferenceScheduler.cpp
         ./src/arbiterAI/providers/llama.h
@@ -227,6 +229,18 @@ configure_file(
 )
 list(APPEND arbiterai_src "${CMAKE_CURRENT_BINARY_DIR}/generated/arbiterAI/modelConfigSchemaData.cpp")
 
+if(ARBITERAI_ENABLE_LLAMA)
+    # llama.cpp compiles its generated build-info into an OBJECT library, whose
+    # objects never reach the installed libllama-common.a.  Supplying them from
+    # a separate archive keeps the definitions out of libarbiterai.a, which the
+    # linker has already passed by the time it needs them.
+    add_library(arbiterai_llama_buildinfo STATIC ./src/arbiterAI/llamaBuildInfo.cpp)
+    target_include_directories(arbiterai_llama_buildinfo PRIVATE
+        ${LLAMA_COMMON_INCLUDE_DIR}
+        ${CMAKE_CURRENT_BINARY_DIR}/generated)
+    set_property(TARGET arbiterai_llama_buildinfo PROPERTY POSITION_INDEPENDENT_CODE ON)
+endif()
+
 # Add library
 add_library(arbiterai
     ${arbiterai_src}
@@ -246,6 +260,7 @@ target_include_directories(arbiterai
 
 if(ARBITERAI_ENABLE_LLAMA)
     target_include_directories(arbiterai PUBLIC ${LLAMA_INCLUDE_DIRS})
+    target_include_directories(arbiterai PRIVATE ${LLAMA_COMMON_INCLUDE_DIR})
     target_compile_definitions(arbiterai PUBLIC ARBITERAI_ENABLE_LLAMA=1)
 endif()
 
@@ -275,6 +290,10 @@ target_link_libraries(arbiterai
     PUBLIC
         cpr::cpr
         nlohmann_json::nlohmann_json
+        $<$<BOOL:${ARBITERAI_ENABLE_LLAMA}>:${LLAMA_COMMON_LIBRARY}>
+        # Must follow llama-common: it references these symbols, and a static
+        # archive only resolves against libraries listed after it.
+        $<$<BOOL:${ARBITERAI_ENABLE_LLAMA}>:arbiterai_llama_buildinfo>
         $<$<BOOL:${ARBITERAI_ENABLE_LLAMA}>:llama>
         $<$<BOOL:${ARBITERAI_ENABLE_WHISPER}>:whisper>
         $<$<BOOL:${ARBITERAI_ENABLE_STABLE_DIFFUSION}>:stable-diffusion>

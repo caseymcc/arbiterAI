@@ -1,5 +1,6 @@
 #include "arbiterAI/providers/llama.h"
 #include "arbiterAI/modelRuntime.h"
+#include "arbiterAI/llamaSampler.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/telemetryCollector.h"
 
@@ -87,39 +88,11 @@ std::vector<llama_token> tokenizeSpecial(const llama_vocab *vocab, const std::st
     return tokens;
 }
 
-/// The sampler chain both generation loops use: penalties, top_p and temp,
-/// then a seeded dist sampler when the request samples (temperature > 0) and
-/// greedy otherwise (temperature 0 or unset).
-llama_sampler *buildSamplerChain(const CompletionRequest &request, const llama_vocab *vocab)
-{
-    llama_sampler *chain=llama_sampler_chain_init(llama_sampler_chain_default_params());
-
-    llama_sampler_chain_add(chain, llama_sampler_init_penalties(
-        llama_vocab_n_tokens(vocab),
-        64,
-        1.0f,
-        request.frequency_penalty.value_or(0.0f),
-        request.presence_penalty.value_or(0.0f)));
-
-    if(request.top_p.has_value())
-        llama_sampler_chain_add(chain, llama_sampler_init_top_p(*request.top_p, 1));
-
-    if(request.temperature.has_value()&&*request.temperature>0.0)
-    {
-        llama_sampler_chain_add(chain, llama_sampler_init_temp(*request.temperature));
-        uint32_t seed=request.seed.has_value()?static_cast<uint32_t>(*request.seed):LLAMA_DEFAULT_SEED;
-        llama_sampler_chain_add(chain, llama_sampler_init_dist(seed));
-    }
-    else
-        llama_sampler_chain_add(chain, llama_sampler_init_greedy());
-    return chain;
-}
-
 /// Forces the end of a thinking block after the token just decoded: decodes
 /// ReasoningBudget::closeText() into the KV cache and the sampler and emits it
 /// like generated text.  Returns how many tokens it added; 0 with
 /// decodeResult set when llama_decode failed.
-int injectThinkClose(llama_context *ctx, const llama_vocab *vocab, llama_sampler *sampler,
+int injectThinkClose(llama_context *ctx, const llama_vocab *vocab, LlamaSampler &sampler,
     llama_batch &batch, int &nCur, std::vector<int32_t> &generatedInKv,
     std::string &result, Utf8StreamBuffer &streamBuf, int &completionTokens, int &decodeResult)
 {
@@ -143,7 +116,7 @@ int injectThinkClose(llama_context *ctx, const llama_vocab *vocab, llama_sampler
     nCur+=count;
     for(llama_token token:close)
     {
-        llama_sampler_accept(sampler, token);
+        sampler.accept(token, true);
         generatedInKv.push_back(token);
     }
     result+=ReasoningBudget::closeText();
@@ -919,12 +892,17 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
     completionTokens=0;
     std::vector<int32_t> generatedInKv;
 
-    llama_sampler *samplerChain=buildSamplerChain(request, vocab);
+    LlamaSampler sampler(model, request);
+    if(!sampler.valid())
+    {
+        m_lastErrorDetail="llama.cpp refused the request's sampling parameters";
+        llama_batch_free(batch);
+        return ErrorCode::InvalidRequest;
+    }
 
-    // Accept prompt tokens into sampler
     for(const llama_token &token:tokensList)
     {
-        llama_sampler_accept(samplerChain, token);
+        sampler.accept(token, false);
     }
 
     // Generation loop (timed)
@@ -953,8 +931,8 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
 
     for(int i=0; i<maxOutputTokens; ++i)
     {
-        llama_token nextToken=llama_sampler_sample(samplerChain, ctx, -1);
-        llama_sampler_accept(samplerChain, nextToken);
+        llama_token nextToken=sampler.sample(ctx);
+        sampler.accept(nextToken, true);
 
         // Check harmony-specific stop tokens BEFORE generic EOG check,
         // because <|return|> and <|call|> are marked as EOG in the vocab
@@ -1036,7 +1014,6 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
             m_lastErrorDetail="llama backend failed during token generation (llama_decode result="
                 +std::to_string(decodeResult)+" at position "+std::to_string(nCur-1)
                 +") — likely a GPU/backend error or the context was exhausted";
-            llama_sampler_free(samplerChain);
             llama_batch_free(batch);
             return ErrorCode::GenerationError;
         }
@@ -1044,7 +1021,7 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
 
         if(closeThinking)
         {
-            i+=injectThinkClose(ctx, vocab, samplerChain, batch, nCur, generatedInKv,
+            i+=injectThinkClose(ctx, vocab, sampler, batch, nCur, generatedInKv,
                 result, streamBuf, completionTokens, decodeResult);
             if(decodeResult!=0)
             {
@@ -1052,8 +1029,7 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
                     nCur, decodeResult);
                 m_lastErrorDetail="llama backend failed to close the thinking block at the reasoning_budget (llama_decode result="
                     +std::to_string(decodeResult)+" at position "+std::to_string(nCur)+")";
-                llama_sampler_free(samplerChain);
-                llama_batch_free(batch);
+                    llama_batch_free(batch);
                 return ErrorCode::GenerationError;
             }
             budget.injected();
@@ -1065,7 +1041,6 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
     std::chrono::steady_clock::time_point genEnd=std::chrono::steady_clock::now();
     generationTimeMs=std::chrono::duration<double, std::milli>(genEnd-genStart).count();
 
-    llama_sampler_free(samplerChain);
     llama_batch_free(batch);
 
     // Record what now sits in the KV cache so the next cache_prompt request
@@ -1211,11 +1186,17 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
     completionTokens=0;
     std::vector<int32_t> generatedInKv;
 
-    llama_sampler *samplerChain=buildSamplerChain(request, vocab);
+    LlamaSampler sampler(model, request);
+    if(!sampler.valid())
+    {
+        m_lastErrorDetail="llama.cpp refused the request's sampling parameters";
+        llama_batch_free(batch);
+        return ErrorCode::InvalidRequest;
+    }
 
     for(const llama_token &token:promptTokens)
     {
-        llama_sampler_accept(samplerChain, token);
+        sampler.accept(token, false);
     }
 
     std::chrono::steady_clock::time_point genStart=std::chrono::steady_clock::now();
@@ -1245,15 +1226,14 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
         if(shouldAbort&&shouldAbort())
         {
             spdlog::info("[llama] inference aborted during generation (after {} tokens)", completionTokens);
-            llama_sampler_free(samplerChain);
             llama_batch_free(batch);
             generationTimeMs=std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now()-genStart).count();
             return ErrorCode::Cancelled;
         }
 
-        llama_token nextToken=llama_sampler_sample(samplerChain, ctx, -1);
-        llama_sampler_accept(samplerChain, nextToken);
+        llama_token nextToken=sampler.sample(ctx);
+        sampler.accept(nextToken, true);
 
         if(harmonyMode)
         {
@@ -1326,7 +1306,6 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
             m_lastErrorDetail="llama backend failed during token generation (llama_decode result="
                 +std::to_string(decodeResult)+" at position "+std::to_string(nCur-1)
                 +") — likely a GPU/backend error or the context was exhausted";
-            llama_sampler_free(samplerChain);
             llama_batch_free(batch);
             return ErrorCode::GenerationError;
         }
@@ -1334,7 +1313,7 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
 
         if(closeThinking)
         {
-            i+=injectThinkClose(ctx, vocab, samplerChain, batch, nCur, generatedInKv,
+            i+=injectThinkClose(ctx, vocab, sampler, batch, nCur, generatedInKv,
                 result, streamBuf, completionTokens, decodeResult);
             if(decodeResult!=0)
             {
@@ -1342,8 +1321,7 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
                     nCur, decodeResult);
                 m_lastErrorDetail="llama backend failed to close the thinking block at the reasoning_budget (llama_decode result="
                     +std::to_string(decodeResult)+" at position "+std::to_string(nCur)+")";
-                llama_sampler_free(samplerChain);
-                llama_batch_free(batch);
+                    llama_batch_free(batch);
                 return ErrorCode::GenerationError;
             }
             budget.injected();
@@ -1355,7 +1333,6 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
     std::chrono::steady_clock::time_point genEnd=std::chrono::steady_clock::now();
     generationTimeMs=std::chrono::duration<double, std::milli>(genEnd-genStart).count();
 
-    llama_sampler_free(samplerChain);
     llama_batch_free(batch);
 
     // Record what now sits in the KV cache so the next cache_prompt request
