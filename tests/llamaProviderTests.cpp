@@ -846,7 +846,7 @@ TEST(KvPrefixReuse, CompletelyDifferentPromptReusesNothing)
 TEST(KvPrefixReuse, KvCacheTokensRequiresLoadedModel)
 {
     ModelRuntime::reset();
-    EXPECT_EQ(ModelRuntime::instance().kvCacheTokens("not-loaded"), nullptr);
+    EXPECT_EQ(ModelRuntime::instance().kvCacheTokens("not-loaded"), std::nullopt);
 }
 
 // ─── reasoning_budget on real models ─────────────────────────────────────
@@ -1016,8 +1016,8 @@ TEST_F(LlamaReasoningBudgetTest, CapClosesTheBlockThenAnswers)
 
     // the forced end tag is counted: completion tokens are what the KV cache
     // holds beyond the prompt
-    std::vector<int32_t> *kv=ModelRuntime::instance().kvCacheTokens(THINK_MODEL_NAME);
-    ASSERT_NE(kv, nullptr);
+    std::optional<std::vector<int32_t>> kv=ModelRuntime::instance().kvCacheTokens(THINK_MODEL_NAME);
+    ASSERT_TRUE(kv.has_value());
     EXPECT_EQ(capped.usage.completion_tokens, static_cast<int>(kv->size())-capped.usage.prompt_tokens);
 
     EXPECT_EQ(stream(THINK_MODEL_NAME), capped.text);
@@ -1958,17 +1958,17 @@ TEST_F(LlamaSamplingFieldsTest, IgnoreEosRunsToMaxTokens)
     CompletionRequest request=samplingRequest(0.0, 1);
     request.max_tokens=40;
     request.messages={{"user", "Reply with just the word yes."}};
-    std::vector<int32_t> *kv=ModelRuntime::instance().kvCacheTokens(NOTHINK_MODEL_NAME);
-    ASSERT_NE(kv, nullptr);
+    ASSERT_TRUE(ModelRuntime::instance().kvCacheTokens(NOTHINK_MODEL_NAME).has_value());
+    auto kvSize=[]() { return static_cast<int>(ModelRuntime::instance().kvCacheTokens(NOTHINK_MODEL_NAME).value_or(std::vector<int32_t>()).size()); };
 
     CompletionResponse stopped=completeRequest(request);
-    ASSERT_LT(static_cast<int>(kv->size())-stopped.usage.prompt_tokens, 40)<<stopped.text;
+    ASSERT_LT(kvSize()-stopped.usage.prompt_tokens, 40)<<stopped.text;
 
     request.ignore_eos=true;
     CompletionResponse full=completeRequest(request);
-    EXPECT_EQ(static_cast<int>(kv->size())-full.usage.prompt_tokens, 40)<<full.text;
+    EXPECT_EQ(kvSize()-full.usage.prompt_tokens, 40)<<full.text;
     EXPECT_EQ(scheduledRequest(request), full.text);
-    EXPECT_EQ(static_cast<int>(kv->size())-full.usage.prompt_tokens, 40);
+    EXPECT_EQ(kvSize()-full.usage.prompt_tokens, 40);
 }
 
 /// llama.cpp's chain always ends in a seeded dist sampler: an order without
@@ -2462,6 +2462,75 @@ TEST_F(LlamaParallelSlotsTest, ADisconnectFreesItsSlotForAQueuedRequest)
         InferenceScheduler::instance().cancel(job->id);
     for(const std::shared_ptr<InferenceJob> &job:running)
         EXPECT_TRUE(waitForJob(job, std::chrono::seconds(30)));
+}
+
+// cache_prompt per slot: each slot keeps the record of its own cells, and a
+// request goes to the slot whose record it continues
+TEST_F(LlamaParallelSlotsTest, AFollowUpTurnReusesItsSlotsPrefix)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadParallel(4), ErrorCode::Success);
+
+    auto turn=[](const std::string &question)
+    {
+        CompletionRequest request;
+        request.model=NOTHINK_MODEL_NAME;
+        request.max_tokens=24;
+        request.temperature=0.0;
+        request.cache_prompt=true;
+        request.messages={{"user", question}};
+        return request;
+    };
+    CompletionRequest colours=turn("Name three colours.");
+    CompletionRequest animals=turn("Name three animals.");
+    CompletionResponse coloursReply;
+    CompletionResponse animalsReply;
+    ASSERT_EQ(ArbiterAI::instance().completion(colours, coloursReply), ErrorCode::Success);
+    ASSERT_EQ(ArbiterAI::instance().completion(animals, animalsReply), ErrorCode::Success);
+
+    const std::regex reuse(R"(reusing (\d+) of (\d+) prompt tokens)");
+    for(std::pair<CompletionRequest *, CompletionResponse *> conversation:{std::make_pair(&colours, &coloursReply),
+        std::make_pair(&animals, &animalsReply)})
+    {
+        CompletionRequest followUp=*conversation.first;
+        followUp.messages.push_back({"assistant", conversation.second->text});
+        followUp.messages.push_back({"user", "Now name one more."});
+        LogCapture log;
+        CompletionResponse reply;
+        ASSERT_EQ(ArbiterAI::instance().completion(followUp, reply), ErrorCode::Success);
+        std::string text=log.text();
+        std::smatch match;
+        ASSERT_TRUE(std::regex_search(text, match, reuse))<<conversation.first->messages[0].content<<":\n"<<text;
+        std::cout<<conversation.first->messages[0].content<<" follow-up: "<<match[0]<<std::endl;
+        // the whole first prompt is still in its slot's cells
+        EXPECT_GE(std::stoi(match[1]), conversation.second->usage.prompt_tokens)<<match[0];
+    }
+}
+
+// #916: a model unloaded to Ready and loaded again gets a new context, and
+// its slots start without a record of the old one's cells
+TEST_F(LlamaParallelSlotsTest, AReloadedModelStartsFromEmptySlots)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().pinModel(NOTHINK_MODEL_NAME), ErrorCode::Success);
+
+    CompletionRequest request=repeatRequest("4817");
+    request.cache_prompt=true;
+    CompletionResponse first;
+    ASSERT_EQ(ArbiterAI::instance().completion(request, first), ErrorCode::Success);
+
+    ASSERT_EQ(ModelRuntime::instance().unloadModel(NOTHINK_MODEL_NAME), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().getModelState(NOTHINK_MODEL_NAME)->state, ModelState::Ready);
+    ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    LogCapture log;
+    CompletionResponse again;
+    ASSERT_EQ(ArbiterAI::instance().completion(request, again), ErrorCode::Success);
+    EXPECT_EQ(log.text().find("reusing"), std::string::npos)<<log.text();
+    EXPECT_NE(again.text.find("4817"), std::string::npos)<<again.text;
 }
 
 } // namespace arbiterAI

@@ -2419,7 +2419,7 @@ std::shared_ptr<ChatFormat> ModelRuntime::getChatFormat(const std::string &model
     return nullptr;
 }
 
-std::vector<int32_t> *ModelRuntime::kvCacheTokens(const std::string &model)
+std::optional<std::vector<int32_t>> ModelRuntime::kvCacheTokens(const std::string &model) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
 
@@ -2428,7 +2428,7 @@ std::vector<int32_t> *ModelRuntime::kvCacheTokens(const std::string &model)
     {
         return it->second.engine->kvRecord(0);
     }
-    return nullptr;
+    return std::nullopt;
 }
 
 std::optional<ModelInfo> ModelRuntime::getLoadedModelInfo(const std::string &model) const

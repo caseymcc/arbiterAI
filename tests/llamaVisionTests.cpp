@@ -456,6 +456,37 @@ TEST_F(LlamaVisionTest, CachePromptNeverReusesAnotherImagesCells)
     EXPECT_NE(same.text().find("(1 of 1 images)"), std::string::npos)<<same.text();
 }
 
+// n_parallel 4: another image goes to a slot of its own, so the first
+// image's cells are still there when it comes back
+TEST_F(LlamaVisionTest, OnFourSlotsAnImageComesBackToTheSlotThatHoldsIt)
+{
+    if(!useTinyGemma())
+        GTEST_SKIP()<<"TINYGEMMA3_PATH not set or file missing";
+    RuntimeOptions options;
+    options.nParallel=4;
+    ASSERT_EQ(ModelRuntime::instance().loadModel(Model, "test", 4096, options), ErrorCode::Success);
+
+    CompletionRequest cat=request(testImage("8_cat"));
+    CompletionRequest airplane=request(testImage("10_airplane"));
+    cat.cache_prompt=true;
+    airplane.cache_prompt=true;
+
+    std::shared_ptr<InferenceJob> first=schedule(cat);
+    ASSERT_EQ(first->result, ErrorCode::Success)<<first->errorDetail;
+
+    LogCapture other;
+    std::shared_ptr<InferenceJob> second=schedule(airplane);
+    ASSERT_EQ(second->result, ErrorCode::Success)<<second->errorDetail;
+    EXPECT_NE(lower(second->reply.content).find("airplane"), std::string::npos)<<second->resultText;
+    EXPECT_EQ(other.text().find("(1 of 1 images)"), std::string::npos)<<other.text();
+
+    LogCapture same;
+    std::shared_ptr<InferenceJob> third=schedule(cat);
+    ASSERT_EQ(third->result, ErrorCode::Success)<<third->errorDetail;
+    EXPECT_EQ(third->reply.content, first->reply.content);
+    EXPECT_NE(same.text().find("(1 of 1 images)"), std::string::npos)<<same.text();
+}
+
 TEST_F(LlamaVisionTest, AnImageThatDoesNotDecodeIsRefused)
 {
     if(!useTinyGemma())

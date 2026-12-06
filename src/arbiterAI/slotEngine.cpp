@@ -43,11 +43,12 @@ SlotEngine::~SlotEngine()
         llama_free(m_ctx);
 }
 
-std::vector<int32_t> *SlotEngine::kvRecord(int slot)
+std::vector<int32_t> SlotEngine::kvRecord(int slot) const
 {
     if(slot<0||slot>=slotCount())
-        return nullptr;
-    return &m_slots[slot].record;
+        return {};
+    std::lock_guard<std::mutex> lock(m_recordMutex);
+    return m_slots[slot].record;
 }
 
 ErrorCode SlotEngine::submit(std::shared_ptr<SlotJob> job)
@@ -260,9 +261,7 @@ void SlotEngine::workerLoop()
         }
         for(const std::shared_ptr<SlotJob> &job:starting)
         {
-            Slot &slot=*std::find_if(m_slots.begin(), m_slots.end(),
-                [](const Slot &candidate) { return candidate.state==SlotState::Idle; });
-            start(slot, job);
+            start(chooseSlot(*job), job);
             if(job->onStart)
                 job->onStart();
         }
@@ -292,6 +291,45 @@ void SlotEngine::workerLoop()
         pending();
 }
 
+int SlotEngine::reuseLength(const Slot &slot, const SlotJob &job) const
+{
+    if(!job.cachePrompt||slot.record.empty())
+        return 0;
+    if(job.multimodal&&job.multimodal->valid())
+        return multimodalReuseLength(slot.record, job.multimodal->kvRecord(), job.multimodal->imageSpans(),
+            mtmd_decode_use_mrope(job.multimodal->context()));
+    return kvPrefixReuseLength(slot.record, *job.promptTokens);
+}
+
+SlotEngine::Slot &SlotEngine::chooseSlot(const SlotJob &job)
+{
+    const int promptCells=static_cast<int>(job.multimodal&&job.multimodal->valid()
+        ?job.multimodal->kvRecord().size():job.promptTokens->size());
+    Slot *continued=nullptr;
+    int continuedLength=0;
+    Slot *empty=nullptr;
+    Slot *oldest=nullptr;
+    for(Slot &slot:m_slots)
+    {
+        if(slot.state!=SlotState::Idle)
+            continue;
+        // a reuse always leaves the prompt's last cell to decode
+        int reused=reuseLength(slot, job);
+        if(reused>continuedLength&&reused>=std::min(slot.recordPromptCells, promptCells-1))
+        {
+            continued=&slot;
+            continuedLength=reused;
+        }
+        if(!empty&&slot.record.empty())
+            empty=&slot;
+        if(!oldest||slot.lastUsed<oldest->lastUsed)
+            oldest=&slot;
+    }
+    if(continued)
+        return *continued;
+    return empty?*empty:*oldest;
+}
+
 void SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
 {
     SlotJob &job=*shared;
@@ -299,13 +337,7 @@ void SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
     const bool multimodal=job.multimodal&&job.multimodal->valid();
     const std::vector<int32_t> &prompt=multimodal?job.multimodal->kvRecord():*job.promptTokens;
 
-    int reused=0;
-    if(job.cachePrompt&&!slot.record.empty())
-    {
-        reused=multimodal
-            ?multimodalReuseLength(slot.record, prompt, job.multimodal->imageSpans(), mtmd_decode_use_mrope(job.multimodal->context()))
-            :kvPrefixReuseLength(slot.record, prompt);
-    }
+    int reused=reuseLength(slot, job);
 
     if(reused>0&&llama_memory_seq_rm(mem, slot.id, reused, -1))
     {
@@ -314,12 +346,12 @@ void SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
             const std::vector<ImageSpan> &spans=job.multimodal->imageSpans();
             size_t imagesReused=std::count_if(spans.begin(), spans.end(),
                 [reused](const ImageSpan &span) { return span.second<=reused; });
-            spdlog::info("[llama] cache_prompt: reusing {} of {} prompt cells from KV cache ({} of {} images)",
-                reused, prompt.size(), imagesReused, spans.size());
+            spdlog::info("[llama] cache_prompt: reusing {} of {} prompt cells from KV cache ({} of {} images) on slot {}",
+                reused, prompt.size(), imagesReused, spans.size(), slot.id);
         }
         else
         {
-            spdlog::info("[llama] cache_prompt: reusing {} of {} prompt tokens from KV cache", reused, prompt.size());
+            spdlog::info("[llama] cache_prompt: reusing {} of {} prompt tokens from KV cache on slot {}", reused, prompt.size(), slot.id);
         }
     }
     else
@@ -340,7 +372,11 @@ void SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
 
     // an error or a cancel leaves the record empty: the next request on the
     // slot starts from clean cells
-    slot.record.clear();
+    {
+        std::lock_guard<std::mutex> lock(m_recordMutex);
+        slot.record.clear();
+    }
+    slot.recordPromptCells=0;
     slot.promptRecord=prompt;
     slot.nPast=reused;
     slot.chunk=0;
@@ -367,6 +403,7 @@ void SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
     slot.generated=0;
     slot.generatedInKv.clear();
     slot.startTime=std::chrono::steady_clock::now();
+    slot.lastUsed=slot.startTime;
 
     job.promptCells=static_cast<int>(prompt.size());
     job.stopped=false;
@@ -607,8 +644,11 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
     if(result==ErrorCode::Success)
     {
         // what now sits in the slot's KV cells, for the next cache_prompt request
-        slot.record=std::move(slot.promptRecord);
-        slot.record.insert(slot.record.end(), slot.generatedInKv.begin(), slot.generatedInKv.end());
+        slot.recordPromptCells=static_cast<int>(slot.promptRecord.size());
+        std::vector<int32_t> record=std::move(slot.promptRecord);
+        record.insert(record.end(), slot.generatedInKv.begin(), slot.generatedInKv.end());
+        std::lock_guard<std::mutex> lock(m_recordMutex);
+        slot.record.swap(record);
     }
     slot.promptRecord.clear();
     slot.generatedInKv.clear();
@@ -638,8 +678,14 @@ ErrorCode SlotEngine::embed(const std::vector<int32_t> &tokens, std::vector<floa
 ErrorCode SlotEngine::embedNow(const std::vector<int32_t> &tokens, std::vector<float> &embedding, std::string &errorDetail)
 {
     // the embedding batches overwrite the cells the slots' records describe
-    for(Slot &slot:m_slots)
-        slot.record.clear();
+    {
+        std::lock_guard<std::mutex> lock(m_recordMutex);
+        for(Slot &slot:m_slots)
+        {
+            slot.record.clear();
+            slot.recordPromptCells=0;
+        }
+    }
     llama_memory_clear(llama_get_memory(m_ctx), true);
 
     const int nTokens=static_cast<int>(tokens.size());

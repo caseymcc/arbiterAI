@@ -235,12 +235,12 @@ public:
     /// unless the model is loaded and its variant has an mmproj.
     mtmd_context *getMtmdContext(const std::string &model) const;
 
-    /// Access the KV-cache token record of a loaded model's first slot
-    /// (nullptr if not loaded): SlotEngine::kvRecord(0).  It mirrors the
+    /// A copy of the KV-cache token record of a loaded model's first slot
+    /// (nullopt if not loaded): SlotEngine::kvRecord(0).  It mirrors the
     /// tokens decoded into the slot's KV cells so cache_prompt requests can
     /// reuse the common prefix; an image's positions hold ids derived from its
-    /// hash (MultimodalPrompt).  Read it while the model runs no request.
-    std::vector<int32_t> *kvCacheTokens(const std::string &model);
+    /// hash (MultimodalPrompt).
+    std::optional<std::vector<int32_t>> kvCacheTokens(const std::string &model) const;
 
     /// Get the ModelInfo for a loaded model.
     std::optional<ModelInfo> getLoadedModelInfo(const std::string &model) const;

@@ -102,10 +102,9 @@ public:
     /// step) and stops the thread; the engine takes no jobs after it.
     void stop();
 
-    /// The tokens \p slot's KV cells hold, an image's as MultimodalPrompt
-    /// records it; nullptr for a slot that does not exist.  Read it while the
-    /// slot is idle.
-    std::vector<int32_t> *kvRecord(int slot);
+    /// A copy of the tokens \p slot's KV cells hold, an image's as
+    /// MultimodalPrompt records it; empty for a slot that does not exist.
+    std::vector<int32_t> kvRecord(int slot) const;
 
     /// The embedding of \p tokens, decoded on sequence 0 after every slot's
     /// KV cells are cleared, once no slot is busy.
@@ -122,8 +121,9 @@ private:
         int id=0;
         SlotState state=SlotState::Idle;
         std::shared_ptr<SlotJob> job;
-        std::vector<int32_t> record;        // the tokens the slot's KV cells hold
+        std::vector<int32_t> record;        // the tokens the slot's KV cells hold; written under m_recordMutex
         std::vector<int32_t> promptRecord;  // the record the prompt leaves behind it
+        int recordPromptCells=0;            // how much of record is the last prompt
 
         // prefill: the next chunk (multimodal) and the next token in it
         size_t chunk=0;
@@ -138,6 +138,7 @@ private:
 
         std::chrono::steady_clock::time_point startTime;
         std::chrono::steady_clock::time_point generationStart;
+        std::chrono::steady_clock::time_point lastUsed; // when its last job started
     };
 
     /// The engine's thread: starts queued jobs on free slots, runs the
@@ -150,6 +151,16 @@ private:
     /// Runs \p task on the engine's thread under the GPU lock, once no slot
     /// is busy, and waits for it; false when the engine stopped.
     bool runExclusive(const std::function<void()> &task);
+
+    /// How many cells of \p slot's record \p job keeps with cache_prompt
+    /// (kvPrefixReuseLength, multimodalReuseLength with images); 0 without.
+    int reuseLength(const Slot &slot, const SlotJob &job) const;
+
+    /// The idle slot for \p job: the one whose record it continues (it keeps
+    /// the record's whole prompt, as a follow-up turn does), else an empty
+    /// one, else the one used longest ago, so a conversation that shares only
+    /// the system prompt does not overwrite a cached one.
+    Slot &chooseSlot(const SlotJob &job);
 
     /// Places \p job on \p slot: keeps the KV prefix cache_prompt allows and
     /// clears the rest of the slot's sequence.
@@ -190,6 +201,7 @@ private:
     std::vector<Slot> m_slots; // the engine's thread's alone
 
     std::mutex m_mutex; // guards the queue, the tasks and m_stopping
+    mutable std::mutex m_recordMutex; // guards the slots' records against kvRecord's readers
     std::condition_variable m_cv;
     std::deque<std::shared_ptr<SlotJob>> m_queue;
     std::deque<std::function<void()>> m_tasks;
