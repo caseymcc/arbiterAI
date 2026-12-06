@@ -29,6 +29,7 @@ namespace arbiterAI
 {
 
 class ChatFormat;
+class SlotEngine;
 
 enum class ModelState {
     Unloaded,
@@ -90,11 +91,10 @@ struct LoadedModel {
     std::chrono::steady_clock::time_point lastUsed;
     bool pinned=false;
     llama_model *llamaModel=nullptr;
-    llama_context *llamaCtx=nullptr;
+    std::shared_ptr<SlotEngine> engine; // owns the llama_context and serves its slots; null in Ready and in getModelState(s)' copies
     mtmd_context *mtmdCtx=nullptr; // the variant's projector (vision models), null otherwise
     RuntimeOptions activeOptions; // llama.cpp options active for this loaded model
     std::shared_ptr<ChatFormat> chatFormat; // the chat template (chat_template, else the GGUF's, else ChatML)
-    std::vector<int32_t> kvCacheTokens; // tokens currently in llamaCtx's KV cache (seq 0), for cache_prompt prefix reuse
 };
 
 class ModelRuntime {
@@ -222,9 +222,9 @@ public:
     /// Returns nullptr if not loaded or not a local model.
     llama_model *getLlamaModel(const std::string &model) const;
 
-    /// Get the llama_context handle for a loaded local model.
-    /// Returns nullptr if not loaded or not a local model.
-    llama_context *getLlamaContext(const std::string &model) const;
+    /// The engine that owns a loaded local model's llama_context and runs its
+    /// generations; nullptr if not loaded or not a local model.
+    std::shared_ptr<SlotEngine> getSlotEngine(const std::string &model) const;
 
     /// The chat template of a loaded model, which renders its prompts and
     /// parses its replies; nullptr unless the model is loaded.
@@ -234,11 +234,12 @@ public:
     /// unless the model is loaded and its variant has an mmproj.
     mtmd_context *getMtmdContext(const std::string &model) const;
 
-    /// Access the KV-cache token record for a loaded model (nullptr if not
-    /// loaded).  Mirrors the tokens decoded into the context's KV cache on
-    /// sequence 0 so cache_prompt requests can reuse the common prefix; an
-    /// image's positions hold ids derived from its hash (MultimodalPrompt).
-    /// Callers must hold the inference mutex while reading or mutating it.
+    /// Access the KV-cache token record of a loaded model's first slot
+    /// (nullptr if not loaded): SlotEngine::kvRecord(0).  It mirrors the
+    /// tokens decoded into the slot's KV cells so cache_prompt requests can
+    /// reuse the common prefix; an image's positions hold ids derived from its
+    /// hash (MultimodalPrompt).  Callers must hold the inference mutex while
+    /// reading or mutating it.
     std::vector<int32_t> *kvCacheTokens(const std::string &model);
 
     /// Get the ModelInfo for a loaded model.

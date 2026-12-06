@@ -193,7 +193,7 @@ TEST_F(LlamaProviderTest, ModelRuntimeTracksState)
     EXPECT_EQ(state->state, ModelState::Loaded);
     EXPECT_EQ(state->variant, "Q4_K_M");
     EXPECT_NE(state->llamaModel, nullptr);
-    EXPECT_NE(state->llamaCtx, nullptr);
+    EXPECT_NE(ModelRuntime::instance().getSlotEngine(MODEL_NAME), nullptr);
 
     // Unload
     ErrorCode unloadResult=ModelRuntime::instance().unloadModel(MODEL_NAME);
@@ -203,7 +203,7 @@ TEST_F(LlamaProviderTest, ModelRuntimeTracksState)
     ASSERT_TRUE(state.has_value());
     EXPECT_EQ(state->state, ModelState::Unloaded);
     EXPECT_EQ(state->llamaModel, nullptr);
-    EXPECT_EQ(state->llamaCtx, nullptr);
+    EXPECT_EQ(ModelRuntime::instance().getSlotEngine(MODEL_NAME), nullptr);
 }
 
 TEST_F(LlamaProviderTest, TelemetryRecorded)
@@ -734,7 +734,7 @@ TEST_F(LlamaConfigInjectionTest, InjectAndLoad)
     EXPECT_EQ(state->state, ModelState::Loaded);
     EXPECT_EQ(state->variant, "Q4_K_M");
     EXPECT_NE(state->llamaModel, nullptr);
-    EXPECT_NE(state->llamaCtx, nullptr);
+    EXPECT_NE(ModelRuntime::instance().getSlotEngine(INJECTED_MODEL_NAME), nullptr);
 }
 
 TEST_F(LlamaConfigInjectionTest, InjectAndRunCompletion)

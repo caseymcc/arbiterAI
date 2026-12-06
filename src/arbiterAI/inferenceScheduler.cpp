@@ -4,6 +4,7 @@
 #include "arbiterAI/hardwareDetector.h"
 #include "arbiterAI/telemetryCollector.h"
 #include "arbiterAI/providers/llama.h"
+#include "arbiterAI/slotEngine.h"
 
 #include <llama.h>
 #include <spdlog/spdlog.h>
@@ -508,10 +509,9 @@ void InferenceScheduler::acceleratorLoop(AcceleratorQueue &queue)
         // Acquire inference lock and run
         ModelRuntime &runtime=ModelRuntime::instance();
 
-        llama_model *llamaModel=runtime.getLlamaModel(job->request.model);
-        llama_context *llamaCtx=runtime.getLlamaContext(job->request.model);
+        std::shared_ptr<SlotEngine> engine=runtime.getSlotEngine(job->request.model);
 
-        if(!llamaModel||!llamaCtx)
+        if(!engine)
         {
             spdlog::error("[scheduler:accel:{}] model handles not available for job {}",
                 queue.gpuIndex, job->id);
@@ -578,7 +578,7 @@ void InferenceScheduler::acceleratorLoop(AcceleratorQueue &queue)
         else
         {
             code=llamaProvider.runInferenceWithTokens(
-                llamaModel, llamaCtx, job->request, *modelInfo,
+                *engine, job->request, *modelInfo,
                 job->tokens, job->reasoningBudget, job->chatSession.get(), job->resultText,
                 job->promptTokens, completionTokens,
                 job->promptTimeMs, job->generationTimeMs,

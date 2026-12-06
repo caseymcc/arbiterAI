@@ -6,6 +6,7 @@
 #include "arbiterAI/providers/llama.h"
 #include "arbiterAI/llamaParams.h"
 #include "arbiterAI/chatFormat.h"
+#include "arbiterAI/slotEngine.h"
 
 #include <llama.h>
 #include <mtmd.h>
@@ -433,7 +434,7 @@ ErrorCode ModelRuntime::loadModel(
         {
             // Promote from Ready to Loaded
             // If llama model is in RAM but context was freed, recreate context
-            if(it->second.llamaModel&&!it->second.llamaCtx)
+            if(it->second.llamaModel&&!it->second.engine)
             {
                 // the options the model loaded with, as a fresh load builds them
                 llama_context_params cparams=buildContextParams(it->second.activeOptions,
@@ -441,12 +442,13 @@ ErrorCode ModelRuntime::loadModel(
                 spdlog::info("Recreating the llama context of model '{}' ({})", model,
                     describeContextParams(cparams));
 
-                it->second.llamaCtx=llama_init_from_model(it->second.llamaModel, cparams);
-                if(!it->second.llamaCtx)
+                llama_context *llamaCtx=llama_init_from_model(it->second.llamaModel, cparams);
+                if(!llamaCtx)
                 {
                     spdlog::error("Failed to recreate llama context for model: {}", model);
                     return ErrorCode::ModelLoadError;
                 }
+                it->second.engine=std::make_shared<SlotEngine>(it->second.llamaModel, llamaCtx);
             }
             it->second.state=ModelState::Loaded;
             it->second.lastUsed=std::chrono::steady_clock::now();
@@ -991,11 +993,7 @@ ErrorCode ModelRuntime::unloadModel(const std::string &model)
     {
         // Move pinned model to Ready (keep in RAM)
         // Free context but keep model weights
-        if(entry.llamaCtx)
-        {
-            llama_free(entry.llamaCtx);
-            entry.llamaCtx=nullptr;
-        }
+        entry.engine.reset();
         entry.state=ModelState::Ready;
         entry.ramUsageMb=entry.estimatedVramUsageMb; // approximate
         entry.vramUsageMb=0;
@@ -1119,6 +1117,7 @@ std::vector<LoadedModel> ModelRuntime::getModelStates() const
     for(const auto &pair:m_models)
     {
         result.push_back(pair.second);
+        result.back().engine.reset();
     }
     return result;
 }
@@ -1130,7 +1129,9 @@ std::optional<LoadedModel> ModelRuntime::getModelState(const std::string &model)
     auto it=m_models.find(model);
     if(it!=m_models.end())
     {
-        return it->second;
+        LoadedModel state=it->second;
+        state.engine.reset();
+        return state;
     }
     return std::nullopt;
 }
@@ -2230,7 +2231,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
 
         LoadedModel &entry=m_models[model];
         entry.llamaModel=llamaModel;
-        entry.llamaCtx=llamaCtx;
+        entry.engine=std::make_shared<SlotEngine>(llamaModel, llamaCtx);
         entry.mtmdCtx=mtmdCtx;
         entry.chatFormat=std::move(chatFormat);
         entry.maxContextSize=nativeContext;
@@ -2270,11 +2271,7 @@ void ModelRuntime::freeLlamaModel(LoadedModel &entry)
         mtmd_free(entry.mtmdCtx);
         entry.mtmdCtx=nullptr;
     }
-    if(entry.llamaCtx)
-    {
-        llama_free(entry.llamaCtx);
-        entry.llamaCtx=nullptr;
-    }
+    entry.engine.reset();
     if(entry.llamaModel)
     {
         llama_model_free(entry.llamaModel);
@@ -2366,14 +2363,14 @@ llama_model *ModelRuntime::getLlamaModel(const std::string &model) const
     return nullptr;
 }
 
-llama_context *ModelRuntime::getLlamaContext(const std::string &model) const
+std::shared_ptr<SlotEngine> ModelRuntime::getSlotEngine(const std::string &model) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
 
     auto it=m_models.find(model);
     if(it!=m_models.end()&&it->second.state==ModelState::Loaded)
     {
-        return it->second.llamaCtx;
+        return it->second.engine;
     }
     return nullptr;
 }
@@ -2405,9 +2402,9 @@ std::vector<int32_t> *ModelRuntime::kvCacheTokens(const std::string &model)
     std::lock_guard<std::mutex> lock(m_mutex);
 
     auto it=m_models.find(model);
-    if(it!=m_models.end()&&it->second.state==ModelState::Loaded)
+    if(it!=m_models.end()&&it->second.state==ModelState::Loaded&&it->second.engine)
     {
-        return &it->second.kvCacheTokens;
+        return it->second.engine->kvRecord(0);
     }
     return nullptr;
 }

@@ -13,7 +13,6 @@
 
 // Forward declarations for llama.cpp types
 struct llama_model;
-struct llama_context;
 struct mtmd_context;
 struct mtmd_input_chunks;
 
@@ -21,6 +20,7 @@ namespace arbiterAI
 {
 
 class ChatSession;
+class SlotEngine;
 struct ChatDelta;
 struct ChatParseResult;
 
@@ -134,14 +134,14 @@ public:
     /// \p result as its content, split on <think> tags with api_format think_tags.
     static ChatParseResult rawReply(const std::string &result, const ModelInfo &modelInfo);
 
-    /// Run inference with pre-tokenized prompt (requires inference lock held).
-    /// The reply goes through \p session (tokenizePrompt's) into \p deltaCallback;
+    /// Run inference with pre-tokenized prompt on a slot of \p engine
+    /// (requires inference lock held).  The reply goes through \p session (tokenizePrompt's) into \p deltaCallback;
     /// without a session it goes out as raw content.  \p result is the raw
     /// generated text.  \p reasoningBudget (runtime_options.reasoning_budget,
     /// read when the request started) caps the session's reasoning block.
     /// With \p multimodal the prompt is prefilled from its chunks, and
     /// \p promptTokens are its text tokens.
-    ErrorCode runInferenceWithTokens(llama_model *model, llama_context *ctx,
+    ErrorCode runInferenceWithTokens(SlotEngine &engine,
         const CompletionRequest &request, const ModelInfo &modelInfo,
         const std::vector<int32_t> &promptTokens, std::optional<int> reasoningBudget, ChatSession *session,
         std::string &result, int &promptTokenCount, int &completionTokens,
@@ -156,19 +156,13 @@ private:
     ErrorCode renderPrompt(const CompletionRequest &request, const ModelInfo &modelInfo,
         std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session);
 
-    /// Prefill \p prompt's chunks on \p seqId, keeping the KV prefix
-    /// multimodalReuseLength allows; \p nPast receives the next position.
-    ErrorCode prefillMultimodal(llama_context *ctx, const CompletionRequest &request,
-        const MultimodalPrompt &prompt, std::vector<int32_t> *kvRecord, int32_t seqId,
-        const std::function<bool()> &shouldAbort, int &nPast);
-
     /// Format messages into harmony special token format for gpt-oss models.
     std::string formatHarmonyPrompt(const CompletionRequest &request,
         const ModelInfo &modelInfo) const;
 
     /// Run the inference loop (shared by completion and streaming); \p reply
     /// is the parsed reply, or \p result as its content with api_format harmony.
-    ErrorCode runInference(llama_model *model, llama_context *ctx,
+    ErrorCode runInference(SlotEngine &engine,
         const CompletionRequest &request, const ModelInfo &modelInfo,
         std::string &result, ChatParseResult &reply, int &promptTokens, int &completionTokens,
         double &promptTimeMs, double &generationTimeMs,
