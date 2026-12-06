@@ -1538,15 +1538,20 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     // applyTemplate/formatHarmonyPrompt and llama_tokenize only need
     // llama_model/llama_vocab (read-only), not llama_context.
     spdlog::info("[llama] streaming: pre-tokenizing prompt for model '{}'", request.model);
-    std::vector<int32_t> tokens;
+    std::vector<int32_t> tokensList;
+    MultimodalPrompt multimodal;
     std::string formattedPrompt;
     std::shared_ptr<ChatSession> session;
     std::optional<int> reasoningBudget=runtime.getActiveOptions(request.model).reasoningBudget;
-    ErrorCode tokenizeResult=tokenizePrompt(llamaModel, request, *modelInfo, reasoningBudget, tokens, formattedPrompt, &session);
+    ErrorCode tokenizeResult=hasImageContent(request.messages)
+        ?tokenizeMultimodalPrompt(llamaModel, runtime.getMtmdContext(request.model), request, *modelInfo,
+            reasoningBudget, multimodal, formattedPrompt, &session)
+        :tokenizePrompt(llamaModel, request, *modelInfo, reasoningBudget, tokensList, formattedPrompt, &session);
     if(tokenizeResult!=ErrorCode::Success)
     {
         return tokenizeResult;
     }
+    const std::vector<int32_t> &tokens=multimodal.valid()?multimodal.textTokens():tokensList;
     spdlog::info("[llama] streaming: tokenized {} tokens, waiting for inference lock", tokens.size());
 
     auto lockWaitStart=std::chrono::steady_clock::now();
@@ -1584,7 +1589,7 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
 
     ErrorCode code=runInferenceWithTokens(llamaModel, llamaCtx, request, *modelInfo,
         tokens, reasoningBudget, session.get(), resultText, promptTokens, completionTokens, promptTimeMs, generationTimeMs,
-        contentOf(callback));
+        contentOf(callback), nullptr, multimodal.valid()?&multimodal:nullptr);
 
     std::chrono::steady_clock::time_point endTime=std::chrono::steady_clock::now();
     double totalTimeMs=std::chrono::duration<double, std::milli>(endTime-startTime).count();

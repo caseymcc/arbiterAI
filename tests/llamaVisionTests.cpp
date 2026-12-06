@@ -376,6 +376,20 @@ TEST_F(LlamaVisionTest, StreamedAnswersNameTheClass)
     }
 }
 
+TEST_F(LlamaVisionTest, StreamedWithAWaitCallbackNamesTheClass)
+{
+    if(!useTinyGemma())
+        GTEST_SKIP()<<"TINYGEMMA3_PATH not set or file missing";
+
+    for(const std::string &image:TinyGemmaImages)
+    {
+        std::string text;
+        ASSERT_EQ(ArbiterAI::instance().streamingCompletion(request(testImage(image)),
+            [&text](const std::string &chunk) { text+=chunk; }, []() {}), ErrorCode::Success);
+        EXPECT_NE(lower(text).find(classOf(image)), std::string::npos)<<image<<": "<<text;
+    }
+}
+
 TEST_F(LlamaVisionTest, TheServerPathNamesTheClassStreamedAndNot)
 {
     if(!useTinyGemma())
