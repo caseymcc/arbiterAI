@@ -1,0 +1,108 @@
+{
+  "runtime_options": [
+    {
+      "apply": "load",
+      "default": null,
+      "description": "Enable or disable flash attention (-fa). Some models crash with it enabled.",
+      "label": "Flash Attention",
+      "name": "flash_attn",
+      "type": "boolean"
+    },
+    {
+      "apply": "load",
+      "default": "f16",
+      "description": "KV cache data type for keys (-ctk). Lower precision uses less VRAM.",
+      "label": "KV Cache (K)",
+      "name": "kv_cache_type_k",
+      "type": "string",
+      "valid_values": [
+        "f32",
+        "f16",
+        "bf16",
+        "q8_0",
+        "q4_0",
+        "q4_1",
+        "q5_0",
+        "q5_1"
+      ]
+    },
+    {
+      "apply": "load",
+      "default": "f16",
+      "description": "KV cache data type for values (-ctv). Lower precision uses less VRAM.",
+      "label": "KV Cache (V)",
+      "name": "kv_cache_type_v",
+      "type": "string",
+      "valid_values": [
+        "f32",
+        "f16",
+        "bf16",
+        "q8_0",
+        "q4_0",
+        "q4_1",
+        "q5_0",
+        "q5_1"
+      ]
+    },
+    {
+      "apply": "load",
+      "default": false,
+      "description": "Disable memory-mapped file I/O (--no-mmap). Required for some models/systems.",
+      "label": "No mmap",
+      "name": "no_mmap",
+      "type": "boolean"
+    },
+    {
+      "apply": "live",
+      "default": null,
+      "description": "Token budget for the <think> block of local models with single-token <think>/</think> (a no-op for other models and harmony). Unset: unlimited; 0: thinking off; N: the block is closed after N tokens. Applies live on a load call to a loaded model.",
+      "label": "Reasoning Budget",
+      "minimum": 0,
+      "name": "reasoning_budget",
+      "type": "integer"
+    },
+    {
+      "apply": "load",
+      "default": null,
+      "description": "Use full-size sliding window attention cache (--swa-full).",
+      "label": "Full SWA Cache",
+      "name": "swa_full",
+      "type": "boolean"
+    },
+    {
+      "apply": "load",
+      "default": 99,
+      "description": "Number of layers to offload to GPU (-ngl). 99 offloads all layers.",
+      "label": "GPU Layers",
+      "minimum": 0,
+      "name": "n_gpu_layers",
+      "type": "integer"
+    },
+    {
+      "apply": "load",
+      "default": null,
+      "description": "Tensor override pattern (-ot). Advanced: route specific tensors to CPU/GPU.",
+      "label": "Tensor Override",
+      "name": "override_tensor",
+      "type": "string"
+    },
+    {
+      "apply": "load",
+      "default": false,
+      "description": "Vulkan only: skip the host-visible (BAR-mapped) VRAM heap and allocate device-local memory only (GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM).",
+      "label": "No Host-Visible VRAM",
+      "name": "vulkan_no_host_visible_vram",
+      "type": "boolean"
+    }
+  ],
+  "backend_priority": {
+    "name": "backend_priority",
+    "type": "array of strings",
+    "description": "Ordered preference for GPU backends. First available backend is used.",
+    "valid_values": [
+      "vulkan",
+      "rocm",
+      "cuda"
+    ]
+  }
+}

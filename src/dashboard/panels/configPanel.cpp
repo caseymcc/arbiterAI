@@ -14,7 +14,14 @@ namespace
 
 const int RowHeight=24;
 const int LabelHeight=18;
-const char *KvTypes[]={"f16", "q8_0", "q4_0"};
+/// integer options shown as presets rather than typed; a saved value that is
+/// no preset shows as its own item, with the unit
+struct Presets {
+    std::vector<std::pair<std::string, std::string>> items;
+    std::string unit;
+};
+const std::map<std::string, Presets> IntegerPresets={
+    {"reasoning_budget", {{{"Off", "0"}, {"1K", "1024"}, {"4K", "4096"}, {"8K", "8192"}, {"16K", "16384"}}, " tokens"}}};
 
 std::string modelKey(const std::string &model, const std::string &variant)
 {
@@ -66,7 +73,24 @@ gweni::controls::ComboBox *addChoice(gweni::controls::Base *parent, const std::s
     return combo;
 }
 
-std::string boolOption(const nlohmann::json &options, const char *key)
+/// "name  [text box]" docked at the top of \p parent
+gweni::controls::TextBox *addField(gweni::controls::Base *parent, const std::string &name, const std::string &value, int labelWidth=170)
+{
+    gweni::controls::Base *row=parent->newChild<gweni::controls::Base>();
+    row->setDock(gweni::DockPosition::Top);
+    row->setHeight(RowHeight);
+    row->setMargin(gweni::Margin(0, 1, 0, 1));
+    gweni::controls::Label *label=row->newChild<gweni::controls::Label>();
+    label->setText(name);
+    label->setDock(gweni::DockPosition::Left);
+    fixWidth(label, labelWidth);
+    gweni::controls::TextBox *field=row->newChild<gweni::controls::TextBox>();
+    field->setDock(gweni::DockPosition::Center);
+    field->setText(value);
+    return field;
+}
+
+std::string boolOption(const nlohmann::json &options, const std::string &key)
 {
     if(!options.is_object() || !options.contains(key) || !options[key].is_boolean())
         return std::string();
@@ -74,11 +98,47 @@ std::string boolOption(const nlohmann::json &options, const char *key)
 }
 
 /// an integer option as the combo item name it selects; empty when unset
-std::string intOption(const nlohmann::json &options, const char *key)
+std::string intOption(const nlohmann::json &options, const std::string &key)
 {
     if(!options.is_object() || !options.contains(key) || !options[key].is_number_integer())
         return std::string();
     return std::to_string(options[key].get<int>());
+}
+
+/// a saved option as the text a row shows; empty when unset
+std::string optionText(const nlohmann::json &options, const std::string &key)
+{
+    if(!options.is_object() || !options.contains(key))
+        return std::string();
+    const nlohmann::json &value=options[key];
+    if(value.is_string())
+        return value.get<std::string>();
+    if(value.is_boolean())
+        return value.get<bool>()?"true":"false";
+    return value.dump();
+}
+
+/// "Default", with the catalog's default when it has one
+std::string defaultLabel(const nlohmann::json &option)
+{
+    if(!option.contains("default") || option["default"].is_null())
+        return "Default";
+    const nlohmann::json &value=option["default"];
+    if(value.is_boolean())
+        return std::string("Default (")+(value.get<bool>()?"Enabled":"Disabled")+")";
+    return "Default ("+(value.is_string()?value.get<std::string>():value.dump())+")";
+}
+
+/// \p text as a whole number; false for anything else
+bool integerValue(const std::string &text, long long &value)
+{
+    if(text.empty() || text.size()>10)
+        return false;
+    const size_t digits=text[0]=='-'?1:0;
+    if(digits==text.size() || text.find_first_not_of("0123456789", digits)!=std::string::npos)
+        return false;
+    value=std::stoll(text);
+    return true;
 }
 
 std::string selectedName(gweni::controls::ComboBox *combo)
@@ -198,7 +258,22 @@ ConfigPanel::ConfigPanel(gweni::controls::Base *page, DataSource &data):
 
 void ConfigPanel::load()
 {
-    if(m_loading)
+    if(!m_catalogLoaded && !m_catalogLoading)
+    {
+        m_catalogLoading=true;
+        m_data.getJson("/api/runtime-options", [this](const Response &response)
+        {
+            m_catalogLoading=false;
+            if(!response.ok)
+            {
+                m_catalogError=response.error;
+                renderModels();
+                return;
+            }
+            updateCatalog(response.json);
+        });
+    }
+    if(m_loaded || m_loading)
         return;
     m_loading=true;
 
@@ -248,6 +323,31 @@ void ConfigPanel::updateConfig(const nlohmann::json &config)
     if(config.contains("updates"))
         m_updates->updateConfig(config["updates"]);
     renderModels();
+}
+
+void ConfigPanel::updateCatalog(const nlohmann::json &catalog)
+{
+    if(!catalog.is_object() || !catalog.contains("runtime_options") || !catalog["runtime_options"].is_array())
+        return;
+    m_catalog.clear();
+    for(const nlohmann::json &option:catalog["runtime_options"])
+    {
+        if(option.is_object() && !text(option, "name").empty())
+            m_catalog.push_back(option);
+    }
+    m_catalogLoaded=true;
+    m_catalogError.clear();
+    renderModels();
+}
+
+const nlohmann::json *ConfigPanel::findCatalogOption(const std::string &name) const
+{
+    for(const nlohmann::json &option:m_catalog)
+    {
+        if(text(option, "name")==name)
+            return &option;
+    }
+    return nullptr;
 }
 
 void ConfigPanel::addEntry(StartupModel entry)
@@ -480,21 +580,45 @@ void ConfigPanel::setApiFormat(size_t index, const std::string &format)
         m_models[index].apiFormat=format;
 }
 
-void ConfigPanel::setRuntimeOption(size_t index, const std::string &option, const std::string &value)
+std::string ConfigPanel::setRuntimeOption(size_t index, const std::string &option, const std::string &value)
 {
     if(index>=m_models.size())
-        return;
+        return "no such entry";
+    const nlohmann::json *spec=findCatalogOption(option);
+    if(!spec)
+        return "not in the server's catalog";
     nlohmann::json &options=m_models[index].runtimeOptions;
     if(!options.is_object())
         options=nlohmann::json::object();
     if(value.empty())
+    {
         options.erase(option);
-    else if(value=="true" || value=="false")
+        return std::string();
+    }
+
+    const std::string type=text(*spec, "type");
+    if(type=="boolean")
+    {
+        if(value!="true" && value!="false")
+            return "true or false";
         options[option]=value=="true";
-    else if(std::all_of(value.begin(), value.end(), [](char c) { return c>='0' && c<='9'; }))
-        options[option]=std::stoi(value);
+    }
+    else if(type=="integer")
+    {
+        long long parsed=0;
+        if(!integerValue(value, parsed))
+            return "a whole number";
+        if(spec->contains("minimum") && parsed<(*spec)["minimum"].get<long long>())
+            return "at least "+(*spec)["minimum"].dump();
+        if(spec->contains("maximum") && parsed>(*spec)["maximum"].get<long long>())
+            return "at most "+(*spec)["maximum"].dump();
+        options[option]=parsed;
+    }
     else
+    {
         options[option]=value;
+    }
+    return std::string();
 }
 
 void ConfigPanel::setStatus(uint64_t id, const std::string &text, const gweni::Color &color)
@@ -606,12 +730,6 @@ void ConfigPanel::renderModels()
     std::vector<std::pair<std::string, std::string>> modelItems={{"-- Select Model --", modelKey("", "")}};
     for(const nlohmann::json &option:m_options)
         modelItems.push_back({modelLabel(text(option, "model"), text(option, "variant")), modelKey(text(option, "model"), text(option, "variant"))});
-    const std::vector<std::pair<std::string, std::string>> defaults={{"Default", ""}, {"Enabled", "true"}, {"Disabled", "false"}};
-    const std::vector<std::pair<std::string, std::string>> budgets={{"Default", ""}, {"Off", "0"}, {"1K", "1024"},
-        {"4K", "4096"}, {"8K", "8192"}, {"16K", "16384"}};
-    std::vector<std::pair<std::string, std::string>> kvTypes={{"Default", ""}};
-    for(const char *type:KvTypes)
-        kvTypes.push_back({type, type});
 
     for(size_t i=0; i<m_models.size(); ++i)
     {
@@ -716,31 +834,14 @@ void ConfigPanel::renderModels()
 
         addLine(view.box, "Runtime Options", LabelHeight);
         height+=LabelHeight;
-        const nlohmann::json &options=entry.runtimeOptions;
-        view.kvk=addChoice(view.box, "KV Cache (K)", kvTypes, text(options, "kv_cache_type_k"));
-        view.kvv=addChoice(view.box, "KV Cache (V)", kvTypes, text(options, "kv_cache_type_v"));
-        view.flashAttn=addChoice(view.box, "Flash Attention", defaults, boolOption(options, "flash_attn"));
-        view.noHostVisible=addChoice(view.box, "No Host-Visible VRAM", defaults, boolOption(options, "vulkan_no_host_visible_vram"));
-        view.noHostVisible->setToolTipText("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM: skip the BAR-mapped heap, device-local memory only");
-        const std::string budget=intOption(options, "reasoning_budget");
-        std::vector<std::pair<std::string, std::string>> budgetItems=budgets;
-        // a saved value that is no preset (hand-edited) shows as itself and is kept
-        if(std::none_of(budgetItems.begin(), budgetItems.end(), [&budget](const auto &item) { return item.second==budget; }))
-            budgetItems.push_back({budget+" tokens", budget});
-        view.reasoningBudget=addChoice(view.box, "Reasoning Budget", budgetItems, budget);
-        view.reasoningBudget->setToolTipText("reasoning_budget: caps the <think> block at this many tokens, Off skips thinking; "
-            "<think> models only (ignored with Harmony), applies to a loaded model on Save & Load");
-        height+=5*(RowHeight+2);
-        const std::pair<gweni::controls::ComboBox *, const char *> runtime[]={{view.kvk, "kv_cache_type_k"},
-            {view.kvv, "kv_cache_type_v"}, {view.flashAttn, "flash_attn"}, {view.noHostVisible, "vulkan_no_host_visible_vram"},
-            {view.reasoningBudget, "reasoning_budget"}};
-        for(const auto &[combo, key]:runtime)
+        if(m_catalog.empty())
         {
-            combo->onSelection.addCallback(combo, [this, i, combo=combo, key=std::string(key)](gweni::event::Handler &, gweni::event::Info)
-            {
-                setRuntimeOption(i, key, selectedName(combo));
-            });
+            view.runtimeNote=addLine(view.box, m_catalogError.empty()?"Loading the runtime options...":
+                "The runtime options are unavailable: "+m_catalogError, LabelHeight, m_catalogError.empty()?palette::muted:palette::bad);
+            height+=LabelHeight;
         }
+        for(const nlohmann::json &option:m_catalog)
+            height+=addRuntimeRow(view, i, option);
 
         view.box->setHeight(height+16);
         listHeight+=height+16+10;
@@ -759,6 +860,68 @@ void ConfigPanel::renderModels()
     m_list->setHeight(listHeight);
     m_listHeight=listHeight;
     layoutContent();
+}
+
+int ConfigPanel::addRuntimeRow(Entry &view, size_t index, const nlohmann::json &option)
+{
+    const std::string name=text(option, "name");
+    const std::string type=text(option, "type");
+    const std::string label=text(option, "label").empty()?name:text(option, "label");
+    const std::string tip=name+": "+text(option, "description")+(text(option, "apply")=="live"?" Applies to a loaded model on Save & Load.":"");
+    const nlohmann::json &options=m_models[index].runtimeOptions;
+    const std::string saved=optionText(options, name);
+
+    std::vector<std::pair<std::string, std::string>> items;
+    std::string unit;
+    if(type=="boolean")
+    {
+        items={{defaultLabel(option), ""}, {"Enabled", "true"}, {"Disabled", "false"}};
+    }
+    else if(type=="string" && option.contains("valid_values") && option["valid_values"].is_array() && !option["valid_values"].empty())
+    {
+        items.push_back({defaultLabel(option), ""});
+        for(const nlohmann::json &value:option["valid_values"])
+        {
+            if(value.is_string())
+                items.push_back({value.get<std::string>(), value.get<std::string>()});
+        }
+    }
+    else if(type=="integer" && IntegerPresets.count(name))
+    {
+        items.push_back({defaultLabel(option), ""});
+        const Presets &presets=IntegerPresets.at(name);
+        items.insert(items.end(), presets.items.begin(), presets.items.end());
+        unit=presets.unit;
+    }
+
+    if(!items.empty())
+    {
+        // a saved value that is no item (hand-edited) shows as itself and is kept
+        if(std::none_of(items.begin(), items.end(), [&saved](const auto &item) { return item.second==saved; }))
+            items.push_back({saved+unit, saved});
+        gweni::controls::ComboBox *combo=addChoice(view.box, label, items, saved);
+        combo->setToolTipText(tip);
+        combo->onSelection.addCallback(combo, [this, index, combo, name](gweni::event::Handler &, gweni::event::Info)
+        {
+            setRuntimeOption(index, name, selectedName(combo));
+        });
+        view.runtimeChoices[name]=combo;
+        return RowHeight+2;
+    }
+
+    gweni::controls::TextBox *field=addField(view.box, label, saved);
+    field->setPlaceholder(defaultLabel(option));
+    field->setToolTipText(tip);
+    const gweni::Color normal=field->getTextColor();
+    field->onTextChangedCaller.addCallback(field, [this, index, field, name, label, tip, normal](gweni::event::Handler &, gweni::event::Info)
+    {
+        const std::string error=setRuntimeOption(index, name, field->getText());
+        // not saved until it is valid: the saved value stays
+        field->setTextColor(error.empty()?normal:palette::bad);
+        field->setToolTipText(error.empty()?tip:label+" must be "+error);
+    });
+    view.runtimeFields[name]=field;
+    return RowHeight+2;
 }
 
 void ConfigPanel::layoutContent()

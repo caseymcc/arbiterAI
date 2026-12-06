@@ -15,23 +15,23 @@ std::vector<RuntimeOptionSpec> buildRegistry()
 {
     std::vector<RuntimeOptionSpec> specs;
 
-    specs.push_back({"flash_attn", &RuntimeOptions::flashAttn, RuntimeOptionApply::LoadTime, nullptr, {}, {}, {},
+    specs.push_back({"flash_attn", "Flash Attention", &RuntimeOptions::flashAttn, RuntimeOptionApply::LoadTime, nullptr, {}, {}, {},
         "Enable or disable flash attention (-fa). Some models crash with it enabled."});
-    specs.push_back({"kv_cache_type_k", &RuntimeOptions::kvCacheTypeK, RuntimeOptionApply::LoadTime, "f16", kvCacheTypes, {}, {},
+    specs.push_back({"kv_cache_type_k", "KV Cache (K)", &RuntimeOptions::kvCacheTypeK, RuntimeOptionApply::LoadTime, "f16", kvCacheTypes, {}, {},
         "KV cache data type for keys (-ctk). Lower precision uses less VRAM."});
-    specs.push_back({"kv_cache_type_v", &RuntimeOptions::kvCacheTypeV, RuntimeOptionApply::LoadTime, "f16", kvCacheTypes, {}, {},
+    specs.push_back({"kv_cache_type_v", "KV Cache (V)", &RuntimeOptions::kvCacheTypeV, RuntimeOptionApply::LoadTime, "f16", kvCacheTypes, {}, {},
         "KV cache data type for values (-ctv). Lower precision uses less VRAM."});
-    specs.push_back({"no_mmap", &RuntimeOptions::noMmap, RuntimeOptionApply::LoadTime, false, {}, {}, {},
+    specs.push_back({"no_mmap", "No mmap", &RuntimeOptions::noMmap, RuntimeOptionApply::LoadTime, false, {}, {}, {},
         "Disable memory-mapped file I/O (--no-mmap). Required for some models/systems."});
-    specs.push_back({"reasoning_budget", &RuntimeOptions::reasoningBudget, RuntimeOptionApply::Live, nullptr, {}, 0, {},
+    specs.push_back({"reasoning_budget", "Reasoning Budget", &RuntimeOptions::reasoningBudget, RuntimeOptionApply::Live, nullptr, {}, 0, {},
         "Token budget for the <think> block of local models with single-token <think>/</think> (a no-op for other models and harmony). Unset: unlimited; 0: thinking off; N: the block is closed after N tokens. Applies live on a load call to a loaded model."});
-    specs.push_back({"swa_full", &RuntimeOptions::swaFull, RuntimeOptionApply::LoadTime, nullptr, {}, {}, {},
+    specs.push_back({"swa_full", "Full SWA Cache", &RuntimeOptions::swaFull, RuntimeOptionApply::LoadTime, nullptr, {}, {}, {},
         "Use full-size sliding window attention cache (--swa-full)."});
-    specs.push_back({"n_gpu_layers", &RuntimeOptions::nGpuLayers, RuntimeOptionApply::LoadTime, 99, {}, 0, {},
+    specs.push_back({"n_gpu_layers", "GPU Layers", &RuntimeOptions::nGpuLayers, RuntimeOptionApply::LoadTime, 99, {}, 0, {},
         "Number of layers to offload to GPU (-ngl). 99 offloads all layers."});
-    specs.push_back({"override_tensor", &RuntimeOptions::overrideTensor, RuntimeOptionApply::LoadTime, nullptr, {}, {}, {},
+    specs.push_back({"override_tensor", "Tensor Override", &RuntimeOptions::overrideTensor, RuntimeOptionApply::LoadTime, nullptr, {}, {}, {},
         "Tensor override pattern (-ot). Advanced: route specific tensors to CPU/GPU."});
-    specs.push_back({"vulkan_no_host_visible_vram", &RuntimeOptions::vulkanNoHostVisibleVram, RuntimeOptionApply::LoadTime, false, {}, {}, {},
+    specs.push_back({"vulkan_no_host_visible_vram", "No Host-Visible VRAM", &RuntimeOptions::vulkanNoHostVisibleVram, RuntimeOptionApply::LoadTime, false, {}, {}, {},
         "Vulkan only: skip the host-visible (BAR-mapped) VRAM heap and allocate device-local memory only (GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM)."});
 
     return specs;
@@ -174,6 +174,7 @@ nlohmann::json runtimeOptionCatalog()
     {
         nlohmann::json entry={
             {"name", spec.name},
+            {"label", spec.label},
             {"type", spec.typeName()},
             {"apply", spec.apply==RuntimeOptionApply::Live?"live":"load"},
             {"description", spec.description},

@@ -42,6 +42,7 @@ using RuntimeOptionField=std::variant<
 
 struct RuntimeOptionSpec {
     std::string name;                       ///< JSON name
+    std::string label;                      ///< short display name (the dashboard's row label)
     RuntimeOptionField field;               ///< RuntimeOptions member; its type is the option's type
     RuntimeOptionApply apply;
     nlohmann::json defaultValue;            ///< null: llama.cpp / the model decides

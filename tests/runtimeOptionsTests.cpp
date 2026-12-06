@@ -142,6 +142,7 @@ TEST_F(RuntimeOptionsRegistryTest, CatalogListsEveryRegisteredOption)
     for(const nlohmann::json &entry:catalog)
     {
         names.insert(entry.at("name").get<std::string>());
+        EXPECT_FALSE(entry.value("label", std::string()).empty())<<entry.dump();
         EXPECT_TRUE(entry.contains("type"));
         EXPECT_TRUE(entry.contains("default"));
         EXPECT_TRUE(entry.contains("description"));
@@ -152,6 +153,17 @@ TEST_F(RuntimeOptionsRegistryTest, CatalogListsEveryRegisteredOption)
         EXPECT_EQ(names.count(spec.name), 1u)<<spec.name;
 
     EXPECT_EQ(names.count("vulkan_no_host_visible_vram"), 1u);
+}
+
+// The dashboard's tests build the Config tab from this fixture.
+TEST_F(RuntimeOptionsRegistryTest, DashboardFixtureMatchesTheCatalog)
+{
+    std::ifstream file(std::string(ARBITERAI_SOURCE_DIR)+"/src/dashboard/tests/fixtures/runtimeOptions.json");
+    ASSERT_TRUE(file.good());
+    nlohmann::json fixture=nlohmann::json::parse(file, nullptr, false);
+    nlohmann::json catalog=runtimeOptionCatalog();
+    EXPECT_EQ(fixture.value("runtime_options", nlohmann::json()), catalog)
+        <<"src/dashboard/tests/fixtures/runtimeOptions.json's runtime_options should read:\n"<<catalog.dump(2);
 }
 
 TEST_F(RuntimeOptionsRegistryTest, VulkanNoHostVisibleVramIsReadFromModelConfigs)

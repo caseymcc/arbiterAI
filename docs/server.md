@@ -632,7 +632,7 @@ Load a model into VRAM for inference.
 | `variant` | Quantization variant (e.g., `Q4_K_M`). Omit to auto-select. |
 | `context` | Context size. Omit for model default. |
 
-**Request body (optional, JSON; takes precedence over the query string):** `variant`, `context` (or `context_size`), `devices` (array of GPU indices) and `runtime_options` (object). `GET /api/runtime-options` lists the options: each entry has `name`, `type`, `default`, `description`, `apply` (`load` or `live`) and, where they apply, `valid_values`, `minimum` and `maximum`. An option that is not listed, or a value of the wrong type or outside its values or range, is refused with 400 (`code: invalid_runtime_option`). A `runtime_options` value given here overrides the same key in the model config's `runtime_options`, and a key that is absent falls back to the config.
+**Request body (optional, JSON; takes precedence over the query string):** `variant`, `context` (or `context_size`), `devices` (array of GPU indices) and `runtime_options` (object). `GET /api/runtime-options` lists the options: each entry has `name`, `label` (a short display name), `type`, `default`, `description`, `apply` (`load` or `live`) and, where they apply, `valid_values`, `minimum` and `maximum`. An option that is not listed, or a value of the wrong type or outside its values or range, is refused with 400 (`code: invalid_runtime_option`). A `runtime_options` value given here overrides the same key in the model config's `runtime_options`, and a key that is absent falls back to the config.
 
 **Runtime options on a loaded model.** Most options (`kv_cache_type_k`/`_v`, `flash_attn`, `n_gpu_layers`, `no_mmap`, …) take effect only when the model is loaded. A load call on a model that is already loaded does not change them. `reasoning_budget` is the exception: such a call resolves it again (model config merged with this call's `runtime_options`), and the new value applies from the next request, with no reload. Leaving the key out returns to the config's value. A request that is already generating keeps the budget it started with.
 
@@ -1627,7 +1627,10 @@ Installing it (see [`POST /api/update/apply`](#post-apiupdateapply)):
   30, red older or never used), Hot Ready / Protected toggles, and a delete that is disabled for
   a guarded variant and asks for confirmation. It polls only while it shows.
 - **Config** — the startup models (model and variant, context size with the fit on the chosen
-  devices, compute devices, API format, KV cache types, flash attention, no host-visible VRAM),
+  devices, compute devices, API format, and one Runtime Options row per entry of
+  `GET /api/runtime-options`: a list for booleans, options with `valid_values` and the reasoning
+  budget presets, a text box for the other integers and strings, "Default (…)" for the
+  catalog's default; a number outside its type or range turns red and is not saved),
   **Save & Load** (saves `/api/server/config`, then loads the model; the outcome is shown on the
   entry) and **Remove**, and the VRAM overrides. It loads when first opened and is not polled, so
   edits are not overwritten.

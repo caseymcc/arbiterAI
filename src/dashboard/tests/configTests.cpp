@@ -101,10 +101,10 @@ TEST_F(ConfigTest, ShowsTheSavedStartupModels)
     EXPECT_EQ(first.devices[1]->label()->getText(), "GPU1: NVIDIA GeForce RTX 4090 (24.0 GB)");
     EXPECT_TRUE(first.noDevices->hidden());
     EXPECT_EQ(selected(first.apiFormat), "harmony");
-    EXPECT_EQ(selected(first.kvk), "q8_0");
-    EXPECT_EQ(selected(first.kvv), "");
-    EXPECT_EQ(selected(first.flashAttn), "true");
-    EXPECT_EQ(selected(first.noHostVisible), "");
+    EXPECT_EQ(selected(first.runtimeChoices.at("kv_cache_type_k")), "q8_0");
+    EXPECT_EQ(selected(first.runtimeChoices.at("kv_cache_type_v")), "");
+    EXPECT_EQ(selected(first.runtimeChoices.at("flash_attn")), "true");
+    EXPECT_EQ(selected(first.runtimeChoices.at("vulkan_no_host_visible_vram")), "");
 
     const ConfigPanel::Entry &second=config().entries()[1];
     EXPECT_EQ(second.contextLabel->getText(), "Context Size  Auto");
@@ -153,8 +153,8 @@ TEST_F(ConfigTest, EditsInTheControlsReachTheSavedBody)
     start("/dashboard/config");
     const ConfigPanel::Entry &second=config().entries()[1];
     second.devices[1]->checkBox()->setChecked(true);
-    second.kvv->selectItemByName("f16");
-    second.noHostVisible->selectItemByName("true");
+    second.runtimeChoices.at("kv_cache_type_v")->selectItemByName("f16");
+    second.runtimeChoices.at("vulkan_no_host_visible_vram")->selectItemByName("true");
     second.apiFormat->selectItemByName("harmony");
     second.context->setFloatValue(20480.0f, true);
     frames(2);
@@ -192,9 +192,9 @@ TEST_F(ConfigTest, SaveAndLoadSavesTheConfigThenLoadsTheModel)
 TEST_F(ConfigTest, ReasoningBudgetShowsTheSavedPreset)
 {
     start("/dashboard/config");
-    EXPECT_EQ(selected(config().entries()[0].reasoningBudget), "");
-    EXPECT_EQ(selected(config().entries()[1].reasoningBudget), "4096");
-    EXPECT_EQ(config().entries()[1].reasoningBudget->getSelectedItem()->getText(), "4K");
+    EXPECT_EQ(selected(config().entries()[0].runtimeChoices.at("reasoning_budget")), "");
+    EXPECT_EQ(selected(config().entries()[1].runtimeChoices.at("reasoning_budget")), "4096");
+    EXPECT_EQ(config().entries()[1].runtimeChoices.at("reasoning_budget")->getSelectedItem()->getText(), "4K");
 }
 
 TEST_F(ConfigTest, ReasoningBudgetIsSavedAndLoadedAsAnInteger)
@@ -203,7 +203,7 @@ TEST_F(ConfigTest, ReasoningBudgetIsSavedAndLoadedAsAnInteger)
     ok("/api/server/config", "PUT", loadFixture("serverConfig.json"));
     ok("/api/models/gpt-oss-120b/load", "POST", {{"status", "loaded"}});
     start("/dashboard/config");
-    config().entries()[0].reasoningBudget->selectItemByName("0");
+    config().entries()[0].runtimeChoices.at("reasoning_budget")->selectItemByName("0");
     frames(2);
     click(config().entries()[0].save);
 
@@ -216,15 +216,184 @@ TEST_F(ConfigTest, ReasoningBudgetIsSavedAndLoadedAsAnInteger)
     EXPECT_TRUE(loaded.is_number_integer())<<loaded.dump();
     EXPECT_EQ(loaded, 0);
 
-    config().entries()[0].reasoningBudget->selectItemByName("16384");
+    config().entries()[0].runtimeChoices.at("reasoning_budget")->selectItemByName("16384");
     frames(2);
     EXPECT_EQ(config().configBody()["startup_models"][0]["runtime_options"]["reasoning_budget"], 16384);
+}
+
+/// the label of the row \p control sits in
+std::string rowLabel(gweni::controls::Base *control)
+{
+    for(gweni::controls::Base *child:control->getParent()->getChildren())
+    {
+        if(gweni::controls::Label *label=gweni::gweni_cast<gweni::controls::Label>(child))
+        {
+            if(child!=control)
+                return label->getText();
+        }
+    }
+    return std::string();
+}
+
+/// a non-default value in every catalog row of \p entry, as a user would pick or
+/// type it; \return the runtime_options the edits save
+nlohmann::json editEveryRuntimeOption(ConfigPanel &panel, size_t index)
+{
+    const ConfigPanel::Entry &entry=panel.entries()[index];
+    nlohmann::json expected=nlohmann::json::object();
+    for(const nlohmann::json &option:panel.catalog())
+    {
+        const std::string name=arbiterAI::dashboard::text(option, "name");
+        const std::string type=arbiterAI::dashboard::text(option, "type");
+        std::string value;
+        auto choice=entry.runtimeChoices.find(name);
+        if(choice!=entry.runtimeChoices.end())
+        {
+            // a value, never the default
+            if(type=="boolean")
+                value="true";
+            else if(option.contains("valid_values"))
+                value=option["valid_values"].back().get<std::string>();
+            else
+                value="16384";
+            choice->second->selectItemByName(value);
+            EXPECT_EQ(selected(choice->second), value)<<name;
+        }
+        else
+        {
+            value=type=="integer"?"7":"blk\\.0\\.ffn_up.*=CPU";
+            entry.runtimeFields.at(name)->setText(value);
+        }
+        if(type=="boolean")
+            expected[name]=value=="true";
+        else if(type=="integer")
+            expected[name]=std::stoi(value);
+        else
+            expected[name]=value;
+    }
+    return expected;
+}
+
+TEST_F(ConfigTest, RuntimeOptionRowsComeFromTheCatalog)
+{
+    nlohmann::json catalog=loadFixture("runtimeOptions.json");
+    // an option the dashboard has never heard of gets a row too
+    catalog["runtime_options"].push_back({{"name", "n_batch"}, {"label", "Batch Size"}, {"type", "integer"},
+        {"apply", "load"}, {"description", "Logical batch size."}, {"default", 2048}, {"minimum", 1}});
+    m_data.setJson("/api/runtime-options", catalog);
+    start("/dashboard/config");
+
+    ASSERT_EQ(config().catalog().size(), catalog["runtime_options"].size());
+    for(const ConfigPanel::Entry &entry:config().entries())
+    {
+        EXPECT_EQ(entry.runtimeNote, nullptr);
+        EXPECT_EQ(entry.runtimeChoices.size()+entry.runtimeFields.size(), catalog["runtime_options"].size());
+        for(const nlohmann::json &option:catalog["runtime_options"])
+        {
+            const std::string name=option["name"];
+            const std::string type=option["type"];
+            const bool listed=option.contains("valid_values");
+            const bool choice=type=="boolean" || listed || name=="reasoning_budget";
+            gweni::controls::Base *control=choice?static_cast<gweni::controls::Base *>(entry.runtimeChoices.count(name)?entry.runtimeChoices.at(name):nullptr):
+                static_cast<gweni::controls::Base *>(entry.runtimeFields.count(name)?entry.runtimeFields.at(name):nullptr);
+            ASSERT_NE(control, nullptr)<<name<<(choice?" has no combo":" has no text box");
+            EXPECT_EQ(rowLabel(control), option["label"].get<std::string>())<<name;
+            if(listed)
+            {
+                // the default, then every valid value
+                gweni::controls::ComboBox *combo=entry.runtimeChoices.at(name);
+                for(const nlohmann::json &value:option["valid_values"])
+                {
+                    combo->selectItemByName(value.get<std::string>(), false);
+                    EXPECT_EQ(selected(combo), value.get<std::string>())<<name<<" lacks "<<value;
+                }
+            }
+        }
+    }
+    EXPECT_EQ(config().entries()[0].runtimeFields.at("n_batch")->getText(), "");
+    EXPECT_EQ(config().entries()[0].runtimeFields.at("n_batch")->getPlaceholder(), "Default (2048)");
+    EXPECT_EQ(rowLabel(config().entries()[0].runtimeChoices.at("kv_cache_type_k")), "KV Cache (K)");
+}
+
+TEST_F(ConfigTest, EveryCatalogOptionEditReachesBothSavePaths)
+{
+    ok("/api/models/config", "PUT");
+    ok("/api/server/config", "PUT", loadFixture("serverConfig.json"));
+    ok("/api/models/gpt-oss-120b/load", "POST", {{"status", "loaded"}});
+    start("/dashboard/config");
+    ASSERT_FALSE(config().catalog().empty());
+
+    const nlohmann::json expected=editEveryRuntimeOption(config(), 0);
+    ASSERT_EQ(expected.size(), config().catalog().size());
+    frames(2);
+    click(config().entries()[0].save);
+
+    ASSERT_NE(lastBody("PUT", "/api/server/config"), nullptr);
+    ASSERT_NE(lastBody("POST", "/api/models/gpt-oss-120b/load"), nullptr);
+    EXPECT_EQ((*lastBody("PUT", "/api/server/config"))["startup_models"][0]["runtime_options"], expected);
+    EXPECT_EQ((*lastBody("POST", "/api/models/gpt-oss-120b/load"))["runtime_options"], expected);
+}
+
+TEST_F(ConfigTest, AnInvalidNumberIsNotSavedAndShowsWhy)
+{
+    start("/dashboard/config");
+    gweni::controls::TextBox *layers=config().entries()[0].runtimeFields.at("n_gpu_layers");
+    const gweni::Color normal=layers->getTextColor();
+    auto saved=[this]() { return config().configBody()["startup_models"][0]["runtime_options"]; };
+
+    layers->setText("abc");
+    EXPECT_FALSE(saved().contains("n_gpu_layers"));
+    EXPECT_TRUE(layers->getTextColor()==palette::bad);
+    EXPECT_EQ(layers->getToolTipText(), "GPU Layers must be a whole number");
+
+    layers->setText("-1");
+    EXPECT_FALSE(saved().contains("n_gpu_layers"));
+    EXPECT_EQ(layers->getToolTipText(), "GPU Layers must be at least 0");
+
+    layers->setText("12");
+    EXPECT_EQ(saved()["n_gpu_layers"], 12);
+    EXPECT_TRUE(layers->getTextColor()==normal);
+
+    layers->setText("");
+    EXPECT_FALSE(saved().contains("n_gpu_layers"));
+}
+
+TEST_F(ConfigTest, AMissingCatalogSaysSoAndIsAskedAgain)
+{
+    m_data.setFailure("/api/runtime-options", 500, "boom");
+    start("/dashboard/config");
+    EXPECT_FALSE(config().loaded());
+    ASSERT_NE(config().entries()[0].runtimeNote, nullptr);
+    EXPECT_EQ(config().entries()[0].runtimeNote->getText().rfind("The runtime options are unavailable: ", 0), 0u)
+        <<config().entries()[0].runtimeNote->getText();
+    EXPECT_TRUE(config().entries()[0].runtimeChoices.empty());
+
+    // an edit made meanwhile is not lost when the catalog comes
+    config().setContextSize(0, 8192);
+    m_data.setJson("/api/runtime-options", loadFixture("runtimeOptions.json"));
+    frames(125);
+    EXPECT_TRUE(config().loaded());
+    EXPECT_EQ(m_data.count("/api/server/config"), 1u);
+    EXPECT_EQ(config().models()[0].contextSize, 8192);
+    EXPECT_EQ(config().entries()[0].runtimeNote, nullptr);
+    EXPECT_EQ(selected(config().entries()[0].runtimeChoices.at("kv_cache_type_k")), "q8_0");
+}
+
+TEST_F(ConfigTest, RuntimeOptionsShot)
+{
+    start("/dashboard/config");
+    frames(2);
+    gweni::controls::Base *anchor=config().entries()[0].runtimeChoices.at("flash_attn")->getParent();
+    const int top=anchor->localPosToCanvas(gweni::Point(0, 0)).y-config().scroll()->localPosToCanvas(gweni::Point(0, 0)).y;
+    config().scroll()->setVerticalScrollOffset(top-60);
+    frames(4);
+    shot("runtime-options");
 }
 
 TEST_F(ConfigTest, DefaultReasoningBudgetRemovesTheKey)
 {
     start("/dashboard/config");
-    config().entries()[1].reasoningBudget->selectItemByName("");
+    config().entries()[1].runtimeChoices.at("reasoning_budget")->selectItemByName("");
     frames(2);
 
     const nlohmann::json options=config().configBody()["startup_models"][1]["runtime_options"];
@@ -238,11 +407,11 @@ TEST_F(ConfigTest, ANonPresetReasoningBudgetShowsAsItselfAndIsKept)
     m_data.setJson("/api/server/config", saved);
     start("/dashboard/config");
 
-    gweni::controls::ComboBox *budget=config().entries()[1].reasoningBudget;
+    gweni::controls::ComboBox *budget=config().entries()[1].runtimeChoices.at("reasoning_budget");
     EXPECT_EQ(selected(budget), "2000");
     EXPECT_EQ(budget->getSelectedItem()->getText(), "2000 tokens");
     // an unrelated edit on the same entry keeps it
-    config().entries()[1].kvv->selectItemByName("f16");
+    config().entries()[1].runtimeChoices.at("kv_cache_type_v")->selectItemByName("f16");
     frames(2);
     EXPECT_EQ(config().configBody()["startup_models"][1]["runtime_options"]["reasoning_budget"], 2000);
 }
