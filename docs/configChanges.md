@@ -27,7 +27,8 @@ These are llama.cpp's own parameters. ArbiterAI's configs never exposed them, bu
 llama.cpp tools may name them:
 
 - `use_mmap`, `use_mlock` and `use_direct_io` are gone. They are now one `load_mode`: `auto` (default), `none`,
-  `mmap`, `mlock`, `mmap_mlock`, `direct_io`. ArbiterAI sets it from `no_mmap` (above); the load log prints it
+  `mmap`, `mlock`, `mmap+mlock`, `dio` (the names llama-server's `--load-mode` takes). ArbiterAI sets it from
+  `no_mmap` (above); the load log prints it
   (`load_mode=none`).
 - `defrag_thold` is gone (it was already deprecated and ignored).
 - New, left at their defaults: `lazy_mode` (`auto`), `load_mtp`, `n_outputs_max`, `moe_cache_size`,
@@ -35,8 +36,9 @@ llama.cpp tools may name them:
 
 ### Behaviour a config author may notice
 
-- **Repetition penalties** (`frequency_penalty`, `presence_penalty`) look at the last 64 tokens (llama-server's
-  default). On b9204 they looked at the whole context; b12977 no longer accepts that.
+- **Repetition penalties** (`frequency_penalty`, `presence_penalty`) now take effect on local models, over the
+  last 64 tokens (llama-server's default). On b9204 they did nothing: ArbiterAI passed a window of `-1`, which
+  libllama clamps to 0 (penalties off).
 - **`graph_splits`** in `GET /api/models/loaded` is read from b12977's new log line and is no longer always 0.
 - **Load failures:** a truncated GGUF reports `file_corrupt` (was `backend_error`), and a context beyond the
   model's training context that fails to allocate reports `context_too_large` (was `insufficient_vram`).
