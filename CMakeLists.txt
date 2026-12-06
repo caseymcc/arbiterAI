@@ -213,6 +213,18 @@ if(ARBITERAI_ENABLE_SHERPA)
     )
 endif()
 
+# Embed the model config schema, so validation does not depend on the working directory
+set(MODEL_CONFIG_SCHEMA "${CMAKE_CURRENT_SOURCE_DIR}/schemas/model_config.schema.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${MODEL_CONFIG_SCHEMA}")
+file(READ "${MODEL_CONFIG_SCHEMA}" MODEL_CONFIG_SCHEMA_HEX HEX)
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," MODEL_CONFIG_SCHEMA_BYTES "${MODEL_CONFIG_SCHEMA_HEX}")
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/arbiterAI/modelConfigSchemaData.cpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/arbiterAI/modelConfigSchemaData.cpp"
+    @ONLY
+)
+list(APPEND arbiterai_src "${CMAKE_CURRENT_BINARY_DIR}/generated/arbiterAI/modelConfigSchemaData.cpp")
+
 # Add library
 add_library(arbiterai
     ${arbiterai_src}
@@ -289,6 +301,7 @@ endif()
     add_executable(arbiterai_tests
         tests/main.cpp
         tests/modelManagerTests.cpp
+        tests/modelConfigSchemaTests.cpp
         tests/modelDownloaderTests.cpp
         tests/configDownloaderTests.cpp
         tests/arbiterAITests.cpp
@@ -366,6 +379,7 @@ endif()
             GTest::gmock
             ZLIB::ZLIB
     )
+    target_compile_definitions(arbiterai_tests PRIVATE ARBITERAI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     target_include_directories(arbiterai_tests PRIVATE ${PICOSHA2_INCLUDE_DIRS})
     if(ARBITERAI_WEB_DASHBOARD)
         target_compile_definitions(arbiterai_tests PRIVATE

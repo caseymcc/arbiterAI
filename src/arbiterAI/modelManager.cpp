@@ -163,43 +163,28 @@ bool ModelManager::initialize(const std::vector<std::filesystem::path> &configPa
     return anyLoaded;
 }
 
-bool ModelManager::validateSchema(const nlohmann::json &config) const
+extern const unsigned char modelConfigSchemaData[];
+extern const size_t modelConfigSchemaSize;
+
+const nlohmann::json &ModelManager::modelConfigSchema()
 {
-    static nlohmann::json schema;
-    static bool schemaLoaded=false;
+    static const nlohmann::json schema=nlohmann::json::parse(modelConfigSchemaData, modelConfigSchemaData+modelConfigSchemaSize);
+    return schema;
+}
 
-    // Load schema once
-    if(!schemaLoaded)
-    {
-        try
-        {
-            std::ifstream schemaFile("schemas/model_config.schema.json");
-            if(!schemaFile.is_open())
-            {
-                spdlog::error("Failed to open schema file");
-                return false;
-            }
-            schema=nlohmann::json::parse(schemaFile);
-            schemaLoaded=true;
-        }
-        catch(const std::exception &e)
-        {
-            spdlog::error("Failed to load schema: {}", e.what());
-            return false;
-        }
-    }
+bool ModelManager::validateConfig(const nlohmann::json &config, std::string &error)
+{
+    static const nlohmann::json_schema::json_validator validator(modelConfigSchema(), nullptr,
+        nlohmann::json_schema::default_string_format_check);
 
-    // Validate against schema
     try
     {
-        nlohmann::json_schema::json_validator validator;
-        validator.set_root_schema(schema);
         validator.validate(config);
         return true;
     }
     catch(const std::exception &e)
     {
-        spdlog::warn("Schema validation failed: {}", e.what());
+        error=e.what();
         return false;
     }
 }
@@ -492,8 +477,19 @@ bool ModelManager::loadModelFile(const std::filesystem::path &filePath)
             return false;
         }
 
+        std::string schemaVersion=config.value("schema_version", MODEL_CONFIG_SCHEMA_VERSION);
+
         for(const auto &modelJson:config["models"])
         {
+            std::string schemaError;
+            nlohmann::json envelope={{"schema_version", schemaVersion}, {"models", nlohmann::json::array({modelJson})}};
+            if(!validateConfig(envelope, schemaError))
+            {
+                spdlog::warn("Skipping model '{}' in {}: it does not match the schema: {}",
+                    modelJson.value("model", std::string("?")), filePath.string(), schemaError);
+                continue;
+            }
+
             ModelInfo info;
             if(!parseModelInfo(modelJson, info))
             {
@@ -622,13 +618,17 @@ bool ModelManager::validateModelJson(const nlohmann::json &modelJson, std::strin
         return false;
     }
 
-    // Schema validation (best-effort — skipped if schema file not available)
     nlohmann::json envelope={
-        {"schema_version", "1.1.0"},
+        {"schema_version", MODEL_CONFIG_SCHEMA_VERSION},
         {"models", nlohmann::json::array({modelJson})}
     };
 
-    validateSchema(envelope);
+    std::string schemaError;
+    if(!validateConfig(envelope, schemaError))
+    {
+        error="Model config does not match the schema: "+schemaError;
+        return false;
+    }
     return true;
 }
 
@@ -1066,7 +1066,7 @@ bool ModelManager::saveOverrides(const std::filesystem::path &overridePath) cons
     }
 
     nlohmann::json config={
-        {"schema_version", "1.1.0"},
+        {"schema_version", MODEL_CONFIG_SCHEMA_VERSION},
         {"models", models}
     };
 

@@ -581,6 +581,8 @@ ai.completion(request, response);
 
 Models are defined in JSON files validated against [`schemas/model_config.schema.json`](../schemas/model_config.schema.json). See [`examples/model_config_v2.json`](../examples/model_config_v2.json) for an example.
 
+The schema is embedded in the library at build time. Each model entry of a config file is validated on load; an entry that does not match is skipped with a logged reason, and the rest of the file still loads. `addModelFromJson`/`updateModelFromJson` refuse an entry that does not match. The schema's `runtime_options` section must equal what the option registry generates (`runtimeOptionsSchema()` in `src/arbiterAI/runtimeOptions.cpp`); `ModelConfigSchemaTest.SchemaRuntimeOptionsMatchRegistry` fails with the expected section when they differ. Every config in `arbiterAI_config/configs/defaults/models` must validate (`ModelConfigSchemaTest.EveryDefaultConfigValidates`).
+
 ### Environment Variables
 
 | Variable | Description |

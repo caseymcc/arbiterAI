@@ -50,7 +50,7 @@ protected:
                             "recommended_vram_mb": 256,
                             "download": {
                                 "url": "",
-                                "sha256": "abc123",
+                                "sha256": "abc1230000000000000000000000000000000000000000000000000000000000",
                                 "filename": "test-7b-q4.gguf"
                             }
                         },
@@ -61,7 +61,7 @@ protected:
                             "recommended_vram_mb": 512,
                             "download": {
                                 "url": "",
-                                "sha256": "def456",
+                                "sha256": "def4560000000000000000000000000000000000000000000000000000000000",
                                 "filename": "test-7b-q8.gguf"
                             }
                         }
@@ -693,7 +693,7 @@ TEST_F(ModelRuntimeTest, LoadModelMissingFilesReturnsDownloading)
                         "recommended_vram_mb": 256,
                         "download": {
                             "url": "http://localhost:99999/fake.gguf",
-                            "sha256": "abc123",
+                            "sha256": "abc1230000000000000000000000000000000000000000000000000000000000",
                             "filename": "test-dl-7b-q4.gguf"
                         }
                     }
@@ -756,7 +756,7 @@ TEST_F(ModelRuntimeTest, DownloadModelMissingFilesReturnsDownloading)
                         "recommended_vram_mb": 256,
                         "download": {
                             "url": "http://localhost:99999/fake2.gguf",
-                            "sha256": "def456",
+                            "sha256": "def4560000000000000000000000000000000000000000000000000000000000",
                             "filename": "test-dl-7b-v2-q4.gguf"
                         }
                     }
@@ -817,7 +817,7 @@ TEST_F(ModelRuntimeTest, ResetClearsDownloadState)
                         "recommended_vram_mb": 256,
                         "download": {
                             "url": "http://localhost:99999/fake3.gguf",
-                            "sha256": "ghi789",
+                            "sha256": "0000000000000000000000000000000000000000000000000000000000a1b2c3",
                             "filename": "test-dl-reset-q4.gguf"
                         }
                     }
@@ -874,7 +874,7 @@ TEST_F(ModelRuntimeTest, ExitAfterDownloadDoesNotAbort)
                         "recommended_vram_mb": 256,
                         "download": {
                             "url": "http://127.0.0.1:9/fake.gguf",
-                            "sha256": "abc123",
+                            "sha256": "abc1230000000000000000000000000000000000000000000000000000000000",
                             "filename": "test-dl-exit-q4.gguf"
                         }
                     }

@@ -16,6 +16,9 @@
 namespace arbiterAI
 {
 
+/// The schema_version written to and assumed for model configs.
+constexpr const char *MODEL_CONFIG_SCHEMA_VERSION="1.1.0";
+
 class ModelManager; // Forward declaration
 
 struct DownloadMetadata {
@@ -149,6 +152,9 @@ public:
     /// When false, initialize() reads the arbiterAI_config checkout in the
     /// current directory as it is and never clones or fetches it. Default: true.
     void setConfigSync(bool enabled) { m_configSync=enabled; }
+    /// The config sync of every ModelManager made from now on, reset() included.
+    /// The tests turn it off so they never move the arbiterAI_config checkout.
+    static void setDefaultConfigSync(bool enabled) { s_defaultConfigSync=enabled; }
     std::optional<std::string> getProvider(const std::string &model) const;
     std::optional<ModelInfo> getModelInfo(const std::string &model) const;
     std::vector<ModelInfo> getModels(const std::string &provider) const;
@@ -161,6 +167,11 @@ public:
     bool updateModelFromJson(const nlohmann::json &modelJson, std::string &error);
     bool removeModel(const std::string &modelName);
     static nlohmann::json modelInfoToJson(const ModelInfo &info);
+
+    /// The model config schema (schemas/model_config.schema.json, embedded at build time).
+    static const nlohmann::json &modelConfigSchema();
+    /// Validate a whole config file ({schema_version, models}) against the schema.
+    static bool validateConfig(const nlohmann::json &config, std::string &error);
     bool saveOverrides(const std::filesystem::path &overridePath) const;
 
     /// Set the directory where injected model configs are persisted as individual
@@ -188,7 +199,6 @@ private:
     ModelManager()=default;
     bool loadModelFile(const std::filesystem::path &filePath);
     bool parseModelInfo(const nlohmann::json &jsonData, ModelInfo &info) const;
-    bool validateSchema(const nlohmann::json &config) const;
     bool validateModelJson(const nlohmann::json &modelJson, std::string &error) const;
     void mergeModelInfo(ModelInfo &existing, const ModelInfo &source, const nlohmann::json &sourceJson) const;
 
@@ -206,7 +216,8 @@ private:
     std::set<std::string> m_runtimeModels;
     std::vector<GpuBackendRule> m_gpuBackendRules;
     ConfigDownloader m_configDownloader;
-    bool m_configSync{ true };
+    static inline bool s_defaultConfigSync{ true };
+    bool m_configSync{ s_defaultConfigSync };
     std::filesystem::path m_injectedConfigDir;
     bool m_initialized{ false };
 

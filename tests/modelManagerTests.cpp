@@ -23,7 +23,7 @@ protected:
             "models": [
                 {
                     "model": "model1",
-                    "provider": "providerA",
+                    "provider": "openai",
                     "ranking": 90
                 }
             ]
@@ -37,7 +37,7 @@ protected:
             "models": [
                 {
                     "model": "model2",
-                    "provider": "providerB",
+                    "provider": "anthropic",
                     "ranking": 80
                 }
             ]
@@ -50,7 +50,7 @@ protected:
             "models": [
                 {
                     "model": "model1",
-                    "provider": "override_provider",
+                    "provider": "deepseek",
                     "ranking": 100
                 }
             ]
@@ -75,9 +75,9 @@ TEST_F(ModelManagerTest, InitializeWithMultipleConfigs)
     auto model2 = mm.getModelInfo("model2");
 
     ASSERT_TRUE(model1.has_value());
-    EXPECT_EQ(model1->provider, "providerA");
+    EXPECT_EQ(model1->provider, "openai");
     ASSERT_TRUE(model2.has_value());
-    EXPECT_EQ(model2->provider, "providerB");
+    EXPECT_EQ(model2->provider, "anthropic");
 }
 
 TEST_F(ModelManagerTest, InitializeWithOverride)
@@ -87,7 +87,7 @@ TEST_F(ModelManagerTest, InitializeWithOverride)
 
     auto model1 = mm.getModelInfo("model1");
     ASSERT_TRUE(model1.has_value());
-    EXPECT_EQ(model1->provider, "override_provider");
+    EXPECT_EQ(model1->provider, "deepseek");
 }
 
 TEST_F(ModelManagerTest, VersionCompatibility)
@@ -209,7 +209,7 @@ TEST_F(ModelManagerTest, ParseVariants)
                         "recommended_vram_mb": 12288,
                         "download": {
                             "url": "https://example.com/model-q8.gguf",
-                            "sha256": "def456abc123def456abc123def456abc123def456abc123def456abc123defg",
+                            "sha256": "def456abc123def456abc123def456abc123def456abc123def456abc123def0",
                             "filename": "model-q8_0.gguf"
                         }
                     }

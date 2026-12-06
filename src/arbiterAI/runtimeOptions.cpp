@@ -190,4 +190,33 @@ nlohmann::json runtimeOptionCatalog()
     return options;
 }
 
+nlohmann::json runtimeOptionsSchema()
+{
+    nlohmann::json properties=nlohmann::json::object();
+
+    for(const RuntimeOptionSpec &spec:runtimeOptionRegistry())
+    {
+        nlohmann::json property={
+            {"type", spec.typeName()},
+            {"description", spec.description}
+        };
+        if(!spec.validValues.empty())
+            property["enum"]=spec.validValues;
+        if(spec.minimum.has_value())
+            property["minimum"]=spec.minimum.value();
+        if(spec.maximum.has_value())
+            property["maximum"]=spec.maximum.value();
+        if(!spec.defaultValue.is_null())
+            property["default"]=spec.defaultValue;
+        properties[spec.name]=property;
+    }
+
+    return {
+        {"type", "object"},
+        {"description", "Runtime options for llama.cpp model loading and inference. Applied as defaults; can be overridden at load time via the API. Generated from the option registry (src/arbiterAI/runtimeOptions.cpp)."},
+        {"properties", properties},
+        {"additionalProperties", false}
+    };
+}
+
 } // namespace arbiterAI

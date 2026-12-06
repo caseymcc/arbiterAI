@@ -4,11 +4,11 @@
   "title": "ArbiterAI Model Configuration",
   "description": "Schema for model configuration files",
   "type": "object",
-  "required": ["schema_version", "models"],
+  "required": ["models"],
   "properties": {
     "schema_version": {
       "type": "string",
-      "description": "Version of this configuration schema",
+      "description": "Version of this configuration schema (absent: the reader's current version)",
       "pattern": "^\\d+\\.\\d+\\.\\d+$",
       "examples": ["1.0.0", "1.1.0"]
     },
@@ -68,13 +68,13 @@
             "properties": {
               "url": {
                 "type": "string",
-                "format": "uri",
-                "description": "Download URL"
+                "anyOf": [{"const": ""}, {"format": "uri"}],
+                "description": "Download URL (empty: the file is provided locally)"
               },
               "sha256": {
                 "type": "string",
-                "pattern": "^[a-f0-9]{64}$",
-                "description": "SHA256 checksum"
+                "pattern": "^([a-f0-9]{64})?$",
+                "description": "SHA256 checksum (empty: not verified)"
               },
               "cachePath": {
                 "type": "string",
@@ -221,13 +221,13 @@
                   "properties": {
                     "url": {
                       "type": "string",
-                      "format": "uri",
-                      "description": "Download URL"
+                      "anyOf": [{"const": ""}, {"format": "uri"}],
+                      "description": "Download URL (empty: the file is provided locally)"
                     },
                     "sha256": {
                       "type": "string",
-                      "pattern": "^[a-f0-9]{64}$",
-                      "description": "SHA256 checksum"
+                      "pattern": "^([a-f0-9]{64})?$",
+                      "description": "SHA256 checksum (empty: not verified)"
                     },
                     "filename": {
                       "type": "string",
@@ -244,12 +244,12 @@
                     "properties": {
                       "url": {
                         "type": "string",
-                        "format": "uri",
-                        "description": "Download URL for this shard"
+                        "anyOf": [{"const": ""}, {"format": "uri"}],
+                        "description": "Download URL for this shard (empty: the file is provided locally)"
                       },
                       "sha256": {
                         "type": "string",
-                        "pattern": "^[a-f0-9]{64}$",
+                        "pattern": "^([a-f0-9]{64})?$",
                         "description": "SHA256 checksum for this shard"
                       },
                       "filename": {
@@ -265,47 +265,74 @@
             }
           },
           "runtime_options": {
-            "type": "object",
-            "description": "Runtime options for llama.cpp model loading and inference. Applied as defaults; can be overridden at load time via the API.",
+            "additionalProperties": false,
+            "description": "Runtime options for llama.cpp model loading and inference. Applied as defaults; can be overridden at load time via the API. Generated from the option registry (src/arbiterAI/runtimeOptions.cpp).",
             "properties": {
               "flash_attn": {
-                "type": "boolean",
-                "description": "Enable or disable flash attention (-fa)"
+                "description": "Enable or disable flash attention (-fa). Some models crash with it enabled.",
+                "type": "boolean"
               },
               "kv_cache_type_k": {
-                "type": "string",
-                "description": "KV cache data type for keys (-ctk)",
-                "enum": ["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"]
+                "default": "f16",
+                "description": "KV cache data type for keys (-ctk). Lower precision uses less VRAM.",
+                "enum": [
+                  "f32",
+                  "f16",
+                  "bf16",
+                  "q8_0",
+                  "q4_0",
+                  "q4_1",
+                  "q5_0",
+                  "q5_1"
+                ],
+                "type": "string"
               },
               "kv_cache_type_v": {
-                "type": "string",
-                "description": "KV cache data type for values (-ctv)",
-                "enum": ["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"]
-              },
-              "no_mmap": {
-                "type": "boolean",
-                "description": "Disable memory-mapped file I/O (--no-mmap)"
-              },
-              "reasoning_budget": {
-                "type": "integer",
-                "description": "Reasoning token budget (--reasoning-budget). 0 disables reasoning tokens.",
-                "minimum": 0
-              },
-              "swa_full": {
-                "type": "boolean",
-                "description": "Use full-size sliding window attention cache (--swa-full)"
+                "default": "f16",
+                "description": "KV cache data type for values (-ctv). Lower precision uses less VRAM.",
+                "enum": [
+                  "f32",
+                  "f16",
+                  "bf16",
+                  "q8_0",
+                  "q4_0",
+                  "q4_1",
+                  "q5_0",
+                  "q5_1"
+                ],
+                "type": "string"
               },
               "n_gpu_layers": {
-                "type": "integer",
-                "description": "Number of layers to offload to GPU (-ngl). 99 offloads all.",
-                "minimum": 0
+                "default": 99,
+                "description": "Number of layers to offload to GPU (-ngl). 99 offloads all layers.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "no_mmap": {
+                "default": false,
+                "description": "Disable memory-mapped file I/O (--no-mmap). Required for some models/systems.",
+                "type": "boolean"
               },
               "override_tensor": {
-                "type": "string",
-                "description": "Tensor override pattern (-ot) for routing tensors to CPU/GPU"
+                "description": "Tensor override pattern (-ot). Advanced: route specific tensors to CPU/GPU.",
+                "type": "string"
+              },
+              "reasoning_budget": {
+                "description": "Token budget for the <think> block of local models with single-token <think>/</think> (a no-op for other models and harmony). Unset: unlimited; 0: thinking off; N: the block is closed after N tokens. Applies live on a load call to a loaded model.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "swa_full": {
+                "description": "Use full-size sliding window attention cache (--swa-full).",
+                "type": "boolean"
+              },
+              "vulkan_no_host_visible_vram": {
+                "default": false,
+                "description": "Vulkan only: skip the host-visible (BAR-mapped) VRAM heap and allocate device-local memory only (GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM).",
+                "type": "boolean"
               }
             },
-            "additionalProperties": false
+            "type": "object"
           },
           "backend_priority": {
             "type": "array",

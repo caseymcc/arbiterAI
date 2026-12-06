@@ -69,6 +69,9 @@ nlohmann::json runtimeOptionsToJson(const RuntimeOptions &opts);
 /// The GET /api/runtime-options catalog: one entry per registered option.
 nlohmann::json runtimeOptionCatalog();
 
+/// The runtime_options object of the model config schema, generated from the registry.
+nlohmann::json runtimeOptionsSchema();
+
 } // namespace arbiterAI
 
 #endif//_arbiterAI_runtimeOptions_h_
