@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <set>
 #include <string>
 
 namespace arbiterAI
@@ -581,10 +582,15 @@ protected:
     /// accelerator stages).
     std::shared_ptr<InferenceJob> schedule(const std::string &name)
     {
+        return schedule(request(name));
+    }
+
+    std::shared_ptr<InferenceJob> schedule(const CompletionRequest &request)
+    {
         InferenceScheduler &scheduler=InferenceScheduler::instance();
         if(!scheduler.isRunning())
             scheduler.initialize({});
-        std::shared_ptr<InferenceJob> job=scheduler.submit(request(name), false);
+        std::shared_ptr<InferenceJob> job=scheduler.submit(request, false);
         std::unique_lock<std::mutex> lock(job->completionMutex);
         EXPECT_TRUE(job->completionCv.wait_for(lock, std::chrono::minutes(5), [&job]() { return job->complete.load(); }));
         return job;
@@ -713,6 +719,84 @@ TEST_F(LlamaReasoningBudgetTest, ModelWithoutThinkTokensIgnoresTheBudget)
         EXPECT_EQ(response.text, unset.text)<<"budget "<<budget;
         EXPECT_EQ(response.usage.prompt_tokens, unset.usage.prompt_tokens)<<"budget "<<budget;
         EXPECT_EQ(response.usage.completion_tokens, unset.usage.completion_tokens)<<"budget "<<budget;
+    }
+}
+
+// ─── sampling on a real model ────────────────────────────────────────────
+// NOTHINK_MODEL_PATH (Qwen2.5-1.5B-Instruct): temperature and seed must reach
+// the sampler on both generation loops.
+
+static const std::string SAMPLING_PROMPT="Write one sentence about a cat.";
+
+class LlamaSamplingTest : public LlamaReasoningBudgetTest {
+protected:
+    CompletionRequest samplingRequest(double temperature, int64_t seed) const
+    {
+        CompletionRequest base;
+        base.model=NOTHINK_MODEL_NAME;
+        base.max_tokens=24;
+        base.temperature=temperature;
+        base.messages={{"user", SAMPLING_PROMPT}};
+
+        // through JSON, as the server and ChatClient configs carry it
+        nlohmann::json requestJson=base;
+        requestJson["seed"]=seed;
+        return requestJson.get<CompletionRequest>();
+    }
+
+    std::string complete(double temperature, int64_t seed)
+    {
+        CompletionResponse response;
+        EXPECT_EQ(ArbiterAI::instance().completion(samplingRequest(temperature, seed), response), ErrorCode::Success);
+        return response.text;
+    }
+
+    std::string scheduled(double temperature, int64_t seed)
+    {
+        std::shared_ptr<InferenceJob> job=schedule(samplingRequest(temperature, seed));
+        EXPECT_EQ(job->result, ErrorCode::Success);
+        return job->resultText;
+    }
+};
+
+TEST_F(LlamaSamplingTest, SeedsGiveDifferentCompletionsAtTemperatureOne)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    std::set<std::string> direct;
+    std::set<std::string> viaScheduler;
+    for(int64_t seed:{1, 2, 3, 4, 5})
+    {
+        direct.insert(complete(1.0, seed));
+        viaScheduler.insert(scheduled(1.0, seed));
+    }
+    EXPECT_GE(direct.size(), 2u)<<*direct.begin();
+    EXPECT_GE(viaScheduler.size(), 2u)<<*viaScheduler.begin();
+}
+
+TEST_F(LlamaSamplingTest, SameSeedGivesSameCompletion)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    EXPECT_EQ(complete(1.0, 42), complete(1.0, 42));
+    EXPECT_EQ(scheduled(1.0, 42), scheduled(1.0, 42));
+}
+
+TEST_F(LlamaSamplingTest, TemperatureZeroIgnoresTheSeed)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    const std::string greedy=complete(0.0, 1);
+    for(int64_t seed:{2, 3, 4})
+    {
+        EXPECT_EQ(complete(0.0, seed), greedy)<<"seed "<<seed;
+        EXPECT_EQ(scheduled(0.0, seed), greedy)<<"seed "<<seed;
     }
 }
 
