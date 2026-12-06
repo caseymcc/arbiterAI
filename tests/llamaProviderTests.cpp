@@ -20,10 +20,55 @@
 namespace arbiterAI
 {
 
-static const std::string MODEL_NAME="Qwen2.5-7B-Instruct";
-static const std::string SMALL_MODEL_NAME="Qwen2.5-1.5B-Instruct";
-static const std::string MODEL_FILE="Qwen2.5-7B-Instruct-Q4_K_M.gguf";
-static const std::string SMALL_MODEL_FILE="Qwen2.5-1.5B-Instruct-Q4_K_M.gguf";
+// The real-model tests take their GGUFs from environment variables and skip
+// when one is unset or its file is missing (mm ref qwen-gguf-reasoning-test):
+// NOTHINK_MODEL_PATH: Qwen2.5-1.5B-Instruct-Q4_K_M; THINK_MODEL_PATH: a model
+// with single-token <think>/</think> (Qwen3-0.6B-Q8_0).
+static const std::string MODEL_NAME="provider-test";
+static const std::string SMALL_MODEL_NAME="provider-test-small";
+
+/// Registers the GGUF at \p path as llama model \p name with one variant
+/// \p quantization, and points the runtime's models dir at its directory.
+static bool registerModelFile(const std::filesystem::path &file, const std::string &name,
+    const std::string &quantization)
+{
+    nlohmann::json modelJson={
+        {"model", name},
+        {"provider", "llama"},
+        {"ranking", 1},
+        {"version", "1.1.0"},
+        {"context_window", 4096},
+        {"max_tokens", 2048},
+        {"max_output_tokens", 1024},
+        {"hardware_requirements", {{"min_system_ram_mb", 1024}, {"parameter_count", "1B"}}},
+        {"context_scaling", {{"base_context", 4096}, {"max_context", 32768}, {"vram_per_1k_context_mb", 32}}},
+        {"variants", nlohmann::json::array({{
+            {"quantization", quantization},
+            {"file_size_mb", static_cast<int>(std::filesystem::file_size(file)/(1024*1024))},
+            {"min_vram_mb", 1024},
+            {"recommended_vram_mb", 2048},
+            {"download", {{"url", ""}, {"sha256", ""}, {"filename", file.filename().string()}}}
+        }})}
+    };
+    std::string error;
+    if(!ModelManager::instance().addModelFromJson(modelJson, error))
+    {
+        ADD_FAILURE()<<"addModelFromJson failed: "<<error;
+        return false;
+    }
+    ModelRuntime::instance().setModelsDir(file.parent_path().string());
+    return true;
+}
+
+/// The file named by environment variable \p variable; empty when it is unset
+/// or the file is missing.
+static std::filesystem::path modelFileFromEnv(const char *variable)
+{
+    const char *path=std::getenv(variable);
+    if(!path||!std::filesystem::exists(path))
+        return {};
+    return std::filesystem::path(path);
+}
 
 class LlamaProviderTest : public ::testing::Test {
 protected:
@@ -35,25 +80,10 @@ protected:
         ArbiterAI &ai=ArbiterAI::instance();
         ai.initialize({"tests/config"});
 
-        // Verify the llama model is known to ModelManager
-        std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(MODEL_NAME);
-        if(!info||info->provider!="llama")
-        {
-            GTEST_SKIP() << "Model '" << MODEL_NAME << "' not found in config or not a llama model";
-        }
-
-        // Check that the model has downloadable variants
-        if(info->variants.empty())
-        {
-            GTEST_SKIP() << "Model '" << MODEL_NAME << "' has no variants configured";
-        }
-
-        // Check that the GGUF file actually exists on disk
-        std::string filePath="/models/"+MODEL_FILE;
-        if(!std::filesystem::exists(filePath))
-        {
-            GTEST_SKIP() << "Model file not found at " << filePath;
-        }
+        std::filesystem::path file=modelFileFromEnv("NOTHINK_MODEL_PATH");
+        if(file.empty())
+            GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+        ASSERT_TRUE(registerModelFile(file, MODEL_NAME, "Q4_K_M"));
     }
 
     void TearDown() override
@@ -220,21 +250,11 @@ TEST_F(LlamaProviderTest, SystemPromptApplied)
 
 TEST_F(LlamaProviderTest, ModelSwitching)
 {
-    // Verify the small model is also configured
-    std::optional<ModelInfo> smallInfo=ModelManager::instance().getModelInfo(SMALL_MODEL_NAME);
-    if(!smallInfo||smallInfo->provider!="llama"||smallInfo->variants.empty())
-    {
-        GTEST_SKIP() << "Model '" << SMALL_MODEL_NAME << "' not found in config or has no variants";
-    }
+    std::filesystem::path smallFile=modelFileFromEnv("THINK_MODEL_PATH");
+    if(smallFile.empty())
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
 
-    // Verify the small model file exists
-    std::string smallFilePath="/models/"+SMALL_MODEL_FILE;
-    if(!std::filesystem::exists(smallFilePath))
-    {
-        GTEST_SKIP() << "Small model file not found at " << smallFilePath;
-    }
-
-    // Create a client with the 7B model
+    // Create a client with the first model
     ChatConfig config;
     config.model=MODEL_NAME;
     config.maxTokens=32;
@@ -243,7 +263,7 @@ TEST_F(LlamaProviderTest, ModelSwitching)
     ASSERT_NE(client, nullptr);
     EXPECT_EQ(client->getModel(), MODEL_NAME);
 
-    // Run a prompt on the 7B model
+    // Run a prompt on the first model
     CompletionRequest request1;
     request1.model=MODEL_NAME;
     request1.max_tokens=32;
@@ -257,12 +277,14 @@ TEST_F(LlamaProviderTest, ModelSwitching)
     EXPECT_EQ(response1.provider, "llama");
     EXPECT_EQ(response1.model, MODEL_NAME);
 
-    // Switch to the 1.5B model
+    // Switch to the second model; registered only now because it points the
+    // models dir at its own directory.
+    ASSERT_TRUE(registerModelFile(smallFile, SMALL_MODEL_NAME, "Q8_0"));
     ErrorCode switchResult=client->switchModel(SMALL_MODEL_NAME);
     EXPECT_EQ(switchResult, ErrorCode::Success);
     EXPECT_EQ(client->getModel(), SMALL_MODEL_NAME);
 
-    // Run a prompt on the 1.5B model
+    // Run a prompt on the second model
     CompletionRequest request2;
     request2.model=SMALL_MODEL_NAME;
     request2.max_tokens=32;
@@ -294,12 +316,10 @@ protected:
         ArbiterAI &ai=ArbiterAI::instance();
         ai.initialize({"tests/config"});
 
-        // Use the small model file for injection tests (faster to load)
-        std::string filePath="/models/"+SMALL_MODEL_FILE;
-        if(!std::filesystem::exists(filePath))
-        {
-            GTEST_SKIP() << "Small model file not found at " << filePath;
-        }
+        modelFile=modelFileFromEnv("NOTHINK_MODEL_PATH");
+        if(modelFile.empty())
+            GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+        ModelRuntime::instance().setModelsDir(modelFile.parent_path().string());
     }
 
     void TearDown() override
@@ -337,12 +357,14 @@ protected:
                     {"download", {
                         {"url", ""},
                         {"sha256", ""},
-                        {"filename", SMALL_MODEL_FILE}
+                        {"filename", modelFile.filename().string()}
                     }}
                 }
             })}
         };
     }
+
+    std::filesystem::path modelFile;
 };
 
 TEST_F(LlamaConfigInjectionTest, InjectAndLoad)
@@ -359,7 +381,7 @@ TEST_F(LlamaConfigInjectionTest, InjectAndLoad)
     EXPECT_EQ(info->provider, "llama");
     EXPECT_EQ(info->variants.size(), 1u);
     EXPECT_EQ(info->variants[0].quantization, "Q4_K_M");
-    EXPECT_EQ(info->variants[0].download.filename, SMALL_MODEL_FILE);
+    EXPECT_EQ(info->variants[0].download.filename, modelFile.filename().string());
 
     // Load the injected model via ModelRuntime
     ErrorCode loadResult=ModelRuntime::instance().loadModel(INJECTED_MODEL_NAME, "Q4_K_M", 4096);
@@ -512,37 +534,8 @@ protected:
     /// the variable is unset or the file is missing.
     bool useModel(const char *variable, const std::string &name)
     {
-        const char *path=std::getenv(variable);
-        if(!path||!std::filesystem::exists(path))
-            return false;
-
-        std::filesystem::path file(path);
-        nlohmann::json modelJson={
-            {"model", name},
-            {"provider", "llama"},
-            {"ranking", 1},
-            {"version", "1.1.0"},
-            {"context_window", 4096},
-            {"max_tokens", 2048},
-            {"max_output_tokens", 1024},
-            {"hardware_requirements", {{"min_system_ram_mb", 1024}, {"parameter_count", "1B"}}},
-            {"context_scaling", {{"base_context", 4096}, {"max_context", 32768}, {"vram_per_1k_context_mb", 32}}},
-            {"variants", nlohmann::json::array({{
-                {"quantization", "test"},
-                {"file_size_mb", static_cast<int>(std::filesystem::file_size(file)/(1024*1024))},
-                {"min_vram_mb", 1024},
-                {"recommended_vram_mb", 2048},
-                {"download", {{"url", ""}, {"sha256", ""}, {"filename", file.filename().string()}}}
-            }})}
-        };
-        std::string error;
-        if(!ModelManager::instance().addModelFromJson(modelJson, error))
-        {
-            ADD_FAILURE()<<"addModelFromJson failed: "<<error;
-            return false;
-        }
-        ModelRuntime::instance().setModelsDir(file.parent_path().string());
-        return true;
+        std::filesystem::path file=modelFileFromEnv(variable);
+        return !file.empty()&&registerModelFile(file, name, "test");
     }
 
     /// An explicit load, as POST /api/models/{name}/load makes it: on a loaded
