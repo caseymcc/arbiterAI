@@ -500,7 +500,34 @@ ErrorCode ModelRuntime::loadModel(
 
         if(selectedVar)
         {
-            ModelFit fit=ModelFitCalculator::calculateModelFit(modelInfo.value(), *selectedVar, hw);
+            // options that keep weights off the GPU change what fits: once
+            // the files are on disk their tensor tables say by how much
+            RuntimeOptions fitOptions=modelInfo->runtimeOptions;
+            fitOptions.mergeFrom(optionsOverride);
+            std::optional<WeightPlacement> placement;
+            if(fitOptions.movesWeightsOffGpu())
+            {
+                std::vector<std::string> paths;
+                for(const VariantDownload &file:selectedVar->getAllFiles())
+                    paths.push_back(m_modelsDir+file.filename);
+                const bool onDisk=!paths.empty()&&std::all_of(paths.begin(), paths.end(),
+                    [](const std::string &path) { return std::filesystem::exists(path); });
+                WeightPlacement read;
+                std::string error;
+                if(onDisk&&readWeightPlacement(paths, fitOptions, read, error))
+                    placement=read;
+                else if(onDisk)
+                    spdlog::warn("Model '{}': {}; the fit check counts every weight on the GPU", model, error);
+            }
+
+            ModelFit fit=ModelFitCalculator::calculateModelFit(modelInfo.value(), *selectedVar, hw, fitOptions, placement);
+            if(fitOptions.movesWeightsOffGpu())
+            {
+                spdlog::info("Fit check of '{}' variant '{}' with weights off the GPU ({}): needs {} MiB of VRAM and {} MiB of RAM for the moved weights: {}",
+                    model, selectedVariant,
+                    placement.has_value()?"from the GGUF tensor table":"before the download: free VRAM and RAM against min_vram_mb",
+                    fit.minVramMb, fit.cpuWeightsMb, fit.canRun?"fits":"does not fit ("+fit.limitingFactor+")");
+            }
 
             // If caller specified target devices, override the auto-selected GPU indices
             if(!targetDevices.empty())
@@ -540,7 +567,7 @@ ErrorCode ModelRuntime::loadModel(
             // Evict if needed to make room on each assigned GPU
             for(int gpuIdx:fit.gpuIndices)
             {
-                int perGpuVram=selectedVar->minVramMb/static_cast<int>(fit.gpuIndices.size());
+                int perGpuVram=fit.minVramMb/static_cast<int>(fit.gpuIndices.size());
                 evictIfNeeded(perGpuVram, gpuIdx);
             }
 

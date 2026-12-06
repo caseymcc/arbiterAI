@@ -1,6 +1,7 @@
 #include "arbiterAI/runtimeOptions.h"
 
 #include <algorithm>
+#include <sstream>
 #include <type_traits>
 
 namespace arbiterAI
@@ -183,6 +184,25 @@ std::optional<std::string> RuntimeOptions::resolvedLoadMode() const
     if(noMmap.has_value())
         return std::string(noMmap.value()?"none":"mmap");
     return std::nullopt;
+}
+
+bool RuntimeOptions::movesWeightsOffGpu() const
+{
+    if(cpuMoe.value_or(false)||nCpuMoe.value_or(0)>0||nGpuLayers.has_value())
+        return true;
+    if(!overrideTensor.has_value())
+        return false;
+    // "<pattern>=<buffer type>,...": a CPU buffer type is "CPU" or one of its
+    // extra types ("CPU_REPACK", ...)
+    std::istringstream list(overrideTensor.value());
+    std::string item;
+    while(std::getline(list, item, ','))
+    {
+        const size_t equals=item.find('=');
+        if(equals!=std::string::npos&&item.compare(equals+1, 3, "CPU")==0)
+            return true;
+    }
+    return false;
 }
 
 bool parseRuntimeOptions(const nlohmann::json &j, RuntimeOptions &opts, std::vector<std::string> &errors)

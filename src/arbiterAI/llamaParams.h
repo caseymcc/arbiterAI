@@ -2,6 +2,7 @@
 #define _arbiterAI_llamaParams_h_
 
 #include "arbiterAI/runtimeOptions.h"
+#include "arbiterAI/modelFitCalculator.h"
 
 #include <llama.h>
 #include <ggml-backend.h>
@@ -29,6 +30,15 @@ extern const char *const MoeExpertsPattern;
 /// --cpu-moe / --n-cpu-moe. \return false with \p error for a malformed
 /// override_tensor.
 bool tensorOverrides(const RuntimeOptions &options, std::vector<TensorOverride> &overrides, std::string &error);
+
+/// Where the options put the weights of the GGUF \p files (every shard), from
+/// their tensor tables (read with no_alloc, no weights are read): the tensors an
+/// override sends to a CPU buffer type, the input embeddings, the layers below
+/// the first of the last n_gpu_layers, and the output layer unless n_gpu_layers
+/// exceeds the layer count go to the CPU, the rest to the GPU, as llama.cpp
+/// places them. \return false with \p error for an unreadable file.
+bool readWeightPlacement(const std::vector<std::string> &files, const RuntimeOptions &options,
+    WeightPlacement &placement, std::string &error);
 
 /// What llama_model_params point at; it must outlive them.
 struct LlamaModelStorage {

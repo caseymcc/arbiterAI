@@ -1,6 +1,8 @@
 #ifndef _ARBITERAI_MODELFITCALCULATOR_H_
 #define _ARBITERAI_MODELFITCALCULATOR_H_
 
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -17,16 +19,34 @@ struct ModelFit {
     int maxContextSize=0;
     std::string limitingFactor;
     int estimatedVramUsageMb=0;
+    /// the VRAM the variant needs at its base context: the variant's
+    /// min_vram_mb, less the weights the runtime options keep off the GPU
+    int minVramMb=0;
+    /// the RAM the weights kept off the GPU take
+    int cpuWeightsMb=0;
     std::vector<int> gpuIndices;
+};
+
+/// Where the resolved runtime options put a variant's weights, read from its
+/// GGUF's tensor table (readWeightPlacement).
+struct WeightPlacement {
+    int64_t gpuBytes=0;
+    int64_t cpuBytes=0;
 };
 
 class ModelFitCalculator {
 public:
     /// Calculate fit for a specific model variant against current hardware.
+    /// With \p options that move weights off the GPU (RuntimeOptions::movesWeightsOffGpu),
+    /// \p placement (the file is on disk) sets the VRAM the weights take and the RAM
+    /// the moved ones take; without it (before the download) the free VRAM and RAM
+    /// together are compared with the variant's min_vram_mb.
     static ModelFit calculateModelFit(
         const ModelInfo &model,
         const ModelVariant &variant,
-        const SystemInfo &hw);
+        const SystemInfo &hw,
+        const RuntimeOptions &options=RuntimeOptions(),
+        const std::optional<WeightPlacement> &placement=std::nullopt);
 
     /// Calculate fit for all variants of all provided models.
     static std::vector<ModelFit> calculateFittableModels(

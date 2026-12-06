@@ -95,7 +95,9 @@ int ModelFitCalculator::estimateMaxContext(
 ModelFit ModelFitCalculator::calculateModelFit(
     const ModelInfo &model,
     const ModelVariant &variant,
-    const SystemInfo &hw)
+    const SystemInfo &hw,
+    const RuntimeOptions &options,
+    const std::optional<WeightPlacement> &placement)
 {
     ModelFit fit;
     fit.model=model.model;
@@ -118,10 +120,47 @@ ModelFit ModelFitCalculator::calculateModelFit(
     std::vector<int> gpuIndices=allGpuIndices(hw);
     int totalFreeVram=sumFreeVram(hw, gpuIndices);
 
-    // Check minimum VRAM requirement
-    if(variant.minVramMb>0)
+    // On a unified-memory GPU the weights kept off it take the same memory
+    bool unified=false;
+    for(int idx:gpuIndices)
+        unified=unified||hw.gpus[idx].unifiedMemory;
+
+    // Weights the options keep off the GPU: with the file's tensor table, the
+    // VRAM is the weights left on the GPU plus today's overhead (min_vram_mb
+    // less all the weights) and the moved ones need RAM; before the download
+    // the free VRAM and RAM together must hold min_vram_mb.
+    int minVramMb=variant.minVramMb;
+    if(options.movesWeightsOffGpu()&&minVramMb>0)
     {
-        if(totalFreeVram<variant.minVramMb)
+        if(placement.has_value())
+        {
+            constexpr int64_t MiB=1024*1024;
+            const int gpuWeightsMb=static_cast<int>(placement->gpuBytes/MiB);
+            const int cpuWeightsMb=static_cast<int>(placement->cpuBytes/MiB);
+            const int overheadMb=std::max(0, variant.minVramMb-gpuWeightsMb-cpuWeightsMb);
+            minVramMb=gpuWeightsMb+overheadMb;
+            fit.cpuWeightsMb=cpuWeightsMb;
+            if(unified)
+            {
+                minVramMb+=cpuWeightsMb;
+            }
+            else if(cpuWeightsMb>hw.freeRamMb)
+            {
+                fit.limitingFactor="ram";
+                return fit;
+            }
+        }
+        else if(!unified&&totalFreeVram<minVramMb&&totalFreeVram+hw.freeRamMb>=minVramMb)
+        {
+            minVramMb=totalFreeVram;
+        }
+    }
+    fit.minVramMb=minVramMb;
+
+    // Check minimum VRAM requirement
+    if(minVramMb>0)
+    {
+        if(totalFreeVram<minVramMb)
         {
             // Can't run even with all GPUs — check if CPU-only fallback is possible
             if(model.hardwareRequirements.has_value()&&
@@ -183,7 +222,7 @@ ModelFit ModelFitCalculator::calculateModelFit(
                 accumulated+=gpu.vramFreeMb;
             }
 
-            if(accumulated>=variant.minVramMb)
+            if(accumulated>=minVramMb)
             {
                 break;
             }
@@ -198,7 +237,7 @@ ModelFit ModelFitCalculator::calculateModelFit(
     if(model.contextScaling.has_value())
     {
         fit.maxContextSize=estimateMaxContext(
-            availableVram, variant.minVramMb, model.contextScaling.value());
+            availableVram, minVramMb, model.contextScaling.value());
     }
     else
     {
@@ -206,7 +245,7 @@ ModelFit ModelFitCalculator::calculateModelFit(
     }
 
     // Estimate VRAM usage at the calculated context size
-    fit.estimatedVramUsageMb=variant.minVramMb;
+    fit.estimatedVramUsageMb=minVramMb;
     if(model.contextScaling.has_value()&&model.contextScaling->vramPer1kContextMb>0)
     {
         int extraContext=fit.maxContextSize-model.contextScaling->baseContext;

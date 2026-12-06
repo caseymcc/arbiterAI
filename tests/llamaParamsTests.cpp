@@ -1,6 +1,9 @@
 #include "arbiterAI/llamaParams.h"
 #include <gtest/gtest.h>
 #include <ggml.h>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
 #include <regex>
 #include <thread>
 
@@ -189,6 +192,114 @@ TEST(LlamaParamsTest, ModelParamsCarryTheBufferOverrides)
     model=buildModelParams(options, storage);
     EXPECT_NE(storage.error.find("unknown buffer type 'NoSuchBuffer0'"), std::string::npos)<<storage.error;
     EXPECT_EQ(model.tensor_buft_overrides, nullptr);
+}
+
+namespace
+{
+
+constexpr double MiB=1024.0*1024.0;
+
+/// the file named by \p variable; empty when unset or missing
+std::string fileFromEnv(const char *variable)
+{
+    const char *path=std::getenv(variable);
+    return path&&std::filesystem::exists(path)?std::string(path):std::string();
+}
+
+WeightPlacement placementOf(const std::string &file, const RuntimeOptions &options)
+{
+    WeightPlacement placement;
+    std::string error;
+    EXPECT_TRUE(readWeightPlacement({file}, options, placement, error))<<error;
+    return placement;
+}
+
+} // namespace
+
+// stories15M_MOE (MOE_MODEL_PATH): llama.cpp put 27.53 MiB of it on the GPU,
+// 11.40 MiB with cpu_moe (LlamaMoeOverrideTest's load log)
+TEST(WeightPlacementTest, StoriesMoeSplitsAsLlamaDoes)
+{
+    const std::string file=fileFromEnv("MOE_MODEL_PATH");
+    if(file.empty())
+        GTEST_SKIP()<<"MOE_MODEL_PATH not set or file missing";
+
+    const WeightPlacement all=placementOf(file, RuntimeOptions());
+    EXPECT_NEAR(all.gpuBytes/MiB, 27.53, 0.05);
+
+    RuntimeOptions cpuMoe;
+    cpuMoe.cpuMoe=true;
+    const WeightPlacement moved=placementOf(file, cpuMoe);
+    EXPECT_NEAR(moved.gpuBytes/MiB, 11.40, 0.05);
+    EXPECT_EQ(moved.gpuBytes+moved.cpuBytes, all.gpuBytes+all.cpuBytes);
+
+    // 3 of 6 layers on the GPU: layers 0-2 and the output layer stay on the CPU
+    RuntimeOptions layers;
+    layers.nGpuLayers=3;
+    const WeightPlacement half=placementOf(file, layers);
+    EXPECT_LT(half.gpuBytes, all.gpuBytes*0.6);
+    EXPECT_GT(half.gpuBytes, all.gpuBytes*0.3);
+    layers.nGpuLayers=7;
+    EXPECT_EQ(placementOf(file, layers).gpuBytes, all.gpuBytes);
+}
+
+// gpt-oss-20b Q4_K_M (GPTOSS_MODEL_PATH): llama.cpp's Vulkan0 model buffer was
+// 10694.12 MiB, 5840.45 MiB with n_cpu_moe 12 and 986.78 MiB with cpu_moe
+// (LlamaGptOssMoeTest's load log)
+TEST(WeightPlacementTest, GptOssSplitsAsLlamaDoes)
+{
+    const std::string file=fileFromEnv("GPTOSS_MODEL_PATH");
+    if(file.empty())
+        GTEST_SKIP()<<"GPTOSS_MODEL_PATH not set or file missing";
+
+    RuntimeOptions half;
+    half.nCpuMoe=12;
+    RuntimeOptions all;
+    all.cpuMoe=true;
+    EXPECT_NEAR(placementOf(file, RuntimeOptions()).gpuBytes/MiB, 10694.12, 10694.12*0.01);
+    EXPECT_NEAR(placementOf(file, half).gpuBytes/MiB, 5840.45, 5840.45*0.01);
+    EXPECT_NEAR(placementOf(file, all).gpuBytes/MiB, 986.78, 986.78*0.02);
+}
+
+// The default config's gpt-oss-20b Q4_K_M (11878 MiB, min_vram_mb 12288) on a
+// discrete 8 GB GPU with 64 GB of RAM: it fits only with its experts on the CPU.
+TEST(WeightPlacementTest, GptOssFitsAnEightGigabyteGpuOnlyWithNCpuMoe)
+{
+    const std::string file=fileFromEnv("GPTOSS_MODEL_PATH");
+    if(file.empty())
+        GTEST_SKIP()<<"GPTOSS_MODEL_PATH not set or file missing";
+
+    ModelInfo model;
+    model.model="gpt-oss-20b";
+    model.provider="llama";
+    model.contextScaling=ContextScaling{4096, 131072, 32};
+    ModelVariant variant;
+    variant.quantization="Q4_K_M";
+    variant.fileSizeMb=11878;
+    variant.minVramMb=12288;
+    GpuInfo gpu;
+    gpu.name="discrete 8 GB";
+    gpu.vramTotalMb=8192;
+    gpu.vramFreeMb=8000;
+    SystemInfo hw;
+    hw.totalRamMb=65536;
+    hw.freeRamMb=60000;
+    hw.gpus={gpu};
+
+    EXPECT_FALSE(ModelFitCalculator::calculateModelFit(model, variant, hw).canRun);
+
+    RuntimeOptions options;
+    options.nCpuMoe=16;
+    ModelFit fit=ModelFitCalculator::calculateModelFit(model, variant, hw, options, placementOf(file, options));
+    EXPECT_TRUE(fit.canRun)<<fit.limitingFactor;
+    EXPECT_TRUE(fit.limitingFactor.empty());
+    EXPECT_LE(fit.minVramMb, 8000);
+    EXPECT_GT(fit.cpuWeightsMb, 5000);
+    std::cout<<"n_cpu_moe 16: "<<fit.minVramMb<<" MiB of VRAM, "<<fit.cpuWeightsMb<<" MiB of RAM, max context "<<fit.maxContextSize<<std::endl;
+
+    // too few layers' experts moved: it still does not fit
+    options.nCpuMoe=2;
+    EXPECT_FALSE(ModelFitCalculator::calculateModelFit(model, variant, hw, options, placementOf(file, options)).canRun);
 }
 
 } // namespace arbiterAI

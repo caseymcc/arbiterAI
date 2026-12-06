@@ -45,6 +45,11 @@ struct RuntimeOptions {
     /// load_mode, or the no_mmap alias (true: "none", false: "mmap") when
     /// load_mode is unset; nullopt when neither is set.
     std::optional<std::string> resolvedLoadMode() const;
+
+    /// Whether these options may keep weights off the GPU: cpu_moe, n_cpu_moe > 0,
+    /// an override_tensor entry to a CPU buffer type, or n_gpu_layers (which
+    /// moves weights when it is below the model's layer count).
+    bool movesWeightsOffGpu() const;
 };
 
 enum class RuntimeOptionApply

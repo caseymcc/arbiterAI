@@ -520,6 +520,9 @@ TEST_F(LlamaMoeOverrideTest, CpuMoeMovesEveryExpertTensorOffTheGpu)
     for(const char *tensor:{"blk.0.ffn_gate_exps.weight", "blk.5.ffn_up_exps.weight", "blk.5.ffn_down_exps.weight"})
         EXPECT_NE(moved.find(std::string(tensor)+" ("), std::string::npos)<<tensor;
     EXPECT_NE(moved.find("tensor_overrides=[\\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU]"), std::string::npos);
+    // the fit check read where the weights go from the file
+    EXPECT_NE(moved.find("Fit check of 'moe-test' variant 'Q8_0' with weights off the GPU (from the GGUF tensor table): needs "), std::string::npos);
+    EXPECT_EQ(baseline.find("Fit check of 'moe-test'"), std::string::npos);
 
     std::cout<<"GPU model buffers: "<<gpuModelMib(baseline)<<" MiB without, "<<gpuModelMib(moved)<<" MiB with cpu_moe"<<std::endl;
     EXPECT_LT(gpuModelMib(moved), gpuModelMib(baseline)*0.6);

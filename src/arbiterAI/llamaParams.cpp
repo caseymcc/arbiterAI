@@ -1,9 +1,12 @@
 #include "arbiterAI/llamaParams.h"
 
 #include <ggml.h>
+#include <gguf.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <map>
+#include <regex>
 #include <sstream>
 #include <thread>
 
@@ -137,6 +140,63 @@ bool tensorOverrides(const RuntimeOptions &options, std::vector<TensorOverride> 
     {
         for(int layer=0; layer<options.nCpuMoe.value_or(0); ++layer)
             overrides.push_back({"blk\\."+std::to_string(layer)+MoeExpertsPattern, "CPU"});
+    }
+    return true;
+}
+
+bool readWeightPlacement(const std::vector<std::string> &files, const RuntimeOptions &options,
+    WeightPlacement &placement, std::string &error)
+{
+    placement=WeightPlacement{};
+    std::vector<TensorOverride> overrides;
+    if(!tensorOverrides(options, overrides, error))
+        return false;
+    std::vector<std::pair<std::regex, bool>> patterns;
+    for(const TensorOverride &item:overrides)
+        patterns.push_back({std::regex(item.pattern), item.bufferType.compare(0, 3, "CPU")==0});
+
+    static const std::regex layerRe(R"(^blk\.(\d+)\.)");
+    const int gpuLayers=options.nGpuLayers.value_or(99);
+    int layerCount=-1;
+    for(const std::string &file:files)
+    {
+        gguf_init_params params={true, nullptr};
+        gguf_context *gguf=gguf_init_from_file(file.c_str(), params);
+        if(!gguf)
+        {
+            error="cannot read the GGUF tensor table of "+file;
+            return false;
+        }
+        if(layerCount<0)
+        {
+            const int64_t archKey=gguf_find_key(gguf, "general.architecture");
+            const int64_t countKey=archKey<0?-1:gguf_find_key(gguf, (std::string(gguf_get_val_str(gguf, archKey))+".block_count").c_str());
+            layerCount=countKey<0?0:static_cast<int>(gguf_get_val_u32(gguf, countKey));
+        }
+        // llama.cpp offloads the last n_gpu_layers layers, and the output layer
+        // only when n_gpu_layers exceeds the layer count
+        const int firstGpuLayer=gpuLayers<0?0:std::max(0, layerCount-gpuLayers);
+        const bool outputOnGpu=gpuLayers<0||gpuLayers>layerCount;
+
+        for(int64_t i=0; i<gguf_get_n_tensors(gguf); ++i)
+        {
+            const std::string name=gguf_get_tensor_name(gguf, i);
+            const int64_t bytes=static_cast<int64_t>(gguf_get_tensor_size(gguf, i));
+
+            bool onGpu;
+            auto match=std::find_if(patterns.begin(), patterns.end(), [&name](const auto &item) { return std::regex_search(name, item.first); });
+            std::smatch layer;
+            if(match!=patterns.end())
+                onGpu=!match->second;
+            else if(std::regex_search(name, layer, layerRe))
+                onGpu=std::stoi(layer[1].str())>=firstGpuLayer;
+            else if(name.compare(0, 6, "token_")==0)
+                onGpu=false; // the input layer stays on the CPU
+            else
+                onGpu=outputOnGpu;
+            (onGpu?placement.gpuBytes:placement.cpuBytes)+=bytes;
+        }
+        gguf_free(gguf);
     }
     return true;
 }
