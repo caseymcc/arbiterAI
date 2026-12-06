@@ -1772,10 +1772,10 @@ ErrorCode ModelRuntime::loadLlamaModel(
         llama_model_params mparams=llama_model_default_params();
         mparams.n_gpu_layers=options.nGpuLayers.value_or(99);
 
-        if(options.noMmap.has_value()&&options.noMmap.value())
-        {
-            mparams.use_mmap=false;
-        }
+        // Unset keeps upstream's auto mode, which maps the file unless a
+        // device lacks mmap support.
+        if(options.noMmap.has_value())
+            mparams.load_mode=options.noMmap.value()?LLAMA_LOAD_MODE_NONE:LLAMA_LOAD_MODE_MMAP;
 
         // On UMA/iGPU systems (e.g. AMD APUs), mmap causes model tensors to be
         // imported as host-visible "CPU_Mapped" buffers via VK_EXT_external_memory_host
@@ -1783,7 +1783,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
         // backend's normal allocation path and results in dramatically slower GPU access.
         // Auto-disable mmap when any active GPU is a unified-memory device, unless
         // the user explicitly set no_mmap=false.
-        if(!options.noMmap.has_value()&&mparams.use_mmap)
+        if(!options.noMmap.has_value())
         {
             std::vector<GpuInfo> gpus=HardwareDetector::instance().getGpus();
 
@@ -1794,7 +1794,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
                     spdlog::info("UMA device detected ({}), disabling mmap for model '{}' "
                         "to ensure device-local memory allocation",
                         gpu.name, model);
-                    mparams.use_mmap=false;
+                    mparams.load_mode=LLAMA_LOAD_MODE_NONE;
                     break;
                 }
             }
@@ -2125,11 +2125,11 @@ ErrorCode ModelRuntime::loadLlamaModel(
         // Parse per-device buffer allocations from llama.cpp log output
         parseDeviceAllocations(entry, capturedLog);
 
-        spdlog::info("llama.cpp model loaded: {} (context={}, maxContext={}, ngl={}, flash_attn={}, mmap={}, backend_filter={})",
+        spdlog::info("llama.cpp model loaded: {} (context={}, maxContext={}, ngl={}, flash_attn={}, load_mode={}, backend_filter={})",
             model, entry.contextSize, entry.maxContextSize,
             options.nGpuLayers.value_or(99),
             options.flashAttn.has_value()?(options.flashAttn.value()?"enabled":"disabled"):"auto",
-            mparams.use_mmap?"on":"off",
+            llama_load_mode_name(mparams.load_mode),
             backendPriority.empty()?"all":[&]()
             {
                 std::string s;

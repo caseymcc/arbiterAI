@@ -23,7 +23,7 @@ else()
         OUT_SOURCE_PATH SOURCE_PATH
         REPO ggml-org/llama.cpp
         REF b${VERSION}
-        SHA512 50d06c9b3fc72245ba621dc0dbe6fd8a67fbd36a6d5cc27715dc36675e93cf0aee992f90a85e710013ecf7bd1164b13b0b09dc611d69abd6032e36682cbbd719
+        SHA512 d2c3add633ad3fdc91b22ba3289de487769b9dc6ce39229deb7763e9972a776fbb9d74a7bb00cb46bd0e09dafe38a78ad2963bf58765163dabff2c5d9be68c21
         HEAD_REF master
     )
 endif()
@@ -38,6 +38,15 @@ vcpkg_cmake_configure(
       -DLLAMA_BUILD_EXAMPLES=OFF
       -DLLAMA_BUILD_TOOLS=OFF
       -DLLAMA_BUILD_SERVER=OFF
+      -DLLAMA_BUILD_APP=OFF
+      -DLLAMA_BUILD_UI=OFF
+      -DLLAMA_OPENSSL=OFF
+      -DLLAMA_SUBPROCESS=OFF
+      # llama-common (chat templates, sampling, speculative decoding helpers) and
+      # libmtmd (vision projector), the latter through its standalone switch so
+      # the rest of tools/ stays out of the build.
+      -DLLAMA_BUILD_COMMON=ON
+      -DLLAMA_BUILD_MTMD=ON
       -DLLAMA_ALL_WARNINGS=OFF
       ${FEATURE_OPTIONS}
 )
@@ -62,6 +71,14 @@ vcpkg_replace_string("${CURRENT_PACKAGES_DIR}/share/llama/llama-config.cmake"
     add_library(llama UNKNOWN IMPORTED)
 endif()
 "
+)
+
+# llama.cpp installs libllama-common.a but none of its headers. Their names
+# (common.h, chat.h, log.h) are too generic for the include root, so they go
+# under include/llama-common/, keeping the jinja/ and parsers/ subdirectories.
+file(INSTALL "${SOURCE_PATH}/common/"
+    DESTINATION "${CURRENT_PACKAGES_DIR}/include/llama-common"
+    FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
 )
 
 file(MAKE_DIRECTORY "${CURRENT_PACKAGES_DIR}/tools/${PORT}")

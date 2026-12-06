@@ -90,12 +90,13 @@ std::vector<llama_token> tokenizeSpecial(const llama_vocab *vocab, const std::st
 /// The sampler chain both generation loops use: penalties, top_p and temp,
 /// then a seeded dist sampler when the request samples (temperature > 0) and
 /// greedy otherwise (temperature 0 or unset).
-llama_sampler *buildSamplerChain(const CompletionRequest &request)
+llama_sampler *buildSamplerChain(const CompletionRequest &request, const llama_vocab *vocab)
 {
     llama_sampler *chain=llama_sampler_chain_init(llama_sampler_chain_default_params());
 
     llama_sampler_chain_add(chain, llama_sampler_init_penalties(
-        -1,
+        llama_vocab_n_tokens(vocab),
+        64,
         1.0f,
         request.frequency_penalty.value_or(0.0f),
         request.presence_penalty.value_or(0.0f)));
@@ -918,7 +919,7 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
     completionTokens=0;
     std::vector<int32_t> generatedInKv;
 
-    llama_sampler *samplerChain=buildSamplerChain(request);
+    llama_sampler *samplerChain=buildSamplerChain(request, vocab);
 
     // Accept prompt tokens into sampler
     for(const llama_token &token:tokensList)
@@ -1210,7 +1211,7 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
     completionTokens=0;
     std::vector<int32_t> generatedInKv;
 
-    llama_sampler *samplerChain=buildSamplerChain(request);
+    llama_sampler *samplerChain=buildSamplerChain(request, vocab);
 
     for(const llama_token &token:promptTokens)
     {

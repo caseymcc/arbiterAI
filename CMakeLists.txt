@@ -79,6 +79,13 @@ find_package(nlohmann_json_schema_validator CONFIG REQUIRED)
 find_package(cxxopts CONFIG REQUIRED)
 if(ARBITERAI_ENABLE_LLAMA)
     find_package(llama CONFIG REQUIRED)
+    # libmtmd and llama-common are installed by our llama-cpp port but are not in
+    # llama's CMake export set. llama-common is private to arbiterAI: its headers
+    # must not appear in any public arbiterAI header.
+    find_path(MTMD_INCLUDE_DIR NAMES mtmd.h REQUIRED)
+    find_library(MTMD_LIBRARY NAMES mtmd REQUIRED)
+    find_path(LLAMA_COMMON_INCLUDE_DIR NAMES chat.h PATH_SUFFIXES llama-common REQUIRED)
+    find_library(LLAMA_COMMON_LIBRARY NAMES llama-common REQUIRED)
 endif()
 if(ARBITERAI_ENABLE_WHISPER)
     find_package(whisper CONFIG REQUIRED)
