@@ -389,8 +389,8 @@ Besides `llama` and `ggml` (Vulkan), the port installs:
 - **`mtmd`** (`libmtmd.a`, `mtmd.h`, `mtmd-helper.h`), built through upstream's standalone `LLAMA_BUILD_MTMD`.
 - **ggml's private `ggml-impl.h` and `ggml-backend-impl.h`** under `include/ggml-private/`, for stable-diffusion.cpp.
 
-Neither is in llama's CMake export set: `CMakeLists.txt` finds them with `find_path`/`find_library`
-(`LLAMA_COMMON_*`, `MTMD_*`). Tools, server, app, UI, OpenSSL and subprocess support are off.
+Neither `llama-common` nor `mtmd` is in llama's CMake export set: `CMakeLists.txt` finds them with
+`find_path`/`find_library` (`LLAMA_COMMON_*`, `MTMD_*`). Tools, server, app, UI, OpenSSL and subprocess support are off.
 
 The port carries one patch, `0001-ggml-default-GGML_MAX_NAME-to-160.patch`: ggml's tensor names hold 160 bytes
 instead of 64, because stable-diffusion.cpp's tensor names are longer and it asserts `GGML_MAX_NAME >= 160`. It
