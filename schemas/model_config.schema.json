@@ -275,6 +275,32 @@
                     "required": ["url", "filename"]
                   },
                   "minItems": 1
+                },
+                "mmproj": {
+                  "type": "object",
+                  "description": "The multimodal projector (vision encoder) GGUF of a model with \"image\" in input_modalities. It downloads with the variant and loads beside it (libmtmd); it is never the load path. On the GPU (runtime_options.mmproj_use_gpu, default true) the fit check adds file_size_mb to min_vram_mb, so min_vram_mb counts the model alone.",
+                  "properties": {
+                    "url": {
+                      "type": "string",
+                      "format": "uri",
+                      "description": "Download URL"
+                    },
+                    "sha256": {
+                      "type": "string",
+                      "pattern": "^([a-f0-9]{64})?$",
+                      "description": "SHA256 checksum"
+                    },
+                    "filename": {
+                      "type": "string",
+                      "description": "Local filename for the downloaded projector"
+                    },
+                    "file_size_mb": {
+                      "type": "integer",
+                      "description": "Projector file size in MB",
+                      "minimum": 0
+                    }
+                  },
+                  "required": ["url", "filename"]
                 }
               }
             }
@@ -295,6 +321,16 @@
               "flash_attn": {
                 "description": "Enable or disable flash attention (-fa). Some models crash with it enabled.",
                 "type": "boolean"
+              },
+              "image_max_tokens": {
+                "description": "Vision models with dynamic resolution: the most tokens an image is encoded to (--image-max-tokens); caps the prompt cost of large images. Unset: the mmproj's own.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "image_min_tokens": {
+                "description": "Vision models with dynamic resolution: the fewest tokens an image is encoded to (--image-min-tokens). More is more accurate (Qwen-VL wants 1024 for grounding and OCR) and costs more prompt. Unset: the mmproj's own.",
+                "minimum": 1,
+                "type": "integer"
               },
               "kv_cache_type_k": {
                 "default": "f16",
@@ -347,6 +383,11 @@
                 "description": "The GPU, among those the model loads on, for the whole model with split_mode none, or for intermediate results and KV with row (-mg).",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "mmproj_use_gpu": {
+                "default": true,
+                "description": "Vision models: run the multimodal projector (the variant's mmproj) on the GPU (inverse of --no-mmproj-offload). False runs the image encoder on the CPU, e.g. when the GPU backend is unstable for it or VRAM is short.",
+                "type": "boolean"
               },
               "n_batch": {
                 "default": 2048,

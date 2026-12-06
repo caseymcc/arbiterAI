@@ -157,6 +157,13 @@ ModelFit ModelFitCalculator::calculateModelFit(
             minVramMb=totalFreeVram;
         }
     }
+    // The projector loads beside the model: min_vram_mb counts the model
+    // alone, so the projector adds its size when it is on the GPU (or on a
+    // unified-memory GPU, where its RAM is the same memory)
+    if(minVramMb>0&&variant.hasMmproj()&&(options.mmprojUseGpu.value_or(true)||unified))
+    {
+        minVramMb+=variant.mmprojFileSizeMb;
+    }
     fit.minVramMb=minVramMb;
 
     // Check minimum VRAM requirement
@@ -167,7 +174,7 @@ ModelFit ModelFitCalculator::calculateModelFit(
             // Can't run even with all GPUs — check if CPU-only fallback is possible
             if(model.hardwareRequirements.has_value()&&
                 model.hardwareRequirements->minSystemRamMb>0&&
-                hw.freeRamMb>=variant.fileSizeMb)
+                hw.freeRamMb>=variant.fileSizeMb+variant.mmprojFileSizeMb)
             {
                 // CPU-only fallback: can run but slowly, with base context
                 fit.canRun=true;

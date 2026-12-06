@@ -417,6 +417,76 @@ TEST_F(ModelManagerConfigInjectionTest, InputModalitiesAreReadWrittenAndMerged)
         {"input_modalities", {"video"}}}, error));
 }
 
+TEST_F(ModelManagerConfigInjectionTest, VariantMmprojIsReadWrittenAndDownloadedLast)
+{
+    // the shape of the config repo's vision entries (Qwen3-VL-32B-Thinking)
+    nlohmann::json modelJson={
+        {"model", "vision-gguf"},
+        {"provider", "llama"},
+        {"input_modalities", {"text", "image"}},
+        {"runtime_options", {{"mmproj_use_gpu", false}, {"image_min_tokens", 1024}, {"image_max_tokens", 4096}}},
+        {"variants", {{
+            {"quantization", "Q4_K_M"},
+            {"file_size_mb", 100},
+            {"files", {
+                {{"url", "https://example.com/m-00001-of-00002.gguf"}, {"filename", "m-00001-of-00002.gguf"}},
+                {{"url", "https://example.com/m-00002-of-00002.gguf"}, {"filename", "m-00002-of-00002.gguf"}}
+            }},
+            {"mmproj", {
+                {"url", "https://example.com/mmproj-m-F16.gguf"},
+                {"sha256", std::string(64, 'a')},
+                {"filename", "mmproj-m-F16.gguf"},
+                {"file_size_mb", 10}
+            }}
+        }}}
+    };
+
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(modelJson, error))<<error;
+
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo("vision-gguf");
+    ASSERT_TRUE(info.has_value());
+    ASSERT_EQ(info->variants.size(), 1u);
+    const ModelVariant &variant=info->variants.front();
+    ASSERT_TRUE(variant.hasMmproj());
+    EXPECT_EQ(variant.mmproj->filename, "mmproj-m-F16.gguf");
+    EXPECT_EQ(variant.mmprojFileSizeMb, 10);
+
+    // the projector is downloaded, last, but is never one of the model's files
+    EXPECT_EQ(variant.getAllFiles().size(), 2u);
+    std::vector<VariantDownload> downloads=variant.getDownloadFiles();
+    ASSERT_EQ(downloads.size(), 3u);
+    EXPECT_EQ(downloads.back().filename, "mmproj-m-F16.gguf");
+    EXPECT_EQ(variant.getPrimaryFilename(), "m-00001-of-00002.gguf");
+
+    constexpr int64_t MiB=1024*1024;
+    EXPECT_EQ(variant.expectedBytes(downloads[0]), 50*MiB);
+    EXPECT_EQ(variant.expectedBytes(downloads.back()), 10*MiB);
+    EXPECT_EQ(variant.expectedDownloadBytes(), 110*MiB);
+
+    EXPECT_EQ(info->runtimeOptions.mmprojUseGpu, std::optional<bool>(false));
+    EXPECT_EQ(info->runtimeOptions.imageMinTokens, std::optional<int>(1024));
+    EXPECT_EQ(info->runtimeOptions.imageMaxTokens, std::optional<int>(4096));
+
+    nlohmann::json written=ModelManager::modelInfoToJson(info.value());
+    EXPECT_EQ(written["variants"][0]["mmproj"], modelJson["variants"][0]["mmproj"]);
+    EXPECT_EQ(written["runtime_options"]["image_min_tokens"], 1024);
+}
+
+TEST_F(ModelManagerConfigInjectionTest, VariantWithMmprojIsNotSkippedAsAProjector)
+{
+    // a projector-looking primary file is skipped unless the variant names its projector
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson({{"model", "clip-only"}, {"provider", "llama"},
+        {"variants", {{{"quantization", "F16"}, {"download", {{"url", "https://example.com/mmproj-x.gguf"}, {"filename", "mmproj-x.gguf"}}}}}}}, error))<<error;
+    EXPECT_TRUE(ModelManager::instance().getModelInfo("clip-only")->variants.empty());
+
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson({{"model", "vision-named"}, {"provider", "llama"},
+        {"variants", {{{"quantization", "F16"}, {"download", {{"url", "https://example.com/vision-x.gguf"}, {"filename", "vision-x.gguf"}}},
+            {"mmproj", {{"url", "https://example.com/mmproj-x.gguf"}, {"filename", "mmproj-x.gguf"}}}}}}}, error))<<error;
+    EXPECT_EQ(ModelManager::instance().getModelInfo("vision-named")->variants.size(), 1u);
+}
+
 TEST_F(ModelManagerConfigInjectionTest, AddModelFromJson_InvalidSchema)
 {
     // Missing required 'provider' field

@@ -217,6 +217,32 @@
       "type": "string"
     },
     {
+      "apply": "load",
+      "default": true,
+      "description": "Vision models: run the multimodal projector (the variant's mmproj) on the GPU (inverse of --no-mmproj-offload). False runs the image encoder on the CPU, e.g. when the GPU backend is unstable for it or VRAM is short.",
+      "label": "Projector on GPU",
+      "name": "mmproj_use_gpu",
+      "type": "boolean"
+    },
+    {
+      "apply": "load",
+      "default": null,
+      "description": "Vision models with dynamic resolution: the fewest tokens an image is encoded to (--image-min-tokens). More is more accurate (Qwen-VL wants 1024 for grounding and OCR) and costs more prompt. Unset: the mmproj's own.",
+      "label": "Image Min Tokens",
+      "minimum": 1,
+      "name": "image_min_tokens",
+      "type": "integer"
+    },
+    {
+      "apply": "load",
+      "default": null,
+      "description": "Vision models with dynamic resolution: the most tokens an image is encoded to (--image-max-tokens); caps the prompt cost of large images. Unset: the mmproj's own.",
+      "label": "Image Max Tokens",
+      "minimum": 1,
+      "name": "image_max_tokens",
+      "type": "integer"
+    },
+    {
       "apply": "live",
       "default": 0.8,
       "description": "Sampling temperature; 0 samples greedily. Applies when a request sends none. Unset: the GGUF's general.sampling value, else the default.",

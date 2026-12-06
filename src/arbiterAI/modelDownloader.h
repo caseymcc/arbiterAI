@@ -63,6 +63,19 @@ struct DownloadProgressSnapshot {
 };
 
 /**
+ * @struct DownloadSpan
+ * @brief Where one file sits in a download of several (a variant's shards and
+ * projector), so its progress is reported as the whole download's
+ */
+struct DownloadSpan {
+    int64_t bytesBefore=0;      // bytes of the files already downloaded
+    int64_t bytesAfter=0;       // expected bytes of the files still to come
+
+    int64_t totalBytes(int64_t fileTotal) const;
+    float percent(int64_t fileNow, int64_t fileTotal) const;
+};
+
+/**
  * @class ModelDownloader
  * @brief Downloads and verifies model files
  *
@@ -101,6 +114,7 @@ public:
      * @param progressCallback Callback for progress updates
      * @param modelName Name for tracking in active downloads
      * @param variant Quantization variant name for tracking
+     * @param span The file's place in a download of several files
      * @return Future that resolves to true on success
      */
     std::future<bool> downloadModelWithProgress(const std::string &downloadUrl,
@@ -108,7 +122,8 @@ public:
                                                   const std::optional<std::string> &fileHash,
                                                   DownloadProgressCallback progressCallback,
                                                   const std::string &modelName = "",
-                                                  const std::string &variant = "");
+                                                  const std::string &variant = "",
+                                                  const DownloadSpan &span = {});
 
     /**
      * @brief Get the current download state for a model

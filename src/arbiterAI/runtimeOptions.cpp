@@ -64,6 +64,13 @@ std::vector<RuntimeOptionSpec> buildRegistry()
     specs.push_back({"chat_template", "Chat Template", &RuntimeOptions::chatTemplate, RuntimeOptionApply::LoadTime, nullptr, {}, {}, {},
         "A jinja chat template that replaces the GGUF's (--chat-template), for a model whose own is missing or wrong. Unset: the GGUF's tokenizer.chat_template, else ChatML. The template renders the prompt and decides how reasoning and tool calls are parsed from the reply."});
 
+    specs.push_back({"mmproj_use_gpu", "Projector on GPU", &RuntimeOptions::mmprojUseGpu, RuntimeOptionApply::LoadTime, true, {}, {}, {},
+        "Vision models: run the multimodal projector (the variant's mmproj) on the GPU (inverse of --no-mmproj-offload). False runs the image encoder on the CPU, e.g. when the GPU backend is unstable for it or VRAM is short."});
+    specs.push_back({"image_min_tokens", "Image Min Tokens", &RuntimeOptions::imageMinTokens, RuntimeOptionApply::LoadTime, nullptr, {}, 1, {},
+        "Vision models with dynamic resolution: the fewest tokens an image is encoded to (--image-min-tokens). More is more accurate (Qwen-VL wants 1024 for grounding and OCR) and costs more prompt. Unset: the mmproj's own."});
+    specs.push_back({"image_max_tokens", "Image Max Tokens", &RuntimeOptions::imageMaxTokens, RuntimeOptionApply::LoadTime, nullptr, {}, 1, {},
+        "Vision models with dynamic resolution: the most tokens an image is encoded to (--image-max-tokens); caps the prompt cost of large images. Unset: the mmproj's own."});
+
     // The sampling group: per-model defaults of llama-server's request fields.
     // A request's field wins, then this, then the GGUF's general.sampling.*
     // value (temperature, top_k, top_p, min_p, xtc_*, repeat_penalty,

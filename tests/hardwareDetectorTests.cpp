@@ -218,6 +218,28 @@ TEST_F(ModelFitCalculatorTest, VariantFailsInsufficientVram)
     EXPECT_EQ(fit.limitingFactor, "vram");
 }
 
+TEST_F(ModelFitCalculatorTest, ProjectorOnTheGpuCountsInItsVram)
+{
+    GpuInfo gpu=makeGpu(0, 12000, 10000);
+    SystemInfo hw=makeSystemInfo(32000, 24000, {gpu});
+
+    ModelInfo model=makeLocalModel("vl-8b", 0, "8B", 4096, 32768, 64);
+    ModelVariant variant=makeVariant("Q4_K_M", 9000, 9500, 10000);
+    variant.mmproj=VariantDownload{"https://example.com/mmproj.gguf", "", "mmproj.gguf"};
+    variant.mmprojFileSizeMb=1000;
+
+    ModelFit onGpu=ModelFitCalculator::calculateModelFit(model, variant, hw);
+    EXPECT_EQ(onGpu.minVramMb, 10500);
+    EXPECT_FALSE(onGpu.canRun);
+    EXPECT_EQ(onGpu.limitingFactor, "vram");
+
+    RuntimeOptions onCpu;
+    onCpu.mmprojUseGpu=false;
+    ModelFit offGpu=ModelFitCalculator::calculateModelFit(model, variant, hw, onCpu);
+    EXPECT_EQ(offGpu.minVramMb, 9500);
+    EXPECT_TRUE(offGpu.canRun);
+}
+
 TEST_F(ModelFitCalculatorTest, VariantFailsInsufficientRam)
 {
     GpuInfo gpu=makeGpu(0, 12000, 10000);

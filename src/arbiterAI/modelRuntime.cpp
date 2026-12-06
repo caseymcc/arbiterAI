@@ -582,7 +582,7 @@ ErrorCode ModelRuntime::loadModel(
             }
 
             // Check if all model files exist, initiate async download for any missing ones
-            std::vector<VariantDownload> allFiles=selectedVar->getAllFiles();
+            std::vector<VariantDownload> allFiles=selectedVar->getDownloadFiles();
             std::string primaryFilename=selectedVar->getPrimaryFilename();
 
             if(!allFiles.empty())
@@ -601,14 +601,14 @@ ErrorCode ModelRuntime::loadModel(
                 if(anyMissing)
                 {
                     // Check storage quota for total missing file size
-                    int64_t totalDownloadBytes=static_cast<int64_t>(selectedVar->fileSizeMb)*1024*1024;
+                    int64_t totalDownloadBytes=selectedVar->expectedDownloadBytes();
                     if(!StorageManager::instance().canDownload(totalDownloadBytes))
                     {
                         StorageManager::instance().runCleanup();
                         if(!StorageManager::instance().canDownload(totalDownloadBytes))
                         {
                             spdlog::error("Insufficient storage to download '{}' variant '{}' ({} MB)",
-                                model, selectedVariant, selectedVar->fileSizeMb);
+                                model, selectedVariant, totalDownloadBytes/(1024*1024));
                             return ErrorCode::InsufficientStorage;
                         }
                     }
@@ -770,7 +770,7 @@ ErrorCode ModelRuntime::downloadModel(
     }
 
     // Check if all files are already present
-    std::vector<VariantDownload> allFiles=selectedVar->getAllFiles();
+    std::vector<VariantDownload> allFiles=selectedVar->getDownloadFiles();
     bool anyMissing=false;
     for(const VariantDownload &file:allFiles)
     {
@@ -788,14 +788,14 @@ ErrorCode ModelRuntime::downloadModel(
     }
 
     // Check storage quota
-    int64_t totalDownloadBytes=static_cast<int64_t>(selectedVar->fileSizeMb)*1024*1024;
+    int64_t totalDownloadBytes=selectedVar->expectedDownloadBytes();
     if(!StorageManager::instance().canDownload(totalDownloadBytes))
     {
         StorageManager::instance().runCleanup();
         if(!StorageManager::instance().canDownload(totalDownloadBytes))
         {
             spdlog::error("Insufficient storage to download '{}' variant '{}' ({} MB)",
-                model, selectedVariant, selectedVar->fileSizeMb);
+                model, selectedVariant, totalDownloadBytes/(1024*1024));
             return ErrorCode::InsufficientStorage;
         }
     }
@@ -859,7 +859,7 @@ void ModelRuntime::runBackgroundDownload(
         return;
     }
 
-    std::vector<VariantDownload> allFiles=selectedVar->getAllFiles();
+    std::vector<VariantDownload> allFiles=selectedVar->getDownloadFiles();
     std::string primaryFilename=selectedVar->getPrimaryFilename();
 
     // Collect files that need downloading
@@ -883,17 +883,34 @@ void ModelRuntime::runBackgroundDownload(
         spdlog::info("Downloading model '{}' variant '{}'", model, variant);
     }
 
-    // Download each missing file (no mutex held)
+    // Download each missing file (no mutex held); the progress is the
+    // variant's, the projector included
+    DownloadSpan span;
+    for(const VariantDownload *file:missingFiles)
+    {
+        span.bytesAfter+=selectedVar->expectedBytes(*file);
+    }
+
     bool allDownloadsOk=true;
     for(const VariantDownload *file:missingFiles)
     {
         std::string filePath=m_modelsDir+file->filename;
+        span.bytesAfter-=selectedVar->expectedBytes(*file);
+        span.bytesAfter=std::max<int64_t>(span.bytesAfter, 0);
         bool downloadOk=downloadModelFile(
             file->url,
             filePath,
             file->sha256,
             model,
-            variant);
+            variant,
+            span);
+
+        std::error_code sizeEc;
+        uintmax_t fileSize=std::filesystem::file_size(filePath, sizeEc);
+        if(!sizeEc)
+        {
+            span.bytesBefore+=static_cast<int64_t>(fileSize);
+        }
 
         if(!downloadOk)
         {
@@ -2350,7 +2367,8 @@ bool ModelRuntime::downloadModelFile(
     const std::string &filePath,
     const std::string &sha256,
     const std::string &modelName,
-    const std::string &variant)
+    const std::string &variant,
+    const DownloadSpan &span)
 {
     std::optional<std::string> hash=std::nullopt;
     if(!sha256.empty())
@@ -2381,7 +2399,8 @@ bool ModelRuntime::downloadModelFile(
             }
         },
         modelName,
-        variant);
+        variant,
+        span);
 
     bool success=result.get();
 

@@ -3,9 +3,11 @@
 #include "arbiterAI/hardwareDetector.h"
 #include "arbiterAI/storageManager.h"
 #include <gtest/gtest.h>
+#include <httplib.h>
 #include <fstream>
 #include <sstream>
 #include <filesystem>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <thread>
@@ -960,6 +962,117 @@ TEST(LlamaLoadLogParsing, BufferSizesAndGraphSplitsAreFound)
     EXPECT_EQ(gpu.computeBufferMb, 313);
     EXPECT_EQ(gpu.totalMb, 604+448+313);
     EXPECT_EQ(entry.graphSplits, 2);
+}
+
+TEST_F(ModelRuntimeTest, ProjectorDownloadsWithTheVariantAndItsProgressCoversIt)
+{
+    const std::string modelBytes(4096, 'm');
+    const std::string mmprojBytes(2048, 'p');
+
+    // the projector's body waits, so its progress can be read meanwhile
+    std::atomic<bool> releaseMmproj{false};
+    httplib::Server server;
+    server.Get("/model.gguf", [&](const httplib::Request &, httplib::Response &res)
+    {
+        res.set_content(modelBytes, "application/octet-stream");
+    });
+    server.Get("/mmproj.gguf", [&](const httplib::Request &, httplib::Response &res)
+    {
+        res.set_content_provider(mmprojBytes.size(), "application/octet-stream",
+            [&](size_t offset, size_t length, httplib::DataSink &sink)
+            {
+                while(!releaseMmproj)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                sink.write(mmprojBytes.data()+offset, length);
+                return true;
+            });
+    });
+    int port=server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    std::thread serverThread([&]() { server.listen_after_bind(); });
+    server.wait_until_ready();
+
+    // stopped on every way out, a failed ASSERT included
+    struct Cleanup {
+        httplib::Server &server;
+        std::thread &thread;
+        std::atomic<bool> &release;
+        ~Cleanup()
+        {
+            release=true;
+            ModelRuntime::reset();
+            server.stop();
+            thread.join();
+            std::filesystem::remove_all("rt_test_models_vision");
+        }
+    } cleanup{server, serverThread, releaseMmproj};
+
+    const std::string base="http://127.0.0.1:"+std::to_string(port);
+    std::ofstream config("rt_config/models/vision_model.json");
+    config<<R"({"models": [{
+        "model": "test-vision",
+        "provider": "llama",
+        "input_modalities": ["text", "image"],
+        "variants": [{
+            "quantization": "Q4_K_M",
+            "file_size_mb": 1,
+            "download": {"url": ")"<<base<<R"(/model.gguf", "filename": "test-vision-q4.gguf"},
+            "mmproj": {"url": ")"<<base<<R"(/mmproj.gguf", "filename": "mmproj-test-vision.gguf", "file_size_mb": 1}
+        }]
+    }]})";
+    config.close();
+
+    ModelManager::reset();
+    ModelManager::instance().initialize({"rt_config"});
+    ModelRuntime::reset();
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    std::filesystem::remove_all("rt_test_models_vision");
+    std::filesystem::create_directories("rt_test_models_vision");
+    StorageManager::instance().initialize("rt_test_models_vision");
+    StorageManager::instance().setStorageLimit(static_cast<int64_t>(10)*1024*1024*1024);
+    rt.setModelsDir("rt_test_models_vision");
+
+    ASSERT_EQ(rt.downloadModel("test-vision", "Q4_K_M"), ErrorCode::ModelDownloading);
+
+    // while the projector downloads, the snapshot is the variant's: the
+    // model's bytes are done and the projector's are in the total
+    std::optional<DownloadProgressSnapshot> snapshot;
+    std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+    while(std::chrono::steady_clock::now()<deadline)
+    {
+        snapshot=rt.getDownloadSnapshot("test-vision");
+        if(snapshot.has_value()&&snapshot->bytesDownloaded>=static_cast<int64_t>(modelBytes.size())
+            &&snapshot->totalBytes==static_cast<int64_t>(modelBytes.size()+mmprojBytes.size()))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    releaseMmproj=true;
+    ASSERT_TRUE(snapshot.has_value());
+    EXPECT_EQ(snapshot->bytesDownloaded, static_cast<int64_t>(modelBytes.size()));
+    EXPECT_EQ(snapshot->totalBytes, static_cast<int64_t>(modelBytes.size()+mmprojBytes.size()));
+    EXPECT_LT(snapshot->percentComplete, 100.0f);
+
+    deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+    while(std::chrono::steady_clock::now()<deadline)
+    {
+        std::optional<LoadedModel> state=rt.getModelState("test-vision");
+        if(state.has_value()&&state->state==ModelState::Unloaded)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    std::optional<LoadedModel> state=rt.getModelState("test-vision");
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->state, ModelState::Unloaded);
+    EXPECT_TRUE(std::filesystem::exists("rt_test_models_vision/test-vision-q4.gguf"));
+    EXPECT_TRUE(std::filesystem::exists("rt_test_models_vision/mmproj-test-vision.gguf"));
+
+    // with both on disk, nothing is left to download
+    EXPECT_EQ(rt.downloadModel("test-vision", "Q4_K_M"), ErrorCode::Success);
+
+    // the projector missing alone is a download of the variant
+    std::filesystem::remove("rt_test_models_vision/mmproj-test-vision.gguf");
+    EXPECT_EQ(rt.downloadModel("test-vision", "Q4_K_M"), ErrorCode::ModelDownloading);
 }
 
 } // namespace arbiterAI

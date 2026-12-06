@@ -51,10 +51,24 @@ struct ModelVariant {
     int recommendedVramMb=0;
     VariantDownload download; // Primary / single-file download (backward compat)
     std::vector<VariantDownload> files; // All shard files (split GGUF). Empty = use download field.
+    std::optional<VariantDownload> mmproj; // Multimodal projector (vision encoder) GGUF loaded beside the model
+    int mmprojFileSizeMb=0;
 
-    /// Get the complete list of files to download for this variant.
+    /// Get the model's files (the GGUF shards; not the projector).
     /// Returns files if non-empty, otherwise a 1-element vector from download (if non-empty).
     std::vector<VariantDownload> getAllFiles() const;
+
+    /// Every file the variant downloads: the model's files, then the projector.
+    std::vector<VariantDownload> getDownloadFiles() const;
+
+    bool hasMmproj() const;
+
+    /// The expected size of one of getDownloadFiles(): the projector's
+    /// file_size_mb, or the variant's file_size_mb shared among its shards.
+    int64_t expectedBytes(const VariantDownload &file) const;
+
+    /// file_size_mb plus the projector's.
+    int64_t expectedDownloadBytes() const;
 
     /// Get the primary filename (first shard / single file) used as the llama.cpp load path.
     /// Returns empty string if no download info is configured.

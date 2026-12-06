@@ -323,7 +323,8 @@ private:
         const std::string &filePath,
         const std::string &sha256,
         const std::string &modelName,
-        const std::string &variant);
+        const std::string &variant,
+        const DownloadSpan &span={});
 
     std::map<std::string, LoadedModel> m_models;
     mutable std::mutex m_mutex;

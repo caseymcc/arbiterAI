@@ -53,6 +53,41 @@ std::vector<VariantDownload> ModelVariant::getAllFiles() const
     return {};
 }
 
+std::vector<VariantDownload> ModelVariant::getDownloadFiles() const
+{
+    std::vector<VariantDownload> all=getAllFiles();
+    if(!all.empty()&&hasMmproj())
+    {
+        all.push_back(*mmproj);
+    }
+    return all;
+}
+
+bool ModelVariant::hasMmproj() const
+{
+    return mmproj.has_value()&&!mmproj->filename.empty();
+}
+
+int64_t ModelVariant::expectedBytes(const VariantDownload &file) const
+{
+    constexpr int64_t MiB=1024*1024;
+    if(hasMmproj()&&file.filename==mmproj->filename)
+    {
+        return static_cast<int64_t>(mmprojFileSizeMb)*MiB;
+    }
+    std::vector<VariantDownload> shards=getAllFiles();
+    if(shards.empty())
+    {
+        return 0;
+    }
+    return static_cast<int64_t>(fileSizeMb)*MiB/static_cast<int64_t>(shards.size());
+}
+
+int64_t ModelVariant::expectedDownloadBytes() const
+{
+    return (static_cast<int64_t>(fileSizeMb)+(hasMmproj()?mmprojFileSizeMb:0))*1024*1024;
+}
+
 std::string ModelVariant::getPrimaryFilename() const
 {
     if(!files.empty())
@@ -348,16 +383,45 @@ bool ModelManager::parseModelInfo(const nlohmann::json &modelJson, ModelInfo &in
                     variant.files.push_back(vd);
                 }
             }
+            if(variantJson.contains("mmproj")&&variantJson["mmproj"].is_object())
+            {
+                auto &mp=variantJson["mmproj"];
+
+                VariantDownload proj;
+                if(mp.contains("url"))
+                {
+                    proj.url=mp["url"].get<std::string>();
+                }
+                if(mp.contains("sha256"))
+                {
+                    proj.sha256=mp["sha256"].get<std::string>();
+                }
+                if(mp.contains("filename"))
+                {
+                    proj.filename=mp["filename"].get<std::string>();
+                }
+                if(mp.contains("file_size_mb"))
+                {
+                    variant.mmprojFileSizeMb=mp["file_size_mb"].get<int>();
+                }
+                if(!proj.filename.empty())
+                {
+                    variant.mmproj=proj;
+                }
+            }
 
             // Skip CLIP/mmproj variants — these are multimodal projection
             // files, not standalone models.  Loading them as the main model
             // causes llama.cpp to fail with "CLIP cannot be used as main model".
+            // A variant that names its projector has said which file is which,
+            // so the filename guess doesn't apply to it.
             std::string primaryFile=variant.getPrimaryFilename();
             std::string primaryLower=primaryFile;
             std::transform(primaryLower.begin(), primaryLower.end(), primaryLower.begin(), ::tolower);
-            if(primaryLower.find("mmproj")!=std::string::npos||
+            if(!variant.hasMmproj()&&
+                (primaryLower.find("mmproj")!=std::string::npos||
                 primaryLower.find("clip-")!=std::string::npos||
-                primaryLower.find("vision-")!=std::string::npos)
+                primaryLower.find("vision-")!=std::string::npos))
             {
                 spdlog::debug("Skipping multimodal projection variant '{}' for model '{}' (file: {})",
                     variant.quantization, info.model, primaryFile);
@@ -1036,6 +1100,17 @@ nlohmann::json ModelManager::modelInfoToJson(const ModelInfo &info)
                     filesArr.push_back(fj);
                 }
                 vj["files"]=filesArr;
+            }
+            if(v.mmproj.has_value())
+            {
+                nlohmann::json mj;
+                mj["url"]=v.mmproj->url;
+                if(!v.mmproj->sha256.empty())
+                    mj["sha256"]=v.mmproj->sha256;
+                mj["filename"]=v.mmproj->filename;
+                if(v.mmprojFileSizeMb>0)
+                    mj["file_size_mb"]=v.mmprojFileSizeMb;
+                vj["mmproj"]=mj;
             }
             variants.push_back(vj);
         }
