@@ -1034,7 +1034,7 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
                     nCur, decodeResult);
                 m_lastErrorDetail="llama backend failed to close the thinking block at the reasoning_budget (llama_decode result="
                     +std::to_string(decodeResult)+" at position "+std::to_string(nCur)+")";
-                    llama_batch_free(batch);
+                llama_batch_free(batch);
                 return ErrorCode::GenerationError;
             }
             budget.injected();
@@ -1331,7 +1331,7 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
                     nCur, decodeResult);
                 m_lastErrorDetail="llama backend failed to close the thinking block at the reasoning_budget (llama_decode result="
                     +std::to_string(decodeResult)+" at position "+std::to_string(nCur)+")";
-                    llama_batch_free(batch);
+                llama_batch_free(batch);
                 return ErrorCode::GenerationError;
             }
             budget.injected();
