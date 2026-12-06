@@ -141,6 +141,43 @@ std::string toolChoiceOf(const CompletionRequest &request)
     return choice;
 }
 
+/// The JSON schema the reply must follow, as JSON text (empty: none), from
+/// response_format or llama-server's json_schema, as llama-server reads them:
+/// json_object is any object unless it carries a schema; json_schema takes
+/// json_schema.schema (or schema).  false with \p error for an unknown type.
+bool jsonSchemaOf(const CompletionRequest &request, std::string &schema, std::string &error)
+{
+    nlohmann::json found;
+    if(request.json_schema.has_value())
+        found=request.json_schema.value();
+
+    if(request.response_format.has_value())
+    {
+        const nlohmann::json &format=request.response_format.value();
+        std::string type=format.is_object()?format.value("type", std::string()):std::string();
+        if(type=="json_object")
+        {
+            if(format.contains("schema")||found.is_null())
+                found=format.value("schema", nlohmann::json::object());
+        }
+        else if(type=="json_schema")
+        {
+            if(format.contains("json_schema")&&format["json_schema"].is_object())
+                found=format["json_schema"].value("schema", nlohmann::json::object());
+            else
+                found=format.value("schema", nlohmann::json::object());
+        }
+        else if(!type.empty()&&type!="text")
+        {
+            error="response_format type must be \"text\", \"json_object\" or \"json_schema\", not \""+type+"\"";
+            return false;
+        }
+    }
+
+    schema=found.is_null()?std::string():found.dump();
+    return true;
+}
+
 /// The text streaming API's callback as a delta callback: it gets the content.
 std::function<void(const ChatDelta &)> contentOf(const std::function<void(const std::string &)> &callback)
 {
@@ -1007,6 +1044,13 @@ ErrorCode Llama::tokenizePrompt(llama_model *model,
         inputs.messages=request.messages;
         inputs.tools=request.tools.value_or(std::vector<ToolDefinition>());
         inputs.toolChoice=toolChoiceOf(request);
+        inputs.grammar=request.grammar.value_or("");
+        std::string schemaError;
+        if(!jsonSchemaOf(request, inputs.jsonSchema, schemaError))
+        {
+            m_lastErrorDetail=schemaError;
+            return ErrorCode::InvalidRequest;
+        }
         inputs.stop=request.stop.value_or(std::vector<std::string>());
         // the template's own way to turn thinking off; the budget sampler
         // still closes a block the template or the model opens anyway

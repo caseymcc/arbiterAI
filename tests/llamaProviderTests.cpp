@@ -1380,6 +1380,142 @@ TEST_F(LlamaToolCallTest, AToolChoiceNamingNoToolIsRefused)
     EXPECT_EQ(ArbiterAI::instance().completion(toolRequest(WEATHER_PROMPT, "get_time"), response), ErrorCode::InvalidRequest);
 }
 
+// ─── structured output on a real model ──────────────────────────────────
+// THINK_MODEL_PATH (Qwen3-0.6B): response_format, json_schema and grammar
+// become the sampler's grammar.
+
+namespace
+{
+
+/// A schema unrelated to the question, so the model cannot follow it unconstrained.
+nlohmann::json codeSchema()
+{
+    return {
+        {"type", "object"},
+        {"properties", {
+            {"zx_code", {{"type", "string"}, {"enum", {"ALPHA-7", "OMEGA-3"}}}},
+            {"count", {{"type", "integer"}, {"minimum", 100}, {"maximum", 200}}}
+        }},
+        {"required", {"zx_code", "count"}},
+        {"additionalProperties", false}
+    };
+}
+
+/// Whether \p text is a JSON object codeSchema() accepts.
+bool followsCodeSchema(const std::string &text)
+{
+    nlohmann::json value=nlohmann::json::parse(text, nullptr, false);
+    if(!value.is_object()||value.size()!=2||!value.contains("zx_code")||!value.contains("count"))
+        return false;
+    const nlohmann::json &code=value["zx_code"];
+    const nlohmann::json &count=value["count"];
+    return code.is_string()&&(code=="ALPHA-7"||code=="OMEGA-3")
+        &&count.is_number_integer()&&count.get<int>()>=100&&count.get<int>()<=200;
+}
+
+} // namespace
+
+class LlamaStructuredOutputTest : public LlamaChatTemplateTest {
+protected:
+    void SetUp() override
+    {
+        LlamaChatTemplateTest::SetUp();
+        if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+            GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+        ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    }
+
+    CompletionRequest ask(const std::string &prompt) const
+    {
+        CompletionRequest request=thinkRequest();
+        request.messages={{"user", prompt}};
+        return request;
+    }
+
+    CompletionResponse completeRequest(const CompletionRequest &request)
+    {
+        CompletionResponse response;
+        EXPECT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+        return response;
+    }
+};
+
+TEST_F(LlamaStructuredOutputTest, JsonObjectOutputAlwaysParses)
+{
+    for(const std::string prompt:{"Describe a cat.", "List three fruits.", "What is 17 times 23?"})
+    {
+        CompletionRequest request=ask(prompt);
+        request.response_format=nlohmann::json{{"type", "json_object"}};
+        CompletionResponse response=completeRequest(request);
+        nlohmann::json value=nlohmann::json::parse(response.text, nullptr, false);
+        EXPECT_TRUE(value.is_object())<<prompt<<": "<<response.text;
+    }
+}
+
+TEST_F(LlamaStructuredOutputTest, JsonSchemaOutputFollowsASchemaTheModelWouldNot)
+{
+    const std::string prompt="Name a fruit.";
+    CompletionResponse free=completeRequest(ask(prompt));
+    ASSERT_FALSE(followsCodeSchema(free.text))<<"the model follows the schema unconstrained: "<<free.text;
+
+    CompletionRequest request=ask(prompt);
+    request.response_format=nlohmann::json{{"type", "json_schema"},
+        {"json_schema", {{"name", "code"}, {"schema", codeSchema()}}}};
+    CompletionResponse constrained=completeRequest(request);
+    EXPECT_TRUE(followsCodeSchema(constrained.text))<<constrained.text;
+
+    // llama-server's top-level json_schema, through the scheduler
+    CompletionRequest direct=ask(prompt);
+    direct.json_schema=codeSchema();
+    std::shared_ptr<InferenceJob> job=schedule(direct);
+    EXPECT_TRUE(followsCodeSchema(job->reply.content))<<job->resultText;
+}
+
+TEST_F(LlamaStructuredOutputTest, StreamedSchemaOutputJoinsToTheSameObject)
+{
+    CompletionRequest request=ask("Name a fruit.");
+    request.json_schema=codeSchema();
+    CompletionResponse whole=completeRequest(request);
+    ASSERT_TRUE(followsCodeSchema(whole.text))<<whole.text;
+
+    std::string content;
+    for(const ChatDelta &delta:streamJob(request))
+        content+=delta.content;
+    EXPECT_EQ(content, whole.text);
+}
+
+TEST_F(LlamaStructuredOutputTest, ARawGrammarConstrainsTheReply)
+{
+    const std::string prompt="Is the sky green? Explain your answer at length.";
+    CompletionResponse free=completeRequest(ask(prompt));
+    ASSERT_NE(free.text, "yes");
+    ASSERT_NE(free.text, "no");
+
+    CompletionRequest request=ask(prompt);
+    request.grammar="root ::= \"yes\" | \"no\"";
+    CompletionResponse constrained=completeRequest(request);
+    EXPECT_TRUE(constrained.text=="yes"||constrained.text=="no")<<constrained.text;
+}
+
+TEST_F(LlamaStructuredOutputTest, ConflictingConstraintsAreRefused)
+{
+    CompletionResponse response;
+
+    CompletionRequest unknownType=ask("hi");
+    unknownType.response_format=nlohmann::json{{"type", "xml"}};
+    EXPECT_EQ(ArbiterAI::instance().completion(unknownType, response), ErrorCode::InvalidRequest);
+
+    CompletionRequest both=ask("hi");
+    both.json_schema=codeSchema();
+    both.grammar="root ::= \"yes\"";
+    EXPECT_EQ(ArbiterAI::instance().completion(both, response), ErrorCode::InvalidRequest);
+
+    CompletionRequest withTools=ask("hi");
+    withTools.response_format=nlohmann::json{{"type", "json_object"}};
+    withTools.tools=std::vector<ToolDefinition>{cityTool("get_weather", "Get the current weather of a city")};
+    EXPECT_EQ(ArbiterAI::instance().completion(withTools, response), ErrorCode::InvalidRequest);
+}
+
 TEST_F(LlamaChatTemplateTest, AConfigChatTemplateRendersThePrompt)
 {
     if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))

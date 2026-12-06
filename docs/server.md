@@ -475,7 +475,8 @@ If `stream_options.include_usage` is `true`, a final chunk with usage statistics
 - `max_tokens` and `max_completion_tokens` are both accepted (OpenAI compatibility).
 - `finish_reason` is `"length"` when the output stopped at `max_tokens` (local models, streaming and not), `"stop"` at the end of the answer or a `stop` sequence, and `"tool_calls"` when the model called tools.
 - Sampling on local models: see *Sampling fields* below.
-- `n`, `response_format`, `logprobs` and `user` are accepted but ignored.
+- Structured output on local models: see *Structured output* below.
+- `n`, `logprobs` and `user` are accepted but ignored.
 - Tool calling follows the OpenAI `tools` array format.
 
 **Sampling fields.** Local (llama) models take llama-server's sampling fields, by llama-server's names; cloud
@@ -511,6 +512,21 @@ outside the range is left out.
 
 `stop`, `max_tokens` and `cache_prompt` are described above. `seed` and `logit_bias` are not forwarded to cloud
 providers.
+
+**Structured output.** On local (llama) models these fields become a grammar the sampler follows, as in
+llama-server; cloud providers ignore them.
+
+| Field | Effect |
+|-------|--------|
+| `response_format: {"type": "json_object"}` | The answer is a JSON object (`{"type": "json_object", "schema": {...}}` also takes a schema). |
+| `response_format: {"type": "json_schema", "json_schema": {"name": ..., "schema": {...}}}` | The answer is JSON that follows the schema (llama.cpp's json-schema-to-grammar: types, `enum`, `required`, `minimum`/`maximum`, `pattern`, …). |
+| `response_format: {"type": "text"}` | No constraint (the default). |
+| `json_schema` | llama-server's field: a JSON schema, as `response_format` `json_schema`; `{}` is any object. |
+| `grammar` | A GBNF grammar the answer follows as written, e.g. `root ::= "yes" \| "no"`. It applies from the first token, so a thinking model does not think. |
+
+The template's grammar lets a thinking model reason first (in `reasoning_content`); the answer in `content` is
+what follows the schema. Refused with 400: a `response_format` type other than these three, a schema with a
+`grammar`, and either with `tools` (unless `tool_choice` is `"none"`).
 
 #### `GET /v1/models`
 

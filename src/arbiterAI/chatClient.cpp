@@ -233,6 +233,9 @@ CompletionRequest ChatClient::buildRequest(const CompletionRequest& userRequest)
     }
 
     fullRequest.tool_choice = userRequest.tool_choice;
+    fullRequest.response_format = userRequest.response_format;
+    fullRequest.json_schema = userRequest.json_schema;
+    fullRequest.grammar = userRequest.grammar;
     fullRequest.stop = userRequest.stop;
     fullRequest.timeout_ms = userRequest.timeout_ms;
     fullRequest.cache_prompt = userRequest.cache_prompt.has_value()

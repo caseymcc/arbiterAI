@@ -1705,7 +1705,15 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                 arbiterRequest.tool_choice=requestJson.at("tool_choice").dump();
         }
 
-        // n, response_format, logprobs, user: accepted but not used for inference
+        // structured output: OpenAI's response_format, llama-server's json_schema and grammar
+        if(requestJson.contains("response_format")&&!requestJson.at("response_format").is_null())
+            arbiterRequest.response_format=requestJson.at("response_format");
+        if(requestJson.contains("json_schema")&&!requestJson.at("json_schema").is_null())
+            arbiterRequest.json_schema=requestJson.at("json_schema");
+        if(requestJson.contains("grammar")&&!requestJson.at("grammar").is_null())
+            arbiterRequest.grammar=requestJson.at("grammar").get<std::string>();
+
+        // n, logprobs, user: accepted but not used for inference
         // (prevents client-side errors from unrecognized parameters)
     }
     catch(const nlohmann::json::exception &e)

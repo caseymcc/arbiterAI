@@ -375,6 +375,13 @@ struct CompletionRequest
     std::optional<std::vector<std::string>> stop;
     std::optional<std::vector<ToolDefinition>> tools;  ///< Available tools for the model
     std::optional<std::string> tool_choice;            ///< Tool selection mode: "auto", "none", or specific tool name
+    /// Structured output (local models; cloud providers ignore them): OpenAI's
+    /// response_format ({"type": "json_object"} or {"type": "json_schema",
+    /// "json_schema": {"schema": ...}}), llama-server's json_schema (a JSON
+    /// schema) and grammar (GBNF)
+    std::optional<nlohmann::json> response_format;
+    std::optional<nlohmann::json> json_schema;
+    std::optional<std::string> grammar;
     std::optional<std::map<std::string, double>> logit_bias;  ///< Token ID to bias value (local models; OpenAI's map form)
 
     // llama-server's sampling fields: local (llama) models only, cloud providers ignore them
@@ -475,6 +482,9 @@ inline void to_json(nlohmann::json &j, const CompletionRequest &r)
     if (r.stop.has_value()) j["stop"] = r.stop.value();
     if (r.tools.has_value()) j["tools"] = r.tools.value();
     if (r.tool_choice.has_value()) j["tool_choice"] = r.tool_choice.value();
+    if (r.response_format.has_value()) j["response_format"] = r.response_format.value();
+    if (r.json_schema.has_value()) j["json_schema"] = r.json_schema.value();
+    if (r.grammar.has_value()) j["grammar"] = r.grammar.value();
     if (r.cache_prompt.has_value()) j["cache_prompt"] = r.cache_prompt.value();
     samplingFieldsToJson(j, r);
 }
@@ -494,6 +504,9 @@ inline void from_json(const nlohmann::json &j, CompletionRequest &r)
     if (j.contains("stop")) r.stop = j.at("stop").get<std::vector<std::string>>();
     if (j.contains("tools")) r.tools = j.at("tools").get<std::vector<ToolDefinition>>();
     if (j.contains("tool_choice")) r.tool_choice = j.at("tool_choice").get<std::string>();
+    if (j.contains("response_format")) r.response_format = j.at("response_format");
+    if (j.contains("json_schema")) r.json_schema = j.at("json_schema");
+    if (j.contains("grammar")) r.grammar = j.at("grammar").get<std::string>();
     if (j.contains("cache_prompt")) r.cache_prompt = j.at("cache_prompt").get<bool>();
     samplingFieldsFromJson(j, r);
 }
