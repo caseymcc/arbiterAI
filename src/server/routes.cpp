@@ -1667,6 +1667,19 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                 }
             }
         }
+        if(arbiterRequest.samplers.has_value())
+        {
+            const std::vector<std::string> &known=findRuntimeOption("samplers")->validValues;
+            for(const std::string &name:*arbiterRequest.samplers)
+            {
+                if(std::find(known.begin(), known.end(), name)==known.end())
+                {
+                    res.status=400;
+                    res.set_content(errorJson("samplers: unknown sampler '"+name+"'", "invalid_request_error", "samplers", "invalid_request").dump(), "application/json");
+                    return;
+                }
+            }
+        }
 
         // Parse tools in OpenAI format: [{type: "function", function: {...}}]
         if(requestJson.contains("tools"))

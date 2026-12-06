@@ -115,6 +115,59 @@ std::string formatNumber(double value)
     return out.str();
 }
 
+/// a list of strings as a row shows it: ";"-separated, a newline as \n
+std::string stringListText(const nlohmann::json &value)
+{
+    std::string list;
+    for(const nlohmann::json &item:value)
+    {
+        std::string text=item.is_string()?item.get<std::string>():item.dump();
+        std::string escaped;
+        for(char c:text)
+            escaped+=c=='\n'?std::string("\\n"):std::string(1, c);
+        list+=(list.empty()?"":";")+escaped;
+    }
+    return list;
+}
+
+/// \p text as strings separated by ";", \n as a newline; false when it holds none
+bool stringList(const std::string &text, std::vector<std::string> &values)
+{
+    values.clear();
+    std::string item;
+    std::istringstream in(text);
+    while(std::getline(in, item, ';'))
+    {
+        std::string unescaped;
+        for(size_t i=0; i<item.size(); ++i)
+        {
+            if(item[i]=='\\' && i+1<item.size() && item[i+1]=='n')
+            {
+                unescaped+='\n';
+                ++i;
+            }
+            else
+                unescaped+=item[i];
+        }
+        if(!unescaped.empty())
+            values.push_back(unescaped);
+    }
+    return !values.empty();
+}
+
+/// the object of \p options that holds \p option: its "group" object (the
+/// sampling options' "sampling"), else \p options itself
+const nlohmann::json &optionGroup(const nlohmann::json &options, const nlohmann::json &option)
+{
+    static const nlohmann::json empty=nlohmann::json::object();
+    const std::string group=text(option, "group");
+    if(group.empty())
+        return options;
+    if(!options.is_object() || !options.contains(group))
+        return empty;
+    return options[group];
+}
+
 /// a saved option as the text a row shows; empty when unset
 std::string optionText(const nlohmann::json &options, const std::string &key)
 {
@@ -125,6 +178,8 @@ std::string optionText(const nlohmann::json &options, const std::string &key)
         return value.get<std::string>();
     if(value.is_boolean())
         return value.get<bool>()?"true":"false";
+    if(value.is_array() && !value.empty() && value[0].is_string())
+        return stringListText(value);
     if(value.is_array())
     {
         std::string list;
@@ -132,6 +187,8 @@ std::string optionText(const nlohmann::json &options, const std::string &key)
             list+=(list.empty()?"":",")+formatNumber(item.is_number()?item.get<double>():0.0);
         return list;
     }
+    if(value.is_number_float())
+        return formatNumber(value.get<double>());
     return value.dump();
 }
 
@@ -143,6 +200,10 @@ std::string defaultLabel(const nlohmann::json &option)
     const nlohmann::json &value=option["default"];
     if(value.is_boolean())
         return std::string("Default (")+(value.get<bool>()?"Enabled":"Disabled")+")";
+    if(value.is_array() && !value.empty() && value[0].is_string())
+        return "Default ("+stringListText(value)+")";
+    if(value.is_number_float())
+        return "Default ("+formatNumber(value.get<double>())+")";
     return "Default ("+(value.is_string()?value.get<std::string>():value.dump())+")";
 }
 
@@ -629,12 +690,18 @@ std::string ConfigPanel::setRuntimeOption(size_t index, const std::string &optio
     const nlohmann::json *spec=findCatalogOption(option);
     if(!spec)
         return "not in the server's catalog";
-    nlohmann::json &options=m_models[index].runtimeOptions;
-    if(!options.is_object())
-        options=nlohmann::json::object();
+    nlohmann::json &runtimeOptions=m_models[index].runtimeOptions;
+    if(!runtimeOptions.is_object())
+        runtimeOptions=nlohmann::json::object();
+    const std::string group=text(*spec, "group");
+    if(!group.empty() && (!runtimeOptions.contains(group) || !runtimeOptions[group].is_object()))
+        runtimeOptions[group]=nlohmann::json::object();
+    nlohmann::json &options=group.empty()?runtimeOptions:runtimeOptions[group];
     if(value.empty())
     {
         options.erase(option);
+        if(!group.empty() && options.empty())
+            runtimeOptions.erase(group);
         return std::string();
     }
 
@@ -655,6 +722,34 @@ std::string ConfigPanel::setRuntimeOption(size_t index, const std::string &optio
         if(spec->contains("maximum") && parsed>(*spec)["maximum"].get<long long>())
             return "at most "+(*spec)["maximum"].dump();
         options[option]=parsed;
+    }
+    else if(type=="number")
+    {
+        char *end=nullptr;
+        const double parsed=std::strtod(value.c_str(), &end);
+        if(*end!='\0')
+            return "a number";
+        if(spec->contains("minimum") && parsed<(*spec)["minimum"].get<double>())
+            return "at least "+(*spec)["minimum"].dump();
+        if(spec->contains("maximum") && parsed>(*spec)["maximum"].get<double>())
+            return "at most "+(*spec)["maximum"].dump();
+        options[option]=parsed;
+    }
+    else if(type=="array" && text(*spec, "items")=="string")
+    {
+        std::vector<std::string> strings;
+        if(!stringList(value, strings))
+            return "strings separated by ;";
+        if(spec->contains("valid_values") && (*spec)["valid_values"].is_array())
+        {
+            const nlohmann::json &valid=(*spec)["valid_values"];
+            for(const std::string &item:strings)
+            {
+                if(std::find(valid.begin(), valid.end(), item)==valid.end())
+                    return "names of "+stringListText(valid);
+            }
+        }
+        options[option]=strings;
     }
     else if(type=="array")
     {
@@ -894,8 +989,17 @@ void ConfigPanel::renderModels()
                 "The runtime options are unavailable: "+m_catalogError, LabelHeight, m_catalogError.empty()?palette::muted:palette::bad);
             height+=LabelHeight;
         }
+        bool samplingHeader=false;
         for(const nlohmann::json &option:m_catalog)
+        {
+            if(!samplingHeader && !text(option, "group").empty())
+            {
+                addLine(view.box, "Sampling (defaults of a request's fields)", LabelHeight);
+                height+=LabelHeight;
+                samplingHeader=true;
+            }
             height+=addRuntimeRow(view, i, option);
+        }
 
         view.box->setHeight(height+16);
         listHeight+=height+16+10;
@@ -922,8 +1026,7 @@ int ConfigPanel::addRuntimeRow(Entry &view, size_t index, const nlohmann::json &
     const std::string type=text(option, "type");
     const std::string label=text(option, "label").empty()?name:text(option, "label");
     const std::string tip=name+": "+text(option, "description")+(text(option, "apply")=="live"?" Applies to a loaded model on Save & Load.":"");
-    const nlohmann::json &options=m_models[index].runtimeOptions;
-    const std::string saved=optionText(options, name);
+    const std::string saved=optionText(optionGroup(m_models[index].runtimeOptions, option), name);
 
     std::vector<std::pair<std::string, std::string>> items;
     std::string unit;

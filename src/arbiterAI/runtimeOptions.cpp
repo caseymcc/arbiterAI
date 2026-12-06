@@ -7,6 +7,8 @@
 namespace arbiterAI
 {
 
+const char *const SamplingGroup="sampling";
+
 namespace
 {
 
@@ -60,6 +62,68 @@ std::vector<RuntimeOptionSpec> buildRegistry()
     specs.push_back({"n_cpu_moe", "MoE Layers on CPU", &RuntimeOptions::nCpuMoe, RuntimeOptionApply::LoadTime, 0, {}, 0, {},
         "Keep the Mixture of Experts weights of the first N layers in the CPU (--n-cpu-moe). cpu_moe covers them all."});
 
+    // The sampling group: per-model defaults of llama-server's request fields.
+    // A request's field wins, then this, then the GGUF's general.sampling.*
+    // value (temperature, top_k, top_p, min_p, xtc_*, repeat_penalty,
+    // repeat_last_n, mirostat*, samplers), then the default: llama.cpp's.
+    const std::string fromGguf=" Unset: the GGUF's general.sampling value, else the default.";
+    auto sampling=[&specs](RuntimeOptionSpec spec)
+    {
+        spec.apply=RuntimeOptionApply::Live;
+        spec.group=SamplingGroup;
+        specs.push_back(std::move(spec));
+    };
+    sampling({"temperature", "Temperature", &RuntimeOptions::temperature, {}, 0.8, {}, 0, {},
+        "Sampling temperature; 0 samples greedily. Applies when a request sends none."+fromGguf});
+    sampling({"top_k", "Top-K", &RuntimeOptions::topK, {}, 40, {}, 0, {},
+        "Keep the K most likely tokens; 0 keeps them all."+fromGguf});
+    sampling({"top_p", "Top-P", &RuntimeOptions::topP, {}, 0.95, {}, 0, 1,
+        "Keep the most likely tokens whose probabilities add up to P; 1 is off."+fromGguf});
+    sampling({"min_p", "Min-P", &RuntimeOptions::minP, {}, 0.05, {}, 0, 1,
+        "Drop tokens less likely than P times the most likely one; 0 is off."+fromGguf});
+    sampling({"typical_p", "Typical-P", &RuntimeOptions::typicalP, {}, 1.0, {}, 0, 1,
+        "Locally typical sampling; 1 is off."});
+    sampling({"top_n_sigma", "Top-n-sigma", &RuntimeOptions::topNSigma, {}, -1.0, {}, {}, {},
+        "Keep the tokens within n standard deviations of the top logit; -1 is off."});
+    sampling({"min_keep", "Min Keep", &RuntimeOptions::minKeep, {}, 0, {}, 0, {},
+        "The fewest tokens each sampler keeps; 0 is off."});
+    sampling({"repeat_penalty", "Repeat Penalty", &RuntimeOptions::repeatPenalty, {}, 1.0, {}, 0, {},
+        "Penalty on tokens of the last repeat_last_n; 1 is off."+fromGguf});
+    sampling({"repeat_last_n", "Repeat Window", &RuntimeOptions::repeatLastN, {}, 64, {}, -1, {},
+        "How many of the last tokens the repetition penalties look at; 0 is off, -1 the model's training context."+fromGguf});
+    sampling({"presence_penalty", "Presence Penalty", &RuntimeOptions::presencePenalty, {}, 0.0, {}, -2, 2,
+        "Penalty on tokens of the last repeat_last_n, once each; 0 is off."});
+    sampling({"frequency_penalty", "Frequency Penalty", &RuntimeOptions::frequencyPenalty, {}, 0.0, {}, -2, 2,
+        "Penalty on tokens of the last repeat_last_n, per occurrence; 0 is off."});
+    sampling({"dry_multiplier", "DRY Multiplier", &RuntimeOptions::dryMultiplier, {}, 0.0, {}, 0, {},
+        "DRY (don't repeat yourself) penalty on tokens that extend a repeated sequence; 0 is off."});
+    sampling({"dry_base", "DRY Base", &RuntimeOptions::dryBase, {}, 1.75, {}, 0, {},
+        "DRY: the penalty grows as multiplier * base ^ (repeat length - allowed length)."});
+    sampling({"dry_allowed_length", "DRY Allowed Length", &RuntimeOptions::dryAllowedLength, {}, 2, {}, 0, {},
+        "DRY: repeats up to this length are not penalized."});
+    sampling({"dry_penalty_last_n", "DRY Window", &RuntimeOptions::dryPenaltyLastN, {}, 64, {}, -1, {},
+        "DRY: how many of the last tokens are scanned for repeats; 0 is off, -1 the model's training context."});
+    sampling({"dry_sequence_breakers", "DRY Breakers", &RuntimeOptions::drySequenceBreakers, {}, {"\n", ":", "\"", "*"}, {}, {}, {},
+        "DRY: strings that end a repeated sequence."});
+    sampling({"xtc_probability", "XTC Probability", &RuntimeOptions::xtcProbability, {}, 0.0, {}, 0, 1,
+        "XTC (exclude top choices): the chance of removing the most likely tokens; 0 is off."+fromGguf});
+    sampling({"xtc_threshold", "XTC Threshold", &RuntimeOptions::xtcThreshold, {}, 0.1, {}, 0, 1,
+        "XTC: tokens above this probability are removed, all but the least likely of them; above 0.5 is off."+fromGguf});
+    sampling({"mirostat", "Mirostat", &RuntimeOptions::mirostat, {}, 0, {}, 0, 2,
+        "Mirostat sampling: 0 off, 1 Mirostat, 2 Mirostat 2.0. It replaces top_k, top_p, min_p, typical_p and XTC."+fromGguf});
+    sampling({"mirostat_tau", "Mirostat Tau", &RuntimeOptions::mirostatTau, {}, 5.0, {}, 0, {},
+        "Mirostat: the target entropy."+fromGguf});
+    sampling({"mirostat_eta", "Mirostat Eta", &RuntimeOptions::mirostatEta, {}, 0.1, {}, 0, {},
+        "Mirostat: the learning rate."+fromGguf});
+    sampling({"dynatemp_range", "Dynamic Temp Range", &RuntimeOptions::dynatempRange, {}, 0.0, {}, 0, {},
+        "Dynamic temperature: the temperature varies by up to this much with the entropy; 0 is off."});
+    sampling({"dynatemp_exponent", "Dynamic Temp Exponent", &RuntimeOptions::dynatempExponent, {}, 1.0, {}, {}, {},
+        "Dynamic temperature: how the entropy maps to the temperature."});
+    sampling({"samplers", "Sampler Order", &RuntimeOptions::samplers, {},
+        {"penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature"},
+        {"penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature"}, {}, {},
+        "The samplers of the chain, in order; a sampler left out does not run. A seeded random pick always ends the chain."+fromGguf});
+
     return specs;
 }
 
@@ -72,8 +136,20 @@ bool jsonHasType(const nlohmann::json &value)
         return value.is_number_integer();
     else if constexpr(std::is_same_v<T, std::string>)
         return value.is_string();
+    else if constexpr(std::is_same_v<T, double>)
+        return value.is_number();
+    else if constexpr(std::is_same_v<T, std::vector<std::string>>)
+        return value.is_array()&&std::all_of(value.begin(), value.end(), [](const nlohmann::json &item) { return item.is_string(); });
     else
         return value.is_array()&&std::all_of(value.begin(), value.end(), [](const nlohmann::json &item) { return item.is_number(); });
+}
+
+/// A bound as JSON: a whole number as an integer, so integer options print 0, not 0.0.
+nlohmann::json boundJson(double bound)
+{
+    if(bound==static_cast<double>(static_cast<long long>(bound)))
+        return static_cast<long long>(bound);
+    return bound;
 }
 
 bool parseOption(const RuntimeOptionSpec &spec, const nlohmann::json &value, RuntimeOptions &opts, std::string &error)
@@ -90,7 +166,7 @@ bool parseOption(const RuntimeOptionSpec &spec, const nlohmann::json &value, Run
 
         T parsed=value.get<T>();
 
-        if constexpr(std::is_same_v<T, int>)
+        if constexpr(std::is_same_v<T, int>||std::is_same_v<T, double>)
         {
             if((spec.minimum.has_value()&&parsed<spec.minimum.value())||(spec.maximum.has_value()&&parsed>spec.maximum.value()))
             {
@@ -117,6 +193,17 @@ bool parseOption(const RuntimeOptionSpec &spec, const nlohmann::json &value, Run
                 return false;
             }
         }
+        else if constexpr(std::is_same_v<T, std::vector<std::string>>)
+        {
+            for(const std::string &item:parsed)
+            {
+                if(!spec.validValues.empty()&&std::find(spec.validValues.begin(), spec.validValues.end(), item)==spec.validValues.end())
+                {
+                    error="runtime option '"+spec.name+"' has invalid value '"+item+"'";
+                    return false;
+                }
+            }
+        }
 
         opts.*member=parsed;
         return true;
@@ -132,7 +219,18 @@ std::string RuntimeOptionSpec::typeName() const
         case 0: return "boolean";
         case 1: return "integer";
         case 2: return "string";
+        case 4: return "number";
         default: return "array";
+    }
+}
+
+std::string RuntimeOptionSpec::itemTypeName() const
+{
+    switch(field.index())
+    {
+        case 3: return "number";
+        case 5: return "string";
+        default: return std::string();
     }
 }
 
@@ -215,19 +313,35 @@ bool parseRuntimeOptions(const nlohmann::json &j, RuntimeOptions &opts, std::vec
         return false;
     }
 
-    for(auto it=j.begin(); it!=j.end(); ++it)
+    auto parseGroup=[&](const nlohmann::json &object, const std::string &group)
     {
-        const RuntimeOptionSpec *spec=findRuntimeOption(it.key());
-        if(!spec)
+        for(auto it=object.begin(); it!=object.end(); ++it)
         {
-            errors.push_back("unknown runtime option '"+it.key()+"'");
-            continue;
-        }
+            if(group.empty()&&it.key()==SamplingGroup)
+            {
+                if(it.value().is_object())
+                    continue;
+                errors.push_back("runtime option 'sampling' must be an object");
+                continue;
+            }
 
-        std::string error;
-        if(!parseOption(*spec, it.value(), opts, error))
-            errors.push_back(error);
-    }
+            const RuntimeOptionSpec *spec=findRuntimeOption(it.key());
+            if(!spec||spec->group!=group)
+            {
+                errors.push_back(group.empty()?"unknown runtime option '"+it.key()+"'"
+                    :"unknown sampling option '"+it.key()+"'");
+                continue;
+            }
+
+            std::string error;
+            if(!parseOption(*spec, it.value(), opts, error))
+                errors.push_back(error);
+        }
+    };
+
+    parseGroup(j, std::string());
+    if(j.contains(SamplingGroup)&&j[SamplingGroup].is_object())
+        parseGroup(j[SamplingGroup], SamplingGroup);
 
     return errors.size()==errorCount;
 }
@@ -241,7 +355,7 @@ nlohmann::json runtimeOptionsToJson(const RuntimeOptions &opts)
         std::visit([&](auto member)
         {
             if((opts.*member).has_value())
-                j[spec.name]=(opts.*member).value();
+                (spec.group.empty()?j:j[spec.group])[spec.name]=(opts.*member).value();
         }, spec.field);
     }
     return j;
@@ -261,14 +375,16 @@ nlohmann::json runtimeOptionCatalog()
             {"description", spec.description},
             {"default", spec.defaultValue}
         };
+        if(!spec.group.empty())
+            entry["group"]=spec.group;
         if(!spec.validValues.empty())
             entry["valid_values"]=spec.validValues;
-        if(spec.typeName()=="array")
-            entry["items"]="number";
+        if(!spec.itemTypeName().empty())
+            entry["items"]=spec.itemTypeName();
         if(spec.minimum.has_value())
-            entry["minimum"]=spec.minimum.value();
+            entry["minimum"]=boundJson(spec.minimum.value());
         if(spec.maximum.has_value())
-            entry["maximum"]=spec.maximum.value();
+            entry["maximum"]=boundJson(spec.maximum.value());
         options.push_back(entry);
     }
     return options;
@@ -277,6 +393,7 @@ nlohmann::json runtimeOptionCatalog()
 nlohmann::json runtimeOptionsSchema()
 {
     nlohmann::json properties=nlohmann::json::object();
+    nlohmann::json samplingProperties=nlohmann::json::object();
 
     for(const RuntimeOptionSpec &spec:runtimeOptionRegistry())
     {
@@ -284,18 +401,25 @@ nlohmann::json runtimeOptionsSchema()
             {"type", spec.typeName()},
             {"description", spec.description}
         };
+        // a list's valid values and range bound each of its items
+        nlohmann::json &bounded=spec.itemTypeName().empty()?property:(property["items"]={{"type", spec.itemTypeName()}});
         if(!spec.validValues.empty())
-            property["enum"]=spec.validValues;
-        // a list's range bounds each of its numbers
-        nlohmann::json &bounded=spec.typeName()=="array"?(property["items"]={{"type", "number"}}):property;
+            bounded["enum"]=spec.validValues;
         if(spec.minimum.has_value())
-            bounded["minimum"]=spec.minimum.value();
+            bounded["minimum"]=boundJson(spec.minimum.value());
         if(spec.maximum.has_value())
-            bounded["maximum"]=spec.maximum.value();
+            bounded["maximum"]=boundJson(spec.maximum.value());
         if(!spec.defaultValue.is_null())
             property["default"]=spec.defaultValue;
-        properties[spec.name]=property;
+        (spec.group.empty()?properties:samplingProperties)[spec.name]=property;
     }
+
+    properties[SamplingGroup]={
+        {"type", "object"},
+        {"description", "Per-model defaults of the sampling fields of a request, by the request's names. A request's field wins, then these, then the GGUF's general.sampling.* values, then llama.cpp's defaults. Apply live on a load call to a loaded model."},
+        {"properties", samplingProperties},
+        {"additionalProperties", false}
+    };
 
     return {
         {"type", "object"},

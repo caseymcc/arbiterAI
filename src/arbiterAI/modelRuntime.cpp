@@ -1131,6 +1131,16 @@ ReasoningBudget ModelRuntime::getReasoningBudget(const std::string &model) const
     return ReasoningBudget(it->second.activeOptions.reasoningBudget, it->second.thinkTokens);
 }
 
+RuntimeOptions ModelRuntime::getActiveOptions(const std::string &model) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it==m_models.end())
+        return RuntimeOptions();
+    return it->second.activeOptions;
+}
+
 std::vector<ModelFit> ModelRuntime::getLocalModelCapabilities() const
 {
     SystemInfo hw=HardwareDetector::instance().getSystemInfo();

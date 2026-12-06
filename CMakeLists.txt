@@ -352,6 +352,7 @@ endif()
         target_sources(arbiterai_tests PRIVATE
             tests/modelRuntimeTests.cpp
             tests/llamaParamsTests.cpp
+            tests/llamaSamplerTests.cpp
             tests/llamaProviderTests.cpp
             tests/inferenceSchedulerTests.cpp
         )

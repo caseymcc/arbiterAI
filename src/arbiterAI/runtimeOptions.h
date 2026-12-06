@@ -36,6 +36,32 @@ struct RuntimeOptions {
     std::optional<bool> cpuMoe;
     std::optional<int> nCpuMoe;
 
+    // the "sampling" group: per-model defaults of llama-server's request fields
+    std::optional<double> temperature;
+    std::optional<int> topK;
+    std::optional<double> topP;
+    std::optional<double> minP;
+    std::optional<double> typicalP;
+    std::optional<double> topNSigma;
+    std::optional<int> minKeep;
+    std::optional<double> repeatPenalty;
+    std::optional<int> repeatLastN;
+    std::optional<double> presencePenalty;
+    std::optional<double> frequencyPenalty;
+    std::optional<double> dryMultiplier;
+    std::optional<double> dryBase;
+    std::optional<int> dryAllowedLength;
+    std::optional<int> dryPenaltyLastN;
+    std::optional<std::vector<std::string>> drySequenceBreakers;
+    std::optional<double> xtcProbability;
+    std::optional<double> xtcThreshold;
+    std::optional<int> mirostat;
+    std::optional<double> mirostatTau;
+    std::optional<double> mirostatEta;
+    std::optional<double> dynatempRange;
+    std::optional<double> dynatempExponent;
+    std::optional<std::vector<std::string>> samplers;
+
     /// Merge another set of options on top of this one (override only non-empty fields).
     void mergeFrom(const RuntimeOptions &other);
     /// Take \p other's value of every live option (set or unset); load-time
@@ -62,7 +88,12 @@ using RuntimeOptionField=std::variant<
     std::optional<bool> RuntimeOptions::*,
     std::optional<int> RuntimeOptions::*,
     std::optional<std::string> RuntimeOptions::*,
-    std::optional<std::vector<double>> RuntimeOptions::*>;
+    std::optional<std::vector<double>> RuntimeOptions::*,
+    std::optional<double> RuntimeOptions::*,
+    std::optional<std::vector<std::string>> RuntimeOptions::*>;
+
+/// The group whose options a runtime_options object holds in its "sampling" object.
+extern const char *const SamplingGroup;
 
 struct RuntimeOptionSpec {
     std::string name;                       ///< JSON name
@@ -70,28 +101,34 @@ struct RuntimeOptionSpec {
     RuntimeOptionField field;               ///< RuntimeOptions member; its type is the option's type
     RuntimeOptionApply apply;
     nlohmann::json defaultValue;            ///< null: llama.cpp / the model decides
-    std::vector<std::string> validValues;   ///< strings only; empty = any
-    std::optional<int> minimum;             ///< integers, and each number of a list
-    std::optional<int> maximum;             ///< integers, and each number of a list
+    std::vector<std::string> validValues;   ///< strings, and each string of a list; empty = any
+    std::optional<double> minimum;          ///< numbers, and each number of a list
+    std::optional<double> maximum;          ///< numbers, and each number of a list
     std::string description;
+    std::string group;                      ///< empty, or SamplingGroup
 
-    /// JSON Schema type name: "boolean", "integer", "string" or "array" (of numbers).
+    /// JSON Schema type name: "boolean", "integer", "string", "number" or "array".
     std::string typeName() const;
+    /// The JSON Schema type of a list's items: "number" or "string"; empty for other types.
+    std::string itemTypeName() const;
 };
 
 /// The one table of runtime options.
 const std::vector<RuntimeOptionSpec> &runtimeOptionRegistry();
 const RuntimeOptionSpec *findRuntimeOption(const std::string &name);
 
-/// Parse a runtime_options object into opts. Unknown names, wrong types and values
+/// Parse a runtime_options object into opts; the sampling group's options are
+/// read from its "sampling" object. Unknown names, wrong types and values
 /// outside the valid values/range are reported in errors and skipped; the valid
 /// options are still set. Returns true when errors is empty.
 bool parseRuntimeOptions(const nlohmann::json &j, RuntimeOptions &opts, std::vector<std::string> &errors);
 
-/// The set options as a runtime_options object (unset options are left out).
+/// The set options as a runtime_options object (unset options are left out;
+/// the sampling group's go in a "sampling" object).
 nlohmann::json runtimeOptionsToJson(const RuntimeOptions &opts);
 
-/// The GET /api/runtime-options catalog: one entry per registered option.
+/// The GET /api/runtime-options catalog: one entry per registered option (the
+/// sampling group's carry "group": "sampling").
 nlohmann::json runtimeOptionCatalog();
 
 /// The runtime_options object of the model config schema, generated from the registry.

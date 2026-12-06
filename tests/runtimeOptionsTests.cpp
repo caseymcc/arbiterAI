@@ -12,22 +12,28 @@ namespace arbiterAI
 namespace
 {
 
-// A valid value for every registered option, derived from the registry alone.
+// A valid value for every registered option, derived from the registry alone;
+// the sampling group's in its "sampling" object.
 nlohmann::json sampleOptions()
 {
     nlohmann::json sample=nlohmann::json::object();
 
     for(const RuntimeOptionSpec &spec:runtimeOptionRegistry())
     {
+        nlohmann::json &group=spec.group.empty()?sample:sample[spec.group];
         std::string type=spec.typeName();
         if(type=="boolean")
-            sample[spec.name]=true;
+            group[spec.name]=true;
         else if(type=="integer")
-            sample[spec.name]=spec.minimum.value_or(0)+1;
+            group[spec.name]=static_cast<int>(spec.minimum.value_or(0))+1;
+        else if(type=="number")
+            group[spec.name]=spec.maximum.has_value()?(spec.minimum.value_or(0)+spec.maximum.value())/2:spec.minimum.value_or(0)+0.5;
+        else if(spec.itemTypeName()=="string")
+            group[spec.name]=spec.validValues.empty()?std::vector<std::string>{"x", "y"}:std::vector<std::string>{spec.validValues.back(), spec.validValues.front()};
         else if(type=="array")
-            sample[spec.name]={0.75, 0.25};
+            group[spec.name]={0.75, 0.25};
         else
-            sample[spec.name]=spec.validValues.empty()?"sample":spec.validValues.back();
+            group[spec.name]=spec.validValues.empty()?"sample":spec.validValues.back();
     }
     return sample;
 }
@@ -119,7 +125,17 @@ TEST_F(RuntimeOptionsRegistryTest, InvalidValuesAreRejected)
         {{"tensor_split", 3}},
         {{"n_batch", 0}},
         {{"n_gpu_layers", 1.5}},
-        {{"override_tensor", 3}}
+        {{"override_tensor", 3}},
+        {{"sampling", 3}},
+        {{"top_k", 1}},
+        {{"sampling", {{"flash_attn", true}}}},
+        {{"sampling", {{"temperature", "hot"}}}},
+        {{"sampling", {{"temperature", -0.5}}}},
+        {{"sampling", {{"top_p", 1.5}}}},
+        {{"sampling", {{"top_k", 1.5}}}},
+        {{"sampling", {{"mirostat", 3}}}},
+        {{"sampling", {{"samplers", {"top_k", "bogus"}}}}},
+        {{"sampling", {{"dry_sequence_breakers", {"\n", 1}}}}}
     };
 
     for(const nlohmann::json &input:invalid)

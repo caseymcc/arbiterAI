@@ -170,6 +170,10 @@ public:
     /// @return a disabled budget if the model is not tracked.
     ReasoningBudget getReasoningBudget(const std::string &model) const;
 
+    /// The runtime options active for a loaded model (its config merged with
+    /// the load call's); empty when it is not loaded.
+    RuntimeOptions getActiveOptions(const std::string &model) const;
+
     /// Get model fit capabilities for all local models given current hardware.
     std::vector<ModelFit> getLocalModelCapabilities() const;
 

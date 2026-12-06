@@ -386,6 +386,193 @@
                 "minimum": -1,
                 "type": "integer"
               },
+              "sampling": {
+                "additionalProperties": false,
+                "description": "Per-model defaults of the sampling fields of a request, by the request's names. A request's field wins, then these, then the GGUF's general.sampling.* values, then llama.cpp's defaults. Apply live on a load call to a loaded model.",
+                "properties": {
+                  "dry_allowed_length": {
+                    "default": 2,
+                    "description": "DRY: repeats up to this length are not penalized.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "dry_base": {
+                    "default": 1.75,
+                    "description": "DRY: the penalty grows as multiplier * base ^ (repeat length - allowed length).",
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "dry_multiplier": {
+                    "default": 0.0,
+                    "description": "DRY (don't repeat yourself) penalty on tokens that extend a repeated sequence; 0 is off.",
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "dry_penalty_last_n": {
+                    "default": 64,
+                    "description": "DRY: how many of the last tokens are scanned for repeats; 0 is off, -1 the model's training context.",
+                    "minimum": -1,
+                    "type": "integer"
+                  },
+                  "dry_sequence_breakers": {
+                    "default": [
+                      "\n",
+                      ":",
+                      "\"",
+                      "*"
+                    ],
+                    "description": "DRY: strings that end a repeated sequence.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "dynatemp_exponent": {
+                    "default": 1.0,
+                    "description": "Dynamic temperature: how the entropy maps to the temperature.",
+                    "type": "number"
+                  },
+                  "dynatemp_range": {
+                    "default": 0.0,
+                    "description": "Dynamic temperature: the temperature varies by up to this much with the entropy; 0 is off.",
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "frequency_penalty": {
+                    "default": 0.0,
+                    "description": "Penalty on tokens of the last repeat_last_n, per occurrence; 0 is off.",
+                    "maximum": 2,
+                    "minimum": -2,
+                    "type": "number"
+                  },
+                  "min_keep": {
+                    "default": 0,
+                    "description": "The fewest tokens each sampler keeps; 0 is off.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "min_p": {
+                    "default": 0.05,
+                    "description": "Drop tokens less likely than P times the most likely one; 0 is off. Unset: the GGUF's general.sampling value, else the default.",
+                    "maximum": 1,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "mirostat": {
+                    "default": 0,
+                    "description": "Mirostat sampling: 0 off, 1 Mirostat, 2 Mirostat 2.0. It replaces top_k, top_p, min_p, typical_p and XTC. Unset: the GGUF's general.sampling value, else the default.",
+                    "maximum": 2,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "mirostat_eta": {
+                    "default": 0.1,
+                    "description": "Mirostat: the learning rate. Unset: the GGUF's general.sampling value, else the default.",
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "mirostat_tau": {
+                    "default": 5.0,
+                    "description": "Mirostat: the target entropy. Unset: the GGUF's general.sampling value, else the default.",
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "presence_penalty": {
+                    "default": 0.0,
+                    "description": "Penalty on tokens of the last repeat_last_n, once each; 0 is off.",
+                    "maximum": 2,
+                    "minimum": -2,
+                    "type": "number"
+                  },
+                  "repeat_last_n": {
+                    "default": 64,
+                    "description": "How many of the last tokens the repetition penalties look at; 0 is off, -1 the model's training context. Unset: the GGUF's general.sampling value, else the default.",
+                    "minimum": -1,
+                    "type": "integer"
+                  },
+                  "repeat_penalty": {
+                    "default": 1.0,
+                    "description": "Penalty on tokens of the last repeat_last_n; 1 is off. Unset: the GGUF's general.sampling value, else the default.",
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "samplers": {
+                    "default": [
+                      "penalties",
+                      "dry",
+                      "top_n_sigma",
+                      "top_k",
+                      "typ_p",
+                      "top_p",
+                      "min_p",
+                      "xtc",
+                      "temperature"
+                    ],
+                    "description": "The samplers of the chain, in order; a sampler left out does not run. A seeded random pick always ends the chain. Unset: the GGUF's general.sampling value, else the default.",
+                    "items": {
+                      "enum": [
+                        "penalties",
+                        "dry",
+                        "top_n_sigma",
+                        "top_k",
+                        "typ_p",
+                        "top_p",
+                        "min_p",
+                        "xtc",
+                        "temperature"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "temperature": {
+                    "default": 0.8,
+                    "description": "Sampling temperature; 0 samples greedily. Applies when a request sends none. Unset: the GGUF's general.sampling value, else the default.",
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "top_k": {
+                    "default": 40,
+                    "description": "Keep the K most likely tokens; 0 keeps them all. Unset: the GGUF's general.sampling value, else the default.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "top_n_sigma": {
+                    "default": -1.0,
+                    "description": "Keep the tokens within n standard deviations of the top logit; -1 is off.",
+                    "type": "number"
+                  },
+                  "top_p": {
+                    "default": 0.95,
+                    "description": "Keep the most likely tokens whose probabilities add up to P; 1 is off. Unset: the GGUF's general.sampling value, else the default.",
+                    "maximum": 1,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "typical_p": {
+                    "default": 1.0,
+                    "description": "Locally typical sampling; 1 is off.",
+                    "maximum": 1,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "xtc_probability": {
+                    "default": 0.0,
+                    "description": "XTC (exclude top choices): the chance of removing the most likely tokens; 0 is off. Unset: the GGUF's general.sampling value, else the default.",
+                    "maximum": 1,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "xtc_threshold": {
+                    "default": 0.1,
+                    "description": "XTC: tokens above this probability are removed, all but the least likely of them; above 0.5 is off. Unset: the GGUF's general.sampling value, else the default.",
+                    "maximum": 1,
+                    "minimum": 0,
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              },
               "split_mode": {
                 "default": "layer",
                 "description": "How the model is split across several GPUs (-sm): none (main_gpu only), layer, row, tensor (experimental).",

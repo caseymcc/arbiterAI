@@ -207,6 +207,278 @@
       "minimum": 0,
       "name": "n_cpu_moe",
       "type": "integer"
+    },
+    {
+      "apply": "live",
+      "default": 0.8,
+      "description": "Sampling temperature; 0 samples greedily. Applies when a request sends none. Unset: the GGUF's general.sampling value, else the default.",
+      "group": "sampling",
+      "label": "Temperature",
+      "minimum": 0,
+      "name": "temperature",
+      "type": "number"
+    },
+    {
+      "apply": "live",
+      "default": 40,
+      "description": "Keep the K most likely tokens; 0 keeps them all. Unset: the GGUF's general.sampling value, else the default.",
+      "group": "sampling",
+      "label": "Top-K",
+      "minimum": 0,
+      "name": "top_k",
+      "type": "integer"
+    },
+    {
+      "apply": "live",
+      "default": 0.95,
+      "description": "Keep the most likely tokens whose probabilities add up to P; 1 is off. Unset: the GGUF's general.sampling value, else the default.",
+      "group": "sampling",
+      "label": "Top-P",
+      "maximum": 1,
+      "minimum": 0,
+      "name": "top_p",
+      "type": "number"
+    },
+    {
+      "apply": "live",
+      "default": 0.05,
+      "description": "Drop tokens less likely than P times the most likely one; 0 is off. Unset: the GGUF's general.sampling value, else the default.",
+      "group": "sampling",
+      "label": "Min-P",
+      "maximum": 1,
+      "minimum": 0,
+      "name": "min_p",
+      "type": "number"
+    },
+    {
+      "apply": "live",
+      "default": 1.0,
+      "description": "Locally typical sampling; 1 is off.",
+      "group": "sampling",
+      "label": "Typical-P",
+      "maximum": 1,
+      "minimum": 0,
+      "name": "typical_p",
+      "type": "number"
+    },
+    {
+      "apply": "live",
+      "default": -1.0,
+      "description": "Keep the tokens within n standard deviations of the top logit; -1 is off.",
+      "group": "sampling",
+      "label": "Top-n-sigma",
+      "name": "top_n_sigma",
+      "type": "number"
+    },
+    {
+      "apply": "live",
+      "default": 0,
+      "description": "The fewest tokens each sampler keeps; 0 is off.",
+      "group": "sampling",
+      "label": "Min Keep",
+      "minimum": 0,
+      "name": "min_keep",
+      "type": "integer"
+    },
+    {
+      "apply": "live",
+      "default": 1.0,
+      "description": "Penalty on tokens of the last repeat_last_n; 1 is off. Unset: the GGUF's general.sampling value, else the default.",
+      "group": "sampling",
+      "label": "Repeat Penalty",
+      "minimum": 0,
+      "name": "repeat_penalty",
+      "type": "number"
+    },
+    {
+      "apply": "live",
+      "default": 64,
+      "description": "How many of the last tokens the repetition penalties look at; 0 is off, -1 the model's training context. Unset: the GGUF's general.sampling value, else the default.",
+      "group": "sampling",
+      "label": "Repeat Window",
+      "minimum": -1,
+      "name": "repeat_last_n",
+      "type": "integer"
+    },
+    {
+      "apply": "live",
+      "default": 0.0,
+      "description": "Penalty on tokens of the last repeat_last_n, once each; 0 is off.",
+      "group": "sampling",
+      "label": "Presence Penalty",
+      "maximum": 2,
+      "minimum": -2,
+      "name": "presence_penalty",
+      "type": "number"
+    },
+    {
+      "apply": "live",
+      "default": 0.0,
+      "description": "Penalty on tokens of the last repeat_last_n, per occurrence; 0 is off.",
+      "group": "sampling",
+      "label": "Frequency Penalty",
+      "maximum": 2,
+      "minimum": -2,
+      "name": "frequency_penalty",
+      "type": "number"
+    },
+    {
+      "apply": "live",
+      "default": 0.0,
+      "description": "DRY (don't repeat yourself) penalty on tokens that extend a repeated sequence; 0 is off.",
+      "group": "sampling",
+      "label": "DRY Multiplier",
+      "minimum": 0,
+      "name": "dry_multiplier",
+      "type": "number"
+    },
+    {
+      "apply": "live",
+      "default": 1.75,
+      "description": "DRY: the penalty grows as multiplier * base ^ (repeat length - allowed length).",
+      "group": "sampling",
+      "label": "DRY Base",
+      "minimum": 0,
+      "name": "dry_base",
+      "type": "number"
+    },
+    {
+      "apply": "live",
+      "default": 2,
+      "description": "DRY: repeats up to this length are not penalized.",
+      "group": "sampling",
+      "label": "DRY Allowed Length",
+      "minimum": 0,
+      "name": "dry_allowed_length",
+      "type": "integer"
+    },
+    {
+      "apply": "live",
+      "default": 64,
+      "description": "DRY: how many of the last tokens are scanned for repeats; 0 is off, -1 the model's training context.",
+      "group": "sampling",
+      "label": "DRY Window",
+      "minimum": -1,
+      "name": "dry_penalty_last_n",
+      "type": "integer"
+    },
+    {
+      "apply": "live",
+      "default": [
+        "\n",
+        ":",
+        "\"",
+        "*"
+      ],
+      "description": "DRY: strings that end a repeated sequence.",
+      "group": "sampling",
+      "items": "string",
+      "label": "DRY Breakers",
+      "name": "dry_sequence_breakers",
+      "type": "array"
+    },
+    {
+      "apply": "live",
+      "default": 0.0,
+      "description": "XTC (exclude top choices): the chance of removing the most likely tokens; 0 is off. Unset: the GGUF's general.sampling value, else the default.",
+      "group": "sampling",
+      "label": "XTC Probability",
+      "maximum": 1,
+      "minimum": 0,
+      "name": "xtc_probability",
+      "type": "number"
+    },
+    {
+      "apply": "live",
+      "default": 0.1,
+      "description": "XTC: tokens above this probability are removed, all but the least likely of them; above 0.5 is off. Unset: the GGUF's general.sampling value, else the default.",
+      "group": "sampling",
+      "label": "XTC Threshold",
+      "maximum": 1,
+      "minimum": 0,
+      "name": "xtc_threshold",
+      "type": "number"
+    },
+    {
+      "apply": "live",
+      "default": 0,
+      "description": "Mirostat sampling: 0 off, 1 Mirostat, 2 Mirostat 2.0. It replaces top_k, top_p, min_p, typical_p and XTC. Unset: the GGUF's general.sampling value, else the default.",
+      "group": "sampling",
+      "label": "Mirostat",
+      "maximum": 2,
+      "minimum": 0,
+      "name": "mirostat",
+      "type": "integer"
+    },
+    {
+      "apply": "live",
+      "default": 5.0,
+      "description": "Mirostat: the target entropy. Unset: the GGUF's general.sampling value, else the default.",
+      "group": "sampling",
+      "label": "Mirostat Tau",
+      "minimum": 0,
+      "name": "mirostat_tau",
+      "type": "number"
+    },
+    {
+      "apply": "live",
+      "default": 0.1,
+      "description": "Mirostat: the learning rate. Unset: the GGUF's general.sampling value, else the default.",
+      "group": "sampling",
+      "label": "Mirostat Eta",
+      "minimum": 0,
+      "name": "mirostat_eta",
+      "type": "number"
+    },
+    {
+      "apply": "live",
+      "default": 0.0,
+      "description": "Dynamic temperature: the temperature varies by up to this much with the entropy; 0 is off.",
+      "group": "sampling",
+      "label": "Dynamic Temp Range",
+      "minimum": 0,
+      "name": "dynatemp_range",
+      "type": "number"
+    },
+    {
+      "apply": "live",
+      "default": 1.0,
+      "description": "Dynamic temperature: how the entropy maps to the temperature.",
+      "group": "sampling",
+      "label": "Dynamic Temp Exponent",
+      "name": "dynatemp_exponent",
+      "type": "number"
+    },
+    {
+      "apply": "live",
+      "default": [
+        "penalties",
+        "dry",
+        "top_n_sigma",
+        "top_k",
+        "typ_p",
+        "top_p",
+        "min_p",
+        "xtc",
+        "temperature"
+      ],
+      "description": "The samplers of the chain, in order; a sampler left out does not run. A seeded random pick always ends the chain. Unset: the GGUF's general.sampling value, else the default.",
+      "group": "sampling",
+      "items": "string",
+      "label": "Sampler Order",
+      "name": "samplers",
+      "type": "array",
+      "valid_values": [
+        "penalties",
+        "dry",
+        "top_n_sigma",
+        "top_k",
+        "typ_p",
+        "top_p",
+        "min_p",
+        "xtc",
+        "temperature"
+      ]
     }
   ],
   "backend_priority": {

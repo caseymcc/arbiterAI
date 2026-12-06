@@ -3,6 +3,7 @@
 #include <sampling.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 
@@ -12,16 +13,53 @@ namespace arbiterAI
 namespace
 {
 
+template<typename T>
+void fallBack(std::optional<T> &value, const std::optional<T> &fallback)
+{
+    if(!value.has_value())
+        value=fallback;
+}
+
+std::optional<double> parseNumber(const std::optional<std::string> &text)
+{
+    if(!text.has_value()||text->empty())
+        return std::nullopt;
+    char *end=nullptr;
+    double value=std::strtod(text->c_str(), &end);
+    if(*end!='\0')
+        return std::nullopt;
+    return value;
+}
+
+std::optional<int> parseInteger(const std::optional<std::string> &text)
+{
+    std::optional<double> value=parseNumber(text);
+    if(!value.has_value()||*value!=static_cast<double>(static_cast<int>(*value)))
+        return std::nullopt;
+    return static_cast<int>(*value);
+}
+
+const std::vector<common_sampler_type> &chainSamplerTypes()
+{
+    static const std::vector<common_sampler_type> types={
+        COMMON_SAMPLER_TYPE_PENALTIES, COMMON_SAMPLER_TYPE_DRY, COMMON_SAMPLER_TYPE_TOP_N_SIGMA,
+        COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TYPICAL_P, COMMON_SAMPLER_TYPE_TOP_P,
+        COMMON_SAMPLER_TYPE_MIN_P, COMMON_SAMPLER_TYPE_XTC, COMMON_SAMPLER_TYPE_TEMPERATURE,
+    };
+    return types;
+}
+
 /// The request's sampling fields over llama.cpp's defaults (llama-server's);
-/// a temperature that is 0 or unset samples greedily.
+/// a temperature of 0 or less samples greedily, an unset one takes llama.cpp's
+/// default (0.8).
 common_params_sampling samplingParams(const llama_model *model, const CompletionRequest &request)
 {
     common_params_sampling params;
     const llama_vocab *vocab=llama_model_get_vocab(model);
     int32_t vocabSize=llama_vocab_n_tokens(vocab);
 
-    params.temp=request.temperature.has_value()&&*request.temperature>0.0
-        ?static_cast<float>(*request.temperature):0.0f;
+    if(request.temperature.has_value())
+        params.temp=std::max(static_cast<float>(*request.temperature), 0.0f);
     if(request.seed.has_value())
         params.seed=static_cast<uint32_t>(*request.seed);
     if(request.top_p.has_value())
@@ -109,10 +147,108 @@ common_params_sampling samplingParams(const llama_model *model, const Completion
 
 } // namespace
 
-LlamaSampler::LlamaSampler(const llama_model *model, const CompletionRequest &request)
+RuntimeOptions ggufSamplingDefaults(const std::function<std::optional<std::string>(const std::string &key)> &metadata)
 {
-    common_params_sampling params=samplingParams(model, request);
+    auto value=[&metadata](llama_model_meta_key key) { return metadata(llama_model_meta_key_str(key)); };
+
+    RuntimeOptions defaults;
+    defaults.temperature=parseNumber(value(LLAMA_MODEL_META_KEY_SAMPLING_TEMP));
+    defaults.topK=parseInteger(value(LLAMA_MODEL_META_KEY_SAMPLING_TOP_K));
+    defaults.topP=parseNumber(value(LLAMA_MODEL_META_KEY_SAMPLING_TOP_P));
+    defaults.minP=parseNumber(value(LLAMA_MODEL_META_KEY_SAMPLING_MIN_P));
+    defaults.xtcProbability=parseNumber(value(LLAMA_MODEL_META_KEY_SAMPLING_XTC_PROBABILITY));
+    defaults.xtcThreshold=parseNumber(value(LLAMA_MODEL_META_KEY_SAMPLING_XTC_THRESHOLD));
+    defaults.repeatPenalty=parseNumber(value(LLAMA_MODEL_META_KEY_SAMPLING_PENALTY_REPEAT));
+    defaults.repeatLastN=parseInteger(value(LLAMA_MODEL_META_KEY_SAMPLING_PENALTY_LAST_N));
+    defaults.mirostat=parseInteger(value(LLAMA_MODEL_META_KEY_SAMPLING_MIROSTAT));
+    defaults.mirostatTau=parseNumber(value(LLAMA_MODEL_META_KEY_SAMPLING_MIROSTAT_TAU));
+    defaults.mirostatEta=parseNumber(value(LLAMA_MODEL_META_KEY_SAMPLING_MIROSTAT_ETA));
+
+    std::optional<std::string> sequence=value(LLAMA_MODEL_META_KEY_SAMPLING_SEQUENCE);
+    if(sequence.has_value()&&!sequence->empty())
+        defaults.samplers=string_split<std::string>(*sequence, ';');
+    return defaults;
+}
+
+RuntimeOptions ggufSamplingDefaults(const llama_model *model)
+{
+    return ggufSamplingDefaults([model](const std::string &key) -> std::optional<std::string>
+    {
+        char buffer[512];
+        if(llama_model_meta_val_str(model, key.c_str(), buffer, sizeof(buffer))<0)
+            return std::nullopt;
+        return std::string(buffer);
+    });
+}
+
+CompletionRequest withSamplingDefaults(const CompletionRequest &request, const RuntimeOptions &config,
+    const RuntimeOptions &gguf)
+{
+    RuntimeOptions defaults=gguf;
+    defaults.mergeFrom(config);
+
+    CompletionRequest resolved=request;
+    fallBack(resolved.temperature, defaults.temperature);
+    fallBack(resolved.top_k, defaults.topK);
+    fallBack(resolved.top_p, defaults.topP);
+    fallBack(resolved.min_p, defaults.minP);
+    fallBack(resolved.typical_p, defaults.typicalP);
+    fallBack(resolved.top_n_sigma, defaults.topNSigma);
+    fallBack(resolved.min_keep, defaults.minKeep);
+    fallBack(resolved.repeat_penalty, defaults.repeatPenalty);
+    fallBack(resolved.repeat_last_n, defaults.repeatLastN);
+    fallBack(resolved.presence_penalty, defaults.presencePenalty);
+    fallBack(resolved.frequency_penalty, defaults.frequencyPenalty);
+    fallBack(resolved.dry_multiplier, defaults.dryMultiplier);
+    fallBack(resolved.dry_base, defaults.dryBase);
+    fallBack(resolved.dry_allowed_length, defaults.dryAllowedLength);
+    fallBack(resolved.dry_penalty_last_n, defaults.dryPenaltyLastN);
+    fallBack(resolved.dry_sequence_breakers, defaults.drySequenceBreakers);
+    fallBack(resolved.xtc_probability, defaults.xtcProbability);
+    fallBack(resolved.xtc_threshold, defaults.xtcThreshold);
+    fallBack(resolved.mirostat, defaults.mirostat);
+    fallBack(resolved.mirostat_tau, defaults.mirostatTau);
+    fallBack(resolved.mirostat_eta, defaults.mirostatEta);
+    fallBack(resolved.dynatemp_range, defaults.dynatempRange);
+    fallBack(resolved.dynatemp_exponent, defaults.dynatempExponent);
+    fallBack(resolved.samplers, defaults.samplers);
+    return resolved;
+}
+
+nlohmann::json llamaSamplingDefaults()
+{
+    const common_params_sampling params;
+    std::vector<std::string> samplers;
+    for(common_sampler_type type:params.samplers)
+        samplers.push_back(common_sampler_type_to_str(type));
+
+    return {
+        {"temperature", params.temp}, {"top_k", params.top_k}, {"top_p", params.top_p}, {"min_p", params.min_p},
+        {"typical_p", params.typ_p}, {"top_n_sigma", params.top_n_sigma}, {"min_keep", params.min_keep},
+        {"repeat_penalty", params.penalty_repeat}, {"repeat_last_n", params.penalty_last_n},
+        {"presence_penalty", params.penalty_present}, {"frequency_penalty", params.penalty_freq},
+        {"dry_multiplier", params.dry_multiplier}, {"dry_base", params.dry_base},
+        {"dry_allowed_length", params.dry_allowed_length}, {"dry_penalty_last_n", params.dry_penalty_last_n},
+        {"dry_sequence_breakers", params.dry_sequence_breakers},
+        {"xtc_probability", params.xtc_probability}, {"xtc_threshold", params.xtc_threshold},
+        {"mirostat", params.mirostat}, {"mirostat_tau", params.mirostat_tau}, {"mirostat_eta", params.mirostat_eta},
+        {"dynatemp_range", params.dynatemp_range}, {"dynatemp_exponent", params.dynatemp_exponent},
+        {"samplers", samplers}
+    };
+}
+
+bool isLlamaSamplerName(const std::string &name)
+{
+    std::vector<common_sampler_type> types=common_sampler_types_from_names({name});
+    return types.size()==1&&std::find(chainSamplerTypes().begin(), chainSamplerTypes().end(), types[0])!=chainSamplerTypes().end();
+}
+
+LlamaSampler::LlamaSampler(const llama_model *model, const CompletionRequest &request, const RuntimeOptions &config)
+{
+    common_params_sampling params=samplingParams(model, withSamplingDefaults(request, config, ggufSamplingDefaults(model)));
     m_sampler=common_sampler_init(model, params);
+    if(m_sampler)
+        spdlog::debug("[llama] sampler chain: {}", common_sampler_print(m_sampler));
 }
 
 LlamaSampler::~LlamaSampler()

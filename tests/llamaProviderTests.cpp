@@ -889,6 +889,7 @@ protected:
         CompletionRequest request;
         request.model=name;
         request.max_tokens=400;
+        request.temperature=0.0;
         request.messages={{"user", BUDGET_PROMPT}};
         return request;
     }
@@ -1293,6 +1294,61 @@ TEST_F(LlamaSamplingFieldsTest, DryReducesRepetition)
     std::string penalized=completeRequest(request).text;
     EXPECT_LT(occurrences(penalized, REPEATED_PHRASE), plain)<<penalized;
     EXPECT_EQ(scheduledRequest(request), penalized);
+}
+
+// ─── per-model sampling defaults ─────────────────────────────────────────
+// NOTHINK_MODEL_PATH: runtime_options.sampling of a load call applies to the
+// requests that leave a field unset; the request's field wins.
+
+class LlamaSamplingDefaultsModelTest : public LlamaSamplingFieldsTest {
+protected:
+    ErrorCode loadSampling(const nlohmann::json &sampling)
+    {
+        RuntimeOptions options;
+        std::vector<std::string> errors;
+        EXPECT_TRUE(parseRuntimeOptions({{"sampling", sampling}}, options, errors));
+        return ArbiterAI::instance().loadModel(NOTHINK_MODEL_NAME, "test", 4096, &options);
+    }
+};
+
+TEST_F(LlamaSamplingDefaultsModelTest, ConfigTopKAppliesUntilTheRequestSetsIt)
+{
+    const std::string greedy=complete(0.0, 1);
+    ASSERT_EQ(loadSampling({{"top_k", 1}}), ErrorCode::Success);
+
+    std::set<std::string> ownTopK;
+    for(int64_t seed:{1, 2, 3, 4, 5})
+    {
+        CompletionRequest request=samplingRequest(1.5, seed);
+        EXPECT_EQ(completeRequest(request).text, greedy)<<"seed "<<seed;
+        EXPECT_EQ(scheduledRequest(request), greedy)<<"seed "<<seed;
+
+        request.top_k=40;
+        ownTopK.insert(completeRequest(request).text);
+    }
+    EXPECT_GE(ownTopK.size(), 2u)<<*ownTopK.begin();
+}
+
+TEST_F(LlamaSamplingDefaultsModelTest, UnsetTemperatureSamplesUnlessTheConfigSetsOne)
+{
+    std::set<std::string> unset;
+    for(int64_t seed:{1, 2, 3, 4, 5})
+    {
+        CompletionRequest request=samplingRequest(0.0, seed);
+        request.temperature.reset();
+        unset.insert(completeRequest(request).text);
+    }
+    EXPECT_GE(unset.size(), 2u)<<*unset.begin();
+
+    const std::string greedy=complete(0.0, 1);
+    ASSERT_EQ(loadSampling({{"temperature", 0.0}}), ErrorCode::Success);
+    for(int64_t seed:{1, 2, 3})
+    {
+        CompletionRequest request=samplingRequest(0.0, seed);
+        request.temperature.reset();
+        EXPECT_EQ(completeRequest(request).text, greedy)<<"seed "<<seed;
+        EXPECT_EQ(scheduledRequest(request), greedy)<<"seed "<<seed;
+    }
 }
 
 // ─── an architecture newer than b9204 ────────────────────────────────────

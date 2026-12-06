@@ -261,17 +261,33 @@ nlohmann::json editEveryRuntimeOption(ConfigPanel &panel, size_t index)
         }
         else
         {
-            value=type=="integer"?"7":(type=="array"?"3,1":"blk\\.0\\.ffn_up.*=CPU");
+            const bool strings=arbiterAI::dashboard::text(option, "items")=="string";
+            if(type=="integer")
+                value=option.contains("maximum")?option["maximum"].dump():"7";
+            else if(type=="number")
+                value=option.contains("maximum")?"0.5":"1.25";
+            else if(type=="array" && strings)
+                value=option.contains("valid_values")?"top_k;temperature":"\\n;.";
+            else if(type=="array")
+                value="3,1";
+            else
+                value="blk\\.0\\.ffn_up.*=CPU";
             entry.runtimeFields.at(name)->setText(value);
         }
+        const std::string group=arbiterAI::dashboard::text(option, "group");
+        nlohmann::json &saved=group.empty()?expected:expected[group];
         if(type=="boolean")
-            expected[name]=value=="true";
+            saved[name]=value=="true";
         else if(type=="integer")
-            expected[name]=std::stoi(value);
+            saved[name]=std::stoi(value);
+        else if(type=="number")
+            saved[name]=std::stod(value);
+        else if(type=="array" && arbiterAI::dashboard::text(option, "items")=="string")
+            saved[name]=option.contains("valid_values")?nlohmann::json({"top_k", "temperature"}):nlohmann::json({"\n", "."});
         else if(type=="array")
-            expected[name]={3.0, 1.0};
+            saved[name]={3.0, 1.0};
         else
-            expected[name]=value;
+            saved[name]=value;
     }
     return expected;
 }
@@ -294,7 +310,8 @@ TEST_F(ConfigTest, RuntimeOptionRowsComeFromTheCatalog)
         {
             const std::string name=option["name"];
             const std::string type=option["type"];
-            const bool listed=option.contains("valid_values");
+            // a list of strings is typed, even with valid values
+            const bool listed=option.contains("valid_values") && type=="string";
             const bool choice=type=="boolean" || listed || name=="reasoning_budget";
             gweni::controls::Base *control=choice?static_cast<gweni::controls::Base *>(entry.runtimeChoices.count(name)?entry.runtimeChoices.at(name):nullptr):
                 static_cast<gweni::controls::Base *>(entry.runtimeFields.count(name)?entry.runtimeFields.at(name):nullptr);
@@ -326,7 +343,7 @@ TEST_F(ConfigTest, EveryCatalogOptionEditReachesBothSavePaths)
     ASSERT_FALSE(config().catalog().empty());
 
     const nlohmann::json expected=editEveryRuntimeOption(config(), 0);
-    ASSERT_EQ(expected.size(), config().catalog().size());
+    ASSERT_EQ(expected.size()-1+expected.value("sampling", nlohmann::json::object()).size(), config().catalog().size());
     frames(2);
     click(config().entries()[0].save);
 
@@ -334,6 +351,41 @@ TEST_F(ConfigTest, EveryCatalogOptionEditReachesBothSavePaths)
     ASSERT_NE(lastBody("POST", "/api/models/gpt-oss-120b/load"), nullptr);
     EXPECT_EQ((*lastBody("PUT", "/api/server/config"))["startup_models"][0]["runtime_options"], expected);
     EXPECT_EQ((*lastBody("POST", "/api/models/gpt-oss-120b/load"))["runtime_options"], expected);
+}
+
+TEST_F(ConfigTest, SamplingOptionsAreSavedInTheSamplingObject)
+{
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    saved["startup_models"][1]["runtime_options"]["sampling"]={{"temperature", 0.6}, {"dry_sequence_breakers", {"\n", ":"}}};
+    m_data.setJson("/api/server/config", saved);
+    start("/dashboard/config");
+    const ConfigPanel::Entry &entry=config().entries()[1];
+    EXPECT_EQ(entry.runtimeFields.at("temperature")->getText(), "0.6");
+    EXPECT_EQ(entry.runtimeFields.at("dry_sequence_breakers")->getText(), "\\n;:");
+    EXPECT_EQ(entry.runtimeFields.at("samplers")->getPlaceholder(),
+        "Default (penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature)");
+    auto options=[this]() { return config().configBody()["startup_models"][1]["runtime_options"]; };
+
+    gweni::controls::TextBox *samplers=entry.runtimeFields.at("samplers");
+    samplers->setText("top_k;temperature");
+    EXPECT_EQ(options()["sampling"]["samplers"], nlohmann::json({"top_k", "temperature"}));
+    EXPECT_FALSE(options().contains("samplers"));
+    samplers->setText("top_k;bogus");
+    EXPECT_EQ(options()["sampling"]["samplers"], nlohmann::json({"top_k", "temperature"}));
+    EXPECT_TRUE(samplers->getTextColor()==palette::bad);
+
+    gweni::controls::TextBox *topP=entry.runtimeFields.at("top_p");
+    topP->setText("1.5");
+    EXPECT_FALSE(options()["sampling"].contains("top_p"));
+    EXPECT_EQ(topP->getToolTipText(), "Top-P must be at most 1");
+    topP->setText("0.9");
+    EXPECT_EQ(options()["sampling"]["top_p"], 0.9);
+
+    entry.runtimeFields.at("temperature")->setText("");
+    entry.runtimeFields.at("dry_sequence_breakers")->setText("");
+    samplers->setText("");
+    topP->setText("");
+    EXPECT_FALSE(options().contains("sampling"));
 }
 
 TEST_F(ConfigTest, AnInvalidNumberIsNotSavedAndShowsWhy)

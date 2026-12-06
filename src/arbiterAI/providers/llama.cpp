@@ -892,7 +892,7 @@ ErrorCode Llama::runInference(llama_model *model, llama_context *ctx,
     completionTokens=0;
     std::vector<int32_t> generatedInKv;
 
-    LlamaSampler sampler(model, request);
+    LlamaSampler sampler(model, request, ModelRuntime::instance().getActiveOptions(request.model));
     if(!sampler.valid())
     {
         m_lastErrorDetail="llama.cpp refused the request's sampling parameters";
@@ -1186,7 +1186,7 @@ ErrorCode Llama::runInferenceWithTokens(llama_model *model, llama_context *ctx,
     completionTokens=0;
     std::vector<int32_t> generatedInKv;
 
-    LlamaSampler sampler(model, request);
+    LlamaSampler sampler(model, request, ModelRuntime::instance().getActiveOptions(request.model));
     if(!sampler.valid())
     {
         m_lastErrorDetail="llama.cpp refused the request's sampling parameters";
