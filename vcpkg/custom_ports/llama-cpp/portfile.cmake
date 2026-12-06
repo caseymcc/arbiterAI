@@ -25,6 +25,8 @@ else()
         REF b${VERSION}
         SHA512 d2c3add633ad3fdc91b22ba3289de487769b9dc6ce39229deb7763e9972a776fbb9d74a7bb00cb46bd0e09dafe38a78ad2963bf58765163dabff2c5d9be68c21
         HEAD_REF master
+        PATCHES
+            0001-ggml-default-GGML_MAX_NAME-to-160.patch
     )
 endif()
 
@@ -79,6 +81,13 @@ endif()
 file(INSTALL "${SOURCE_PATH}/common/"
     DESTINATION "${CURRENT_PACKAGES_DIR}/include/llama-common"
     FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
+)
+
+# stable-diffusion.cpp, built against this ggml without its own ggml patches
+# (SD_USE_UPSTREAM_GGML), reads graph internals from ggml's private headers.
+# They must match the ggml built here, so they ship with it.
+file(INSTALL "${SOURCE_PATH}/ggml/src/ggml-impl.h" "${SOURCE_PATH}/ggml/src/ggml-backend-impl.h"
+    DESTINATION "${CURRENT_PACKAGES_DIR}/include/ggml-private"
 )
 
 file(MAKE_DIRECTORY "${CURRENT_PACKAGES_DIR}/tools/${PORT}")
