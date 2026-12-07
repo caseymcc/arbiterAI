@@ -3,6 +3,7 @@
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/chatClient.h"
 #include "arbiterAI/inferenceScheduler.h"
+#include "arbiterAI/llamaSampler.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/providers/llama.h"
@@ -10,8 +11,10 @@
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/ringbuffer_sink.h>
 #include <nlohmann/json.hpp>
+#include <llama.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
@@ -485,6 +488,105 @@ TEST_F(LlamaVisionTest, OnFourSlotsAnImageComesBackToTheSlotThatHoldsIt)
     ASSERT_EQ(third->result, ErrorCode::Success)<<third->errorDetail;
     EXPECT_EQ(third->reply.content, first->reply.content);
     EXPECT_NE(same.text().find("(1 of 1 images)"), std::string::npos)<<same.text();
+}
+
+TEST_F(LlamaVisionTest, SpeculativePrefillKeepsBothImageStreamsGenerating)
+{
+    if(!useTinyGemma())
+        GTEST_SKIP()<<"TINYGEMMA3_PATH not set or file missing";
+    RuntimeOptions options;
+    options.nParallel=3;
+    options.nBatch=64;
+    options.specTypes=std::vector<std::string>{"ngram_cache"};
+    ASSERT_EQ(ModelRuntime::instance().loadModel(Model, "test", 1024, options), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(Model);
+    ASSERT_NE(engine, nullptr);
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(Model);
+    ASSERT_TRUE(info.has_value());
+
+    CompletionRequest vision=request(testImage("8_cat"));
+    vision.ignore_eos=true;
+    MultimodalPrompt prompt;
+    std::string formatted;
+    Llama provider;
+    ASSERT_EQ(provider.tokenizeMultimodalPrompt(engine->model(), ModelRuntime::instance().getMtmdContext(Model),
+        vision, info.value(), std::nullopt, prompt, formatted), ErrorCode::Success);
+    ASSERT_FALSE(prompt.textTokens().empty());
+
+    std::array<int, 2> imageTokens{};
+    std::vector<std::array<int, 2>> tokensBeforePrefill;
+    bool textQueued=false;
+    bool textStarted=false;
+    bool textFinished=false;
+    ErrorCode textResult=ErrorCode::GenerationError;
+    std::vector<int32_t> textTokens(4*llama_n_batch(engine->context()), prompt.textTokens().front());
+    std::shared_ptr<SlotJob> textJob=std::make_shared<SlotJob>();
+    textJob->promptTokens=&textTokens;
+    textJob->maxTokens=0;
+    textJob->onStart=[&]() { textStarted=true; };
+    textJob->shouldAbort=[&]()
+    {
+        if(!textStarted)
+            return false;
+        tokensBeforePrefill.push_back(imageTokens);
+        return tokensBeforePrefill.size()==4;
+    };
+    textJob->onFinish=[&](ErrorCode code)
+    {
+        textResult=code;
+        textFinished=true;
+    };
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    int finished=0;
+    std::array<ErrorCode, 2> results{};
+    std::array<std::unique_ptr<LlamaSampler>, 2> samplers;
+    std::array<std::shared_ptr<SlotJob>, 2> images;
+    for(size_t i=0; i<images.size(); ++i)
+    {
+        samplers[i]=std::make_unique<LlamaSampler>(engine->model(), vision, options);
+        ASSERT_TRUE(samplers[i]->valid())<<samplers[i]->error();
+        for(int32_t token:prompt.textTokens())
+            samplers[i]->accept(token, false);
+        images[i]=std::make_shared<SlotJob>();
+        images[i]->multimodal=&prompt;
+        images[i]->sampler=samplers[i].get();
+        images[i]->maxTokens=32;
+        images[i]->onToken=[&, i](int32_t)
+        {
+            ++imageTokens[i];
+            if(!textQueued&&imageTokens[0]>0&&imageTokens[1]>0)
+            {
+                textQueued=true;
+                EXPECT_EQ(engine->submit(textJob), ErrorCode::Success);
+            }
+            return textFinished;
+        };
+        images[i]->onFinish=[&, i](ErrorCode code)
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            results[i]=code;
+            ++finished;
+            cv.notify_all();
+        };
+    }
+    for(const std::shared_ptr<SlotJob> &image:images)
+        ASSERT_EQ(engine->submit(image), ErrorCode::Success);
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        EXPECT_TRUE(cv.wait_for(lock, std::chrono::minutes(2), [&]() { return finished==2; }));
+    }
+    engine->stop();
+
+    EXPECT_EQ(results[0], ErrorCode::Success);
+    EXPECT_EQ(results[1], ErrorCode::Success);
+    EXPECT_EQ(textResult, ErrorCode::Cancelled);
+    ASSERT_EQ(tokensBeforePrefill.size(), 4u);
+    for(size_t step=1; step<tokensBeforePrefill.size(); ++step)
+        for(size_t image=0; image<imageTokens.size(); ++image)
+            EXPECT_EQ(tokensBeforePrefill[step][image], tokensBeforePrefill[0][image]+static_cast<int>(step))
+                <<"image "<<image<<" after prefill step "<<step;
 }
 
 TEST_F(LlamaVisionTest, AnImageThatDoesNotDecodeIsRefused)

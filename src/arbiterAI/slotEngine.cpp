@@ -636,6 +636,11 @@ void SlotEngine::step()
     if(m_speculative)
         m_speculative->clearBatch();
     int budget=nBatch;
+    const int reservedGenerating=static_cast<int>(std::count_if(m_slots.begin(), m_slots.end(),
+        [](const Slot &slot)
+        {
+            return !slot.speculating&&slot.state==SlotState::Generating&&slot.hasPending;
+        }));
     std::vector<Slot *> decoded;
     // the speculating slots' tokens come first, at the indices they have in
     // the draft context's batch
@@ -691,7 +696,8 @@ void SlotEngine::step()
             if(slot.speculating!=speculating||slot.state!=SlotState::Prefill||budget<=0||prefillDone(slot)||slot.job->lora!=lora)
                 continue;
             slot.outputIndex=-1;
-            int added=addPrefill(slot, budget);
+            // image streams still get a token when speculative prefill comes first
+            int added=addPrefill(slot, budget-(speculating?reservedGenerating:0));
             if(added>0)
             {
                 budget-=added;
