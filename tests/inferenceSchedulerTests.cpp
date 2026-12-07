@@ -140,6 +140,67 @@ TEST(TokenChannelTest, ConcurrentProducerConsumer)
     EXPECT_EQ(channel.getResult(), ErrorCode::Success);
 }
 
+namespace
+{
+
+// A lost wakeup does not change what pop() returns: once its timeout ends it
+// sees the flag and returns false, only late. So each pop is timed (#985).
+template<typename EndChannel>
+void raceEndAgainstPop(EndChannel endChannel)
+{
+    constexpr int rounds=50000;
+
+    for(int i=0; i<rounds; i++)
+    {
+        TokenChannel channel;
+        std::atomic<int> ready{0};
+        bool alive=true;
+        std::chrono::steady_clock::duration took{};
+
+        std::thread consumer([&]()
+        {
+            ready++;
+            while(ready.load()<2) {}
+            if(i%2==1)
+                std::this_thread::yield();
+
+            ChatDelta token;
+            std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+            alive=channel.pop(token, std::chrono::seconds(5));
+            took=std::chrono::steady_clock::now()-start;
+        });
+
+        ready++;
+        while(ready.load()<2) {}
+        if(i%2==0)
+            std::this_thread::yield();
+        endChannel(channel);
+        consumer.join();
+
+        long long tookMs=std::chrono::duration_cast<std::chrono::milliseconds>(took).count();
+        ASSERT_FALSE(alive)<<"round "<<i;
+        ASSERT_LT(tookMs, 1000)<<"round "<<i<<": pop took "<<tookMs<<" ms";
+    }
+}
+
+}
+
+TEST(TokenChannelTest, FinishRacingPopNeverWaitsOutTheTimeout)
+{
+    raceEndAgainstPop([](TokenChannel &channel)
+    {
+        channel.finish(ErrorCode::Success);
+    });
+}
+
+TEST(TokenChannelTest, CancelRacingPopNeverWaitsOutTheTimeout)
+{
+    raceEndAgainstPop([](TokenChannel &channel)
+    {
+        channel.cancel();
+    });
+}
+
 // ── InferenceScheduler ────────────────────────────────────────
 
 namespace
