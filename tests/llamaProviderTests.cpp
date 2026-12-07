@@ -805,6 +805,68 @@ TEST_F(LlamaLoraTest, AnAdapterThatIsMissingFailsTheLoad)
     EXPECT_NE(error.summary.find("'shakespeare'"), std::string::npos)<<error.summary;
 }
 
+TEST_F(LlamaLoraTest, SpeculationKeepsConcurrentLoraSetsSeparate)
+{
+    registerModel("lora-spec-draft", std::nullopt);
+    registerModel("lora-spec-parallel", 0.0);
+    RuntimeOptions options;
+    options.nParallel=2;
+    options.nGpuLayers=0;
+    options.nThreads=1;
+    options.specTypes=std::vector<std::string>{"draft"};
+    options.specDraftModel="lora-spec-draft";
+    options.specNMax=4;
+    ASSERT_EQ(ModelRuntime::instance().loadModel("lora-spec-parallel", "Q8_0", 256, options), ErrorCode::Success);
+
+    CompletionRequest requests[2]={
+        story("lora-spec-parallel", std::vector<LoraRequest>{{0, 0.0}}),
+        story("lora-spec-parallel", std::vector<LoraRequest>{{0, 1.0}})
+    };
+    std::string expected[2];
+    for(int i=0; i<2; ++i)
+    {
+        requests[i].ignore_eos=true;
+        CompletionResponse response;
+        ASSERT_EQ(ArbiterAI::instance().completion(requests[i], response), ErrorCode::Success);
+        ASSERT_GT(response.usage.draft_tokens, 0);
+        expected[i]=response.text;
+    }
+    ASSERT_NE(expected[0], expected[1]);
+
+    std::string texts[2];
+    ErrorCode results[2]={ErrorCode::GenerationError, ErrorCode::GenerationError};
+    std::atomic<int> busy{0};
+    std::atomic<bool> overlapped{false};
+    std::vector<std::thread> threads;
+    for(int i=0; i<2; ++i)
+    {
+        threads.emplace_back([&, i]()
+        {
+            bool counted=false;
+            results[i]=ArbiterAI::instance().streamingCompletion(requests[i], [&](const std::string &chunk)
+            {
+                if(!counted)
+                {
+                    counted=true;
+                    if(++busy==2)
+                        overlapped=true;
+                }
+                texts[i]+=chunk;
+            });
+            if(counted)
+                --busy;
+        });
+    }
+    for(std::thread &thread:threads)
+        thread.join();
+    EXPECT_TRUE(overlapped.load());
+    for(int i=0; i<2; ++i)
+    {
+        EXPECT_EQ(results[i], ErrorCode::Success);
+        EXPECT_EQ(texts[i], expected[i])<<"adapter set "<<i;
+    }
+}
+
 /// free memory of every GPU ggml sees, in MiB
 static double gpuFreeMib()
 {

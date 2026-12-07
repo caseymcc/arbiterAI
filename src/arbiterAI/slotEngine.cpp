@@ -637,9 +637,9 @@ void SlotEngine::step()
         m_speculative->clearBatch();
     int budget=nBatch;
     const int reservedGenerating=static_cast<int>(std::count_if(m_slots.begin(), m_slots.end(),
-        [](const Slot &slot)
+        [&lora](const Slot &slot)
         {
-            return !slot.speculating&&slot.state==SlotState::Generating&&slot.hasPending;
+            return !slot.speculating&&slot.state==SlotState::Generating&&slot.hasPending&&slot.job->lora==lora;
         }));
     std::vector<Slot *> decoded;
     // the speculating slots' tokens come first, at the indices they have in
@@ -808,11 +808,14 @@ void SlotEngine::sample(Slot &slot, int index)
 void SlotEngine::draftSlots(int budget)
 {
     const int generating=static_cast<int>(std::count_if(m_slots.begin(), m_slots.end(),
-        [](const Slot &slot) { return slot.state==SlotState::Generating&&slot.hasPending; }));
+        [this](const Slot &slot)
+        {
+            return slot.state==SlotState::Generating&&slot.hasPending&&slot.job->lora==m_lora;
+        }));
     bool drafting=false;
     for(Slot &slot:m_slots)
     {
-        if(!slot.speculating||slot.state!=SlotState::Generating||!slot.hasPending)
+        if(!slot.speculating||slot.state!=SlotState::Generating||!slot.hasPending||slot.job->lora!=m_lora)
             continue;
         // the draft fits the slot's context and the request's max_tokens, past
         // the pending token, and the context can drop it again
@@ -832,7 +835,8 @@ void SlotEngine::draftSlots(int budget)
     m_speculative->draft();
     for(Slot &slot:m_slots)
     {
-        if(slot.speculating&&slot.state==SlotState::Generating&&static_cast<int>(slot.draft.size())<slot.job->draftMin)
+        if(slot.speculating&&slot.state==SlotState::Generating&&slot.job->lora==m_lora
+            &&static_cast<int>(slot.draft.size())<slot.job->draftMin)
             slot.draft.clear();
     }
 }

@@ -2476,6 +2476,9 @@ ErrorCode ModelRuntime::loadLlamaModel(
                 spdlog::error("Not loading model '{}': {}", model, m_lastLoadError.summary);
                 if(mtmdCtx)
                     mtmd_free(mtmdCtx);
+                speculative.reset();
+                if(draftModel)
+                    llama_model_free(draftModel);
                 llama_free(llamaCtx);
                 llama_model_free(llamaModel);
                 return ErrorCode::ModelLoadError;

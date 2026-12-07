@@ -640,9 +640,10 @@ state of each sequence, so every slot speculates on its own.
   `LLAMA_CONTEXT_TYPE_MTP` context (`ctx_other` = the model's). On a hybrid model the model's context keeps
   `n_rs_seq` = `speculativeRollbackCells(options)`, and `maxDraft()` is that. A context that cannot drop a
   rejected draft's cells (`common_context_can_seq_rm`) gets no speculation, with a warning.
-- **A step.** `draftSlots` asks a draft of each generating slot that speculates (`request`: at most the room left
-  in its context and `max_tokens`, its share of `n_batch`, `maxDraft()` and the job's `draftMax`), drafts them at
-  once (`draft`) and drops drafts shorter than the job's `draftMin`. The batch puts the speculating slots'
+- **A step.** Within the step's LoRA set, `draftSlots` asks a draft of each generating slot that speculates
+  (`request`: at most the room left in its context and `max_tokens`, its share of `n_batch`, `maxDraft()` and
+  the job's `draftMax`), drafts them at once (`draft`) and drops drafts shorter than the job's `draftMin`.
+  The batch puts the speculating slots'
   tokens first (MTP reads the model's hidden state by batch index): the pending token and the draft, each with
   an output. After the decode, `verifyDraft` samples them (`sampleAndAccept`), keeps the accepted prefix and the
   model's next token, reports `accept`, and removes the rejected cells (`removeCells`, mirrored on the draft

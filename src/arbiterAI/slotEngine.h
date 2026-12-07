@@ -104,9 +104,9 @@ struct SlotJob {
 /// set: a step takes the set of the slot that waited longest for a decode.
 /// An image chunk is evaluated alone, into its slot's sequence.  Each slot
 /// keeps the record of the tokens its KV cells hold, and the LoRA set they
-/// were decoded with, for cache_prompt.  With speculative decoding a generating slot
-/// decodes its pending token with a draft of the next ones, and keeps the
-/// draft tokens the model would have sampled itself.
+/// were decoded with, for cache_prompt.  With speculative decoding a generating
+/// slot decodes its pending token with a draft of the next ones, and keeps
+/// the draft tokens the model would have sampled itself.
 class SlotEngine {
 public:
     /// Takes ownership of \p ctx, which serves llama_n_seq_max(ctx) slots, and
