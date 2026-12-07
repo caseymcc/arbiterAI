@@ -300,9 +300,11 @@ bool StorageManager::deleteModelFile(const std::string &modelName, const std::st
                 }
             }
 
-            // Delete additional shard files
+            // Delete additional shard files, keeping those another entry shares (LoRA adapters)
             for(const std::string &extraFile:entry.additionalFiles)
             {
+                if(listedByAnother(extraFile, entry))
+                    continue;
                 std::filesystem::path extraPath=m_modelsDir/extraFile;
                 if(std::filesystem::exists(extraPath, ec))
                 {
@@ -347,9 +349,11 @@ bool StorageManager::deleteModelFile(const std::string &modelName, const std::st
                     }
                 }
 
-                // Delete additional shard files
+                // Delete additional shard files, keeping those another entry shares (LoRA adapters)
                 for(const std::string &extraFile:it->additionalFiles)
                 {
+                    if(listedByAnother(extraFile, *it))
+                        continue;
                     std::filesystem::path extraPath=m_modelsDir/extraFile;
                     if(std::filesystem::exists(extraPath, ec))
                     {
@@ -665,6 +669,18 @@ const StorageManager::ModelFileEntry *StorageManager::findEntry(
         }
     }
     return nullptr;
+}
+
+bool StorageManager::listedByAnother(const std::string &filename, const ModelFileEntry &self) const
+{
+    for(const ModelFileEntry &entry:m_entries)
+    {
+        if(&entry==&self)
+            continue;
+        if(entry.filename==filename||std::find(entry.additionalFiles.begin(), entry.additionalFiles.end(), filename)!=entry.additionalFiles.end())
+            return true;
+    }
+    return false;
 }
 
 void StorageManager::loadUsageData()

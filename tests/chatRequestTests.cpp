@@ -141,5 +141,40 @@ TEST(ChatRequestLora, ParseLoraListReadsIdsAndScales)
     }
 }
 
+TEST(ChatRequestLora, ALoadedModelListsItsLoadedAdaptersNotTheEditedConfig)
+{
+    // the config was edited after the load: an adapter added in front, the loaded one's default changed
+    ModelInfo info;
+    info.loraAdapters.resize(2);
+    info.loraAdapters[0].name="new";
+    info.loraAdapters[0].download.filename="new.gguf";
+    info.loraAdapters[1].name="shakespeare";
+    info.loraAdapters[1].download.filename="shakespeare.gguf";
+    info.loraAdapters[1].scale=0.5;
+    std::vector<LoadedLora> loaded(1);
+    loaded[0].name="shakespeare";
+    loaded[0].filename="shakespeare.gguf";
+    loaded[0].path="/models/shakespeare.gguf";
+    loaded[0].scale=0.25f;
+
+    nlohmann::json body=loraAdaptersJson("m", info, loaded);
+    EXPECT_TRUE(body["loaded"].get<bool>());
+    ASSERT_EQ(body["adapters"].size(), 1u);
+    EXPECT_EQ(body["adapters"][0]["id"], 0);
+    EXPECT_EQ(body["adapters"][0]["name"], "shakespeare");
+    EXPECT_EQ(body["adapters"][0]["path"], "/models/shakespeare.gguf");
+    EXPECT_DOUBLE_EQ(body["adapters"][0]["scale"].get<double>(), 0.25);
+    EXPECT_DOUBLE_EQ(body["adapters"][0]["default_scale"].get<double>(), 0.5);
+
+    // loaded without adapters is still loaded
+    EXPECT_TRUE(loraAdaptersJson("m", info, std::vector<LoadedLora>())["loaded"].get<bool>());
+
+    nlohmann::json unloaded=loraAdaptersJson("m", info, std::nullopt);
+    EXPECT_FALSE(unloaded["loaded"].get<bool>());
+    ASSERT_EQ(unloaded["adapters"].size(), 2u);
+    EXPECT_EQ(unloaded["adapters"][1]["name"], "shakespeare");
+    EXPECT_FALSE(unloaded["adapters"][1].contains("path"));
+}
+
 } // namespace server
 } // namespace arbiterAI

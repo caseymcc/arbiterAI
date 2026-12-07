@@ -171,6 +171,9 @@ private:
     ModelFileEntry *findEntry(const std::string &modelName, const std::string &variant);
     const ModelFileEntry *findEntry(const std::string &modelName, const std::string &variant) const;
 
+    /// Whether an entry other than self lists the file (caller holds m_mutex).
+    bool listedByAnother(const std::string &filename, const ModelFileEntry &self) const;
+
     void loadUsageData();
     void saveUsageData() const;
 

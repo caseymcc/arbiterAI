@@ -2,9 +2,11 @@
 #define _ARBITERAI_SERVER_CHATREQUEST_H_
 
 #include "arbiterAI/arbiterAI.h"
+#include "arbiterAI/modelRuntime.h"
 
 #include <nlohmann/json.hpp>
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,6 +33,10 @@ bool checkImageInput(const std::vector<Message> &messages, const std::string &mo
 /// Reads a lora list [{id, scale}]: a request's lora field, or the body of
 /// POST /api/models/{m}/lora.
 bool parseLoraList(const nlohmann::json &j, std::vector<LoraRequest> &lora, std::string &error);
+
+/// GET /api/models/{m}/lora's body: a loaded model's adapters (\p loaded, the
+/// ids requests use) with their current scales, else the config's.
+nlohmann::json loraAdaptersJson(const std::string &modelName, const ModelInfo &info, const std::optional<std::vector<LoadedLora>> &loaded);
 
 } // namespace server
 } // namespace arbiterAI

@@ -1103,7 +1103,7 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     }
 
     // the request's adapter scales, else the model's current ones
-    std::vector<LoadedLora> loras=ModelRuntime::instance().getLoraAdapters(request.model);
+    std::vector<LoadedLora> loras=ModelRuntime::instance().getLoraAdapters(request.model).value_or(std::vector<LoadedLora>());
     std::vector<float> loraScales;
     if(request.lora.has_value())
     {

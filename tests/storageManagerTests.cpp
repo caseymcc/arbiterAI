@@ -567,4 +567,32 @@ TEST_F(StorageManagerTest, DeleteAllVariantsFailsIfAnyGuarded)
     EXPECT_TRUE(std::filesystem::exists(m_testDir/"q8.gguf"));
 }
 
+TEST_F(StorageManagerTest, DeletingAVariantKeepsTheAdapterAnotherVariantShares)
+{
+    StorageManager::instance().initialize(m_testDir);
+
+    createDummyGguf("q4.gguf", 1024);
+    createDummyGguf("q8.gguf", 2048);
+    createDummyGguf("adapter.gguf", 512);
+    StorageManager::instance().registerDownload("test-model", "Q4_K_M", "q4.gguf", 1536, {"adapter.gguf"});
+    StorageManager::instance().registerDownload("test-model", "Q8_0", "q8.gguf", 2560, {"adapter.gguf"});
+
+    int64_t freed=0;
+    ASSERT_TRUE(StorageManager::instance().deleteModelFile("test-model", "Q4_K_M", freed));
+    EXPECT_FALSE(std::filesystem::exists(m_testDir/"q4.gguf"));
+    EXPECT_TRUE(std::filesystem::exists(m_testDir/"adapter.gguf"));
+
+    // the last variant that lists it takes it along
+    ASSERT_TRUE(StorageManager::instance().deleteModelFile("test-model", "Q8_0", freed));
+    EXPECT_FALSE(std::filesystem::exists(m_testDir/"adapter.gguf"));
+
+    createDummyGguf("q4.gguf", 1024);
+    createDummyGguf("q8.gguf", 2048);
+    createDummyGguf("adapter.gguf", 512);
+    StorageManager::instance().registerDownload("test-model", "Q4_K_M", "q4.gguf", 1536, {"adapter.gguf"});
+    StorageManager::instance().registerDownload("test-model", "Q8_0", "q8.gguf", 2560, {"adapter.gguf"});
+    ASSERT_TRUE(StorageManager::instance().deleteModelFile("test-model", "", freed));
+    EXPECT_FALSE(std::filesystem::exists(m_testDir/"adapter.gguf"));
+}
+
 } // namespace arbiterAI

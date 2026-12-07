@@ -2,6 +2,7 @@
 
 #include "arbiterAI/modelManager.h"
 
+#include <algorithm>
 #include <optional>
 
 namespace arbiterAI
@@ -103,6 +104,45 @@ bool parseLoraList(const nlohmann::json &j, std::vector<LoraRequest> &lora, std:
         lora.push_back(LoraRequest{entry["id"].get<int>(), entry["scale"].get<double>()});
     }
     return true;
+}
+
+nlohmann::json loraAdaptersJson(const std::string &modelName, const ModelInfo &info, const std::optional<std::vector<LoadedLora>> &loaded)
+{
+    nlohmann::json adapters=nlohmann::json::array();
+    if(loaded.has_value())
+    {
+        for(size_t i=0; i<loaded->size(); ++i)
+        {
+            const LoadedLora &lora=(*loaded)[i];
+            nlohmann::json adapter={
+                {"id", static_cast<int>(i)},
+                {"name", lora.name},
+                {"filename", lora.filename},
+                {"scale", lora.scale},
+                {"path", lora.path}
+            };
+            // the config may have changed since the load: its entry for the same file
+            auto config=std::find_if(info.loraAdapters.begin(), info.loraAdapters.end(),
+                [&lora](const LoraAdapterConfig &entry) { return entry.download.filename==lora.filename; });
+            adapter["default_scale"]=config!=info.loraAdapters.end()?config->scale:lora.scale;
+            adapters.push_back(adapter);
+        }
+    }
+    else
+    {
+        for(size_t i=0; i<info.loraAdapters.size(); ++i)
+        {
+            const LoraAdapterConfig &config=info.loraAdapters[i];
+            adapters.push_back({
+                {"id", static_cast<int>(i)},
+                {"name", config.name},
+                {"filename", config.download.filename},
+                {"default_scale", config.scale},
+                {"scale", config.scale}
+            });
+        }
+    }
+    return nlohmann::json{{"model", modelName}, {"loaded", loaded.has_value()}, {"adapters", adapters}};
 }
 
 } // namespace server

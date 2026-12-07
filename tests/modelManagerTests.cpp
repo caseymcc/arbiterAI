@@ -535,6 +535,29 @@ TEST_F(ModelManagerConfigInjectionTest, LoraAdaptersAreReadWrittenMergedAndDownl
         {"lora_adapters", {{{"download", {{"url", ""}, {"filename", "x.gguf"}}}, {"scale", "high"}}}}}, error));
 }
 
+TEST_F(ModelManagerConfigInjectionTest, ALocallyProvidedVariantKeepsItsFileThroughAWriteAndUpdate)
+{
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson({{"model", "local-variant"}, {"provider", "llama"},
+        {"variants", {{{"quantization", "Q8_0"}, {"download", {{"url", ""}, {"filename", "m.gguf"}}}}}}}, error))<<error;
+
+    // what the Config tab does: the written config back, with the adapters edited
+    nlohmann::json written=ModelManager::modelInfoToJson(ModelManager::instance().getModelInfo("local-variant").value());
+    written["lora_adapters"]={{{"download", {{"url", ""}, {"filename", "a.gguf"}}}}};
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson(written, error))<<error;
+
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo("local-variant");
+    ASSERT_TRUE(info.has_value());
+    ASSERT_EQ(info->variants.size(), 1u);
+    EXPECT_EQ(info->variants[0].getPrimaryFilename(), "m.gguf");
+    EXPECT_EQ(info->loraAdapters.size(), 1u);
+
+    // an empty list removes the adapters
+    written["lora_adapters"]=nlohmann::json::array();
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson(written, error))<<error;
+    EXPECT_TRUE(ModelManager::instance().getModelInfo("local-variant")->loraAdapters.empty());
+}
+
 TEST_F(ModelManagerConfigInjectionTest, VariantWithMmprojIsNotSkippedAsAProjector)
 {
     // a projector-looking primary file is skipped unless the variant names its projector

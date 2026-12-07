@@ -160,6 +160,8 @@ Behaviour a config author may notice:
 - **An adapter belongs to the model, not to a variant**: one list serves every quantization, so it must be trained
   for the base model's architecture and shapes. An adapter that is missing or does not load fails the model's load
   (`file_not_found` or `file_corrupt`, "Failed to load the LoRA adapter '…'").
+- **Storage**: deleting one variant keeps the adapter files another stored variant still lists. A config update
+  (`PUT /api/models/config`) without `lora_adapters` keeps the model's adapters; `"lora_adapters": []` removes them.
 - **The load log** lists them: `Model 'm' LoRA adapters loaded: 'shakespeare' (<path>, scale 1)`.
 - **Scales change without a reload**: `POST /api/models/{m}/lora` sets a loaded model's scales until it unloads,
   and a request's `lora` field (`[{id, scale}]`, llama-server's) applies to that request alone; both give 0 to

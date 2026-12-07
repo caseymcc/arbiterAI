@@ -982,8 +982,11 @@ The model's LoRA adapters (its config's `lora_adapters`) with their current scal
 }
 ```
 
-`scale` is the scale requests get unless they give their own: the loaded model's (`POST` below), else the
-config's `default_scale`; `path` is only there while the model is loaded. A model without adapters lists none.
+While the model is loaded (`loaded`), the list is the adapters it loaded, whose ids requests use, even when the
+config has changed since (the config's adapters apply from the next load); `default_scale` is the config's
+entry for the same file. Otherwise it is the config's `lora_adapters`. `scale` is the scale requests get unless
+they give their own: the loaded model's (`POST` below), else the config's `default_scale`; `path` is only there
+while the model is loaded. A model without adapters lists none.
 **Response (404):** the model is not in the catalog.
 
 #### `POST /api/models/:name/lora`

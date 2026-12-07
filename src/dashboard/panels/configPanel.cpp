@@ -666,10 +666,8 @@ void ConfigPanel::saveLora(const StartupModel &entry, std::function<void(bool ok
             return;
         }
         nlohmann::json config=response.json;
-        if(adapters.empty())
-            config.erase("lora_adapters");
-        else
-            config["lora_adapters"]=adapters;
+        // an empty list is sent too: a config without the field keeps its old adapters
+        config["lora_adapters"]=adapters.is_array()?adapters:nlohmann::json::array();
         m_data.putJson("/api/models/config", config, [done](const Response &saved)
         {
             done(saved.ok, saved.error);

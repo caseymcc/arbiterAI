@@ -1162,7 +1162,7 @@ nlohmann::json ModelManager::modelInfoToJson(const ModelInfo &info)
             vj["min_vram_mb"]=v.minVramMb;
             vj["recommended_vram_mb"]=v.recommendedVramMb;
 
-            if(!v.download.url.empty())
+            if(!v.download.url.empty() || !v.download.filename.empty())
             {
                 vj["download"]={
                     {"url", v.download.url},

@@ -79,6 +79,7 @@ struct DeviceAllocation {
 /// A LoRA adapter loaded with a model (its config's lora_adapters).
 struct LoadedLora {
     std::string name;
+    std::string filename; // the config's download filename
     std::string path;
     float scale=0.0f; // the scale requests apply it at unless they give one
     llama_adapter_lora *adapter=nullptr; // freed with the model
@@ -248,9 +249,9 @@ public:
     /// generations; nullptr if not loaded or not a local model.
     std::shared_ptr<SlotEngine> getSlotEngine(const std::string &model) const;
 
-    /// A loaded local model's LoRA adapters with their current scales; empty
-    /// when it has none or is not loaded.
-    std::vector<LoadedLora> getLoraAdapters(const std::string &model) const;
+    /// A loaded local model's LoRA adapters with their current scales;
+    /// nullopt when it is not loaded.
+    std::optional<std::vector<LoadedLora>> getLoraAdapters(const std::string &model) const;
 
     /// Sets a loaded model's adapter scales, the ones its requests get unless
     /// they give their own; adapters \p scales leaves out get 0 (llama-server's

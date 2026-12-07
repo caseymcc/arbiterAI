@@ -3520,32 +3520,6 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
     }
 }
 
-/// GET /api/models/{m}/lora's body: the adapters with their current scales
-/// (a loaded model's), else the config's.
-static nlohmann::json loraAdaptersJson(const std::string &modelName, const ModelInfo &info)
-{
-    std::vector<LoadedLora> loaded=ModelRuntime::instance().getLoraAdapters(modelName);
-    nlohmann::json adapters=nlohmann::json::array();
-    for(size_t i=0; i<info.loraAdapters.size(); ++i)
-    {
-        const LoraAdapterConfig &config=info.loraAdapters[i];
-        nlohmann::json adapter={
-            {"id", static_cast<int>(i)},
-            {"name", config.name},
-            {"filename", config.download.filename},
-            {"default_scale", config.scale},
-            {"scale", config.scale}
-        };
-        if(i<loaded.size())
-        {
-            adapter["scale"]=loaded[i].scale;
-            adapter["path"]=loaded[i].path;
-        }
-        adapters.push_back(adapter);
-    }
-    return nlohmann::json{{"model", modelName}, {"loaded", !loaded.empty()}, {"adapters", adapters}};
-}
-
 void handleGetLora(const httplib::Request &req, httplib::Response &res)
 {
     std::string modelName=req.matches[1];
@@ -3556,7 +3530,7 @@ void handleGetLora(const httplib::Request &req, httplib::Response &res)
         res.set_content(errorJson("Model '"+modelName+"' not found", "invalid_request_error", "model", "model_not_found").dump(), "application/json");
         return;
     }
-    res.set_content(loraAdaptersJson(modelName, info.value()).dump(), "application/json");
+    res.set_content(loraAdaptersJson(modelName, info.value(), ModelRuntime::instance().getLoraAdapters(modelName)).dump(), "application/json");
 }
 
 void handleSetLora(const httplib::Request &req, httplib::Response &res)
@@ -3594,7 +3568,7 @@ void handleSetLora(const httplib::Request &req, httplib::Response &res)
         res.set_content(errorJson(error, "invalid_request_error", "lora", errorCodeToString(err)).dump(), "application/json");
         return;
     }
-    res.set_content(loraAdaptersJson(modelName, info.value()).dump(), "application/json");
+    res.set_content(loraAdaptersJson(modelName, info.value(), ModelRuntime::instance().getLoraAdapters(modelName)).dump(), "application/json");
 }
 
 void handleUnloadModel(const httplib::Request &req, httplib::Response &res)

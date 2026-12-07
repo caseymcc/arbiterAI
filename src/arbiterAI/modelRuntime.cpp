@@ -2260,6 +2260,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
         {
             LoadedLora lora;
             lora.name=config.name;
+            lora.filename=config.download.filename;
             lora.path=m_modelsDir+config.download.filename;
             lora.scale=static_cast<float>(config.scale);
             lora.adapter=llama_adapter_lora_init(llamaModel, lora.path.c_str());
@@ -2437,13 +2438,13 @@ llama_model *ModelRuntime::getLlamaModel(const std::string &model) const
     return nullptr;
 }
 
-std::vector<LoadedLora> ModelRuntime::getLoraAdapters(const std::string &model) const
+std::optional<std::vector<LoadedLora>> ModelRuntime::getLoraAdapters(const std::string &model) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
 
     auto it=m_models.find(model);
     if(it==m_models.end()||!it->second.llamaModel)
-        return {};
+        return std::nullopt;
     return it->second.loraAdapters;
 }
 

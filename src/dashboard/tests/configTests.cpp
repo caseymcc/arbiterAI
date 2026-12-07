@@ -247,6 +247,30 @@ TEST_F(ConfigTest, EditedLoraAdaptersAreSavedIntoTheModelConfig)
     EXPECT_EQ(config().entries()[0].status->getText(), "Model loaded successfully.");
 }
 
+TEST_F(ConfigTest, RemovingEveryLoraAdapterSavesAnEmptyList)
+{
+    const nlohmann::json modelConfig={{"model", "gpt-oss-120b"}, {"provider", "llama"}, {"ranking", 80},
+        {"lora_adapters", loadFixture("startupOptionsVulkan.json")["options"][0]["lora_adapters"]}};
+    ok("/api/models/config/gpt-oss-120b", "GET", modelConfig);
+    ok("/api/models/config", "PUT");
+    ok("/api/server/config", "PUT", loadFixture("serverConfig.json"));
+    ok("/api/models/gpt-oss-120b/load", "POST", {{"status", "loaded"}});
+    start("/dashboard/config");
+    ASSERT_EQ(config().entries()[0].lora.size(), 2u);
+
+    click(config().entries()[0].lora[1].remove);
+    click(config().entries()[0].lora[0].remove);
+    ASSERT_TRUE(config().entries()[0].lora.empty());
+    click(config().entries()[0].save);
+
+    // a config without the field would keep the old adapters
+    ASSERT_NE(lastBody("PUT", "/api/models/config"), nullptr);
+    nlohmann::json expected=modelConfig;
+    expected["lora_adapters"]=nlohmann::json::array();
+    EXPECT_EQ(*lastBody("PUT", "/api/models/config"), expected);
+    EXPECT_EQ(config().entries()[0].status->getText(), "Model loaded successfully.");
+}
+
 TEST_F(ConfigTest, AnInvalidLoraScaleIsNotStoredAndAnAdapterWithoutAFileIsNotSaved)
 {
     ok("/api/models/config", "PUT");

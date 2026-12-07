@@ -713,7 +713,7 @@ TEST_F(LlamaLoraTest, LiveScalesChangeWithoutAReload)
     EXPECT_EQ(generate(story("lora-live")), base);
 
     ASSERT_EQ(ModelRuntime::instance().setLoraScales("lora-live", {{0, 1.0}}, error), ErrorCode::Success)<<error;
-    EXPECT_FLOAT_EQ(ModelRuntime::instance().getLoraAdapters("lora-live").at(0).scale, 1.0f);
+    EXPECT_FLOAT_EQ(ModelRuntime::instance().getLoraAdapters("lora-live").value().at(0).scale, 1.0f);
     EXPECT_EQ(generate(story("lora-live")), styled);
     // a request's field still wins
     EXPECT_EQ(generate(story("lora-live", std::vector<LoraRequest>{{0, 0.0}})), base);
