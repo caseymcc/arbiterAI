@@ -32,8 +32,8 @@ void TokenChannel::finish(ErrorCode result)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_result=result;
+        m_done.store(true);
     }
-    m_done.store(true);
     m_cv.notify_all();
 }
 
@@ -79,7 +79,10 @@ ErrorCode TokenChannel::getResult() const
 
 void TokenChannel::cancel()
 {
-    m_cancelled.store(true);
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_cancelled.store(true);
+    }
     m_cv.notify_all();
 }
 
