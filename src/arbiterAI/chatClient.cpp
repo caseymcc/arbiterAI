@@ -264,6 +264,8 @@ CompletionRequest ChatClient::buildRequest(const CompletionRequest& userRequest)
     fullRequest.repeat_penalty = userRequest.repeat_penalty;
     fullRequest.repeat_last_n = userRequest.repeat_last_n;
     fullRequest.ignore_eos = userRequest.ignore_eos;
+    fullRequest.speculative_n_max = userRequest.speculative_n_max;
+    fullRequest.speculative_n_min = userRequest.speculative_n_min;
     fullRequest.dry_multiplier = userRequest.dry_multiplier;
     fullRequest.dry_base = userRequest.dry_base;
     fullRequest.dry_allowed_length = userRequest.dry_allowed_length;

@@ -659,6 +659,8 @@ void InferenceScheduler::completeHanded(AcceleratorQueue &queue, uint64_t jobId,
     job->promptTokens=generation.promptCells;
     job->promptTimeMs=generation.promptTimeMs;
     job->generationTimeMs=generation.generationTimeMs;
+    job->draftTokens=generation.draftTokens;
+    job->draftAcceptedTokens=generation.acceptedTokens;
     job->completionTokens.store(completionTokens);
 
     if(code!=ErrorCode::Success)
@@ -699,6 +701,8 @@ void InferenceScheduler::completeHanded(AcceleratorQueue &queue, uint64_t jobId,
         stats.totalTimeMs=totalTimeMs;
         stats.promptTimeMs=job->promptTimeMs;
         stats.generationTimeMs=job->generationTimeMs;
+        stats.draftTokens=job->draftTokens;
+        stats.draftAcceptedTokens=job->draftAcceptedTokens;
         stats.latencyMs=std::chrono::duration<double, std::milli>(job->inferenceStartTime-job->submitTime).count();
         stats.tokensPerSecond=totalTimeMs>0.0?(completionTokens/(totalTimeMs/1000.0)):0.0;
         stats.promptTokensPerSecond=job->promptTimeMs>0.0?(job->promptTokens/(job->promptTimeMs/1000.0)):0.0;
@@ -723,6 +727,8 @@ void InferenceScheduler::completeHanded(AcceleratorQueue &queue, uint64_t jobId,
         stats.totalTimeMs=totalTimeMs;
         stats.promptTimeMs=job->promptTimeMs;
         stats.generationTimeMs=job->generationTimeMs;
+        stats.draftTokens=job->draftTokens;
+        stats.draftAcceptedTokens=job->draftAcceptedTokens;
         stats.latencyMs=std::chrono::duration<double, std::milli>(job->inferenceStartTime-job->submitTime).count();
         stats.tokensPerSecond=0.0;
         stats.promptTokensPerSecond=0.0;

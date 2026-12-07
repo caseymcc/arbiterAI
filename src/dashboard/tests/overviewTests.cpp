@@ -285,7 +285,9 @@ TEST_F(OverviewTest, RecentInferencesAndSwapsNewestFirst)
     start();
     gweni::controls::DataTable *inferences=overview().inferencesTable();
     ASSERT_EQ(inferences->rowCount(), 10);
-    EXPECT_EQ(rowCells(inferences, 0), std::vector<std::string>({"#111", "Cancelled", "gpt-oss-120b", "811.0", "41.1", "1310", "311", "361ms"}));
+    // the draft acceptance rate of a run that speculated; "-" for one that did not
+    EXPECT_EQ(rowCells(inferences, 0), std::vector<std::string>({"#111", "Cancelled", "gpt-oss-120b", "811.0", "41.1", "1310", "311", "70%", "361ms"}));
+    EXPECT_EQ(rowCells(inferences, 1)[7], "-");
     EXPECT_EQ(rowCells(inferences, 9)[0], "#102");
 
     gweni::controls::DataTable *swaps=overview().swapsTable();

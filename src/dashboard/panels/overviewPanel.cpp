@@ -179,12 +179,12 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
     gweni::controls::Base *recent=content->newChild<gweni::controls::Base>();
     recent->setDock(gweni::DockPosition::Top);
     recent->setHeight(TableHeight+40);
-    gweni::controls::Base *inferences=addCard(recent, "RECENT INFERENCES", gweni::DockPosition::Left, 760, 0);
-    m_inferences=addTable(inferences, TableHeight, {{"Job", 60}, {"Status", 90}, {"Model", 200}, {"Prompt t/s", 80},
-        {"Gen t/s", 80}, {"Input", 70}, {"Output", 70}, {"Latency", 80}});
+    gweni::controls::Base *inferences=addCard(recent, "RECENT INFERENCES", gweni::DockPosition::Left, 790, 0);
+    m_inferences=addTable(inferences, TableHeight, {{"Job", 60}, {"Status", 90}, {"Model", 170}, {"Prompt t/s", 80},
+        {"Gen t/s", 80}, {"Input", 70}, {"Output", 70}, {"Accepted", 70}, {"Latency", 80}});
     setRows(m_inferences, {}, "No recent inferences");
     gweni::controls::Base *swaps=addCard(recent, "RECENT SWAPS", gweni::DockPosition::Center, 0, 0);
-    m_swaps=addTable(swaps, TableHeight, {{"From", 160}, {"To", 160}, {"Time (ms)", 80}});
+    m_swaps=addTable(swaps, TableHeight, {{"From", 150}, {"To", 150}, {"Time (ms)", 80}});
     setRows(m_swaps, {}, "No recent swaps");
 
     updateStats(nlohmann::json::object());
@@ -275,6 +275,8 @@ void OverviewPanel::updateHistory(const nlohmann::json &history)
     {
         const nlohmann::json &run=history[history.size()-1-i];
         const bool cancelled=flag(run, "cancelled");
+        // speculative decoding: the share of the drafted tokens the model kept
+        const double drafted=number(run, "draft_tokens");
         rows.push_back({run.contains("job_id")?"#"+run["job_id"].dump():"-",
             cancelled?"Cancelled":"Complete",
             text(run, "model"),
@@ -282,6 +284,7 @@ void OverviewPanel::updateHistory(const nlohmann::json &history)
             formatFixed(number(run, "generation_tokens_per_second"), 1),
             formatFixed(number(run, "prompt_tokens"), 0),
             formatFixed(number(run, "completion_tokens"), 0),
+            drafted>0?formatFixed(100.0*number(run, "draft_accepted_tokens")/drafted, 0)+"%":"-",
             formatFixed(number(run, "latency_ms"), 0)+"ms"});
     }
     setRows(m_inferences, rows, "No recent inferences");

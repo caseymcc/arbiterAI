@@ -151,9 +151,11 @@ const RuntimeOptionSpec *findRuntimeOption(const std::string &name, const std::s
 bool parseRuntimeOptions(const nlohmann::json &j, RuntimeOptions &opts, std::vector<std::string> &errors);
 
 /// Check a request's sampling fields (samplingFieldsToJson's object) against
-/// the sampling group's types, ranges and valid values; fields outside the
-/// group are not checked. Returns true when errors is empty.
-bool checkSamplingFields(const nlohmann::json &fields, std::vector<std::string> &errors);
+/// the sampling group's types, ranges and valid values, or the fields of
+/// another \p group by its options' names; fields outside the group are not
+/// checked. Returns true when errors is empty.
+bool checkSamplingFields(const nlohmann::json &fields, std::vector<std::string> &errors,
+    const std::string &group=SamplingGroup);
 
 /// The set options as a runtime_options object (unset options are left out;
 /// a group's go in the group's object).

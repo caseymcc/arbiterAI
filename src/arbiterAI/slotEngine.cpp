@@ -813,14 +813,22 @@ void SlotEngine::draftSlots(int budget)
         const int cells=static_cast<int>(slot.promptRecord.size()+slot.generatedInKv.size());
         int nMax=std::min({m_slotContext-cells-2, slot.job->maxTokens-slot.generated-1, budget/generating-1,
             m_speculative->maxDraft()});
+        if(slot.job->draftMax>=0)
+            nMax=std::min(nMax, slot.job->draftMax);
         if(nMax<=0)
             continue;
         slot.draft.clear();
         m_speculative->request(slot.id, &slot.history, slot.pending, slot.nPast, nMax, &slot.draft);
         drafting=true;
     }
-    if(drafting)
-        m_speculative->draft();
+    if(!drafting)
+        return;
+    m_speculative->draft();
+    for(Slot &slot:m_slots)
+    {
+        if(slot.speculating&&slot.state==SlotState::Generating&&static_cast<int>(slot.draft.size())<slot.job->draftMin)
+            slot.draft.clear();
+    }
 }
 
 void SlotEngine::verifyDraft(Slot &slot)

@@ -925,6 +925,8 @@ nlohmann::json inferenceStatsToJson(const InferenceStats &s)
         {"total_time_ms", s.totalTimeMs},
         {"prompt_time_ms", s.promptTimeMs},
         {"generation_time_ms", s.generationTimeMs},
+        {"draft_tokens", s.draftTokens},
+        {"draft_accepted_tokens", s.draftAcceptedTokens},
         // Modality-aware fields (non-token engines). Clients group by
         // (model, variant, hardware) to benchmark/normalize STT/image speed.
         {"modality", s.modality},
@@ -936,6 +938,27 @@ nlohmann::json inferenceStatsToJson(const InferenceStats &s)
         {"steps_per_second", s.stepsPerSecond},
         {"cost", s.cost}
     };
+}
+
+/// llama-server's timings object of a finished job of a local model; draft_n
+/// and draft_n_accepted when it speculated
+nlohmann::json jobTimingsJson(const InferenceJob &job)
+{
+    const int predicted=job.completionTokens.load();
+    nlohmann::json j={
+        {"prompt_n", job.promptTokens},
+        {"prompt_ms", job.promptTimeMs},
+        {"prompt_per_second", job.promptTimeMs>0.0?job.promptTokens/(job.promptTimeMs/1000.0):0.0},
+        {"predicted_n", predicted},
+        {"predicted_ms", job.generationTimeMs},
+        {"predicted_per_second", job.generationTimeMs>0.0?predicted/(job.generationTimeMs/1000.0):0.0}
+    };
+    if(job.draftTokens>0)
+    {
+        j["draft_n"]=job.draftTokens;
+        j["draft_n_accepted"]=job.draftAcceptedTokens;
+    }
+    return j;
 }
 
 nlohmann::json swapEventToJson(const SwapEvent &e)
@@ -1681,10 +1704,25 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                 }
             }
         }
+        // llama-server's per-request speculative fields; p_min is the drafter's load-time value
+        if(requestJson.contains("speculative.p_min"))
+        {
+            res.status=400;
+            res.set_content(errorJson("speculative.p_min cannot be set per request: llama.cpp reads it when the model loads "
+                "(runtime_options.speculative.p_min)", "invalid_request_error", "speculative.p_min", "invalid_request").dump(), "application/json");
+            return;
+        }
+        speculativeFieldsFromJson(requestJson, arbiterRequest);
+        nlohmann::json speculativeFields;
+        if(arbiterRequest.speculative_n_max.has_value())
+            speculativeFields["n_max"]=arbiterRequest.speculative_n_max.value();
+        if(arbiterRequest.speculative_n_min.has_value())
+            speculativeFields["n_min"]=arbiterRequest.speculative_n_min.value();
         nlohmann::json samplingFields;
         samplingFieldsToJson(samplingFields, arbiterRequest);
         std::vector<std::string> samplingErrors;
-        if(!checkSamplingFields(samplingFields, samplingErrors))
+        if(!checkSamplingFields(samplingFields, samplingErrors)
+            ||!checkSamplingFields(speculativeFields, samplingErrors, SpeculativeGroup))
         {
             res.status=400;
             res.set_content(errorJson(samplingErrors.front(), "invalid_request_error", "", "invalid_request").dump(), "application/json");
@@ -1779,6 +1817,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                 ErrorCode err=ErrorCode::Success;
                 int usagePromptTokens=0;
                 int usageCompletionTokens=0;
+                nlohmann::json timings;
                 std::string finishReason;
 
                 if(useScheduler)
@@ -1887,6 +1926,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                     usagePromptTokens=job->promptTokens;
                     usageCompletionTokens=job->completionTokens.load();
                     finishReason=job->finishReason;
+                    timings=jobTimingsJson(*job);
                 }
                 else
                 {
@@ -1991,6 +2031,8 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                         {"finish_reason", finishReason}
                     }}}
                 };
+                if(!timings.is_null())
+                    finishChunk["timings"]=timings;
                 std::string finishLine="data: "+finishChunk.dump()+"\n\n";
                 sink.write(finishLine.c_str(), finishLine.length());
 
@@ -2214,7 +2256,8 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                         {"prompt_tokens", arbiterResponse.usage.prompt_tokens},
                         {"completion_tokens", arbiterResponse.usage.completion_tokens},
                         {"total_tokens", arbiterResponse.usage.total_tokens}
-                    }}
+                    }},
+                    {"timings", jobTimingsJson(*job)}
                 };
 
                 std::string body=safeDump(responseJson);

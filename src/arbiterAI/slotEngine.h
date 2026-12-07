@@ -81,6 +81,11 @@ struct SlotJob {
     bool stopped=false;
     double promptTimeMs=0.0;
     double generationTimeMs=0.0;
+    /// Speculative decoding: the most tokens a draft of the job holds (-1: the
+    /// load-time n_max), and the fewest a draft must hold to be checked.
+    int draftMax=-1;
+    int draftMin=0;
+
     /// Speculative decoding: the tokens drafted, and those of them the model kept.
     int draftTokens=0;
     int acceptedTokens=0;

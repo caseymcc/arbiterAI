@@ -115,6 +115,9 @@ struct InferenceJob {
     int promptTokens=0;
     double promptTimeMs=0.0;
     double generationTimeMs=0.0;
+    /// Speculative decoding: the tokens drafted, and those of them the model kept.
+    int draftTokens=0;
+    int draftAcceptedTokens=0;
     ErrorCode result=ErrorCode::Success;
 
     /// Human-readable detail for why the job failed (set alongside a non-Success

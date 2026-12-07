@@ -211,6 +211,9 @@ private:
     /// Detail for the most recent failure (see lastErrorDetail()).
     std::string m_lastErrorDetail;
     std::string m_lastFinishReason;
+    // speculative decoding of the last generation: tokens drafted and kept
+    int m_lastDraftTokens=0;
+    int m_lastDraftAcceptedTokens=0;
 };
 
 } // namespace arbiterAI

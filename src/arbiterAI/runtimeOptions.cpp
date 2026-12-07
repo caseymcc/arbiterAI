@@ -410,14 +410,14 @@ bool parseRuntimeOptions(const nlohmann::json &j, RuntimeOptions &opts, std::vec
     return errors.size()==errorCount;
 }
 
-bool checkSamplingFields(const nlohmann::json &fields, std::vector<std::string> &errors)
+bool checkSamplingFields(const nlohmann::json &fields, std::vector<std::string> &errors, const std::string &group)
 {
     size_t errorCount=errors.size();
     RuntimeOptions parsed;
 
     for(auto it=fields.begin(); it!=fields.end(); ++it)
     {
-        const RuntimeOptionSpec *spec=findRuntimeOption(it.key(), SamplingGroup);
+        const RuntimeOptionSpec *spec=findRuntimeOption(it.key(), group);
         if(!spec)
             continue;
 

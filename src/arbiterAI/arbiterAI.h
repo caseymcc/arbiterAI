@@ -603,7 +603,24 @@ struct CompletionRequest
     std::optional<int> low_speed_time_s;                        ///< Low-speed abort threshold in seconds (0 = disabled, absent = 60s default)
     std::optional<bool> cache_prompt;                           ///< llama.cpp server extension: reuse the KV cache for the common prompt prefix. Only sent when set — OpenAI itself rejects unknown arguments.
     std::optional<std::vector<LoraRequest>> lora;               ///< Local models: the LoRA adapters' scales for this request; adapters it leaves out get 0. Unset: the model's current scales.
+    std::optional<int> speculative_n_max;                       ///< "speculative.n_max": the most tokens a draft holds (local models that speculate; at most the load-time n_max)
+    std::optional<int> speculative_n_min;                       ///< "speculative.n_min": a shorter draft is not checked
 };
+
+/// Writes the speculative fields of \p r that are set, under llama-server's
+/// names ("speculative.n_max", "speculative.n_min").
+inline void speculativeFieldsToJson(nlohmann::json &j, const CompletionRequest &r)
+{
+    if (r.speculative_n_max.has_value()) j["speculative.n_max"] = r.speculative_n_max.value();
+    if (r.speculative_n_min.has_value()) j["speculative.n_min"] = r.speculative_n_min.value();
+}
+
+/// Reads llama-server's speculative fields that \p j holds into \p r.
+inline void speculativeFieldsFromJson(const nlohmann::json &j, CompletionRequest &r)
+{
+    if (j.contains("speculative.n_max")) r.speculative_n_max = j.at("speculative.n_max").get<int>();
+    if (j.contains("speculative.n_min")) r.speculative_n_min = j.at("speculative.n_min").get<int>();
+}
 
 /// Writes the sampling fields of \p r that are set, under llama-server's names.
 inline void samplingFieldsToJson(nlohmann::json &j, const CompletionRequest &r)
@@ -682,6 +699,7 @@ inline void to_json(nlohmann::json &j, const CompletionRequest &r)
     if (r.cache_prompt.has_value()) j["cache_prompt"] = r.cache_prompt.value();
     if (r.lora.has_value()) j["lora"] = r.lora.value();
     samplingFieldsToJson(j, r);
+    speculativeFieldsToJson(j, r);
 }
 
 inline void from_json(const nlohmann::json &j, CompletionRequest &r)
@@ -705,6 +723,7 @@ inline void from_json(const nlohmann::json &j, CompletionRequest &r)
     if (j.contains("cache_prompt")) r.cache_prompt = j.at("cache_prompt").get<bool>();
     if (j.contains("lora")) r.lora = j.at("lora").get<std::vector<LoraRequest>>();
     samplingFieldsFromJson(j, r);
+    speculativeFieldsFromJson(j, r);
 }
 
 /**
@@ -716,6 +735,8 @@ struct Usage
     int prompt_tokens;
     int completion_tokens;
     int total_tokens;
+    int draft_tokens=0;             ///< speculative decoding (local models): the tokens drafted
+    int draft_accepted_tokens=0;    ///< and those of them the model kept
 };
 
 inline void to_json(nlohmann::json &j, const Usage &u)
@@ -725,6 +746,11 @@ inline void to_json(nlohmann::json &j, const Usage &u)
         {"completion_tokens", u.completion_tokens},
         {"total_tokens", u.total_tokens}
     };
+    if (u.draft_tokens > 0)
+    {
+        j["draft_tokens"] = u.draft_tokens;
+        j["draft_accepted_tokens"] = u.draft_accepted_tokens;
+    }
 }
 
 inline void from_json(const nlohmann::json &j, Usage &u)
@@ -732,6 +758,8 @@ inline void from_json(const nlohmann::json &j, Usage &u)
     j.at("prompt_tokens").get_to(u.prompt_tokens);
     j.at("completion_tokens").get_to(u.completion_tokens);
     j.at("total_tokens").get_to(u.total_tokens);
+    if (j.contains("draft_tokens")) j.at("draft_tokens").get_to(u.draft_tokens);
+    if (j.contains("draft_accepted_tokens")) j.at("draft_accepted_tokens").get_to(u.draft_accepted_tokens);
 }
 
 /**

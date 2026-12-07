@@ -319,6 +319,8 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     response.usage.prompt_tokens=promptTokens;
     response.usage.completion_tokens=completionTokens;
     response.usage.total_tokens=promptTokens+completionTokens;
+    response.usage.draft_tokens=call.m_lastDraftTokens;
+    response.usage.draft_accepted_tokens=call.m_lastDraftAcceptedTokens;
     response.finishReason=reply.toolCalls.empty()?call.m_lastFinishReason:"tool_calls";
 
     // Record telemetry
@@ -332,6 +334,8 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     stats.totalTimeMs=totalTimeMs;
     stats.promptTimeMs=promptTimeMs;
     stats.generationTimeMs=generationTimeMs;
+    stats.draftTokens=call.m_lastDraftTokens;
+    stats.draftAcceptedTokens=call.m_lastDraftAcceptedTokens;
     stats.tokensPerSecond=totalTimeMs>0.0?(completionTokens/(totalTimeMs/1000.0)):0.0;
     stats.promptTokensPerSecond=promptTimeMs>0.0?(promptTokens/(promptTimeMs/1000.0)):0.0;
     stats.generationTokensPerSecond=generationTimeMs>0.0?(completionTokens/(generationTimeMs/1000.0)):0.0;
@@ -404,6 +408,8 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
         stats.totalTimeMs=totalTimeMs;
         stats.promptTimeMs=promptTimeMs;
         stats.generationTimeMs=generationTimeMs;
+        stats.draftTokens=call.m_lastDraftTokens;
+        stats.draftAcceptedTokens=call.m_lastDraftAcceptedTokens;
         stats.tokensPerSecond=totalTimeMs>0.0?(completionTokens/(totalTimeMs/1000.0)):0.0;
         stats.promptTokensPerSecond=promptTimeMs>0.0?(promptTokens/(promptTimeMs/1000.0)):0.0;
         stats.generationTokensPerSecond=generationTimeMs>0.0?(completionTokens/(generationTimeMs/1000.0)):0.0;
@@ -1155,6 +1161,8 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     generation->multimodal=multimodal&&multimodal->valid()?multimodal:nullptr;
     generation->cachePrompt=request.cache_prompt.value_or(false);
     generation->lora=loraSet(loras, loraScales);
+    generation->draftMax=request.speculative_n_max.value_or(-1);
+    generation->draftMin=request.speculative_n_min.value_or(0);
     generation->maxTokens=maxOutputTokens;
     generation->sampler=state->sampler.get();
     generation->shouldAbort=std::move(shouldAbort);
@@ -1211,6 +1219,8 @@ ErrorCode Llama::runInferenceWithTokens(SlotEngine &engine,
     completionTokens=generation->completionTokens();
     promptTimeMs=generation->promptTimeMs;
     generationTimeMs=generation->generationTimeMs;
+    m_lastDraftTokens=generation->draftTokens;
+    m_lastDraftAcceptedTokens=generation->acceptedTokens;
     if(code!=ErrorCode::Success)
     {
         m_lastErrorDetail=generation->errorDetail;
@@ -1303,6 +1313,8 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
         stats.totalTimeMs=totalTimeMs;
         stats.promptTimeMs=promptTimeMs;
         stats.generationTimeMs=generationTimeMs;
+        stats.draftTokens=call.m_lastDraftTokens;
+        stats.draftAcceptedTokens=call.m_lastDraftAcceptedTokens;
         stats.tokensPerSecond=totalTimeMs>0.0?(completionTokens/(totalTimeMs/1000.0)):0.0;
         stats.promptTokensPerSecond=promptTimeMs>0.0?(promptTokens/(promptTimeMs/1000.0)):0.0;
         stats.generationTokensPerSecond=generationTimeMs>0.0?(completionTokens/(generationTimeMs/1000.0)):0.0;

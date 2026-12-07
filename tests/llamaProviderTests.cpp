@@ -2969,6 +2969,48 @@ protected:
         return true;
     }
 
+    /// A model that speculates, and how.
+    struct Setup {
+        std::string name;
+        std::string model;
+        std::vector<std::string> types;
+        std::string draft;
+    };
+
+    /// Registers, linked into one models dir, the GGUFs of every setup whose
+    /// variables are set: n-gram on NOTHINK_MODEL_PATH, draft with
+    /// DRAFT_TARGET_MODEL_PATH and THINK_MODEL_PATH, mtp on MTP_MODEL_PATH.
+    std::vector<Setup> availableSetups()
+    {
+        std::filesystem::path dir=std::filesystem::temp_directory_path()/"arbiterai_speculative_setups";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        auto use=[&dir](const char *variable, const std::string &name)
+        {
+            std::filesystem::path file=modelFileFromEnv(variable);
+            if(file.empty())
+                return false;
+            std::filesystem::path link=dir/(name+".gguf");
+            std::filesystem::create_symlink(std::filesystem::absolute(file), link);
+            return registerModelFile(link, name, "test");
+        };
+
+        std::vector<Setup> setups;
+        if(use("NOTHINK_MODEL_PATH", "spec-ngram"))
+            setups.push_back({"ngram_cache", "spec-ngram", {"ngram_cache"}, ""});
+        if(!modelFileFromEnv("THINK_MODEL_PATH").empty()&&use("DRAFT_TARGET_MODEL_PATH", "spec-draft-target")
+            &&use("THINK_MODEL_PATH", "spec-draft"))
+            setups.push_back({"draft", "spec-draft-target", {"draft"}, "spec-draft"});
+        if(use("MTP_MODEL_PATH", "spec-mtp"))
+            setups.push_back({"mtp", "spec-mtp", {"mtp"}, ""});
+        return setups;
+    }
+
+    ErrorCode load(const Setup &setup, bool speculate, int slots=1)
+    {
+        return loadSpeculative(speculate?setup.types:std::vector<std::string>{"none"}, slots, setup.model, setup.draft);
+    }
+
     /// A code edit: the reply repeats most of the prompt, as n-gram lookup wants.
     CompletionRequest editRequest(const std::string &model=NOTHINK_MODEL_NAME) const
     {
@@ -3097,6 +3139,162 @@ TEST_F(LlamaSpeculativeTest, MtpOnAModelWithoutMtpLayersFailsTheLoad)
     EXPECT_EQ(error.summary, "Model 'speculative-target-test' has no MTP (multi-token prediction) layers: "
         "speculative type mtp needs a GGUF with them");
     EXPECT_FALSE(ModelRuntime::instance().getModelState(DraftTarget).has_value());
+}
+
+// The counts of drafted and kept tokens reach the response's usage, the
+// scheduler's job and telemetry.
+TEST_F(LlamaSpeculativeTest, TheDraftCountsReachTheResponseTheJobAndTelemetry)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadSpeculative({"ngram_cache"}), ErrorCode::Success);
+
+    LogCapture log;
+    CompletionResponse response;
+    ASSERT_EQ(ArbiterAI::instance().completion(editRequest(), response), ErrorCode::Success);
+    std::pair<int, int> logged=draftStats(log.text());
+    EXPECT_GT(logged.second, 0);
+    EXPECT_EQ(response.usage.draft_tokens, logged.first);
+    EXPECT_EQ(response.usage.draft_accepted_tokens, logged.second);
+    nlohmann::json usage=response.usage;
+    EXPECT_EQ(usage.value("draft_tokens", -1), logged.first);
+    EXPECT_EQ(usage.value("draft_accepted_tokens", -1), logged.second);
+
+    std::shared_ptr<InferenceJob> job=schedule(editRequest());
+    ASSERT_EQ(job->result, ErrorCode::Success);
+    EXPECT_EQ(job->draftTokens, logged.first);
+    EXPECT_EQ(job->draftAcceptedTokens, logged.second);
+
+    std::vector<InferenceStats> history=TelemetryCollector::instance().getHistory(std::chrono::minutes(5));
+    ASSERT_EQ(history.size(), 2u);
+    for(const InferenceStats &stats:history)
+    {
+        EXPECT_EQ(stats.draftTokens, logged.first);
+        EXPECT_EQ(stats.draftAcceptedTokens, logged.second);
+    }
+
+    // without speculation the counts are 0 and usage leaves them out
+    ASSERT_EQ(loadSpeculative({"none"}), ErrorCode::Success);
+    ASSERT_EQ(ArbiterAI::instance().completion(editRequest(), response), ErrorCode::Success);
+    EXPECT_EQ(response.usage.draft_tokens, 0);
+    EXPECT_FALSE(nlohmann::json(response.usage).contains("draft_tokens"));
+}
+
+// speculative.n_max and speculative.n_min of a request bound its drafts; the
+// output stays the model's own.
+TEST_F(LlamaSpeculativeTest, ARequestsNMaxAndNMinBoundItsDrafts)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadSpeculative({"ngram_cache"}), ErrorCode::Success);
+
+    CompletionResponse unbounded;
+    ASSERT_EQ(ArbiterAI::instance().completion(editRequest(), unbounded), ErrorCode::Success);
+    // ngram_cache drafts up to 8 tokens a step: more than one per generated token
+    ASSERT_GT(unbounded.usage.draft_tokens, unbounded.usage.completion_tokens);
+
+    CompletionRequest one=editRequest();
+    one.speculative_n_max=1;
+    CompletionResponse capped;
+    ASSERT_EQ(ArbiterAI::instance().completion(one, capped), ErrorCode::Success);
+    EXPECT_EQ(capped.text, unbounded.text);
+    EXPECT_GT(capped.usage.draft_tokens, 0);
+    EXPECT_LE(capped.usage.draft_tokens, capped.usage.completion_tokens);
+
+    CompletionRequest none=editRequest();
+    none.speculative_n_max=0;
+    CompletionResponse off;
+    ASSERT_EQ(ArbiterAI::instance().completion(none, off), ErrorCode::Success);
+    EXPECT_EQ(off.text, unbounded.text);
+    EXPECT_EQ(off.usage.draft_tokens, 0);
+
+    CompletionRequest longer=editRequest();
+    longer.speculative_n_min=9;
+    CompletionResponse dropped;
+    ASSERT_EQ(ArbiterAI::instance().completion(longer, dropped), ErrorCode::Success);
+    EXPECT_EQ(dropped.text, unbounded.text);
+    EXPECT_EQ(dropped.usage.draft_tokens, 0);
+}
+
+// Four requests at once on four slots: each writes what the model writes
+// alone, and each speculates.
+TEST_F(LlamaSpeculativeTest, OnFourSlotsEachRequestWritesWhatTheModelWritesAlone)
+{
+    std::vector<Setup> setups=availableSetups();
+    if(setups.empty())
+        GTEST_SKIP()<<"none of NOTHINK_MODEL_PATH, DRAFT_TARGET_MODEL_PATH+THINK_MODEL_PATH, MTP_MODEL_PATH set";
+
+    for(const Setup &setup:setups)
+    {
+        ASSERT_EQ(load(setup, false, 4), ErrorCode::Success)<<setup.name;
+        CompletionResponse alone;
+        ASSERT_EQ(ArbiterAI::instance().completion(editRequest(setup.model), alone), ErrorCode::Success)<<setup.name;
+
+        ASSERT_EQ(load(setup, true, 4), ErrorCode::Success)<<setup.name;
+        std::vector<CompletionResponse> responses(4);
+        std::vector<ErrorCode> results(4, ErrorCode::Success);
+        std::vector<std::thread> threads;
+        for(size_t i=0; i<responses.size(); ++i)
+        {
+            threads.emplace_back([&, i]()
+            {
+                results[i]=ArbiterAI::instance().completion(editRequest(setup.model), responses[i]);
+            });
+        }
+        for(std::thread &thread:threads)
+            thread.join();
+
+        std::set<int> slotsUsed;
+        for(size_t i=0; i<responses.size(); ++i)
+        {
+            ASSERT_EQ(results[i], ErrorCode::Success)<<setup.name<<" #"<<i;
+            EXPECT_EQ(responses[i].text, alone.text)<<setup.name<<" #"<<i;
+            EXPECT_EQ(responses[i].reasoningContent, alone.reasoningContent)<<setup.name<<" #"<<i;
+            EXPECT_GT(responses[i].usage.draft_accepted_tokens, 0)<<setup.name<<" #"<<i;
+        }
+        std::cout<<setup.name<<" on 4 slots: kept "<<responses[0].usage.draft_accepted_tokens<<" of "
+            <<responses[0].usage.draft_tokens<<" drafted tokens (first request)"<<std::endl;
+    }
+}
+
+// A json_schema's grammar constrains the drafts' verification as it does the
+// model alone: the reply is the same, and valid JSON of the schema.
+TEST_F(LlamaSpeculativeTest, WithAJsonSchemaEachSetupWritesWhatTheModelWritesAlone)
+{
+    std::vector<Setup> setups=availableSetups();
+    if(setups.empty())
+        GTEST_SKIP()<<"none of NOTHINK_MODEL_PATH, DRAFT_TARGET_MODEL_PATH+THINK_MODEL_PATH, MTP_MODEL_PATH set";
+
+    const nlohmann::json schema={
+        {"type", "object"},
+        {"properties", {{"function", {{"type", "string"}}}, {"renamed", {{"type", "array"}, {"items", {{"type", "string"}}}}}}},
+        {"required", {"function", "renamed"}}
+    };
+    for(const Setup &setup:setups)
+    {
+        CompletionRequest request=editRequest(setup.model);
+        request.messages={{"user", "Rename the variable `total` to `paid_total` in this Python function. Reply with JSON: "
+            "\"function\" is the whole new function, \"renamed\" the names you changed.\n```python\n"+SPECULATIVE_CODE+"```"}};
+        request.json_schema=schema;
+        request.max_tokens=400;
+
+        ASSERT_EQ(load(setup, false), ErrorCode::Success)<<setup.name;
+        CompletionResponse alone;
+        ASSERT_EQ(ArbiterAI::instance().completion(request, alone), ErrorCode::Success)<<setup.name;
+
+        ASSERT_EQ(load(setup, true), ErrorCode::Success)<<setup.name;
+        CompletionResponse speculated;
+        ASSERT_EQ(ArbiterAI::instance().completion(request, speculated), ErrorCode::Success)<<setup.name;
+        EXPECT_EQ(speculated.text, alone.text)<<setup.name;
+        EXPECT_GT(speculated.usage.draft_accepted_tokens, 0)<<setup.name;
+        std::cout<<setup.name<<" with a json_schema: kept "<<speculated.usage.draft_accepted_tokens<<" of "
+            <<speculated.usage.draft_tokens<<" drafted tokens"<<std::endl;
+
+        nlohmann::json reply=nlohmann::json::parse(speculated.text, nullptr, false);
+        ASSERT_FALSE(reply.is_discarded())<<setup.name<<": "<<speculated.text;
+        EXPECT_TRUE(reply.contains("function")&&reply["function"].is_string())<<setup.name<<": "<<speculated.text;
+        EXPECT_TRUE(reply.contains("renamed")&&reply["renamed"].is_array())<<setup.name<<": "<<speculated.text;
+    }
 }
 
 } // namespace arbiterAI

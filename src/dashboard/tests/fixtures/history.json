@@ -107,7 +107,9 @@
     "prompt_tokens_per_second": 810.0,
     "generation_tokens_per_second": 41.0,
     "latency_ms": 360.0,
-    "cancelled": false
+    "cancelled": false,
+    "draft_tokens": 0,
+    "draft_accepted_tokens": 0
   },
   {
     "job_id": 111,
@@ -117,6 +119,8 @@
     "prompt_tokens_per_second": 811.0,
     "generation_tokens_per_second": 41.1,
     "latency_ms": 361.0,
-    "cancelled": true
+    "cancelled": true,
+    "draft_tokens": 120,
+    "draft_accepted_tokens": 84
   }
 ]
