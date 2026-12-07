@@ -87,6 +87,9 @@ struct LoraAdapterConfig {
     double scale=1.0; // the scale requests get unless they give one
 };
 
+/// \p adapters as a config's lora_adapters.
+nlohmann::json loraAdaptersToJson(const std::vector<LoraAdapterConfig> &adapters);
+
 struct Pricing
 {
     double prompt_token_cost=0.0;

@@ -33,6 +33,10 @@ struct StartupModel {
     nlohmann::json runtimeOptions=nlohmann::json::object();
     std::vector<int> devices;
     std::string apiFormat;
+    /// the model's lora_adapters, from its startup option; saved to the
+    /// model config (not the startup entry) once edited
+    nlohmann::json loraAdapters=nlohmann::json::array();
+    bool loraEdited=false;
     /// the panel's handle for the entry while it is edited; not saved
     uint64_t id=0;
 
@@ -52,7 +56,8 @@ struct ContextFit {
 ContextFit contextFit(const nlohmann::json &option, double vramMb);
 
 /// The Config tab (the old Configuration page): the startup models, each with
-/// its model and variant, context size, compute devices, API format and
+/// its model and variant, context size, compute devices, API format, LoRA
+/// adapters (the model config's lora_adapters and their default scales) and
 /// runtime options (one row per option of /api/runtime-options), saved to
 /// /api/server/config and loaded at once; the VRAM overrides; and
 /// the update settings (UpdateSettings).
@@ -78,8 +83,10 @@ public:
     void addModel();
     /// the model is unloaded and the config saved without it
     void removeModel(size_t index);
-    /// PUT /api/models/config (api_format), PUT /api/server/config, then
-    /// POST /api/models/<model>/load; each step's outcome in the entry's status
+    /// PUT /api/models/config (api_format); with edited adapters, the model's
+    /// config (GET /api/models/config/<model>) with them, PUT back; PUT
+    /// /api/server/config, then POST /api/models/<model>/load; each step's
+    /// outcome in the entry's status
     void saveAndLoad(size_t index);
     /// the edited entries as PUT /api/server/config takes them
     nlohmann::json configBody() const;
@@ -92,6 +99,12 @@ public:
     /// the value as text, stored as the catalog's type. \return why \p value
     /// is not valid ("a whole number"), empty when it was stored
     std::string setRuntimeOption(size_t index, const std::string &option, const std::string &value);
+    /// a new adapter (scale 1) at the end of the entry's list
+    void addLoraAdapter(size_t index);
+    void removeLoraAdapter(size_t index, size_t adapter);
+    /// \p field "name", "filename", "url" or "scale" of an adapter. \return
+    /// why \p value is not valid ("a number"), empty when it was stored
+    std::string setLoraField(size_t index, size_t adapter, const std::string &field, const std::string &value);
 
     const std::vector<StartupModel> &models() const { return m_models; }
     const std::vector<nlohmann::json> &options() const { return m_options; }
@@ -119,6 +132,15 @@ public:
         std::map<std::string, gweni::controls::TextBox *> runtimeFields;
         /// "Loading..." or why the catalog is missing; null with the rows
         gweni::controls::Label *runtimeNote=nullptr;
+        struct LoraRow {
+            gweni::controls::TextBox *name=nullptr;
+            gweni::controls::TextBox *filename=nullptr;
+            gweni::controls::TextBox *url=nullptr;
+            gweni::controls::TextBox *scale=nullptr;
+            gweni::controls::Button *remove=nullptr;
+        };
+        std::vector<LoraRow> lora;
+        gweni::controls::Button *addLora=nullptr;
     };
     const std::vector<Entry> &entries() const { return m_entries; }
     gweni::controls::Button *addButton() const { return m_add; }
@@ -138,6 +160,10 @@ private:
     const nlohmann::json *findCatalogOption(const std::string &name) const;
     /// the row of catalog \p option for entry \p index; \return its height
     int addRuntimeRow(Entry &view, size_t index, const nlohmann::json &option);
+    /// the entry's LoRA adapter rows and their add button; \return their height
+    int addLoraRows(Entry &view, size_t index);
+    /// the edited adapters into the model's config; \p done with the outcome
+    void saveLora(const StartupModel &entry, std::function<void(bool ok, const std::string &error)> done);
     /// the devices' VRAM, or every GPU's with none chosen
     double devicesVram(const StartupModel &entry) const;
     void renderModels();

@@ -118,6 +118,18 @@
           "job_id": null,
           "tokens_used": 0
         }
+      ],
+      "lora_adapters": [
+        {
+          "id": 0,
+          "name": "shakespeare",
+          "scale": 0.75
+        },
+        {
+          "id": 1,
+          "name": "sql-assistant",
+          "scale": 0.0
+        }
       ]
     },
     {

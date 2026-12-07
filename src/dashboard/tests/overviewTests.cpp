@@ -227,6 +227,17 @@ TEST_F(OverviewTest, SlotsTableShowsEachSlotOfTheLoadedModels)
     EXPECT_TRUE(slots->getRow(2)->getCell(2)->getTextColor()==palette::muted);
 }
 
+TEST_F(OverviewTest, LoraTableShowsEachAdapterOfTheLoadedModelsAndItsScale)
+{
+    start();
+    gweni::controls::DataTable *lora=overview().loraTable();
+    ASSERT_EQ(lora->rowCount(), 2);
+    EXPECT_EQ(rowCells(lora, 0), std::vector<std::string>({"gpt-oss-120b", "#0", "shakespeare", "0.75"}));
+    EXPECT_EQ(rowCells(lora, 1), std::vector<std::string>({"gpt-oss-120b", "#1", "sql-assistant", "0 (off)"}));
+    EXPECT_TRUE(lora->getRow(0)->getCell(3)->getTextColor()==palette::good);
+    EXPECT_TRUE(lora->getRow(1)->getCell(3)->getTextColor()==palette::muted);
+}
+
 TEST_F(OverviewTest, ModelActionEncodesTheName)
 {
     start();
@@ -305,6 +316,10 @@ TEST_F(OverviewTest, WritesTheWholeOverview)
 {
     start();
     shot("overview-top");
+    // the parallel slots and LoRA adapters cards
+    overview().scroll()->setVerticalScrollOffset(660);
+    frames(2);
+    shot("overview-middle");
     overview().scroll()->scrollToBottom();
     frames(2);
     shot("overview-bottom");

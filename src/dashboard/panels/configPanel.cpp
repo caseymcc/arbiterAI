@@ -605,7 +605,7 @@ void ConfigPanel::saveAndLoad(size_t index)
     };
 
     // the catalog's api_format first (its outcome is not checked, as before)
-    m_data.putJson("/api/models/config", {{"model", entry.model}, {"api_format", entry.apiFormat}}, [this, entry, id, finish](const Response &)
+    auto saveConfig=[this, entry, id, finish]()
     {
         saveAll([this, entry, id, finish](bool ok, const std::string &error)
         {
@@ -626,6 +626,53 @@ void ConfigPanel::saveAndLoad(size_t index)
                 else
                     finish("Model loaded successfully.", palette::good);
             });
+        });
+    };
+    m_data.putJson("/api/models/config", {{"model", entry.model}, {"api_format", entry.apiFormat}}, [this, entry, finish, saveConfig](const Response &)
+    {
+        if(!entry.loraEdited)
+        {
+            saveConfig();
+            return;
+        }
+        saveLora(entry, [finish, saveConfig](bool ok, const std::string &error)
+        {
+            if(ok)
+                saveConfig();
+            else
+                finish("Failed to save the LoRA adapters: "+error, palette::bad);
+        });
+    });
+}
+
+void ConfigPanel::saveLora(const StartupModel &entry, std::function<void(bool ok, const std::string &error)> done)
+{
+    for(size_t i=0; i<entry.loraAdapters.size(); ++i)
+    {
+        const nlohmann::json &lora=entry.loraAdapters[i];
+        if(!lora.contains("download") || text(lora["download"], "filename").empty())
+        {
+            done(false, "adapter "+std::to_string(i)+" has no file name");
+            return;
+        }
+    }
+    // the whole config back with the new list, as the server validates a whole entry
+    const nlohmann::json adapters=entry.loraAdapters;
+    m_data.getJson("/api/models/config/"+urlEncode(entry.model), [this, adapters, done](const Response &response)
+    {
+        if(!response.ok || !response.json.is_object())
+        {
+            done(false, response.error.empty()?"the model's config is unavailable":response.error);
+            return;
+        }
+        nlohmann::json config=response.json;
+        if(adapters.empty())
+            config.erase("lora_adapters");
+        else
+            config["lora_adapters"]=adapters;
+        m_data.putJson("/api/models/config", config, [done](const Response &saved)
+        {
+            done(saved.ok, saved.error);
         });
     });
 }
@@ -648,6 +695,10 @@ void ConfigPanel::selectModel(size_t index, const std::string &model, const std:
     {
         entry.apiFormat.clear();
     }
+    const nlohmann::json *chosen=findOption(model, variant);
+    entry.loraAdapters=chosen && chosen->contains("lora_adapters") && (*chosen)["lora_adapters"].is_array()
+        ?(*chosen)["lora_adapters"]:nlohmann::json::array();
+    entry.loraEdited=false;
     renderModels();
 }
 
@@ -681,6 +732,55 @@ void ConfigPanel::setApiFormat(size_t index, const std::string &format)
 {
     if(index<m_models.size())
         m_models[index].apiFormat=format;
+}
+
+void ConfigPanel::addLoraAdapter(size_t index)
+{
+    if(index>=m_models.size())
+        return;
+    m_models[index].loraAdapters.push_back({{"name", ""}, {"download", {{"url", ""}, {"filename", ""}}}, {"scale", 1.0}});
+    m_models[index].loraEdited=true;
+    renderModels();
+}
+
+void ConfigPanel::removeLoraAdapter(size_t index, size_t adapter)
+{
+    if(index>=m_models.size() || adapter>=m_models[index].loraAdapters.size())
+        return;
+    m_models[index].loraAdapters.erase(adapter);
+    m_models[index].loraEdited=true;
+    renderModels();
+}
+
+std::string ConfigPanel::setLoraField(size_t index, size_t adapter, const std::string &field, const std::string &value)
+{
+    if(index>=m_models.size() || adapter>=m_models[index].loraAdapters.size())
+        return "no such adapter";
+    nlohmann::json &lora=m_models[index].loraAdapters[adapter];
+    if(field=="scale")
+    {
+        char *end=nullptr;
+        const double parsed=std::strtod(value.c_str(), &end);
+        if(value.empty() || *end!='\0')
+            return "a number";
+        lora["scale"]=parsed;
+    }
+    else if(field=="name")
+    {
+        lora["name"]=value;
+    }
+    else if(field=="filename" || field=="url")
+    {
+        if(!lora.contains("download") || !lora["download"].is_object())
+            lora["download"]=nlohmann::json::object();
+        lora["download"][field]=value;
+    }
+    else
+    {
+        return "not an adapter field";
+    }
+    m_models[index].loraEdited=true;
+    return std::string();
 }
 
 std::string ConfigPanel::setRuntimeOption(size_t index, const std::string &option, const std::string &value)
@@ -981,6 +1081,8 @@ void ConfigPanel::renderModels()
         addLine(view.box, "Harmony: the server parses the model's channel tags and converts the output to the OpenAI format.", LabelHeight);
         height+=RowHeight+2+LabelHeight;
 
+        height+=addLoraRows(view, i);
+
         addLine(view.box, "Runtime Options", LabelHeight);
         height+=LabelHeight;
         if(m_catalog.empty())
@@ -1018,6 +1120,94 @@ void ConfigPanel::renderModels()
     m_list->setHeight(listHeight);
     m_listHeight=listHeight;
     layoutContent();
+}
+
+int ConfigPanel::addLoraRows(Entry &view, size_t index)
+{
+    StartupModel &entry=m_models[index];
+    const nlohmann::json *option=findOption(entry.model, entry.variant);
+    // local models only: an adapter is a llama.cpp file
+    if(!option || text(*option, "provider")!="llama")
+        return 0;
+    if(!entry.loraEdited)
+    {
+        entry.loraAdapters=option->contains("lora_adapters") && (*option)["lora_adapters"].is_array()
+            ?(*option)["lora_adapters"]:nlohmann::json::array();
+    }
+
+    gweni::controls::Base *header=view.box->newChild<gweni::controls::Base>();
+    header->setDock(gweni::DockPosition::Top);
+    header->setHeight(RowHeight);
+    header->setMargin(gweni::Margin(0, 4, 0, 1));
+    gweni::controls::Label *title=header->newChild<gweni::controls::Label>();
+    title->setText("LoRA Adapters (default scales; a request's lora field or the Overview's live scales override them)");
+    title->setTextColor(palette::muted);
+    title->setDock(gweni::DockPosition::Center);
+    view.addLora=header->newChild<gweni::controls::Button>();
+    view.addLora->setText("+ Add Adapter");
+    view.addLora->setDock(gweni::DockPosition::Right);
+    fixWidth(view.addLora, 110);
+    view.addLora->onPressCaller.addCallback(view.addLora, [this, index](gweni::event::Handler &, gweni::event::Info) { addLoraAdapter(index); });
+    int height=RowHeight+5;
+
+    if(entry.loraAdapters.empty())
+    {
+        addLine(view.box, "No LoRA adapters.", LabelHeight);
+        return height+LabelHeight;
+    }
+
+    for(size_t a=0; a<entry.loraAdapters.size(); ++a)
+    {
+        const nlohmann::json &lora=entry.loraAdapters[a];
+        const nlohmann::json download=lora.contains("download") && lora["download"].is_object()?lora["download"]:nlohmann::json::object();
+        Entry::LoraRow row;
+
+        gweni::controls::Base *top=view.box->newChild<gweni::controls::Base>();
+        top->setDock(gweni::DockPosition::Top);
+        top->setHeight(RowHeight);
+        top->setMargin(gweni::Margin(0, 1, 0, 1));
+        gweni::controls::Label *label=top->newChild<gweni::controls::Label>();
+        label->setText("Adapter id "+std::to_string(a));
+        label->setTextColor(palette::accent);
+        label->setDock(gweni::DockPosition::Left);
+        fixWidth(label, 170);
+        row.remove=top->newChild<gweni::controls::Button>();
+        row.remove->setText("Remove");
+        row.remove->setTextColor(palette::bad);
+        row.remove->setDock(gweni::DockPosition::Right);
+        fixWidth(row.remove, 80);
+        row.remove->onPressCaller.addCallback(row.remove, [this, index, a](gweni::event::Handler &, gweni::event::Info) { removeLoraAdapter(index, a); });
+        row.name=top->newChild<gweni::controls::TextBox>();
+        row.name->setDock(gweni::DockPosition::Center);
+        row.name->setMargin(gweni::Margin(0, 0, 6, 0));
+        row.name->setText(text(lora, "name"));
+        row.name->setPlaceholder("Name (default: the file name)");
+
+        row.filename=addField(view.box, "  File", text(download, "filename"));
+        row.filename->setPlaceholder("adapter.gguf, in the models directory");
+        row.url=addField(view.box, "  Download URL", text(download, "url"));
+        row.url->setPlaceholder("None: the file is provided locally");
+        row.scale=addField(view.box, "  Default Scale", formatNumber(lora.contains("scale") && lora["scale"].is_number()?lora["scale"].get<double>():1.0));
+        row.scale->setToolTipText("The scale requests apply the adapter at; 0 leaves it out.");
+
+        const std::vector<std::pair<std::string, gweni::controls::TextBox *>> fields={
+            {"name", row.name}, {"filename", row.filename}, {"url", row.url}, {"scale", row.scale}};
+        for(const auto &[field, box]:fields)
+        {
+            const gweni::Color normal=box->getTextColor();
+            gweni::controls::TextBox *target=box;
+            const std::string name=field;
+            box->onTextChangedCaller.addCallback(box, [this, index, a, target, name, normal](gweni::event::Handler &, gweni::event::Info)
+            {
+                const std::string error=setLoraField(index, a, name, target->getText());
+                target->setTextColor(error.empty()?normal:palette::bad);
+                target->setToolTipText(error.empty()?std::string():"The "+name+" must be "+error);
+            });
+        }
+        view.lora.push_back(row);
+        height+=4*(RowHeight+2);
+    }
+    return height;
 }
 
 int ConfigPanel::addRuntimeRow(Entry &view, size_t index, const nlohmann::json &option)

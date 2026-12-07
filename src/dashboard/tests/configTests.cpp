@@ -189,6 +189,82 @@ TEST_F(ConfigTest, SaveAndLoadSavesTheConfigThenLoadsTheModel)
     shot("config-saved");
 }
 
+TEST_F(ConfigTest, LoraAdaptersShowWithTheirDefaultScales)
+{
+    start("/dashboard/config");
+    const ConfigPanel::Entry &first=config().entries()[0];
+    ASSERT_EQ(first.lora.size(), 2u);
+    EXPECT_EQ(first.lora[0].name->getText(), "shakespeare");
+    EXPECT_EQ(first.lora[0].filename->getText(), "moe_shakespeare15M.gguf");
+    EXPECT_EQ(first.lora[0].url->getText(), "https://huggingface.co/ggml-org/stories15M_MOE/resolve/main/moe_shakespeare15M.gguf");
+    EXPECT_EQ(first.lora[0].scale->getText(), "1");
+    EXPECT_EQ(first.lora[1].name->getText(), "sql-assistant");
+    EXPECT_EQ(first.lora[1].url->getText(), "");
+    EXPECT_EQ(first.lora[1].scale->getText(), "0.5");
+
+    // a local model without adapters can add one
+    const ConfigPanel::Entry &second=config().entries()[1];
+    EXPECT_TRUE(second.lora.empty());
+    ASSERT_NE(second.addLora, nullptr);
+    // below the fold for a click: the button's handler
+    config().addLoraAdapter(1);
+    ASSERT_EQ(config().entries()[1].lora.size(), 1u);
+    EXPECT_EQ(config().entries()[1].lora[0].scale->getText(), "1");
+    EXPECT_TRUE(config().models()[1].loraEdited);
+}
+
+TEST_F(ConfigTest, EditedLoraAdaptersAreSavedIntoTheModelConfig)
+{
+    const nlohmann::json modelConfig={{"model", "gpt-oss-120b"}, {"provider", "llama"}, {"ranking", 80},
+        {"lora_adapters", loadFixture("startupOptionsVulkan.json")["options"][0]["lora_adapters"]}};
+    ok("/api/models/config/gpt-oss-120b", "GET", modelConfig);
+    ok("/api/models/config", "PUT");
+    ok("/api/server/config", "PUT", loadFixture("serverConfig.json"));
+    ok("/api/models/gpt-oss-120b/load", "POST", {{"status", "loaded"}});
+    start("/dashboard/config");
+    ASSERT_EQ(config().entries()[0].lora.size(), 2u);
+
+    config().entries()[0].lora[0].scale->setText("0.25");
+    frames(2);
+    click(config().entries()[0].lora[1].remove);
+    click(config().entries()[0].addLora);
+    ASSERT_EQ(config().entries()[0].lora.size(), 2u);
+    config().entries()[0].lora[1].filename->setText("new.gguf");
+    frames(2);
+    click(config().entries()[0].save);
+
+    EXPECT_EQ(writes(), std::vector<std::string>({"PUT /api/models/config", "PUT /api/models/config", "PUT /api/server/config",
+        "POST /api/models/gpt-oss-120b/load"}));
+    // the whole config, with the edited list
+    nlohmann::json expected=modelConfig;
+    expected["lora_adapters"]=nlohmann::json::array({modelConfig["lora_adapters"][0],
+        {{"name", ""}, {"download", {{"url", ""}, {"filename", "new.gguf"}}}, {"scale", 1.0}}});
+    expected["lora_adapters"][0]["scale"]=0.25;
+    ASSERT_NE(lastBody("PUT", "/api/models/config"), nullptr);
+    EXPECT_EQ(*lastBody("PUT", "/api/models/config"), expected);
+    // the adapters are the model's, not the startup entry's
+    EXPECT_FALSE((*lastBody("PUT", "/api/server/config"))["startup_models"][0].contains("lora_adapters"));
+    EXPECT_EQ(config().entries()[0].status->getText(), "Model loaded successfully.");
+}
+
+TEST_F(ConfigTest, AnInvalidLoraScaleIsNotStoredAndAnAdapterWithoutAFileIsNotSaved)
+{
+    ok("/api/models/config", "PUT");
+    start("/dashboard/config");
+    ASSERT_FALSE(config().entries()[0].lora.empty());
+    gweni::controls::TextBox *scale=config().entries()[0].lora[0].scale;
+    scale->setText("half");
+    frames(2);
+    EXPECT_TRUE(scale->getTextColor()==palette::bad);
+    EXPECT_EQ(config().models()[0].loraAdapters[0]["scale"], 1.0);
+
+    click(config().entries()[0].addLora);
+    click(config().entries()[0].save);
+    EXPECT_EQ(writes(), std::vector<std::string>({"PUT /api/models/config"}));
+    EXPECT_EQ(config().entries()[0].status->getText(), "Failed to save the LoRA adapters: adapter 2 has no file name");
+    EXPECT_TRUE(config().entries()[0].status->getTextColor()==palette::bad);
+}
+
 TEST_F(ConfigTest, ReasoningBudgetShowsTheSavedPreset)
 {
     start("/dashboard/config");

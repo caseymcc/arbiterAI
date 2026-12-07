@@ -14,6 +14,7 @@ namespace
 
 const int TopRowHeight=150;
 const int TableHeight=170;
+const int LoraTableHeight=110;
 
 std::string heapToolTip(const nlohmann::json &gpu)
 {
@@ -114,7 +115,7 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
 
     gweni::controls::Base *content=m_scroll->newChild<gweni::controls::Base>();
     content->setDock(gweni::DockPosition::Top);
-    content->setHeight(TopRowHeight+12+170+12+TableHeight+40+12+TableHeight+40+12+TableHeight+60+12+TableHeight+40);
+    content->setHeight(TopRowHeight+12+170+12+TableHeight+40+12+TableHeight+40+12+LoraTableHeight+40+12+TableHeight+60+12+TableHeight+40);
 
     gweni::controls::Base *topRow=content->newChild<gweni::controls::Base>();
     topRow->setDock(gweni::DockPosition::Top);
@@ -162,6 +163,10 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
     gweni::controls::Base *slots=addCard(content, "PARALLEL SLOTS", gweni::DockPosition::Top, 0, TableHeight+40);
     m_slots=addTable(slots, TableHeight, {{"Model", 200}, {"Slot", 60}, {"State", 100}, {"Job", 80}, {"Tokens", 100}});
     setRows(m_slots, {}, "No slots");
+
+    gweni::controls::Base *lora=addCard(content, "LORA ADAPTERS", gweni::DockPosition::Top, 0, LoraTableHeight+40);
+    m_lora=addTable(lora, LoraTableHeight, {{"Model", 200}, {"Id", 60}, {"Adapter", 300}, {"Scale", 100}});
+    setRows(m_lora, {}, "No LoRA adapters loaded");
 
     gweni::controls::Base *requests=addCard(content, "ACTIVE REQUESTS", gweni::DockPosition::Top, 0, TableHeight+60);
     m_downloads=requests->newChild<gweni::controls::Base>();
@@ -476,6 +481,7 @@ void OverviewPanel::renderModels(const nlohmann::json &models)
     m_shownModels=shown;
 
     renderSlots(models);
+    renderLora(models);
     m_models->clear();
     if(models.empty())
     {
@@ -565,6 +571,27 @@ void OverviewPanel::renderSlots(const nlohmann::json &models)
     setRows(m_slots, rows, "No slots");
     for(int i=0; i<static_cast<int>(rows.size()); ++i)
         m_slots->getRow(i)->getCell(2)->setTextColor(colors[i]);
+}
+
+void OverviewPanel::renderLora(const nlohmann::json &models)
+{
+    std::vector<std::vector<std::string>> rows;
+    std::vector<bool> off;
+    for(const nlohmann::json &model:models)
+    {
+        if(!model.is_object() || !model.contains("lora_adapters") || !model["lora_adapters"].is_array())
+            continue;
+        for(const nlohmann::json &adapter:model["lora_adapters"])
+        {
+            const double scale=number(adapter, "scale");
+            rows.push_back({text(model, "model"), "#"+formatFixed(number(adapter, "id"), 0), text(adapter, "name"),
+                scale==0.0?"0 (off)":formatFixed(scale, 2)});
+            off.push_back(scale==0.0);
+        }
+    }
+    setRows(m_lora, rows, "No LoRA adapters loaded");
+    for(int i=0; i<static_cast<int>(rows.size()); ++i)
+        m_lora->getRow(i)->getCell(3)->setTextColor(off[i]?palette::muted:palette::good);
 }
 
 bool OverviewPanel::reportFailure(const Response &response, const std::string &what)

@@ -357,6 +357,8 @@ nlohmann::json buildStartupOptionJson(
         {"sort_rank", startupCompatibilitySortRank("cloud")},
         {"api_format", model.apiFormat}
     };
+    if(!model.loraAdapters.empty())
+        option["lora_adapters"]=loraAdaptersToJson(model.loraAdapters);
 
     if(model.variants.empty())
     {
@@ -888,6 +890,20 @@ nlohmann::json loadedModelToJson(const LoadedModel &m)
             });
         }
         j["slots"]=slots;
+    }
+
+    if(!m.loraAdapters.empty())
+    {
+        nlohmann::json adapters=nlohmann::json::array();
+        for(size_t i=0; i<m.loraAdapters.size(); ++i)
+        {
+            adapters.push_back({
+                {"id", static_cast<int>(i)},
+                {"name", m.loraAdapters[i].name},
+                {"scale", m.loraAdapters[i].scale}
+            });
+        }
+        j["lora_adapters"]=adapters;
     }
 
     return j;

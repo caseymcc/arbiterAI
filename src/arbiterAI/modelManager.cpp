@@ -124,6 +124,22 @@ int64_t ModelInfo::expectedDownloadBytes(const ModelVariant &variant) const
     return bytes;
 }
 
+nlohmann::json loraAdaptersToJson(const std::vector<LoraAdapterConfig> &adapters)
+{
+    nlohmann::json list=nlohmann::json::array();
+    for(const LoraAdapterConfig &lora:adapters)
+    {
+        nlohmann::json dl={{"url", lora.download.url}, {"filename", lora.download.filename}};
+        if(!lora.download.sha256.empty())
+            dl["sha256"]=lora.download.sha256;
+        nlohmann::json lj={{"name", lora.name}, {"download", dl}, {"scale", lora.scale}};
+        if(lora.fileSizeMb>0)
+            lj["file_size_mb"]=lora.fileSizeMb;
+        list.push_back(lj);
+    }
+    return list;
+}
+
 std::string ModelVariant::getPrimaryFilename() const
 {
     if(!files.empty())
@@ -1215,18 +1231,7 @@ nlohmann::json ModelManager::modelInfoToJson(const ModelInfo &info)
 
     if(!info.loraAdapters.empty())
     {
-        nlohmann::json adapters=nlohmann::json::array();
-        for(const LoraAdapterConfig &lora:info.loraAdapters)
-        {
-            nlohmann::json dl={{"url", lora.download.url}, {"filename", lora.download.filename}};
-            if(!lora.download.sha256.empty())
-                dl["sha256"]=lora.download.sha256;
-            nlohmann::json lj={{"name", lora.name}, {"download", dl}, {"scale", lora.scale}};
-            if(lora.fileSizeMb>0)
-                lj["file_size_mb"]=lora.fileSizeMb;
-            adapters.push_back(lj);
-        }
-        j["lora_adapters"]=adapters;
+        j["lora_adapters"]=loraAdaptersToJson(info.loraAdapters);
     }
 
     if(info.defaultContext>0)
