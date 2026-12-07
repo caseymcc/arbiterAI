@@ -4,6 +4,7 @@
 #include <common.h>
 #include <speculative.h>
 #include <llama.h>
+#include <gguf.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -92,7 +93,22 @@ bool speculationUsesMtp(const RuntimeOptions &options)
 bool ggufHasMtpLayers(const std::string &path)
 {
     const std::vector<common_speculative_type> types=common_speculative_types_from_gguf(path);
-    return std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP)!=types.end();
+    if(!types.empty())
+        return std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP)!=types.end();
+
+    // a split model's primary shard has the metadata, but its MTP tensors
+    // are in the shard that holds the last block
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(
+        gguf_init_from_file(path.c_str(), {true, nullptr}), gguf_free);
+    if(!metadata)
+        return false;
+    const int64_t arch=gguf_find_key(metadata.get(), "general.architecture");
+    if(arch<0||gguf_get_kv_type(metadata.get(), arch)!=GGUF_TYPE_STRING)
+        return false;
+    const std::string key=std::string(gguf_get_val_str(metadata.get(), arch))+".nextn_predict_layers";
+    const int64_t layers=gguf_find_key(metadata.get(), key.c_str());
+    return layers>=0&&gguf_get_kv_type(metadata.get(), layers)==GGUF_TYPE_UINT32
+        &&gguf_get_val_u32(metadata.get(), layers)>0;
 }
 
 int speculativeRollbackCells(const RuntimeOptions &options)

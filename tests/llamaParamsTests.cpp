@@ -1,9 +1,12 @@
 #include "arbiterAI/llamaParams.h"
+#include "arbiterAI/llamaSpeculative.h"
 #include <gtest/gtest.h>
 #include <ggml.h>
+#include <gguf.h>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <regex>
 #include <thread>
 
@@ -121,6 +124,47 @@ TEST(LlamaParamsTest, EachParallelSlotGetsTheContextOfARequest)
     EXPECT_TRUE(four.kv_unified);
     options.kvUnified=false;
     EXPECT_FALSE(buildContextParams(options, 4096).kv_unified);
+}
+
+TEST(LlamaParamsTest, MtpDetectionReadsASplitModelsPrimaryMetadata)
+{
+    const std::filesystem::path dir=std::filesystem::temp_directory_path()/"arbiterai_mtp_split_gguf";
+    std::filesystem::create_directories(dir);
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() { std::filesystem::remove_all(dir); }
+    } cleanup{dir};
+    const std::filesystem::path shards[]={dir/"model-00001-of-00002.gguf", dir/"model-00002-of-00002.gguf"};
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> tensors(
+        ggml_init({ggml_tensor_overhead(), nullptr, true}), ggml_free);
+    ASSERT_NE(tensors, nullptr);
+    ggml_tensor *mtp=ggml_new_tensor_2d(tensors.get(), GGML_TYPE_F32, 1, 1);
+    ggml_set_name(mtp, "blk.2.nextn.eh_proj.weight");
+    auto writeShards=[&](uint32_t layers)
+    {
+        for(uint16_t shard=0; shard<2; ++shard)
+        {
+            std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(gguf_init_empty(), gguf_free);
+            gguf_set_val_str(metadata.get(), "general.architecture", "qwen35");
+            gguf_set_val_u32(metadata.get(), "qwen35.block_count", 3);
+            gguf_set_val_u32(metadata.get(), "qwen35.nextn_predict_layers", layers);
+            gguf_set_val_u16(metadata.get(), "split.no", shard);
+            gguf_set_val_u16(metadata.get(), "split.count", 2);
+            gguf_set_val_i32(metadata.get(), "split.tensors.count", layers>0?1:0);
+            if(shard==1&&layers>0)
+                gguf_add_tensor(metadata.get(), mtp);
+            if(!gguf_write_to_file(metadata.get(), shards[shard].string().c_str(), true))
+                return false;
+        }
+        return true;
+    };
+
+    ASSERT_TRUE(writeShards(1));
+    EXPECT_TRUE(ggufHasMtpLayers(shards[1].string()));
+    EXPECT_TRUE(ggufHasMtpLayers(shards[0].string()));
+    ASSERT_TRUE(writeShards(0));
+    EXPECT_FALSE(ggufHasMtpLayers(shards[0].string()));
+    EXPECT_FALSE(ggufHasMtpLayers(shards[1].string()));
 }
 
 TEST(LlamaParamsTest, EveryListedKvCacheTypeIsAGgmlType)

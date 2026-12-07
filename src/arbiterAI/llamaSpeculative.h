@@ -26,7 +26,8 @@ bool speculationUsesDraftModel(const RuntimeOptions &options);
 /// model's own multi-token-prediction layers.
 bool speculationUsesMtp(const RuntimeOptions &options);
 
-/// Whether the GGUF at \p path has MTP layers (common_speculative_types_from_gguf).
+/// Whether the GGUF at \p path has MTP layers: common_speculative_types_from_gguf,
+/// or the primary shard's nextn_predict_layers metadata for a split model.
 bool ggufHasMtpLayers(const std::string &path);
 
 /// The recurrent-state snapshots per sequence the model's context keeps for
