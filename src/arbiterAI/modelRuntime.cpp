@@ -2319,6 +2319,8 @@ ErrorCode ModelRuntime::loadLlamaModel(
             return ErrorCode::ModelLoadError;
         }
 
+        std::string capturedLog=m_llamaLogCapture.str();
+
         // the draft model of speculative type draft loads beside the model, on its devices
         llama_model *draftModel=nullptr;
         if(draft)
@@ -2361,7 +2363,6 @@ ErrorCode ModelRuntime::loadLlamaModel(
                 draft->variant.quantization, draftParams.n_gpu_layers);
         }
 
-        std::string capturedLog=m_llamaLogCapture.str();
         endLlamaLogCapture();
 
         std::string templateError;

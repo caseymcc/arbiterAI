@@ -3089,6 +3089,43 @@ TEST_F(LlamaSpeculativeTest, ADraftModelWritesWhatTheModelWritesAlone)
     EXPECT_GT(stats.second, 0);
 }
 
+TEST_F(LlamaSpeculativeTest, ADraftLoadPreservesTheTargetsDeviceAllocations)
+{
+    if(!useModels({{"DRAFT_TARGET_MODEL_PATH", DraftTarget}, {"THINK_MODEL_PATH", Draft}}))
+        GTEST_SKIP()<<"DRAFT_TARGET_MODEL_PATH or THINK_MODEL_PATH not set or file missing";
+
+    for(int layers:{0, 99})
+    {
+        SCOPED_TRACE("n_gpu_layers="+std::to_string(layers));
+        RuntimeOptions options;
+        options.nGpuLayers=layers;
+        options.specTypes=std::vector<std::string>{"none"};
+        ASSERT_EQ(ArbiterAI::instance().loadModel(DraftTarget, "test", 4096, &options), ErrorCode::Success);
+        std::optional<LoadedModel> alone=ModelRuntime::instance().getModelState(DraftTarget);
+        ASSERT_TRUE(alone.has_value());
+        int modelMb=alone->cpuMappedBufferMb;
+        for(const std::pair<const std::string, DeviceAllocation> &device:alone->deviceAllocations)
+            modelMb+=device.second.modelBufferMb;
+        ASSERT_GT(modelMb, 0);
+        ASSERT_EQ(ModelRuntime::instance().unloadModel(DraftTarget), ErrorCode::Success);
+
+        options.specTypes=std::vector<std::string>{"draft"};
+        options.specDraftModel=Draft;
+        options.specDraftNGpuLayers=layers;
+        ASSERT_EQ(ArbiterAI::instance().loadModel(DraftTarget, "test", 4096, &options), ErrorCode::Success);
+        std::optional<LoadedModel> withDraft=ModelRuntime::instance().getModelState(DraftTarget);
+        ASSERT_TRUE(withDraft.has_value());
+        EXPECT_EQ(withDraft->cpuMappedBufferMb, alone->cpuMappedBufferMb);
+        ASSERT_EQ(withDraft->deviceAllocations.size(), alone->deviceAllocations.size());
+        for(const std::pair<const std::string, DeviceAllocation> &device:alone->deviceAllocations)
+        {
+            ASSERT_EQ(withDraft->deviceAllocations.count(device.first), 1u)<<device.first;
+            EXPECT_EQ(withDraft->deviceAllocations.at(device.first).modelBufferMb, device.second.modelBufferMb)<<device.first;
+        }
+        ASSERT_EQ(ModelRuntime::instance().unloadModel(DraftTarget), ErrorCode::Success);
+    }
+}
+
 TEST_F(LlamaSpeculativeTest, ADraftModelOfAnotherVocabularyFailsTheLoad)
 {
     if(!useModels({{"THINK_MODEL_PATH", DraftTarget}, {"MOE_MODEL_PATH", Draft}}))
