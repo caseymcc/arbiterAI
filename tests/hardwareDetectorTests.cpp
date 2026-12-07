@@ -343,6 +343,33 @@ TEST_F(ModelFitCalculatorTest, ADraftModelsVramCountsWithTheModels)
     // (10000-5096)/64 = 76 extra 1K blocks
     EXPECT_EQ(withDraft.maxContextSize, 4096+76*1024);
 
+    ModelFit withDraftKv=ModelFitCalculator::calculateModelFit(model, variant, hw,
+        RuntimeOptions(), std::nullopt, 1000, 112);
+    EXPECT_TRUE(withDraftKv.canRun);
+    EXPECT_EQ(withDraftKv.minVramMb, 5096);
+    // Both KV caches grow: (10000-5096)/(64+112) = 27 extra 1K blocks.
+    EXPECT_EQ(withDraftKv.maxContextSize, 4096+27*1024);
+    EXPECT_EQ(withDraftKv.estimatedVramUsageMb, 5096+27*(64+112));
+    EXPECT_LT(withDraftKv.maxContextSize, withDraft.maxContextSize);
+
+    RuntimeOptions parallel;
+    parallel.nParallel=4;
+    const int draftBaseVram=1000+3*4*112;
+    ModelFit four=ModelFitCalculator::calculateModelFit(model, variant, hw,
+        parallel, std::nullopt, draftBaseVram, 112);
+    EXPECT_TRUE(four.canRun);
+    EXPECT_EQ(four.minVramMb, 4096+3*4*64+draftBaseVram);
+    EXPECT_EQ(four.maxContextSize, 4096+3*1024);
+    EXPECT_EQ(four.estimatedVramUsageMb, four.minVramMb+3*(64+112)*4);
+
+    // draft_n_gpu_layers=0 supplies neither weights nor KV to the VRAM fit.
+    ModelFit cpuDraft=ModelFitCalculator::calculateModelFit(model, variant, hw,
+        RuntimeOptions(), std::nullopt, 0, 0);
+    EXPECT_TRUE(cpuDraft.canRun);
+    EXPECT_EQ(cpuDraft.minVramMb, 4096);
+    EXPECT_EQ(cpuDraft.maxContextSize, 4096+92*1024);
+    EXPECT_EQ(cpuDraft.estimatedVramUsageMb, 4096+92*64);
+
     ModelFit tooBig=ModelFitCalculator::calculateModelFit(model, variant, hw, RuntimeOptions(), std::nullopt, 6000);
     EXPECT_FALSE(tooBig.canRun);
     EXPECT_EQ(tooBig.limitingFactor, "vram");

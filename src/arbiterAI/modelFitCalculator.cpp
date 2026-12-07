@@ -99,7 +99,8 @@ ModelFit ModelFitCalculator::calculateModelFit(
     const SystemInfo &hw,
     const RuntimeOptions &options,
     const std::optional<WeightPlacement> &placement,
-    int companionVramMb)
+    int companionVramMb,
+    int companionVramPer1kContextMb)
 {
     ModelFit fit;
     fit.model=model.model;
@@ -257,8 +258,10 @@ ModelFit ModelFitCalculator::calculateModelFit(
     int availableVram=sumFreeVram(hw, selectedGpus);
     if(model.contextScaling.has_value())
     {
+        ContextScaling scaling=model.contextScaling.value();
+        scaling.vramPer1kContextMb+=companionVramPer1kContextMb;
         fit.maxContextSize=estimateMaxContext(
-            availableVram, minVramMb, model.contextScaling.value(), slots);
+            availableVram, minVramMb, scaling, slots);
     }
     else
     {
@@ -267,12 +270,13 @@ ModelFit ModelFitCalculator::calculateModelFit(
 
     // Estimate VRAM usage at the calculated context size, in every slot
     fit.estimatedVramUsageMb=minVramMb;
-    if(vramPer1k>0)
+    const int combinedVramPer1k=vramPer1k+companionVramPer1kContextMb;
+    if(model.contextScaling.has_value()&&combinedVramPer1k>0)
     {
         int extraContext=fit.maxContextSize-model.contextScaling->baseContext;
         if(extraContext>0)
         {
-            fit.estimatedVramUsageMb+=(extraContext/1024)*vramPer1k*slots;
+            fit.estimatedVramUsageMb+=(extraContext/1024)*combinedVramPer1k*slots;
         }
     }
 

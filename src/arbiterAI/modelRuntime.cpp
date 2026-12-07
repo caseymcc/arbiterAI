@@ -550,18 +550,33 @@ ErrorCode ModelRuntime::loadModel(
 
             // the draft model loads beside the model: its VRAM counts too
             int draftVramMb=0;
+            int draftVramPer1k=0;
             if(draft.has_value())
             {
                 RuntimeOptions draftFitOptions;
                 draftFitOptions.nParallel=fitOptions.nParallel;
                 ModelFit draftFit=ModelFitCalculator::calculateModelFit(draft->info, draft->variant, hw, draftFitOptions);
-                draftVramMb=fitOptions.specDraftNGpuLayers.value_or(-1)==0?0:draftFit.minVramMb;
-                spdlog::info("Fit check of '{}' variant '{}' counts its draft model '{}' variant '{}': {} MiB of VRAM",
-                    model, selectedVariant, draft->info.model, draft->variant.quantization, draftVramMb);
+                if(fitOptions.specDraftNGpuLayers.value_or(-1)!=0)
+                {
+                    draftVramMb=draftFit.minVramMb;
+                    if(draft->info.contextScaling.has_value())
+                    {
+                        const ContextScaling &draftScaling=draft->info.contextScaling.value();
+                        draftVramPer1k=draftScaling.vramPer1kContextMb;
+                        const int targetBase=modelInfo->contextScaling.has_value()
+                            ?modelInfo->contextScaling->baseContext:modelInfo->contextWindow;
+                        const int slots=std::max(1, fitOptions.nParallel.value_or(1));
+                        draftVramMb=std::max(0, draftVramMb+
+                            ((targetBase-draftScaling.baseContext)/1024)*draftVramPer1k*slots);
+                    }
+                }
+                spdlog::info("Fit check of '{}' variant '{}' counts its draft model '{}' variant '{}': {} MiB of VRAM"
+                    " at the target's base context, plus {} MiB per 1K context tokens per slot",
+                    model, selectedVariant, draft->info.model, draft->variant.quantization, draftVramMb, draftVramPer1k);
             }
 
             ModelFit fit=ModelFitCalculator::calculateModelFit(modelInfo.value(), *selectedVar, hw, fitOptions, placement,
-                draftVramMb);
+                draftVramMb, draftVramPer1k);
             if(fitOptions.movesWeightsOffGpu()||(placement.has_value()&&placement->layersOffGpu))
             {
                 spdlog::info("Fit check of '{}' variant '{}' with weights off the GPU ({}): needs {} MiB of VRAM and {} MiB of RAM for the moved weights: {}",

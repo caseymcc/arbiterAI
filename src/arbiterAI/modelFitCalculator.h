@@ -46,15 +46,18 @@ public:
     /// file is on disk) sets the VRAM the weights take and the RAM the moved ones
     /// take; without it (before the download) the free VRAM and RAM together are
     /// compared with the variant's min_vram_mb, which n_gpu_layers alone never does.
-    /// \p companionVramMb is the VRAM a model loaded beside this one takes (the
-    /// draft model of speculative decoding): it adds to min_vram_mb.
+    /// \p companionVramMb is the VRAM a model loaded beside this one takes at
+    /// this model's base context, across all slots (the speculative draft).
+    /// \p companionVramPer1kContextMb is its additional KV cost per 1K tokens
+    /// per slot. Both are zero for a draft with draft_n_gpu_layers=0.
     static ModelFit calculateModelFit(
         const ModelInfo &model,
         const ModelVariant &variant,
         const SystemInfo &hw,
         const RuntimeOptions &options=RuntimeOptions(),
         const std::optional<WeightPlacement> &placement=std::nullopt,
-        int companionVramMb=0);
+        int companionVramMb=0,
+        int companionVramPer1kContextMb=0);
 
     /// Calculate fit for all variants of all provided models.
     static std::vector<ModelFit> calculateFittableModels(
