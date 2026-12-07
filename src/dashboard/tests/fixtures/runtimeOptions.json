@@ -254,7 +254,7 @@
     {
       "apply": "load",
       "default": null,
-      "description": "With n_parallel > 1: one KV buffer that the slots share (-kvu), instead of a fixed part per slot. A request can then use more than its share while the others are short, and shared prompt prefixes attend faster; without it, sequences that share little run faster. Unset: llama.cpp's default, off.",
+      "description": "With n_parallel > 1: one KV buffer that the slots share (-kvu), instead of a fixed part per slot. Each request still gets at most its context, and shared prompt prefixes attend faster; without it, sequences that share little run faster. Unset: llama.cpp's default, off.",
       "label": "Unified KV Cache",
       "name": "kv_unified",
       "type": "boolean"

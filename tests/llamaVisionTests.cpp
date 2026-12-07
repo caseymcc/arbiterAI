@@ -542,6 +542,48 @@ TEST_F(LlamaVisionColourTest, Qwen35NamesTheColourOfAnImage)
     EXPECT_EQ(log.find(" of 1 images)"), std::string::npos)<<log;
 }
 
+// M-RoPE: an image takes fewer positions than cells, so its slot fills its
+// cells before its positions; it ends alone, and its neighbour goes on
+TEST_F(LlamaVisionTest, AnImageSlotThatFillsItsCellsEndsAlone)
+{
+    m_file=modelFileFromEnv("QWEN35_VL_PATH");
+    if(m_file.empty())
+        GTEST_SKIP()<<"QWEN35_VL_PATH not set or file missing";
+    ASSERT_TRUE(registerVisionModel(m_file, "mmproj-Qwen3.5-0.8B-Q8_0.gguf", Model));
+    RuntimeOptions options;
+    options.nParallel=2;
+    options.reasoningBudget=0;
+    ASSERT_EQ(ModelRuntime::instance().loadModel(Model, "test", 512, options), ErrorCode::Success);
+
+    CompletionRequest vision=request(solidPng(512, 230, 20, 20), "Describe this image in detail.");
+    vision.max_tokens=2000;
+    vision.ignore_eos=true;
+    CompletionRequest text;
+    text.model=Model;
+    text.temperature=0.0;
+    text.max_tokens=400;
+    text.ignore_eos=true;
+    text.messages={{"user", "Tell me a long story about a lighthouse."}};
+
+    InferenceScheduler &scheduler=InferenceScheduler::instance();
+    if(!scheduler.isRunning())
+        scheduler.initialize({});
+    std::shared_ptr<InferenceJob> overflowing=scheduler.submit(vision, true);
+    std::shared_ptr<InferenceJob> neighbour=scheduler.submit(text, true);
+    auto wait=[](const std::shared_ptr<InferenceJob> &job)
+    {
+        std::unique_lock<std::mutex> lock(job->completionMutex);
+        return job->completionCv.wait_for(lock, std::chrono::minutes(2), [&job]() { return job->complete.load(); });
+    };
+
+    ASSERT_TRUE(wait(overflowing));
+    EXPECT_EQ(overflowing->result, ErrorCode::GenerationError);
+    EXPECT_NE(overflowing->errorDetail.find("context is full"), std::string::npos)<<overflowing->errorDetail;
+    ASSERT_TRUE(wait(neighbour));
+    EXPECT_EQ(neighbour->result, ErrorCode::Success)<<neighbour->errorDetail;
+    EXPECT_EQ(neighbour->completionTokens.load(), 400);
+}
+
 // SmolVLM-256M-Instruct (SMOLVLM_PATH, with mmproj-SmolVLM-256M-Instruct-Q8_0.gguf
 // beside it; mm ref smolvlm-256m-vision-test): positions are cells, and each
 // image differs from the one before, so none is reused

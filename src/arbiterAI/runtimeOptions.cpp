@@ -73,7 +73,7 @@ std::vector<RuntimeOptionSpec> buildRegistry()
     specs.push_back({"n_parallel", "Parallel Slots", &RuntimeOptions::nParallel, RuntimeOptionApply::LoadTime, 1, {}, 1, {},
         "How many requests the model serves at once (-np), each on a slot of its own; more wait for a free slot. The context size stays the context of one request: the KV cache is the context size times n_parallel, and the fit check counts it."});
     specs.push_back({"kv_unified", "Unified KV Cache", &RuntimeOptions::kvUnified, RuntimeOptionApply::LoadTime, nullptr, {}, {}, {},
-        "With n_parallel > 1: one KV buffer that the slots share (-kvu), instead of a fixed part per slot. A request can then use more than its share while the others are short, and shared prompt prefixes attend faster; without it, sequences that share little run faster. Unset: llama.cpp's default, off."});
+        "With n_parallel > 1: one KV buffer that the slots share (-kvu), instead of a fixed part per slot. Each request still gets at most its context, and shared prompt prefixes attend faster; without it, sequences that share little run faster. Unset: llama.cpp's default, off."});
 
     // The sampling group: per-model defaults of llama-server's request fields.
     // A request's field wins, then this, then the GGUF's general.sampling.*

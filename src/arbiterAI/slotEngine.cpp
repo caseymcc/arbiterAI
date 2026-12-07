@@ -579,7 +579,7 @@ void SlotEngine::step()
     {
         if(slot.state!=SlotState::Generating||!slot.hasPending||budget<=0)
             continue;
-        if(slot.nPast>=m_slotContext)
+        if(static_cast<int>(slot.promptRecord.size()+slot.generatedInKv.size())>=m_slotContext)
         {
             // it ends alone, before a decode that would fail its neighbours too
             slot.job->errorDetail="the request's context is full ("+std::to_string(m_slotContext)
