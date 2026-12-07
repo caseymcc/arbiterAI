@@ -181,6 +181,7 @@ private:
         std::vector<int32_t> history;       // the tokens in the slot's cells: the prompt and generatedInKv
         std::vector<int32_t> draft;         // decoded with pending, not yet verified
         std::vector<int> draftIndices;      // batch indices of pending and of each draft token
+        bool draftInSync=true;              // the draft context holds the slot's cells (a draft model's)
 
         std::chrono::steady_clock::time_point startTime;
         std::chrono::steady_clock::time_point generationStart;
@@ -212,6 +213,12 @@ private:
     /// clears the rest of the slot's sequence.  A prompt larger than a slot's
     /// context ends the job (GenerationError) instead: false.
     bool start(Slot &slot, const std::shared_ptr<SlotJob> &job);
+
+    /// Drops \p seq's cells from \p p0 to \p p1 (-1: the end), from the
+    /// draft context too; false when the context cannot.
+    bool removeCells(int seq, int p0, int p1);
+    /// Drops every cell, from the draft context too.
+    void clearCells();
 
     /// One decode of the active slots that share the LoRA set of the one
     /// that waited longest.

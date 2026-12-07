@@ -328,6 +328,26 @@ TEST_F(ModelFitCalculatorTest, ParallelSlotsNeedTheirBaseKvToFit)
     EXPECT_EQ(four.limitingFactor, "vram");
 }
 
+// speculative decoding's draft model loads beside the model: its VRAM adds
+// to the model's, and leaves less for the context
+TEST_F(ModelFitCalculatorTest, ADraftModelsVramCountsWithTheModels)
+{
+    GpuInfo gpu=makeGpu(0, 12000, 10000);
+    SystemInfo hw=makeSystemInfo(32000, 2000, {gpu});
+    ModelInfo model=makeLocalModel("llama-7b", 8192, "7B", 4096, 131072, 64);
+    ModelVariant variant=makeVariant("Q4_K_M", 4370, 4096, 8192);
+
+    ModelFit withDraft=ModelFitCalculator::calculateModelFit(model, variant, hw, RuntimeOptions(), std::nullopt, 1000);
+    EXPECT_TRUE(withDraft.canRun);
+    EXPECT_EQ(withDraft.minVramMb, 4096+1000);
+    // (10000-5096)/64 = 76 extra 1K blocks
+    EXPECT_EQ(withDraft.maxContextSize, 4096+76*1024);
+
+    ModelFit tooBig=ModelFitCalculator::calculateModelFit(model, variant, hw, RuntimeOptions(), std::nullopt, 6000);
+    EXPECT_FALSE(tooBig.canRun);
+    EXPECT_EQ(tooBig.limitingFactor, "vram");
+}
+
 TEST_F(ModelFitCalculatorTest, NoGpusCpuFallback)
 {
     // No GPUs available, but enough system RAM for CPU fallback

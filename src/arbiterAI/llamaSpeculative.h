@@ -8,14 +8,23 @@
 #include <string>
 #include <vector>
 
+struct common_batch;
 struct common_speculative;
 struct llama_context;
+struct llama_model;
 
 namespace arbiterAI
 {
 
 /// Whether \p options' speculative.types turn speculative decoding on.
 bool speculationEnabled(const RuntimeOptions &options);
+
+/// Whether \p options' speculative.types include draft, which runs draft_model.
+bool speculationUsesDraftModel(const RuntimeOptions &options);
+
+/// Whether \p draft can draft for \p target: their vocabularies match
+/// (common_speculative_are_compatible).
+bool draftVocabCompatible(const llama_model *target, const llama_model *draft);
 
 /// The most tokens one step drafts for a slot with \p options
 /// (common_speculative_n_max); 0 with speculation off.
@@ -30,15 +39,22 @@ int speculativeDraftMax(const RuntimeOptions &options);
 /// drafts every asked slot at once (draft), decodes the slot's pending token
 /// with the draft, verifies it (LlamaSampler::sampleAndAccept) and reports how
 /// many draft tokens the model kept (accept).
+///
+/// With a draft model the draft context follows the model's: every token the
+/// engine decodes for a speculating slot is added (add) and decoded on it
+/// too (process), and every cell the engine drops from a sequence is dropped
+/// from it (removeCells, clearCells).
 class LlamaSpeculative {
 public:
     /// The speculative decoding \p options ask for on \p ctx, for each of its
     /// sequences; null with speculation off, and then a non-empty
-    /// \p error says why the options cannot be applied.  A context whose
-    /// memory cannot drop the cells of a rejected draft gets none, with a
-    /// warning.  It clears \p ctx's memory: create it before the context is used.
+    /// \p error says why the options cannot be applied.  The draft type
+    /// drafts with \p draftModel (draftVocabCompatible with ctx's model), on a
+    /// context of its own with \p ctx's size.  A context whose memory cannot
+    /// drop the cells of a rejected draft gets none, with a warning.  It
+    /// clears \p ctx's memory: create it before the context is used.
     static std::unique_ptr<LlamaSpeculative> create(const RuntimeOptions &options, llama_context *ctx,
-        std::string &error);
+        llama_model *draftModel, std::string &error);
     ~LlamaSpeculative();
 
     LlamaSpeculative(const LlamaSpeculative &)=delete;
@@ -60,10 +76,26 @@ public:
     /// The model kept \p accepted tokens of \p seq's last draft.
     void accept(int seq, int accepted);
 
+    /// Starts the batch of the next decode.
+    void clearBatch();
+    /// \p token goes into the next decode, at \p pos of \p seq.
+    void add(int32_t token, int pos, int seq);
+    /// The engine decoded the batch: the draft context decodes it too; false
+    /// when it failed.
+    bool process();
+
+    /// The engine dropped \p seq's cells from \p p0 to \p p1 (-1: the end).
+    void removeCells(int seq, int p0, int p1);
+    /// The engine dropped every cell.
+    void clearCells();
+
 private:
-    explicit LlamaSpeculative(common_speculative *speculative);
+    LlamaSpeculative(common_speculative *speculative, llama_context *target, llama_context *draft);
 
     common_speculative *m_speculative;
+    llama_context *m_draftCtx;          // owned; null without a draft model
+    std::unique_ptr<common_batch> m_batch;
+    std::vector<std::pair<int, int>> m_requested; // the sequences of the next draft(), with their pos
 };
 
 } // namespace arbiterAI

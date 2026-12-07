@@ -2913,8 +2913,11 @@ TEST_F(LlamaParallelSlotsTest, AggregateThroughputOnOneAndFourSlots)
 }
 
 // ─── speculative decoding ───────────────────────────────────────────────
-// NOTHINK_MODEL_PATH (Qwen2.5-1.5B): at temperature 0 a model that speculates
-// writes what it writes alone.
+// At temperature 0 a model that speculates writes what it writes alone:
+// NOTHINK_MODEL_PATH (Qwen2.5-1.5B) with the n-gram types; with a draft
+// model, DRAFT_TARGET_MODEL_PATH (Qwen3-1.7B-Q8_0, mm ref qwen3-1.7b-q8-gguf)
+// drafted for by THINK_MODEL_PATH (Qwen3-0.6B); MOE_MODEL_PATH
+// (stories15M_MOE) is a draft model of another vocabulary.
 
 static const std::string SPECULATIVE_CODE=
     "def summarize(orders):\n"
@@ -2929,19 +2932,45 @@ static const std::string SPECULATIVE_CODE=
 
 class LlamaSpeculativeTest : public LlamaReasoningBudgetTest {
 protected:
-    ErrorCode loadSpeculative(const std::vector<std::string> &types, int slots=1)
+    static constexpr const char *DraftTarget="speculative-target-test";
+    static constexpr const char *Draft="speculative-draft-test";
+
+    ErrorCode loadSpeculative(const std::vector<std::string> &types, int slots=1,
+        const std::string &model=NOTHINK_MODEL_NAME, const std::string &draft="")
     {
-        ModelRuntime::instance().unloadModel(NOTHINK_MODEL_NAME);
+        ModelRuntime::instance().unloadModel(model);
         RuntimeOptions options;
         options.specTypes=types;
         options.nParallel=slots;
-        return ArbiterAI::instance().loadModel(NOTHINK_MODEL_NAME, "test", 4096, &options);
+        if(!draft.empty())
+            options.specDraftModel=draft;
+        return ArbiterAI::instance().loadModel(model, "test", 4096, &options);
+    }
+
+    /// Registers the GGUFs of \p variables as \p names, linked into one
+    /// models dir; false when a variable is unset or its file is missing.
+    bool useModels(const std::vector<std::pair<const char *, std::string>> &models)
+    {
+        std::filesystem::path dir=std::filesystem::temp_directory_path()/"arbiterai_speculative_models";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        for(const std::pair<const char *, std::string> &model:models)
+        {
+            std::filesystem::path file=modelFileFromEnv(model.first);
+            if(file.empty())
+                return false;
+            std::filesystem::path link=dir/(model.second+".gguf");
+            std::filesystem::create_symlink(std::filesystem::absolute(file), link);
+            if(!registerModelFile(link, model.second, "test"))
+                return false;
+        }
+        return true;
     }
 
     /// A code edit: the reply repeats most of the prompt, as n-gram lookup wants.
-    CompletionRequest editRequest() const
+    CompletionRequest editRequest(const std::string &model=NOTHINK_MODEL_NAME) const
     {
-        CompletionRequest request=LlamaReasoningBudgetTest::request(NOTHINK_MODEL_NAME);
+        CompletionRequest request=LlamaReasoningBudgetTest::request(model);
         request.max_tokens=200;
         request.messages={{"user", "Rename the variable `total` to `paid_total` in this Python function and reply "
             "with the whole function only:\n```python\n"+SPECULATIVE_CODE+"```"}};
@@ -2985,6 +3014,48 @@ TEST_F(LlamaSpeculativeTest, EachNgramTypeWritesWhatTheModelWritesAlone)
         EXPECT_GT(stats.first, 0)<<type;
         EXPECT_GT(stats.second, 0)<<type;
     }
+}
+
+TEST_F(LlamaSpeculativeTest, ADraftModelWritesWhatTheModelWritesAlone)
+{
+    if(!useModels({{"DRAFT_TARGET_MODEL_PATH", DraftTarget}, {"THINK_MODEL_PATH", Draft}}))
+        GTEST_SKIP()<<"DRAFT_TARGET_MODEL_PATH or THINK_MODEL_PATH not set or file missing";
+
+    ASSERT_EQ(loadSpeculative({"none"}, 1, DraftTarget), ErrorCode::Success);
+    CompletionResponse alone;
+    ASSERT_EQ(ArbiterAI::instance().completion(editRequest(DraftTarget), alone), ErrorCode::Success);
+
+    LogCapture log;
+    ASSERT_EQ(loadSpeculative({"draft"}, 1, DraftTarget, Draft), ErrorCode::Success);
+    EXPECT_NE(log.text().find("draft model loaded: 'speculative-draft-test'"), std::string::npos);
+    CompletionResponse speculated;
+    ASSERT_EQ(ArbiterAI::instance().completion(editRequest(DraftTarget), speculated), ErrorCode::Success);
+    EXPECT_EQ(speculated.text, alone.text);
+    EXPECT_EQ(speculated.reasoningContent, alone.reasoningContent);
+    EXPECT_EQ(speculated.usage.completion_tokens, alone.usage.completion_tokens);
+
+    std::pair<int, int> stats=draftStats(log.text());
+    std::cout<<"draft: kept "<<stats.second<<" of "<<stats.first<<" drafted tokens, "
+        <<alone.usage.completion_tokens<<" generated"<<std::endl;
+    EXPECT_GT(stats.first, 0);
+    EXPECT_GT(stats.second, 0);
+}
+
+TEST_F(LlamaSpeculativeTest, ADraftModelOfAnotherVocabularyFailsTheLoad)
+{
+    if(!useModels({{"THINK_MODEL_PATH", DraftTarget}, {"MOE_MODEL_PATH", Draft}}))
+        GTEST_SKIP()<<"THINK_MODEL_PATH or MOE_MODEL_PATH not set or file missing";
+
+    EXPECT_EQ(loadSpeculative({"draft"}, 1, DraftTarget, Draft), ErrorCode::ModelLoadError);
+    LoadErrorDetail error=ModelRuntime::instance().getLastLoadError();
+    EXPECT_EQ(error.reason, LoadFailureReason::DraftVocabMismatch);
+    EXPECT_STREQ(loadFailureReasonToString(error.reason), "draft_vocab_mismatch");
+    EXPECT_EQ(error.summary, "The draft model 'speculative-draft-test' does not share the vocabulary of "
+        "'speculative-target-test': speculative decoding needs the same tokenizer in both");
+    EXPECT_FALSE(ModelRuntime::instance().getModelState(DraftTarget).has_value());
+
+    // without speculation the same model loads
+    EXPECT_EQ(loadSpeculative({"none"}, 1, DraftTarget), ErrorCode::Success);
 }
 
 } // namespace arbiterAI

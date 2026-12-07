@@ -16,6 +16,7 @@
 #include <queue>
 #include <functional>
 #include <chrono>
+#include <optional>
 #include <sstream>
 #include <thread>
 #include <condition_variable>
@@ -52,7 +53,8 @@ enum class LoadFailureReason {
     UnsupportedArch,    // model architecture not supported by this llama.cpp build
     BackendError,       // llama.cpp internal error
     VulkanDeviceLost,   // Vulkan device lost — GPU driver reset or hung pipeline
-    UnsupportedOption   // a runtime option the chosen devices cannot honour (e.g. a KV cache type)
+    UnsupportedOption,  // a runtime option the chosen devices cannot honour (e.g. a KV cache type)
+    DraftVocabMismatch  // the draft model of speculative decoding does not share the model's vocabulary
 };
 
 /// Convert a LoadFailureReason to a stable, snake_case string for API responses.
@@ -115,6 +117,7 @@ struct LoadedModel {
     std::vector<SlotStatus> slots; // the engine's slots, in getModelState(s)' copies
     mtmd_context *mtmdCtx=nullptr; // the variant's projector (vision models), null otherwise
     std::vector<LoadedLora> loraAdapters; // in the config's order
+    llama_model *draftModel=nullptr; // the draft model of speculative type draft, null otherwise
     RuntimeOptions activeOptions; // llama.cpp options active for this loaded model
     std::shared_ptr<ChatFormat> chatFormat; // the chat template (chat_template, else the GGUF's, else ChatML)
 };
@@ -190,6 +193,10 @@ public:
     /// Get the state of a specific model.
     /// @return nullopt if the model is not tracked.
     std::optional<LoadedModel> getModelState(const std::string &model) const;
+
+    /// Whether \p model drafts for a model that is loaded, ready or downloading
+    /// (its runtime_options.speculative.draft_model, with type draft).
+    bool isDraftModelInUse(const std::string &model) const;
 
     /// The runtime options active for a loaded model (its config merged with
     /// the load call's); empty when it is not loaded.
@@ -316,6 +323,19 @@ private:
     /// Select the best variant for a model given current hardware.
     std::string selectBestVariant(const ModelInfo &model) const;
 
+    /// The draft model of speculative type draft: another llama config entry
+    /// and the variant that drafts.
+    struct DraftModel {
+        ModelInfo info;
+        ModelVariant variant;
+    };
+
+    /// The draft model \p options' speculative block names for \p model:
+    /// draft_model's config and draft_variant (unset: its best variant).
+    /// Success with \p draft unset when the options use no draft model;
+    /// ModelLoadError with m_lastLoadError for a missing or unusable one.
+    ErrorCode resolveDraftModel(const std::string &model, const RuntimeOptions &options, std::optional<DraftModel> &draft);
+
     /// Execute a pending swap (called when inference completes).
     void drainPendingSwaps();
 
@@ -346,6 +366,7 @@ private:
     ///                          Empty = use all available backends (default).
     /// @param mmprojPath        The variant's projector, loaded beside the model; empty: none.
     /// @param loraAdapters      The model's LoRA adapters, loaded with it from the models dir.
+    /// @param draft             The draft model of speculative type draft, loaded beside it; null: none.
     ErrorCode loadLlamaModel(
         const std::string &model,
         const std::string &filePath,
@@ -355,7 +376,8 @@ private:
         const RuntimeOptions &options=RuntimeOptions{},
         const std::vector<std::string> &backendPriority={},
         const std::string &mmprojPath="",
-        const std::vector<LoraAdapterConfig> &loraAdapters={});
+        const std::vector<LoraAdapterConfig> &loraAdapters={},
+        const DraftModel *draft=nullptr);
 
     /// Free llama.cpp resources for a model.
     void freeLlamaModel(LoadedModel &entry);
@@ -397,13 +419,25 @@ private:
     std::condition_variable m_downloadCv;
     std::vector<std::thread> m_downloadThreads;
 
-    /// Internal: run a background download for a model.  Respects the
-    /// concurrent download semaphore and registers files with StorageManager
-    /// on success.  Called on a detached background thread.
+    /// Internal: run a background download for a model, and for its \p draft
+    /// model's files after it.  Respects the concurrent download semaphore and
+    /// registers files with StorageManager on success.  Called on a detached
+    /// background thread.
     void runBackgroundDownload(
         const std::string &model,
         const std::string &variant,
-        const ModelInfo &info);
+        const ModelInfo &info,
+        std::optional<DraftModel> draft=std::nullopt);
+
+    /// Downloads the files of \p variant of \p info that are not on disk;
+    /// false when one fails.
+    bool downloadMissingFiles(const ModelInfo &info, const ModelVariant &variant);
+
+    /// Registers the files of \p variant of \p info with StorageManager.
+    void registerVariantFiles(const ModelInfo &info, const ModelVariant &variant);
+
+    /// Whether a file of \p variant that has a URL is not on disk.
+    bool missingFiles(const ModelInfo &info, const ModelVariant &variant) const;
 
     /// Last load error detail (set in loadLlamaModel, cleared in loadModel).
     LoadErrorDetail m_lastLoadError;

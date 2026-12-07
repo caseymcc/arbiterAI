@@ -1,10 +1,12 @@
 #include "arbiterAI/llamaSpeculative.h"
+#include "arbiterAI/llamaParams.h"
 
 #include <common.h>
 #include <speculative.h>
 #include <llama.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <map>
 #include <stdexcept>
 
@@ -74,8 +76,19 @@ int speculativeDraftMax(const RuntimeOptions &options)
     return common_speculative_n_max(&params);
 }
 
+bool speculationUsesDraftModel(const RuntimeOptions &options)
+{
+    const std::vector<std::string> types=options.specTypes.value_or(std::vector<std::string>{});
+    return std::find(types.begin(), types.end(), "draft")!=types.end();
+}
+
+bool draftVocabCompatible(const llama_model *target, const llama_model *draft)
+{
+    return common_speculative_are_compatible(target, draft);
+}
+
 std::unique_ptr<LlamaSpeculative> LlamaSpeculative::create(const RuntimeOptions &options, llama_context *ctx,
-    std::string &error)
+    llama_model *draftModel, std::string &error)
 {
     error.clear();
     if(!speculationEnabled(options))
@@ -86,11 +99,17 @@ std::unique_ptr<LlamaSpeculative> LlamaSpeculative::create(const RuntimeOptions 
         return nullptr;
     for(common_speculative_type type:params.types)
     {
-        if(type==COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE||type==COMMON_SPECULATIVE_TYPE_DRAFT_MTP)
+        if(type==COMMON_SPECULATIVE_TYPE_DRAFT_MTP)
         {
             error="speculative.types: '"+common_speculative_type_to_str(type)+"' is not supported yet";
             return nullptr;
         }
+    }
+    const bool usesDraft=speculationUsesDraftModel(options);
+    if(usesDraft&&!draftModel)
+    {
+        error="speculative.types: draft needs speculative.draft_model";
+        return nullptr;
     }
 
     // a rejected draft's cells are dropped from the sequence
@@ -98,6 +117,33 @@ std::unique_ptr<LlamaSpeculative> LlamaSpeculative::create(const RuntimeOptions 
     {
         spdlog::warn("[llama] speculative decoding is off: the model's memory cannot drop the cells of a rejected draft");
         return nullptr;
+    }
+
+    llama_context *draftCtx=nullptr;
+    if(usesDraft)
+    {
+        // as many cells per sequence as the model's, one output per sequence
+        const uint32_t sequences=llama_n_seq_max(ctx);
+        llama_context_params draftParams=buildContextParams(options, llama_n_ctx(ctx)/sequences);
+        draftParams.n_outputs_max=sequences;
+        draftParams.n_outputs_max_per_seq=1;
+        draftParams.type_k=GGML_TYPE_F16;
+        draftParams.type_v=GGML_TYPE_F16;
+        draftCtx=llama_init_from_model(draftModel, draftParams);
+        if(!draftCtx)
+        {
+            error="speculative decoding: llama.cpp could not create the draft model's context ("
+                +std::to_string(draftParams.n_ctx)+" cells)";
+            return nullptr;
+        }
+        if(common_context_can_seq_rm(draftCtx)!=COMMON_CONTEXT_SEQ_RM_TYPE_PART)
+        {
+            llama_free(draftCtx);
+            error="speculative decoding: the draft model's memory cannot drop the cells of a rejected draft";
+            return nullptr;
+        }
+        params.draft.ctx_tgt=ctx;
+        params.draft.ctx_dft=draftCtx;
     }
 
     common_speculative *speculative=nullptr;
@@ -108,26 +154,33 @@ std::unique_ptr<LlamaSpeculative> LlamaSpeculative::create(const RuntimeOptions 
     catch(const std::exception &e)
     {
         error=std::string("speculative decoding: ")+e.what();
-        return nullptr;
     }
+    if(!speculative&&error.empty())
+        error="speculative decoding: llama.cpp built no proposer of "+common_speculative_type_name_str(params.types);
     if(!speculative)
     {
-        error="speculative decoding: llama.cpp built no proposer of "+common_speculative_type_name_str(params.types);
+        if(draftCtx)
+            llama_free(draftCtx);
         return nullptr;
     }
     spdlog::info("[llama] speculative decoding: {} (at most {} tokens drafted per step)",
         common_speculative_type_name_str(params.types), common_speculative_n_max(speculative));
-    return std::unique_ptr<LlamaSpeculative>(new LlamaSpeculative(speculative));
+    return std::unique_ptr<LlamaSpeculative>(new LlamaSpeculative(speculative, ctx, draftCtx));
 }
 
-LlamaSpeculative::LlamaSpeculative(common_speculative *speculative):
-    m_speculative(speculative)
+LlamaSpeculative::LlamaSpeculative(common_speculative *speculative, llama_context *target, llama_context *draft):
+    m_speculative(speculative),
+    m_draftCtx(draft),
+    m_batch(std::make_unique<common_batch>(target))
 {
 }
 
 LlamaSpeculative::~LlamaSpeculative()
 {
+    // the drafter uses the draft context
     common_speculative_free(m_speculative);
+    if(m_draftCtx)
+        llama_free(m_draftCtx);
 }
 
 void LlamaSpeculative::begin(int seq, const std::vector<int32_t> &prompt)
@@ -146,16 +199,49 @@ void LlamaSpeculative::request(int seq, const std::vector<int32_t> *history, int
     params.id_last=last;
     params.prompt=history;
     params.result=result;
+    m_requested.emplace_back(seq, pos);
 }
 
 void LlamaSpeculative::draft()
 {
     common_speculative_draft(m_speculative);
+    // drafting decoded the draft on the draft context: it is decoded again
+    // with the model's batch, from the pending token on
+    for(const std::pair<int, int> &requested:m_requested)
+        removeCells(requested.first, requested.second, -1);
+    m_requested.clear();
 }
 
 void LlamaSpeculative::accept(int seq, int accepted)
 {
     common_speculative_accept(m_speculative, seq, static_cast<uint16_t>(accepted));
+}
+
+void LlamaSpeculative::clearBatch()
+{
+    m_batch->clear();
+}
+
+void LlamaSpeculative::add(int32_t token, int pos, int seq)
+{
+    m_batch->add(token, pos, seq, false);
+}
+
+bool LlamaSpeculative::process()
+{
+    return m_batch->size()==0||common_speculative_process(m_speculative, *m_batch);
+}
+
+void LlamaSpeculative::removeCells(int seq, int p0, int p1)
+{
+    if(m_draftCtx)
+        llama_memory_seq_rm(llama_get_memory(m_draftCtx), seq, p0, p1);
+}
+
+void LlamaSpeculative::clearCells()
+{
+    if(m_draftCtx)
+        llama_memory_clear(llama_get_memory(m_draftCtx), true);
 }
 
 } // namespace arbiterAI

@@ -853,6 +853,9 @@ std::vector<CleanupCandidate> StorageManager::collectCleanupCandidates() const
                 continue;
             }
         }
+        // a draft model is in use while the model it drafts for is
+        if(ModelRuntime::instance().isDraftModelInUse(entry.modelName))
+            continue;
 #endif
 
         // Check staleness

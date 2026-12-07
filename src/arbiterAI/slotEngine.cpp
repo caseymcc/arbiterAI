@@ -367,7 +367,6 @@ SlotEngine::Slot &SlotEngine::chooseSlot(const SlotJob &job)
 bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
 {
     SlotJob &job=*shared;
-    llama_memory_t mem=llama_get_memory(m_ctx);
     const bool multimodal=job.multimodal&&job.multimodal->valid();
     const std::vector<int32_t> &prompt=multimodal?job.multimodal->kvRecord():*job.promptTokens;
 
@@ -383,8 +382,12 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
     }
 
     int reused=reuseLength(slot, job);
+    // the draft context holds a slot's cells only after jobs that speculate
+    const bool speculating=m_speculative&&!multimodal;
+    if(speculating&&!slot.draftInSync)
+        reused=0;
 
-    if(reused>0&&llama_memory_seq_rm(mem, slot.id, reused, -1))
+    if(reused>0&&removeCells(slot.id, reused, -1))
     {
         if(multimodal)
         {
@@ -409,9 +412,9 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
         // alone, the slot takes the whole cache: its prompt starts at cell 0
         // again, where a seq_rm would leave it after the freed cells
         if(slotCount()==1)
-            llama_memory_clear(mem, true);
+            clearCells();
         else
-            llama_memory_seq_rm(mem, slot.id, -1, -1);
+            removeCells(slot.id, -1, -1);
         reused=0;
     }
 
@@ -448,7 +451,8 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
     slot.generated=0;
     slot.generatedInKv.clear();
     slot.lastDecode=0;
-    slot.speculating=m_speculative&&!multimodal;
+    slot.speculating=speculating;
+    slot.draftInSync=speculating;
     slot.history.clear();
     slot.draft.clear();
     slot.draftIndices.clear();
@@ -539,6 +543,8 @@ int SlotEngine::addPrefill(Slot &slot, int budget)
             break;
         llama_pos pos=slot.nPast;
         llama_batch_ext_set_pos(m_batch, index, &pos);
+        if(slot.speculating)
+            m_speculative->add(tokens[slot.chunkPos], pos, slot.id);
         if(lastChunk&&slot.chunkPos+1==nTokens)
         {
             llama_batch_ext_set_output_logits(m_batch, index, true);
@@ -564,6 +570,21 @@ void SlotEngine::applyLora(const LoraSet &lora)
     llama_set_adapters_lora(m_ctx, const_cast<llama_adapter_lora **>(lora.adapters.data()), lora.adapters.size(),
         const_cast<float *>(lora.scales.data()));
     m_lora=lora;
+}
+
+bool SlotEngine::removeCells(int seq, int p0, int p1)
+{
+    const bool removed=llama_memory_seq_rm(llama_get_memory(m_ctx), seq, p0, p1);
+    if(m_speculative)
+        m_speculative->removeCells(seq, p0, p1);
+    return removed;
+}
+
+void SlotEngine::clearCells()
+{
+    llama_memory_clear(llama_get_memory(m_ctx), true);
+    if(m_speculative)
+        m_speculative->clearCells();
 }
 
 void SlotEngine::step()
@@ -612,6 +633,8 @@ void SlotEngine::step()
         draftSlots(nBatch);
 
     llama_batch_ext_clear(m_batch);
+    if(m_speculative)
+        m_speculative->clearBatch();
     int budget=nBatch;
     std::vector<Slot *> decoded;
     for(Slot &slot:m_slots)
@@ -635,6 +658,8 @@ void SlotEngine::step()
         llama_batch_ext_set_output_logits(m_batch, index, true);
         slot.outputIndex=index;
         --budget;
+        if(slot.speculating)
+            m_speculative->add(slot.pending, pos, slot.id);
         if(!slot.draft.empty())
         {
             slot.draftIndices.assign(1, index);
@@ -649,6 +674,7 @@ void SlotEngine::step()
                 llama_pos draftPos=slot.nPast+1+static_cast<int>(i);
                 llama_batch_ext_set_pos(m_batch, draftIndex, &draftPos);
                 llama_batch_ext_set_output_logits(m_batch, draftIndex, true);
+                m_speculative->add(slot.draft[i], draftPos, slot.id);
                 slot.draftIndices.push_back(draftIndex);
                 --budget;
             }
@@ -697,8 +723,23 @@ void SlotEngine::step()
         return;
     }
 
+    // the draft model decodes what the model did
+    if(m_speculative&&!m_speculative->process())
+    {
+        for(Slot *slot:decoded)
+        {
+            if(!slot->speculating)
+                continue;
+            slot->job->errorDetail="the draft model failed to decode the batch (at position "+std::to_string(slot->nPast-1)+")";
+            spdlog::error("[llama] slot {}: {}", slot->id, slot->job->errorDetail);
+            finish(*slot, ErrorCode::GenerationError);
+        }
+    }
+
     for(Slot *slot:decoded)
     {
+        if(slot->state==SlotState::Idle)
+            continue;
         if(slot->state==SlotState::Generating&&!slot->draft.empty())
         {
             verifyDraft(*slot);
@@ -787,15 +828,14 @@ void SlotEngine::verifyDraft(Slot &slot)
     slot.draftIndices.clear();
 
     // nPast is past the pending token; the kept draft tokens follow it
-    llama_memory_t mem=llama_get_memory(m_ctx);
-    llama_memory_seq_rm(mem, slot.id, slot.nPast+kept, -1);
+    removeCells(slot.id, slot.nPast+kept, -1);
 
     slot.generatedInKv.push_back(slot.pending);
     slot.history.push_back(slot.pending);
     slot.hasPending=false;
     if(++slot.generated>=job.maxTokens)
     {
-        llama_memory_seq_rm(mem, slot.id, slot.nPast, -1);
+        removeCells(slot.id, slot.nPast, -1);
         finish(slot, ErrorCode::Success);
         return;
     }
@@ -804,7 +844,7 @@ void SlotEngine::verifyDraft(Slot &slot)
         if(job.onToken(tokens[i]))
         {
             // the cells end with the last token the generation keeps
-            llama_memory_seq_rm(mem, slot.id, slot.nPast, -1);
+            removeCells(slot.id, slot.nPast, -1);
             job.stopped=true;
             finish(slot, ErrorCode::Success);
             return;
@@ -814,7 +854,7 @@ void SlotEngine::verifyDraft(Slot &slot)
         ++slot.nPast;
         if(++slot.generated>=job.maxTokens)
         {
-            llama_memory_seq_rm(mem, slot.id, slot.nPast, -1);
+            removeCells(slot.id, slot.nPast, -1);
             finish(slot, ErrorCode::Success);
             return;
         }
@@ -889,9 +929,10 @@ ErrorCode SlotEngine::embedNow(const std::vector<int32_t> &tokens, std::vector<f
         {
             slot.record.clear();
             slot.recordPromptCells=0;
+            slot.draftInSync=true;
         }
     }
-    llama_memory_clear(llama_get_memory(m_ctx), true);
+    clearCells();
     applyLora(LoraSet());
 
     const int nTokens=static_cast<int>(tokens.size());

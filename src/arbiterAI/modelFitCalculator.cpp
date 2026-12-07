@@ -98,7 +98,8 @@ ModelFit ModelFitCalculator::calculateModelFit(
     const ModelVariant &variant,
     const SystemInfo &hw,
     const RuntimeOptions &options,
-    const std::optional<WeightPlacement> &placement)
+    const std::optional<WeightPlacement> &placement,
+    int companionVramMb)
 {
     ModelFit fit;
     fit.model=model.model;
@@ -173,6 +174,8 @@ ModelFit ModelFitCalculator::calculateModelFit(
     {
         minVramMb+=variant.mmprojFileSizeMb;
     }
+    if(minVramMb>0)
+        minVramMb+=companionVramMb;
     fit.minVramMb=minVramMb;
 
     // Check minimum VRAM requirement
