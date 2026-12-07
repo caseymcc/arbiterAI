@@ -2258,7 +2258,8 @@ ErrorCode ModelRuntime::loadLlamaModel(
         entry.mtmdCtx=mtmdCtx;
         entry.chatFormat=std::move(chatFormat);
         entry.maxContextSize=nativeContext;
-        entry.contextSize=static_cast<int>(llama_n_ctx_seq(llamaCtx));
+        // one request's: with kv_unified, n_ctx_seq is the whole cache
+        entry.contextSize=static_cast<int>(llama_n_ctx(llamaCtx)/std::max<uint32_t>(1, llama_n_seq_max(llamaCtx)));
 
         // Parse per-device buffer allocations from llama.cpp log output
         parseDeviceAllocations(entry, capturedLog);
@@ -2287,6 +2288,11 @@ ErrorCode ModelRuntime::loadLlamaModel(
 
 void ModelRuntime::freeLlamaModel(LoadedModel &entry)
 {
+    // first the engine, whose step may be evaluating an image with the
+    // projector; a request may still hold it, but its context is freed here
+    if(entry.engine)
+        entry.engine->stop();
+    entry.engine.reset();
     // the templates hold the model's vocab, the projector the model
     entry.chatFormat.reset();
     if(entry.mtmdCtx)
@@ -2294,10 +2300,6 @@ void ModelRuntime::freeLlamaModel(LoadedModel &entry)
         mtmd_free(entry.mtmdCtx);
         entry.mtmdCtx=nullptr;
     }
-    // a request may still hold the engine: it stops here, before its model goes
-    if(entry.engine)
-        entry.engine->stop();
-    entry.engine.reset();
     if(entry.llamaModel)
     {
         llama_model_free(entry.llamaModel);

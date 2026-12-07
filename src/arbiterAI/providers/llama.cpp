@@ -289,9 +289,12 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     double promptTimeMs=0.0;
     double generationTimeMs=0.0;
 
+    // the cached provider serves concurrent requests: each runs on an
+    // instance of its own, whose error detail and finish reason are its own
+    Llama call;
     // a slot that does not come free in 5 minutes returns overloaded, so the
     // HTTP thread is not blocked indefinitely
-    ErrorCode code=runInference(*engine, request, model,
+    ErrorCode code=call.runInference(*engine, request, model,
         resultText, reply, promptTokens, completionTokens, promptTimeMs, generationTimeMs, nullptr,
         nullptr, std::chrono::minutes(5));
     double totalTimeMs=promptTimeMs+generationTimeMs;
@@ -316,7 +319,7 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     response.usage.prompt_tokens=promptTokens;
     response.usage.completion_tokens=completionTokens;
     response.usage.total_tokens=promptTokens+completionTokens;
-    response.finishReason=reply.toolCalls.empty()?m_lastFinishReason:"tool_calls";
+    response.finishReason=reply.toolCalls.empty()?call.m_lastFinishReason:"tool_calls";
 
     // Record telemetry
     std::optional<LoadedModel> state=runtime.getModelState(request.model);
@@ -372,7 +375,8 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     double promptTimeMs=0.0;
     double generationTimeMs=0.0;
 
-    ErrorCode code=runInference(*engine, request, *modelInfo,
+    Llama call;
+    ErrorCode code=call.runInference(*engine, request, *modelInfo,
         resultText, reply, promptTokens, completionTokens, promptTimeMs, generationTimeMs, contentOf(callback),
         nullptr, std::chrono::minutes(5));
     double totalTimeMs=promptTimeMs+generationTimeMs;
@@ -459,10 +463,11 @@ ErrorCode Llama::getEmbeddings(const EmbeddingRequest &request,
     tokens.resize(nTokens);
 
     Embedding emb;
-    ErrorCode code=engine->embed(tokens, emb.embedding, m_lastErrorDetail);
+    std::string errorDetail;
+    ErrorCode code=engine->embed(tokens, emb.embedding, errorDetail);
     if(code!=ErrorCode::Success)
     {
-        spdlog::error("[llama] {}", m_lastErrorDetail);
+        spdlog::error("[llama] {}", errorDetail);
         return code;
     }
 
@@ -1236,10 +1241,11 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     std::string formattedPrompt;
     std::shared_ptr<ChatSession> session;
     std::optional<int> reasoningBudget=runtime.getActiveOptions(request.model).reasoningBudget;
+    Llama call;
     ErrorCode tokenizeResult=hasImageContent(request.messages)
-        ?tokenizeMultimodalPrompt(engine->model(), runtime.getMtmdContext(request.model), request, *modelInfo,
+        ?call.tokenizeMultimodalPrompt(engine->model(), runtime.getMtmdContext(request.model), request, *modelInfo,
             reasoningBudget, multimodal, formattedPrompt, &session)
-        :tokenizePrompt(engine->model(), request, *modelInfo, reasoningBudget, tokensList, formattedPrompt, &session);
+        :call.tokenizePrompt(engine->model(), request, *modelInfo, reasoningBudget, tokensList, formattedPrompt, &session);
     if(tokenizeResult!=ErrorCode::Success)
     {
         return tokenizeResult;
@@ -1254,7 +1260,7 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     double promptTimeMs=0.0;
     double generationTimeMs=0.0;
 
-    ErrorCode code=runInferenceWithTokens(*engine, request, *modelInfo,
+    ErrorCode code=call.runInferenceWithTokens(*engine, request, *modelInfo,
         tokens, reasoningBudget, session.get(), resultText, promptTokens, completionTokens, promptTimeMs, generationTimeMs,
         contentOf(callback), nullptr, multimodal.valid()?&multimodal:nullptr, waitCallback);
     double totalTimeMs=promptTimeMs+generationTimeMs;

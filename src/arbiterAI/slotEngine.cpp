@@ -29,6 +29,7 @@ SlotEngine::SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex 
     m_gpuLock(gpuLock)
 {
     m_slots.resize(std::max<uint32_t>(1, llama_n_seq_max(ctx)));
+    m_slotContext=static_cast<int>(llama_n_ctx(ctx)/m_slots.size());
     for(size_t i=0; i<m_slots.size(); ++i)
         m_slots[i].id=static_cast<int>(i);
     publishStatus();
@@ -38,10 +39,6 @@ SlotEngine::SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex 
 SlotEngine::~SlotEngine()
 {
     stop();
-    if(m_batch)
-        llama_batch_ext_free(m_batch);
-    if(m_ctx)
-        llama_free(m_ctx);
 }
 
 std::vector<int32_t> SlotEngine::kvRecord(int slot) const
@@ -159,8 +156,16 @@ void SlotEngine::stop()
         m_stopping=true;
     }
     m_cv.notify_all();
-    if(m_thread.joinable()&&m_thread.get_id()!=std::this_thread::get_id())
-        m_thread.join();
+    if(!m_thread.joinable()||m_thread.get_id()==std::this_thread::get_id())
+        return;
+    m_thread.join();
+
+    // the context goes now, while its model still exists: a request may
+    // hold the engine after its model is freed
+    llama_batch_ext_free(m_batch);
+    m_batch=nullptr;
+    llama_free(m_ctx);
+    m_ctx=nullptr;
 }
 
 bool SlotEngine::busy() const
@@ -263,8 +268,7 @@ void SlotEngine::workerLoop()
         }
         for(const std::shared_ptr<SlotJob> &job:starting)
         {
-            start(chooseSlot(*job), job);
-            if(job->onStart)
+            if(start(chooseSlot(*job), job)&&job->onStart)
                 job->onStart();
         }
         if(busy())
@@ -355,12 +359,23 @@ SlotEngine::Slot &SlotEngine::chooseSlot(const SlotJob &job)
     return empty?*empty:*oldest;
 }
 
-void SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
+bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
 {
     SlotJob &job=*shared;
     llama_memory_t mem=llama_get_memory(m_ctx);
     const bool multimodal=job.multimodal&&job.multimodal->valid();
     const std::vector<int32_t> &prompt=multimodal?job.multimodal->kvRecord():*job.promptTokens;
+
+    if(static_cast<int>(prompt.size())>m_slotContext)
+    {
+        job.errorDetail="the prompt's "+std::to_string(prompt.size())+" cells exceed the context of a request ("
+            +std::to_string(m_slotContext)+")";
+        spdlog::error("[llama] slot {}: {}", slot.id, job.errorDetail);
+        std::function<void(ErrorCode)> onFinish=std::move(job.onFinish);
+        if(onFinish)
+            onFinish(ErrorCode::GenerationError);
+        return false;
+    }
 
     int reused=reuseLength(slot, job);
 
@@ -435,6 +450,7 @@ void SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
     job.promptTimeMs=0.0;
     job.generationTimeMs=0.0;
     job.errorDetail.clear();
+    return true;
 }
 
 bool SlotEngine::prefillDone(const Slot &slot) const
@@ -563,6 +579,15 @@ void SlotEngine::step()
     {
         if(slot.state!=SlotState::Generating||!slot.hasPending||budget<=0)
             continue;
+        if(slot.nPast>=m_slotContext)
+        {
+            // it ends alone, before a decode that would fail its neighbours too
+            slot.job->errorDetail="the request's context is full ("+std::to_string(m_slotContext)
+                +" cells) after "+std::to_string(slot.generated)+" generated tokens";
+            spdlog::error("[llama] slot {}: {}", slot.id, slot.job->errorDetail);
+            finish(slot, ErrorCode::GenerationError);
+            continue;
+        }
         int32_t index=llama_batch_ext_add_token(m_batch, slot.id, slot.pending);
         if(index<0)
             break;

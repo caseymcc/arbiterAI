@@ -2285,11 +2285,12 @@ protected:
         int pieces=0;
     };
 
-    ErrorCode loadParallel(int slots)
+    ErrorCode loadParallel(int slots, int context=4096, std::optional<bool> kvUnified=std::nullopt)
     {
         RuntimeOptions options;
         options.nParallel=slots;
-        return ArbiterAI::instance().loadModel(NOTHINK_MODEL_NAME, "test", 4096, &options);
+        options.kvUnified=kvUnified;
+        return ArbiterAI::instance().loadModel(NOTHINK_MODEL_NAME, "test", context, &options);
     }
 
     CompletionRequest repeatRequest(const std::string &number) const
@@ -2591,6 +2592,47 @@ TEST_F(LlamaParallelSlotsTest, TheLoadedModelShowsItsSlots)
         kept=std::max(kept, slot.tokens);
     }
     EXPECT_EQ(kept, reply.usage.prompt_tokens+reply.usage.completion_tokens);
+}
+
+// a slot that fills its context ends alone: its neighbour, generating in the
+// same steps, goes on to its end
+TEST_F(LlamaParallelSlotsTest, ASlotThatFillsItsContextEndsAlone)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadParallel(2, 512), ErrorCode::Success);
+
+    std::shared_ptr<InferenceJob> overflowing=submitStreaming(longRequest(2000));
+    ASSERT_TRUE(waitFor([&overflowing]() { return overflowing->completionTokens.load()>=300; },
+        std::chrono::seconds(60)));
+    std::shared_ptr<InferenceJob> neighbour=submitStreaming(longRequest(300));
+
+    ASSERT_TRUE(waitForJob(overflowing, std::chrono::seconds(60)));
+    EXPECT_EQ(overflowing->result, ErrorCode::GenerationError);
+    EXPECT_LT(overflowing->completionTokens.load(), 512);
+    EXPECT_FALSE(neighbour->complete.load())<<"the neighbour ended before the overflow";
+    ASSERT_TRUE(waitForJob(neighbour, std::chrono::seconds(60)));
+    EXPECT_EQ(neighbour->result, ErrorCode::Success)<<neighbour->errorDetail;
+    EXPECT_EQ(neighbour->completionTokens.load(), 300);
+}
+
+// with kv_unified, context_size stays one request's, and a model promoted
+// from Ready gets back the cache it loaded with
+TEST_F(LlamaParallelSlotsTest, AUnifiedCacheKeepsTheContextOfOneRequest)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadParallel(4, 1024, true), ErrorCode::Success);
+    auto cells=[]() { return llama_n_ctx(ModelRuntime::instance().getSlotEngine(NOTHINK_MODEL_NAME)->context()); };
+    EXPECT_EQ(ModelRuntime::instance().getModelState(NOTHINK_MODEL_NAME)->contextSize, 1024);
+    EXPECT_EQ(cells(), 4096u);
+
+    ASSERT_EQ(ModelRuntime::instance().pinModel(NOTHINK_MODEL_NAME), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().unloadModel(NOTHINK_MODEL_NAME), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().getModelState(NOTHINK_MODEL_NAME)->state, ModelState::Ready);
+    ASSERT_EQ(loadParallel(4, 1024, true), ErrorCode::Success);
+    EXPECT_EQ(ModelRuntime::instance().getModelState(NOTHINK_MODEL_NAME)->contextSize, 1024);
+    EXPECT_EQ(cells(), 4096u);
 }
 
 // A measurement, not a check: SLOTS_BENCH=1 runs it. The same 8 requests

@@ -87,7 +87,6 @@ public:
     /// Takes ownership of \p ctx, which serves llama_n_seq_max(ctx) slots;
     /// \p gpuLock is held for each step (ModelRuntime's inference mutex).
     SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock);
-    /// Stops the engine, then frees the context.
     ~SlotEngine();
 
     SlotEngine(const SlotEngine &)=delete;
@@ -112,7 +111,8 @@ public:
         std::chrono::milliseconds startTimeout=std::chrono::milliseconds(0));
 
     /// Ends every job (ModelNotLoaded, the running ones after their current
-    /// step) and stops the thread; the engine takes no jobs after it.
+    /// step), stops the thread and frees the context; the engine takes no
+    /// jobs after it.
     void stop();
 
     /// A copy of the tokens \p slot's KV cells hold, an image's as
@@ -179,8 +179,9 @@ private:
     Slot &chooseSlot(const SlotJob &job);
 
     /// Places \p job on \p slot: keeps the KV prefix cache_prompt allows and
-    /// clears the rest of the slot's sequence.
-    void start(Slot &slot, const std::shared_ptr<SlotJob> &job);
+    /// clears the rest of the slot's sequence.  A prompt larger than a slot's
+    /// context ends the job (GenerationError) instead: false.
+    bool start(Slot &slot, const std::shared_ptr<SlotJob> &job);
 
     /// One decode of every active slot.
     void step();
@@ -216,6 +217,7 @@ private:
     llama_model *m_model;
     llama_context *m_ctx;
     llama_batch_ext *m_batch;
+    int m_slotContext; // the cells one slot may hold: one request's context
     std::timed_mutex &m_gpuLock;
     std::vector<Slot> m_slots; // the engine's thread's alone
 

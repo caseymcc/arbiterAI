@@ -585,9 +585,10 @@ that) are its slots.
 - **Status.** After each step the engine publishes `slotStatus()` (state, job id, tokens), which
   `getModelState(s)` copy into `LoadedModel::slots` for `GET /api/models/loaded` and `/api/stats`. The copies
   never carry the engine, so they never keep a context alive.
-- **Stopping.** `stop()` ends every job (`ModelNotLoaded`) and joins the thread. An unload, a move to Ready, an
+- **Stopping.** `stop()` ends every job (`ModelNotLoaded`), joins the thread and frees the context, so a request
+  that still holds the engine never frees a context after its model. An unload, a move to Ready, an
   eviction and Vulkan device-lost recovery (`reinitLlamaBackend`, which frees every loaded model first) stop the
-  engine before the model is freed, even while a request still holds it. `onFinish` must not take the runtime's
+  engine before the projector and the model are freed, even while a request still holds it. `onFinish` must not take the runtime's
   locks: the scheduler's only queues the job id for its accelerator thread.
 - **Embeddings** run as an exclusive task once no slot is busy (`embed`).
 

@@ -603,10 +603,9 @@ void InferenceScheduler::handOff(AcceleratorQueue &queue, const std::shared_ptr<
     AcceleratorQueue *target=&queue;
     generation->onFinish=[target, jobId](ErrorCode result)
     {
-        {
-            std::lock_guard<std::mutex> lock(target->mutex);
-            target->ended.emplace_back(jobId, result);
-        }
+        // under the lock: once it is released, shutdown() may free the queue
+        std::lock_guard<std::mutex> lock(target->mutex);
+        target->ended.emplace_back(jobId, result);
         target->cv.notify_all();
     };
 
