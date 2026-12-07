@@ -869,12 +869,15 @@ writes alone (at `temperature: 0`, the same text), sooner when the guesses hold.
 - **`draft`.** The draft model is another entry of the model configs: it downloads with the model (from a load or
   `POST /api/models/:name/download`), is stored under its own name (and kept by cleanup while its model is loaded),
   and loads beside the model on the same devices. The fit check adds its variant's `min_vram_mb` to the model's,
-  which also lowers the largest context offered (0 with `draft_n_gpu_layers: 0`); the log says so (`Fit check of
-  'm' variant 'Q4_K_M' counts its draft model 'd' variant 'Q8_0': 1000 MiB of VRAM`). It must share the model's
+  and its `context_scaling.vram_per_1k_context_mb` to each slot's cost per 1K context tokens (the draft context
+  has as many cells as the model's), which lowers the largest context offered (both 0 with `draft_n_gpu_layers:
+  0`); the log says so (`Fit check of 'm' variant 'Q4_K_M' counts its draft model 'd' variant 'Q8_0': 1000 MiB of
+  VRAM at the target's base context, plus 112 MiB per 1K context tokens per slot`). It must share the model's
   vocabulary: otherwise the load fails with `draft_vocab_mismatch`. A `draft_model` that is not a llama model config fails it
   with `unsupported_option`.
 - **`mtp`** loads the model with its MTP layers (`load_mtp`) and drafts on an MTP context beside it. A GGUF without
-  them (`common_speculative_types_from_gguf`) fails the load before the weights load, with `unsupported_option`:
+  them (`common_speculative_types_from_gguf`, else `<arch>.nextn_predict_layers`, for a split GGUF whose first
+  file lacks the MTP tensors) fails the load before the weights load, with `unsupported_option`:
   `Model 'm' has no MTP (multi-token prediction) layers: speculative type mtp needs a GGUF with them`. On a
   hybrid model (Qwen3.5) the context keeps `n_rs_seq` recurrent states per slot to drop a rejected draft, so
   drafts are at most that long. The other types are switched off with a warning on recurrent and hybrid models.

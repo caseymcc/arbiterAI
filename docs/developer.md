@@ -629,14 +629,17 @@ speculation on (`LlamaSpeculative::create`), and the `SlotEngine` owns it. `comm
 state of each sequence, so every slot speculates on its own.
 
 - **Load.** `draft`: `resolveDraftModel` finds `speculative.draft_model` (a llama config; `draft_variant`, else its
-  best variant), `downloadMissingFiles` fetches it with the model, `calculateModelFit(..., companionVramMb)` adds
-  its `min_vram_mb`, and `loadLlamaModel` loads it on the model's devices with `draft_n_gpu_layers`;
+  best variant), `downloadMissingFiles` fetches it with the model, `calculateModelFit(..., companionVramMb,
+  companionVramPer1kContextMb)` adds its `min_vram_mb` (at the model's base context) and its per-1K KV cost per
+  slot, and `loadLlamaModel` loads it on the model's devices with `draft_n_gpu_layers`, after it has read the
+  model's device allocations from the load log;
   `draftVocabCompatible` (`common_speculative_are_compatible`) false fails the load with
-  `LoadFailureReason::DraftVocabMismatch`. `mtp`: `ggufHasMtpLayers` (`common_speculative_types_from_gguf`)
-  false fails it with `UnsupportedOption` before the weights load; otherwise the model loads with `load_mtp` and
-  the drafter gets a `LLAMA_CONTEXT_TYPE_MTP` context (`ctx_other` = the model's). On a hybrid model the model's
-  context keeps `n_rs_seq` = `speculativeRollbackCells(options)`, and `maxDraft()` is that. A context that cannot
-  drop a rejected draft's cells (`common_context_can_seq_rm`) gets no speculation, with a warning.
+  `LoadFailureReason::DraftVocabMismatch`. `mtp`: `ggufHasMtpLayers` (`common_speculative_types_from_gguf`, else
+  `<arch>.nextn_predict_layers`, for a split GGUF whose first file lacks the MTP tensors) false fails it with
+  `UnsupportedOption` before the weights load; otherwise the model loads with `load_mtp` and the drafter gets a
+  `LLAMA_CONTEXT_TYPE_MTP` context (`ctx_other` = the model's). On a hybrid model the model's context keeps
+  `n_rs_seq` = `speculativeRollbackCells(options)`, and `maxDraft()` is that. A context that cannot drop a
+  rejected draft's cells (`common_context_can_seq_rm`) gets no speculation, with a warning.
 - **A step.** `draftSlots` asks a draft of each generating slot that speculates (`request`: at most the room left
   in its context and `max_tokens`, its share of `n_batch`, `maxDraft()` and the job's `draftMax`), drafts them at
   once (`draft`) and drops drafts shorter than the job's `draftMin`. The batch puts the speculating slots'

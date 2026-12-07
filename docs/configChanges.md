@@ -184,10 +184,10 @@ Behaviour a config author may notice:
 
 Behaviour a config author may notice:
 - **`draft`.** The draft model downloads, is stored and loads with the model, and the fit check adds its
-  variant's `min_vram_mb` to the model's (so the largest context offered is smaller). A draft of another
-  vocabulary fails the load with the new reason `draft_vocab_mismatch`; a `draft_model` that is not a llama
-  config with `unsupported_option`. Pick a draft much cheaper than the model: on a Radeon 8060S Qwen3-0.6B speeds
-  Qwen3-8B up 1.32× but slows Qwen3-1.7B down (0.80×).
+  variant's `min_vram_mb` and its `context_scaling.vram_per_1k_context_mb` to the model's (so the largest context
+  offered is smaller). A draft of another vocabulary fails the load with the new reason `draft_vocab_mismatch`; a
+  `draft_model` that is not a llama config with `unsupported_option`. Pick a draft much cheaper than the model: on
+  a Radeon 8060S Qwen3-0.6B speeds Qwen3-8B up 1.32× but slows Qwen3-1.7B down (0.80×).
 - **`mtp`** needs a GGUF with MTP layers (e.g. Qwen3.5's `nextn_predict_layers`); one without them fails the
   load with `unsupported_option`. Qwen3.5-0.8B: 1.31×.
 - **n-gram types** need no other model; on a code edit `ngram_cache` gave 1.76×, `ngram_mod` 1.46×,
