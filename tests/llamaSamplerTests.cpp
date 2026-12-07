@@ -217,6 +217,28 @@ TEST(LlamaSamplingDefaultsTest, RequestFieldsOutsideTheRegistryAreRefused)
     }
 }
 
+TEST(LlamaSamplingDefaultsTest, RequestSpeculativeFieldsUseLlamaServersNamesAndTheRegistrysRanges)
+{
+    CompletionRequest request;
+    speculativeFieldsFromJson(nlohmann::json{{"speculative.n_max", 4}, {"speculative.n_min", 2}}, request);
+    EXPECT_EQ(request.speculative_n_max, 4);
+    EXPECT_EQ(request.speculative_n_min, 2);
+    nlohmann::json written;
+    speculativeFieldsToJson(written, request);
+    EXPECT_EQ(written, nlohmann::json({{"speculative.n_max", 4}, {"speculative.n_min", 2}}));
+
+    std::vector<std::string> errors;
+    EXPECT_TRUE(checkSamplingFields(nlohmann::json{{"n_max", 0}, {"n_min", 3}}, errors, SpeculativeGroup))
+        <<(errors.empty()?"":errors.front());
+    for(const nlohmann::json &invalid:{nlohmann::json{{"n_max", -1}}, nlohmann::json{{"n_min", -2}}})
+    {
+        errors.clear();
+        EXPECT_FALSE(checkSamplingFields(invalid, errors, SpeculativeGroup))<<invalid.dump();
+        ASSERT_EQ(errors.size(), 1u)<<invalid.dump();
+        EXPECT_NE(errors.front().find(invalid.begin().key()), std::string::npos)<<errors.front();
+    }
+}
+
 TEST(LlamaSamplingDefaultsTest, HistoryWindowIsAtMostTheTrainingContext)
 {
     EXPECT_EQ(historyWindow(64, 4096), 64);

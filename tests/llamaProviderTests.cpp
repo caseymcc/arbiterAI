@@ -2938,12 +2938,14 @@ protected:
     static constexpr const char *Draft="speculative-draft-test";
 
     ErrorCode loadSpeculative(const std::vector<std::string> &types, int slots=1,
-        const std::string &model=NOTHINK_MODEL_NAME, const std::string &draft="")
+        const std::string &model=NOTHINK_MODEL_NAME, const std::string &draft="",
+        std::optional<int> reasoningBudget=std::nullopt)
     {
         ModelRuntime::instance().unloadModel(model);
         RuntimeOptions options;
         options.specTypes=types;
         options.nParallel=slots;
+        options.reasoningBudget=reasoningBudget;
         if(!draft.empty())
             options.specDraftModel=draft;
         return ArbiterAI::instance().loadModel(model, "test", 4096, &options);
@@ -3006,9 +3008,10 @@ protected:
         return setups;
     }
 
-    ErrorCode load(const Setup &setup, bool speculate, int slots=1)
+    ErrorCode load(const Setup &setup, bool speculate, int slots=1, std::optional<int> reasoningBudget=std::nullopt)
     {
-        return loadSpeculative(speculate?setup.types:std::vector<std::string>{"none"}, slots, setup.model, setup.draft);
+        return loadSpeculative(speculate?setup.types:std::vector<std::string>{"none"}, slots, setup.model, setup.draft,
+            reasoningBudget);
     }
 
     /// A code edit: the reply repeats most of the prompt, as n-gram lookup wants.
@@ -3160,18 +3163,24 @@ TEST_F(LlamaSpeculativeTest, TheDraftCountsReachTheResponseTheJobAndTelemetry)
     EXPECT_EQ(usage.value("draft_tokens", -1), logged.first);
     EXPECT_EQ(usage.value("draft_accepted_tokens", -1), logged.second);
 
-    std::shared_ptr<InferenceJob> job=schedule(editRequest());
-    ASSERT_EQ(job->result, ErrorCode::Success);
-    EXPECT_EQ(job->draftTokens, logged.first);
-    EXPECT_EQ(job->draftAcceptedTokens, logged.second);
+    // the n-gram cache learns from each request, so the second one drafts otherwise
+    std::pair<int, int> scheduledLogged;
+    {
+        LogCapture scheduledLog;
+        std::shared_ptr<InferenceJob> job=schedule(editRequest());
+        ASSERT_EQ(job->result, ErrorCode::Success);
+        scheduledLogged=draftStats(scheduledLog.text());
+        EXPECT_GT(scheduledLogged.second, 0);
+        EXPECT_EQ(job->draftTokens, scheduledLogged.first);
+        EXPECT_EQ(job->draftAcceptedTokens, scheduledLogged.second);
+    }
 
     std::vector<InferenceStats> history=TelemetryCollector::instance().getHistory(std::chrono::minutes(5));
     ASSERT_EQ(history.size(), 2u);
-    for(const InferenceStats &stats:history)
-    {
-        EXPECT_EQ(stats.draftTokens, logged.first);
-        EXPECT_EQ(stats.draftAcceptedTokens, logged.second);
-    }
+    EXPECT_EQ(history[0].draftTokens, logged.first);
+    EXPECT_EQ(history[0].draftAcceptedTokens, logged.second);
+    EXPECT_EQ(history[1].draftTokens, scheduledLogged.first);
+    EXPECT_EQ(history[1].draftAcceptedTokens, scheduledLogged.second);
 
     // without speculation the counts are 0 and usage leaves them out
     ASSERT_EQ(loadSpeculative({"none"}), ErrorCode::Success);
@@ -3216,8 +3225,12 @@ TEST_F(LlamaSpeculativeTest, ARequestsNMaxAndNMinBoundItsDrafts)
     EXPECT_EQ(dropped.usage.draft_tokens, 0);
 }
 
-// Four requests at once on four slots: each writes what the model writes
-// alone, and each speculates.
+// Four requests at once on four slots: each speculates, and with n-gram each
+// writes what the model writes alone. The draft and mtp setups' Qwen3 models
+// are only held to speculating on every slot: on Vulkan their greedy text
+// changes with the batch's size without any speculation (ten requests at once
+// without it: 0 and 1 of 10 replies are the text alone, Qwen2.5's 10 of 10),
+// so their text is counted, not compared.
 TEST_F(LlamaSpeculativeTest, OnFourSlotsEachRequestWritesWhatTheModelWritesAlone)
 {
     std::vector<Setup> setups=availableSetups();
@@ -3244,16 +3257,23 @@ TEST_F(LlamaSpeculativeTest, OnFourSlotsEachRequestWritesWhatTheModelWritesAlone
         for(std::thread &thread:threads)
             thread.join();
 
-        std::set<int> slotsUsed;
+        const bool heldToAlone=setup.name=="ngram_cache";
+        int same=0;
         for(size_t i=0; i<responses.size(); ++i)
         {
             ASSERT_EQ(results[i], ErrorCode::Success)<<setup.name<<" #"<<i;
-            EXPECT_EQ(responses[i].text, alone.text)<<setup.name<<" #"<<i;
-            EXPECT_EQ(responses[i].reasoningContent, alone.reasoningContent)<<setup.name<<" #"<<i;
+            EXPECT_FALSE(responses[i].text.empty()&&responses[i].reasoningContent.empty())<<setup.name<<" #"<<i;
             EXPECT_GT(responses[i].usage.draft_accepted_tokens, 0)<<setup.name<<" #"<<i;
+            if(heldToAlone)
+            {
+                EXPECT_EQ(responses[i].text, alone.text)<<setup.name<<" #"<<i;
+                EXPECT_EQ(responses[i].reasoningContent, alone.reasoningContent)<<setup.name<<" #"<<i;
+            }
+            same+=responses[i].text==alone.text&&responses[i].reasoningContent==alone.reasoningContent?1:0;
         }
         std::cout<<setup.name<<" on 4 slots: kept "<<responses[0].usage.draft_accepted_tokens<<" of "
-            <<responses[0].usage.draft_tokens<<" drafted tokens (first request)"<<std::endl;
+            <<responses[0].usage.draft_tokens<<" drafted tokens (first request); "<<same
+            <<" of 4 replies are the text alone"<<std::endl;
     }
 }
 
@@ -3278,11 +3298,12 @@ TEST_F(LlamaSpeculativeTest, WithAJsonSchemaEachSetupWritesWhatTheModelWritesAlo
         request.json_schema=schema;
         request.max_tokens=400;
 
-        ASSERT_EQ(load(setup, false), ErrorCode::Success)<<setup.name;
+        // without reasoning, so the tokens go to the JSON
+        ASSERT_EQ(load(setup, false, 1, 0), ErrorCode::Success)<<setup.name;
         CompletionResponse alone;
         ASSERT_EQ(ArbiterAI::instance().completion(request, alone), ErrorCode::Success)<<setup.name;
 
-        ASSERT_EQ(load(setup, true), ErrorCode::Success)<<setup.name;
+        ASSERT_EQ(load(setup, true, 1, 0), ErrorCode::Success)<<setup.name;
         CompletionResponse speculated;
         ASSERT_EQ(ArbiterAI::instance().completion(request, speculated), ErrorCode::Success)<<setup.name;
         EXPECT_EQ(speculated.text, alone.text)<<setup.name;
@@ -3291,7 +3312,7 @@ TEST_F(LlamaSpeculativeTest, WithAJsonSchemaEachSetupWritesWhatTheModelWritesAlo
             <<speculated.usage.draft_tokens<<" drafted tokens"<<std::endl;
 
         nlohmann::json reply=nlohmann::json::parse(speculated.text, nullptr, false);
-        ASSERT_FALSE(reply.is_discarded())<<setup.name<<": "<<speculated.text;
+        ASSERT_FALSE(reply.is_discarded())<<setup.name<<": "<<speculated.text<<" REASONING "<<speculated.reasoningContent<<" FINISH "<<speculated.finishReason;
         EXPECT_TRUE(reply.contains("function")&&reply["function"].is_string())<<setup.name<<": "<<speculated.text;
         EXPECT_TRUE(reply.contains("renamed")&&reply["renamed"].is_array())<<setup.name<<": "<<speculated.text;
     }

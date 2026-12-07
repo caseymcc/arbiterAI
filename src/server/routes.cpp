@@ -2052,6 +2052,11 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                             {"total_tokens", usagePromptTokens+usageCompletionTokens}
                         }}
                     };
+                    if(timings.contains("draft_n"))
+                    {
+                        usageChunk["usage"]["draft_tokens"]=timings["draft_n"];
+                        usageChunk["usage"]["draft_accepted_tokens"]=timings["draft_n_accepted"];
+                    }
                     std::string usageLine="data: "+usageChunk.dump()+"\n\n";
                     sink.write(usageLine.c_str(), usageLine.length());
                 }
@@ -2154,6 +2159,8 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                     arbiterResponse.usage.prompt_tokens=job->promptTokens;
                     arbiterResponse.usage.completion_tokens=job->completionTokens.load();
                     arbiterResponse.usage.total_tokens=job->promptTokens+job->completionTokens.load();
+                    arbiterResponse.usage.draft_tokens=job->draftTokens;
+                    arbiterResponse.usage.draft_accepted_tokens=job->draftAcceptedTokens;
                     arbiterResponse.finishReason=job->finishReason.empty()?"stop":job->finishReason;
                 }
 
@@ -2252,11 +2259,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                         {"message", messageJson},
                         {"finish_reason", finishReason}
                     }}},
-                    {"usage", {
-                        {"prompt_tokens", arbiterResponse.usage.prompt_tokens},
-                        {"completion_tokens", arbiterResponse.usage.completion_tokens},
-                        {"total_tokens", arbiterResponse.usage.total_tokens}
-                    }},
+                    {"usage", nlohmann::json(arbiterResponse.usage)},
                     {"timings", jobTimingsJson(*job)}
                 };
 
@@ -2387,11 +2390,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                 {"message", messageJson},
                 {"finish_reason", finishReason}
             }}},
-            {"usage", {
-                {"prompt_tokens", arbiterResponse.usage.prompt_tokens},
-                {"completion_tokens", arbiterResponse.usage.completion_tokens},
-                {"total_tokens", arbiterResponse.usage.total_tokens}
-            }}
+            {"usage", nlohmann::json(arbiterResponse.usage)}
         };
 
         res.set_content(safeDump(responseJson), "application/json");
