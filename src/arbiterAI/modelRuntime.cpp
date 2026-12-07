@@ -453,7 +453,7 @@ ErrorCode ModelRuntime::loadModel(
                 // the options loaded once, so they build again
                 std::string speculativeError;
                 std::unique_ptr<LlamaSpeculative> speculative=LlamaSpeculative::create(it->second.activeOptions,
-                    llamaCtx, it->second.draftModel, speculativeError);
+                    it->second.llamaModel, llamaCtx, it->second.draftModel, speculativeError);
                 it->second.engine=std::make_shared<SlotEngine>(it->second.llamaModel, llamaCtx, m_inferenceMutex,
                     std::move(speculative));
             }
@@ -2199,6 +2199,20 @@ ErrorCode ModelRuntime::loadLlamaModel(
             }
         }
 
+        // mtp drafts with the model's own MTP layers: a GGUF without them cannot
+        if(speculationUsesMtp(options)&&!ggufHasMtpLayers(filePath))
+        {
+            endLlamaLogCapture();
+            m_lastLoadError=LoadErrorDetail{};
+            m_lastLoadError.reason=LoadFailureReason::UnsupportedOption;
+            m_lastLoadError.summary="Model '"+model+"' has no MTP (multi-token prediction) layers: speculative type mtp needs a GGUF with them";
+            m_lastLoadError.suggestion="Use a model whose GGUF has MTP layers (e.g. Qwen3.5), or another speculative type "
+                "(an n-gram type, or draft with a draft_model).";
+            m_lastLoadError.action="change_runtime_options";
+            spdlog::error("Not loading model '{}': {}", model, m_lastLoadError.summary);
+            return ErrorCode::ModelLoadError;
+        }
+
         llama_model *llamaModel=llama_model_load_from_file(filePath.c_str(), mparams);
         if(!llamaModel)
         {
@@ -2298,6 +2312,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
             llama_model_params draftParams=mparams;
             draftParams.n_gpu_layers=options.specDraftNGpuLayers.value_or(mparams.n_gpu_layers);
             draftParams.tensor_buft_overrides=nullptr;
+            draftParams.load_mtp=false;
             draftModel=llama_model_load_from_file(draftPath.c_str(), draftParams);
 
             m_lastLoadError=LoadErrorDetail{};
@@ -2359,7 +2374,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
             options.chatTemplate.has_value()?"chat_template":chatFormat&&chatFormat->explicitTemplate()?"the GGUF's":"ChatML");
 
         std::string speculativeError;
-        std::unique_ptr<LlamaSpeculative> speculative=LlamaSpeculative::create(options, llamaCtx, draftModel,
+        std::unique_ptr<LlamaSpeculative> speculative=LlamaSpeculative::create(options, llamaModel, llamaCtx, draftModel,
             speculativeError);
         if(!speculativeError.empty())
         {

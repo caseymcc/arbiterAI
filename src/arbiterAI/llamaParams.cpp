@@ -217,6 +217,7 @@ llama_model_params buildModelParams(const RuntimeOptions &options, LlamaModelSto
 {
     llama_model_params params=llama_model_default_params();
     params.n_gpu_layers=options.nGpuLayers.value_or(99);
+    params.load_mtp=speculationUsesMtp(options);
 
     // unset keeps upstream's auto mode, which maps the file unless a device
     // lacks mmap support
@@ -295,6 +296,8 @@ llama_context_params buildContextParams(const RuntimeOptions &options, uint32_t 
     // a speculating slot reads the logits of its pending token and of each draft token
     if(speculationEnabled(options))
         params.n_outputs_max_per_seq=static_cast<uint32_t>(1+speculativeDraftMax(options));
+    // a hybrid model keeps the recurrent states it needs to drop an MTP draft
+    params.n_rs_seq=static_cast<uint32_t>(speculativeRollbackCells(options));
 
     if(options.flashAttn.has_value())
         params.flash_attn_type=options.flashAttn.value()?LLAMA_FLASH_ATTN_TYPE_ENABLED:LLAMA_FLASH_ATTN_TYPE_DISABLED;
@@ -330,6 +333,7 @@ std::string describeModelParams(const llama_model_params &model)
         <<", load_mode="<<llama_load_mode_name(model.load_mode)
         <<", split_mode="<<splitModeName(model.split_mode)
         <<", main_gpu="<<model.main_gpu
+        <<(model.load_mtp?", load_mtp=true":"")
         <<", tensor_split=";
     if(model.tensor_split)
     {
@@ -367,6 +371,8 @@ std::string describeContextParams(const llama_context_params &context)
         <<", kv_offload="<<(context.offload_kqv?"true":"false")
         <<", n_seq_max="<<context.n_seq_max
         <<", kv_unified="<<(context.kv_unified?"true":"false");
+    if(context.n_rs_seq>0)
+        out<<", n_rs_seq="<<context.n_rs_seq;
     return out.str();
 }
 

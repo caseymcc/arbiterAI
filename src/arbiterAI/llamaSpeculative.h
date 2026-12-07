@@ -22,6 +22,18 @@ bool speculationEnabled(const RuntimeOptions &options);
 /// Whether \p options' speculative.types include draft, which runs draft_model.
 bool speculationUsesDraftModel(const RuntimeOptions &options);
 
+/// Whether \p options' speculative.types include mtp, which drafts with the
+/// model's own multi-token-prediction layers.
+bool speculationUsesMtp(const RuntimeOptions &options);
+
+/// Whether the GGUF at \p path has MTP layers (common_speculative_types_from_gguf).
+bool ggufHasMtpLayers(const std::string &path);
+
+/// The recurrent-state snapshots per sequence the model's context keeps for
+/// \p options (n_rs_seq), so a hybrid model can drop a rejected draft: the
+/// mtp draft length; 0 without mtp.
+int speculativeRollbackCells(const RuntimeOptions &options);
+
 /// Whether \p draft can draft for \p target: their vocabularies match
 /// (common_speculative_are_compatible).
 bool draftVocabCompatible(const llama_model *target, const llama_model *draft);
@@ -40,21 +52,26 @@ int speculativeDraftMax(const RuntimeOptions &options);
 /// with the draft, verifies it (LlamaSampler::sampleAndAccept) and reports how
 /// many draft tokens the model kept (accept).
 ///
-/// With a draft model the draft context follows the model's: every token the
-/// engine decodes for a speculating slot is added (add) and decoded on it
-/// too (process), and every cell the engine drops from a sequence is dropped
-/// from it (removeCells, clearCells).
+/// With a draft model or MTP the draft context follows the model's: every
+/// token the engine decodes for a speculating slot is added (add) and decoded
+/// on it too (process), and every cell the engine drops from a sequence is
+/// dropped from it (removeCells, clearCells).  MTP reads the model's hidden
+/// state of each token by its index in the decoded batch: the speculating
+/// slots' tokens must come first in it, in the order they were added.
 class LlamaSpeculative {
 public:
     /// The speculative decoding \p options ask for on \p ctx, for each of its
     /// sequences; null with speculation off, and then a non-empty
     /// \p error says why the options cannot be applied.  The draft type
-    /// drafts with \p draftModel (draftVocabCompatible with ctx's model), on a
-    /// context of its own with \p ctx's size.  A context whose memory cannot
-    /// drop the cells of a rejected draft gets none, with a warning.  It
-    /// clears \p ctx's memory: create it before the context is used.
-    static std::unique_ptr<LlamaSpeculative> create(const RuntimeOptions &options, llama_context *ctx,
-        llama_model *draftModel, std::string &error);
+    /// drafts with \p draftModel (draftVocabCompatible with \p model, ctx's
+    /// model), on a context of its own with \p ctx's size; mtp with \p model's
+    /// MTP layers (loaded with load_mtp), on an MTP context of its own.  A
+    /// context whose memory cannot drop the cells of a rejected draft gets
+    /// none, with a warning; a hybrid model's can drop as many as its n_rs_seq
+    /// (speculativeRollbackCells).  It clears \p ctx's memory: create it
+    /// before the context is used.
+    static std::unique_ptr<LlamaSpeculative> create(const RuntimeOptions &options, llama_model *model,
+        llama_context *ctx, llama_model *draftModel, std::string &error);
     ~LlamaSpeculative();
 
     LlamaSpeculative(const LlamaSpeculative &)=delete;
@@ -69,6 +86,9 @@ public:
     /// draft; both must live until draft() returns.
     void request(int seq, const std::vector<int32_t> *history, int32_t last, int pos, int nMax,
         std::vector<int32_t> *result);
+
+    /// The most tokens a draft may hold: what the context can drop again.
+    int maxDraft() const { return m_maxDraft; }
 
     /// Drafts every sequence request() asked for.
     void draft();
@@ -90,10 +110,11 @@ public:
     void clearCells();
 
 private:
-    LlamaSpeculative(common_speculative *speculative, llama_context *target, llama_context *draft);
+    LlamaSpeculative(common_speculative *speculative, llama_context *target, llama_context *draft, int maxDraft);
 
     common_speculative *m_speculative;
-    llama_context *m_draftCtx;          // owned; null without a draft model
+    llama_context *m_draftCtx;          // owned: the draft model's or the MTP context; null for n-gram types
+    int m_maxDraft;
     std::unique_ptr<common_batch> m_batch;
     std::vector<std::pair<int, int>> m_requested; // the sequences of the next draft(), with their pos
 };

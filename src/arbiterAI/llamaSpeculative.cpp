@@ -7,6 +7,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <stdexcept>
 
@@ -82,13 +83,34 @@ bool speculationUsesDraftModel(const RuntimeOptions &options)
     return std::find(types.begin(), types.end(), "draft")!=types.end();
 }
 
+bool speculationUsesMtp(const RuntimeOptions &options)
+{
+    const std::vector<std::string> types=options.specTypes.value_or(std::vector<std::string>{});
+    return std::find(types.begin(), types.end(), "mtp")!=types.end();
+}
+
+bool ggufHasMtpLayers(const std::string &path)
+{
+    const std::vector<common_speculative_type> types=common_speculative_types_from_gguf(path);
+    return std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP)!=types.end();
+}
+
+int speculativeRollbackCells(const RuntimeOptions &options)
+{
+    common_params_speculative params;
+    std::string error;
+    if(!speculationEnabled(options)||!speculativeParams(options, params, error))
+        return 0;
+    return static_cast<int>(params.need_n_rs_seq());
+}
+
 bool draftVocabCompatible(const llama_model *target, const llama_model *draft)
 {
     return common_speculative_are_compatible(target, draft);
 }
 
-std::unique_ptr<LlamaSpeculative> LlamaSpeculative::create(const RuntimeOptions &options, llama_context *ctx,
-    llama_model *draftModel, std::string &error)
+std::unique_ptr<LlamaSpeculative> LlamaSpeculative::create(const RuntimeOptions &options, llama_model *model,
+    llama_context *ctx, llama_model *draftModel, std::string &error)
 {
     error.clear();
     if(!speculationEnabled(options))
@@ -97,49 +119,68 @@ std::unique_ptr<LlamaSpeculative> LlamaSpeculative::create(const RuntimeOptions 
     common_params_speculative params;
     if(!speculativeParams(options, params, error))
         return nullptr;
-    for(common_speculative_type type:params.types)
-    {
-        if(type==COMMON_SPECULATIVE_TYPE_DRAFT_MTP)
-        {
-            error="speculative.types: '"+common_speculative_type_to_str(type)+"' is not supported yet";
-            return nullptr;
-        }
-    }
     const bool usesDraft=speculationUsesDraftModel(options);
+    const bool usesMtp=speculationUsesMtp(options);
+    if(usesDraft&&usesMtp)
+    {
+        error="speculative.types: draft and mtp cannot be combined (each drafts on a context of its own)";
+        return nullptr;
+    }
     if(usesDraft&&!draftModel)
     {
         error="speculative.types: draft needs speculative.draft_model";
         return nullptr;
     }
-
-    // a rejected draft's cells are dropped from the sequence
-    if(common_context_can_seq_rm(ctx)!=COMMON_CONTEXT_SEQ_RM_TYPE_PART)
+    if(usesMtp&&llama_model_n_layer_nextn(model)<=0)
     {
-        spdlog::warn("[llama] speculative decoding is off: the model's memory cannot drop the cells of a rejected draft");
+        error="speculative.types: the model has no MTP layers for mtp";
+        return nullptr;
+    }
+
+    // a rejected draft's cells are dropped from the sequence: any of them,
+    // or a hybrid model's last n_rs_seq
+    int maxDraft=std::numeric_limits<int>::max();
+    const common_context_seq_rm_type removal=common_context_can_seq_rm(ctx);
+    if(removal==COMMON_CONTEXT_SEQ_RM_TYPE_RS)
+    {
+        maxDraft=static_cast<int>(llama_n_rs_seq(ctx));
+    }
+    else if(removal!=COMMON_CONTEXT_SEQ_RM_TYPE_PART)
+    {
+        spdlog::warn("[llama] speculative decoding is off: the model's memory cannot drop the cells of a rejected draft"
+            " (a recurrent or hybrid model speculates with mtp only)");
         return nullptr;
     }
 
     llama_context *draftCtx=nullptr;
-    if(usesDraft)
+    if(usesDraft||usesMtp)
     {
         // as many cells per sequence as the model's, one output per sequence
         const uint32_t sequences=llama_n_seq_max(ctx);
         llama_context_params draftParams=buildContextParams(options, llama_n_ctx(ctx)/sequences);
         draftParams.n_outputs_max=sequences;
         draftParams.n_outputs_max_per_seq=1;
+        draftParams.n_rs_seq=0;
         draftParams.type_k=GGML_TYPE_F16;
         draftParams.type_v=GGML_TYPE_F16;
-        draftCtx=llama_init_from_model(draftModel, draftParams);
+        if(usesMtp)
+        {
+            // the MTP layers of the model, reading its hidden states
+            draftParams.ctx_type=LLAMA_CONTEXT_TYPE_MTP;
+            draftParams.ctx_other=ctx;
+        }
+        draftCtx=llama_init_from_model(usesMtp?model:draftModel, draftParams);
         if(!draftCtx)
         {
-            error="speculative decoding: llama.cpp could not create the draft model's context ("
-                +std::to_string(draftParams.n_ctx)+" cells)";
+            error=std::string("speculative decoding: llama.cpp could not create the ")+(usesMtp?"MTP":"draft model's")
+                +" context ("+std::to_string(draftParams.n_ctx)+" cells)";
             return nullptr;
         }
         if(common_context_can_seq_rm(draftCtx)!=COMMON_CONTEXT_SEQ_RM_TYPE_PART)
         {
             llama_free(draftCtx);
-            error="speculative decoding: the draft model's memory cannot drop the cells of a rejected draft";
+            error=std::string("speculative decoding: the ")+(usesMtp?"MTP":"draft model's")
+                +" context's memory cannot drop the cells of a rejected draft";
             return nullptr;
         }
         params.draft.ctx_tgt=ctx;
@@ -165,12 +206,14 @@ std::unique_ptr<LlamaSpeculative> LlamaSpeculative::create(const RuntimeOptions 
     }
     spdlog::info("[llama] speculative decoding: {} (at most {} tokens drafted per step)",
         common_speculative_type_name_str(params.types), common_speculative_n_max(speculative));
-    return std::unique_ptr<LlamaSpeculative>(new LlamaSpeculative(speculative, ctx, draftCtx));
+    return std::unique_ptr<LlamaSpeculative>(new LlamaSpeculative(speculative, ctx, draftCtx, maxDraft));
 }
 
-LlamaSpeculative::LlamaSpeculative(common_speculative *speculative, llama_context *target, llama_context *draft):
+LlamaSpeculative::LlamaSpeculative(common_speculative *speculative, llama_context *target, llama_context *draft,
+    int maxDraft):
     m_speculative(speculative),
     m_draftCtx(draft),
+    m_maxDraft(maxDraft),
     m_batch(std::make_unique<common_batch>(target))
 {
 }

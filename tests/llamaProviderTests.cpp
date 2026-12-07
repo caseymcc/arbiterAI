@@ -2917,7 +2917,9 @@ TEST_F(LlamaParallelSlotsTest, AggregateThroughputOnOneAndFourSlots)
 // NOTHINK_MODEL_PATH (Qwen2.5-1.5B) with the n-gram types; with a draft
 // model, DRAFT_TARGET_MODEL_PATH (Qwen3-1.7B-Q8_0, mm ref qwen3-1.7b-q8-gguf)
 // drafted for by THINK_MODEL_PATH (Qwen3-0.6B); MOE_MODEL_PATH
-// (stories15M_MOE) is a draft model of another vocabulary.
+// (stories15M_MOE) is a draft model of another vocabulary; with mtp,
+// MTP_MODEL_PATH (Qwen3.5-0.8B-Q8_0, mm ref qwen35-0.8b-vision-test), a
+// hybrid model with one MTP layer.
 
 static const std::string SPECULATIVE_CODE=
     "def summarize(orders):\n"
@@ -3056,6 +3058,45 @@ TEST_F(LlamaSpeculativeTest, ADraftModelOfAnotherVocabularyFailsTheLoad)
 
     // without speculation the same model loads
     EXPECT_EQ(loadSpeculative({"none"}, 1, DraftTarget), ErrorCode::Success);
+}
+
+TEST_F(LlamaSpeculativeTest, MtpWritesWhatTheModelWritesAlone)
+{
+    if(!useModels({{"MTP_MODEL_PATH", DraftTarget}}))
+        GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing";
+
+    ASSERT_EQ(loadSpeculative({"none"}, 1, DraftTarget), ErrorCode::Success);
+    CompletionResponse alone;
+    ASSERT_EQ(ArbiterAI::instance().completion(editRequest(DraftTarget), alone), ErrorCode::Success);
+
+    LogCapture log;
+    ASSERT_EQ(loadSpeculative({"mtp"}, 1, DraftTarget), ErrorCode::Success);
+    EXPECT_NE(log.text().find("load_mtp=true"), std::string::npos);
+    EXPECT_NE(log.text().find("[llama] speculative decoding: draft-mtp"), std::string::npos);
+    CompletionResponse speculated;
+    ASSERT_EQ(ArbiterAI::instance().completion(editRequest(DraftTarget), speculated), ErrorCode::Success);
+    EXPECT_EQ(speculated.text, alone.text);
+    EXPECT_EQ(speculated.reasoningContent, alone.reasoningContent);
+    EXPECT_EQ(speculated.usage.completion_tokens, alone.usage.completion_tokens);
+
+    std::pair<int, int> stats=draftStats(log.text());
+    std::cout<<"mtp: kept "<<stats.second<<" of "<<stats.first<<" drafted tokens, "
+        <<alone.usage.completion_tokens<<" generated"<<std::endl;
+    EXPECT_GT(stats.first, 0);
+    EXPECT_GT(stats.second, 0);
+}
+
+TEST_F(LlamaSpeculativeTest, MtpOnAModelWithoutMtpLayersFailsTheLoad)
+{
+    if(!useModels({{"NOTHINK_MODEL_PATH", DraftTarget}}))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+
+    EXPECT_EQ(loadSpeculative({"mtp"}, 1, DraftTarget), ErrorCode::ModelLoadError);
+    LoadErrorDetail error=ModelRuntime::instance().getLastLoadError();
+    EXPECT_EQ(error.reason, LoadFailureReason::UnsupportedOption);
+    EXPECT_EQ(error.summary, "Model 'speculative-target-test' has no MTP (multi-token prediction) layers: "
+        "speculative type mtp needs a GGUF with them");
+    EXPECT_FALSE(ModelRuntime::instance().getModelState(DraftTarget).has_value());
 }
 
 } // namespace arbiterAI

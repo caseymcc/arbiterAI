@@ -637,61 +637,66 @@ void SlotEngine::step()
         m_speculative->clearBatch();
     int budget=nBatch;
     std::vector<Slot *> decoded;
-    for(Slot &slot:m_slots)
+    // the speculating slots' tokens come first, at the indices they have in
+    // the draft context's batch
+    for(bool speculating:{true, false})
     {
-        if(slot.state!=SlotState::Generating||!slot.hasPending||budget<=0||slot.job->lora!=lora)
-            continue;
-        if(static_cast<int>(slot.promptRecord.size()+slot.generatedInKv.size())>=m_slotContext)
+        for(Slot &slot:m_slots)
         {
-            // it ends alone, before a decode that would fail its neighbours too
-            slot.job->errorDetail="the request's context is full ("+std::to_string(m_slotContext)
-                +" cells) after "+std::to_string(slot.generated)+" generated tokens";
-            spdlog::error("[llama] slot {}: {}", slot.id, slot.job->errorDetail);
-            finish(slot, ErrorCode::GenerationError);
-            continue;
-        }
-        int32_t index=llama_batch_ext_add_token(m_batch, slot.id, slot.pending);
-        if(index<0)
-            break;
-        llama_pos pos=slot.nPast;
-        llama_batch_ext_set_pos(m_batch, index, &pos);
-        llama_batch_ext_set_output_logits(m_batch, index, true);
-        slot.outputIndex=index;
-        --budget;
-        if(slot.speculating)
-            m_speculative->add(slot.pending, pos, slot.id);
-        if(!slot.draft.empty())
-        {
-            slot.draftIndices.assign(1, index);
-            for(size_t i=0; i<slot.draft.size(); ++i)
+            if(slot.speculating!=speculating||slot.state!=SlotState::Generating||!slot.hasPending||budget<=0||slot.job->lora!=lora)
+                continue;
+            if(static_cast<int>(slot.promptRecord.size()+slot.generatedInKv.size())>=m_slotContext)
             {
-                int32_t draftIndex=budget>0?llama_batch_ext_add_token(m_batch, slot.id, slot.draft[i]):-1;
-                if(draftIndex<0)
-                {
-                    slot.draft.resize(i);
-                    break;
-                }
-                llama_pos draftPos=slot.nPast+1+static_cast<int>(i);
-                llama_batch_ext_set_pos(m_batch, draftIndex, &draftPos);
-                llama_batch_ext_set_output_logits(m_batch, draftIndex, true);
-                m_speculative->add(slot.draft[i], draftPos, slot.id);
-                slot.draftIndices.push_back(draftIndex);
-                --budget;
+                // it ends alone, before a decode that would fail its neighbours too
+                slot.job->errorDetail="the request's context is full ("+std::to_string(m_slotContext)
+                    +" cells) after "+std::to_string(slot.generated)+" generated tokens";
+                spdlog::error("[llama] slot {}: {}", slot.id, slot.job->errorDetail);
+                finish(slot, ErrorCode::GenerationError);
+                continue;
             }
-        }
-        ++slot.nPast;
-        decoded.push_back(&slot);
-    }
-    for(Slot &slot:m_slots)
-    {
-        if(slot.state!=SlotState::Prefill||budget<=0||prefillDone(slot)||slot.job->lora!=lora)
-            continue;
-        slot.outputIndex=-1;
-        int added=addPrefill(slot, budget);
-        if(added>0)
-        {
-            budget-=added;
+            int32_t index=llama_batch_ext_add_token(m_batch, slot.id, slot.pending);
+            if(index<0)
+                break;
+            llama_pos pos=slot.nPast;
+            llama_batch_ext_set_pos(m_batch, index, &pos);
+            llama_batch_ext_set_output_logits(m_batch, index, true);
+            slot.outputIndex=index;
+            --budget;
+            if(slot.speculating)
+                m_speculative->add(slot.pending, pos, slot.id);
+            if(!slot.draft.empty())
+            {
+                slot.draftIndices.assign(1, index);
+                for(size_t i=0; i<slot.draft.size(); ++i)
+                {
+                    int32_t draftIndex=budget>0?llama_batch_ext_add_token(m_batch, slot.id, slot.draft[i]):-1;
+                    if(draftIndex<0)
+                    {
+                        slot.draft.resize(i);
+                        break;
+                    }
+                    llama_pos draftPos=slot.nPast+1+static_cast<int>(i);
+                    llama_batch_ext_set_pos(m_batch, draftIndex, &draftPos);
+                    llama_batch_ext_set_output_logits(m_batch, draftIndex, true);
+                    m_speculative->add(slot.draft[i], draftPos, slot.id);
+                    slot.draftIndices.push_back(draftIndex);
+                    --budget;
+                }
+            }
+            ++slot.nPast;
             decoded.push_back(&slot);
+        }
+        for(Slot &slot:m_slots)
+        {
+            if(slot.speculating!=speculating||slot.state!=SlotState::Prefill||budget<=0||prefillDone(slot)||slot.job->lora!=lora)
+                continue;
+            slot.outputIndex=-1;
+            int added=addPrefill(slot, budget);
+            if(added>0)
+            {
+                budget-=added;
+                decoded.push_back(&slot);
+            }
         }
     }
     if(decoded.empty())
@@ -803,9 +808,11 @@ void SlotEngine::draftSlots(int budget)
     {
         if(!slot.speculating||slot.state!=SlotState::Generating||!slot.hasPending)
             continue;
-        // the draft fits the slot's context and the request's max_tokens, past the pending token
+        // the draft fits the slot's context and the request's max_tokens, past
+        // the pending token, and the context can drop it again
         const int cells=static_cast<int>(slot.promptRecord.size()+slot.generatedInKv.size());
-        int nMax=std::min({m_slotContext-cells-2, slot.job->maxTokens-slot.generated-1, budget/generating-1});
+        int nMax=std::min({m_slotContext-cells-2, slot.job->maxTokens-slot.generated-1, budget/generating-1,
+            m_speculative->maxDraft()});
         if(nMax<=0)
             continue;
         slot.draft.clear();
