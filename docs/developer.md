@@ -561,7 +561,7 @@ with the context (`LoadedModel::engine`; `getSlotEngine(model)`), and it owns th
 `llama_n_seq_max` sequences (`n_parallel`, `buildContextParams` makes `n_ctx` the per-request context times
 that) are its slots.
 
-- **Jobs.** A `SlotJob` carries the prompt (tokens, or a `MultimodalPrompt`), `cache_prompt`, `max_tokens`, the
+- **Jobs.** A `SlotJob` carries the prompt (tokens, or a `MultimodalPrompt`), `cache_prompt`, its `LoraSet`, `max_tokens`, the
   sampler, `onToken` (each sampled token, before it is decoded; true ends the reply), `shouldAbort`, `onStart`
   and `onFinish`. `Llama::prepareGeneration` builds a `LlamaGeneration`, the `SlotJob` that owns one request's
   `LlamaSampler`, reply writer (the template's `ChatSession`, harmony or raw text) and token handling;
@@ -573,14 +573,19 @@ that) are its slots.
   used), and, holding the GPU lock (`ModelRuntime`'s inference mutex, so models take turns on the GPU) runs one
   `step()`:
   1. a slot whose job's `shouldAbort` is set ends `Cancelled` (a disconnect frees its slot at once);
-  2. an image chunk a slot's prefill has reached is evaluated alone, into the slot's `seq_id`
+  2. the step's LoRA set: that of the busy slot whose last decode is oldest (`Slot::lastDecode`; a new job's
+     is 0), set on the context with `llama_set_adapters_lora` when it differs from the one set (`applyLora`);
+     only slots with that set take part in the rest of the step, so sets take turns step by step;
+  3. an image chunk a slot's prefill has reached is evaluated alone, into the slot's `seq_id`
      (`mtmd_helper_eval_chunk_single`);
-  3. one `llama_batch_ext`: the pending token of each generating slot, then prefill tokens, within `n_batch`;
-  4. `llama_process(DECODE)`;
-  5. each slot samples from its own output index of the batch.
+  4. one `llama_batch_ext`: the pending token of each generating slot, then prefill tokens, within `n_batch`;
+  5. `llama_process(DECODE)`;
+  6. each slot samples from its own output index of the batch.
 - **KV records.** Each slot keeps the record of the tokens its cells hold (an image's as ids from its hash) for
   `cache_prompt`: `start()` keeps the prefix `kvPrefixReuseLength` / `multimodalReuseLength` allow and removes
-  the rest of the slot's sequence (with one slot, the whole cache is cleared as before). Records are written
+  the rest of the slot's sequence (with one slot, the whole cache is cleared as before). A record also keeps the
+  `LoraSet` its cells were decoded with (`Slot::recordLora`), and `reuseLength` is 0 for a job with another set.
+  Records are written
   under a mutex; `kvRecord(slot)` and `ModelRuntime::kvCacheTokens(model)` (slot 0) return copies.
 - **Status.** After each step the engine publishes `slotStatus()` (state, job id, tokens), which
   `getModelState(s)` copy into `LoadedModel::slots` for `GET /api/models/loaded` and `/api/stats`. The copies
@@ -590,7 +595,25 @@ that) are its slots.
   eviction and Vulkan device-lost recovery (`reinitLlamaBackend`, which frees every loaded model first) stop the
   engine before the projector and the model are freed, even while a request still holds it. `onFinish` must not take the runtime's
   locks: the scheduler's only queues the job id for its accelerator thread.
-- **Embeddings** run as an exclusive task once no slot is busy (`embed`).
+- **Embeddings** run as an exclusive task once no slot is busy (`embed`), without adapters.
+
+#### LoRA adapters
+
+A model's `lora_adapters` (`ModelInfo::loraAdapters`, `LoraAdapterConfig`) belong to the base model: every
+variant downloads them after its own files (`ModelInfo::downloadFiles` / `expectedBytes` /
+`expectedDownloadBytes`, which add them to the variant's, and the storage entry's `additionalFiles`).
+`loadLlamaModel` initialises each on the model (`llama_adapter_lora_init`) after the projector; one that fails
+fails the load (`FileNotFound` or `FileCorrupt`). `LoadedModel::loraAdapters` (`LoadedLora`: name, path,
+current scale, the `llama_adapter_lora *`, freed with the model) keeps them in the config's order; their index is
+the `id` of a request's `lora` field and of `GET`/`POST /api/models/:name/lora`.
+
+- **Scales.** `getLoraAdapters(model)` returns them with their current scales; `setLoraScales(model, list)`
+  changes those live (until the model unloads). `resolveLoraScales(loras, list)` turns a `[{id, scale}]` list
+  into one scale per adapter, 0 for those it leaves out, as llama-server; `loraSet(loras, scales)` keeps the
+  non-zero ones as the `LoraSet` (adapters and scales) of a `SlotJob`.
+- **Per request.** `Llama::prepareGeneration` takes the request's `lora` (`CompletionRequest::lora`, copied by
+  `ChatClient` and part of the response cache key) or the model's current scales, and sets the job's `LoraSet`;
+  the engine applies it per step (above). An unknown id is `InvalidRequest`.
 
 #### Sampling (`LlamaSampler`)
 

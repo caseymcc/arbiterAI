@@ -514,6 +514,23 @@ outside the range is left out.
 `stop`, `max_tokens` and `cache_prompt` are described above. `seed` and `logit_bias` are not forwarded to cloud
 providers.
 
+**`lora`** (local models; llama-server's field): `[{"id": 0, "scale": 1.0}, …]`, the scales of the model's LoRA
+adapters (its config's `lora_adapters`, by index; `GET /api/models/:name/lora` lists the ids) for this request
+only. Adapters the list leaves out get 0, so `[]` turns them all off; without the field the request takes the
+model's current scales. An `id` that is not one of the model's adapters, or an entry that is not
+`{id: integer, scale: number}`, is refused with 400. Cloud providers ignore it.
+
+```bash
+curl -X POST http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "stories15m-moe", "temperature": 0, "lora": [{"id": 0, "scale": 1.0}],
+       "messages": [{"role": "user", "content": "Once upon a time"}]}'
+```
+
+Requests with different adapter sets never share a decode batch: on a model with parallel slots, each step
+decodes the slots whose set is that of the slot that waited longest, so the sets take turns. `cache_prompt`
+reuses a slot's cells only for a request with the set that made them. Reused cells can still move the greedy
+text of a request with an adapter a few tokens in (its last prompt token is decoded alone), as with any KV reuse.
+
 **Local models: chat template, reasoning and tool calls.** A local (llama) model's prompt is rendered by its
 own jinja chat template (the GGUF's `tokenizer.chat_template`, or the config's `runtime_options.chat_template`;
 ChatML when it has none), through llama.cpp's `common_chat`, as llama-server does with `--jinja`. The same
@@ -731,6 +748,9 @@ List currently loaded or tracked models.
       "slots": [
         {"id": 0, "state": "generating", "job_id": 113, "tokens_used": 1650},
         {"id": 1, "state": "idle", "job_id": null, "tokens_used": 310}
+      ],
+      "lora_adapters": [
+        {"id": 0, "name": "shakespeare", "scale": 1.0}
       ]
     }
   ]
@@ -747,6 +767,9 @@ Model states: `Unloaded`, `Downloading`, `Ready`, `Loaded`, `Unloading`.
 | `state` | `idle`, `prefill` (its prompt is being decoded) or `generating`. |
 | `job_id` | The `/api/scheduler/jobs` job on the slot; `null` when idle or for a library request (`ArbiterAI::completion`). |
 | `tokens_used` | The KV cells the slot holds: so far for a busy slot; an idle slot keeps its last request's for `cache_prompt`. |
+
+`lora_adapters` (a loaded local model with adapters): each adapter's `id` (its index in the config's
+`lora_adapters`, the `id` of a request's `lora`), `name` and current `scale` (see `GET /api/models/:name/lora`).
 
 `GET /api/stats` lists the same entries under `models`.
 
@@ -941,6 +964,43 @@ When not downloading:
   "state": "Loaded"
 }
 ```
+
+#### `GET /api/models/:name/lora`
+
+The model's LoRA adapters (its config's `lora_adapters`) with their current scales.
+
+**Response (200):**
+
+```json
+{
+  "model": "stories15m-moe",
+  "loaded": true,
+  "adapters": [
+    {"id": 0, "name": "shakespeare", "filename": "moe_shakespeare15M.gguf", "default_scale": 1.0, "scale": 0.5,
+     "path": "/models/moe_shakespeare15M.gguf"}
+  ]
+}
+```
+
+`scale` is the scale requests get unless they give their own: the loaded model's (`POST` below), else the
+config's `default_scale`; `path` is only there while the model is loaded. A model without adapters lists none.
+**Response (404):** the model is not in the catalog.
+
+#### `POST /api/models/:name/lora`
+
+Set a loaded model's adapter scales live, without a reload (llama-server's `POST /lora-adapters`). The body is
+`[{"id": 0, "scale": 0.5}, …]` (or the same list under `"lora"`); adapters it leaves out get 0. The scales hold
+until the model unloads (a pinned model's move to `Ready` keeps them); a reload starts from the config's again.
+A request's `lora` field still wins for that request.
+
+```bash
+curl -X POST http://localhost:8080/api/models/stories15m-moe/lora -H 'Content-Type: application/json' \
+  -d '[{"id": 0, "scale": 0.5}]'
+```
+
+**Response (200):** the `GET` body with the new scales. **Response (400):** a body that is not such a list, or an
+`id` that is not one of the model's adapters. **Response (404):** not in the catalog. **Response (409):** the
+model is not loaded.
 
 ---
 
@@ -1799,14 +1859,17 @@ Installing it (see [`POST /api/update/apply`](#post-apiupdateapply)):
   the right, the last two minutes, 0 while idle), the GPUs (memory bar, unified-memory figures,
   the Vulkan heap breakdown as a tooltip, CUDA utilisation, the models on each GPU, VRAM override
   set/clear), the loaded models (load/unload/pin/unpin, the per-device allocation as a tooltip),
-  their parallel slots (state, job and tokens of each), active requests with the downloads in progress, and the last ten inferences and swaps.
+  their parallel slots (state, job and tokens of each) and LoRA adapters (current scale of each; 0 shows as
+  off), active requests with the downloads in progress, and the last ten inferences and swaps.
 - **Storage** — the storage bar (used against the limit, or the free space), auto-cleanup and the
   cleanup preview, active downloads (progress, size, speed, ETA), and the model files with size,
   download and last-use dates, uses and state, coloured by age (green up to 14 days, amber up to
   30, red older or never used), Hot Ready / Protected toggles, and a delete that is disabled for
   a guarded variant and asks for confirmation. It polls only while it shows.
 - **Config** — the startup models (model and variant, context size with the fit on the chosen
-  devices, compute devices, API format, and one Runtime Options row per entry of
+  devices, compute devices, API format, a local model's LoRA adapters (name, file, download URL and
+  default scale, with add and remove; Save & Load writes them into the model's config with
+  `PUT /api/models/config` before the startup config), and one Runtime Options row per entry of
   `GET /api/runtime-options`: a list for booleans, options with `valid_values` and the reasoning
   budget presets, a text box for the other integers and strings, "Default (…)" for the
   catalog's default; a number outside its type or range turns red and is not saved),

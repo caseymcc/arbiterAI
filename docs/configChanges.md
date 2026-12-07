@@ -9,7 +9,7 @@ it: older servers ignore fields they don't know.
 
 ---
 
-## 0.1.17: llama.cpp b9204 → b12977, runtime options from one registry, sampling, chat templates, vision
+## 0.1.17: llama.cpp b9204 → b12977, runtime options from one registry, sampling, chat templates, vision, LoRA adapters
 
 **llama.cpp build:** b12977 (v1.1.1, 2026-12-04, ggml 1.2.0). VibeVoice is built against the same ggml.
 
@@ -150,6 +150,23 @@ Behaviour a config author may notice:
 - **`cache_prompt`** never reuses KV cells of another image (the KV record holds each image's SHA-256); on
   M-RoPE models (Qwen-VL) reuse stops at the first image.
 
+### LoRA adapters
+
+| field | default | what it does |
+|-------|---------|--------------|
+| `lora_adapters` (model, added) | absent: none | `[{name, download: {url, sha256, filename}, file_size_mb, scale}]`: LoRA adapter GGUFs of the base model (llama provider). Every variant downloads them after its own files (they count in its progress and storage quota) and loads them with the model (`llama_adapter_lora_init`). `name` defaults to the filename; `scale` (default 1, `--lora-scaled`) is the scale a request applies the adapter at unless its `lora` field gives one, and 0 leaves the adapter out. `url` and `sha256` may be empty, as for `download`. |
+
+Behaviour a config author may notice:
+- **An adapter belongs to the model, not to a variant**: one list serves every quantization, so it must be trained
+  for the base model's architecture and shapes. An adapter that is missing or does not load fails the model's load
+  (`file_not_found` or `file_corrupt`, "Failed to load the LoRA adapter '…'").
+- **The load log** lists them: `Model 'm' LoRA adapters loaded: 'shakespeare' (<path>, scale 1)`.
+- **Scales change without a reload**: `POST /api/models/{m}/lora` sets a loaded model's scales until it unloads,
+  and a request's `lora` field (`[{id, scale}]`, llama-server's) applies to that request alone; both give 0 to
+  adapters they leave out. The config's `scale` is the default again after a reload.
+- **The fit check does not count the adapters' VRAM** (`file_size_mb` is used for storage and progress only);
+  leave room for them in `min_vram_mb` when they are large.
+
 ### Default configs (`arbiterAI_config`)
 
 The submodule moves to the config repo's `main` with this version: it adds Qwen3-VL-32B-Thinking and
@@ -175,5 +192,7 @@ Nothing is required for the upgrade. For this version's fields:
   `file_size_mb`, which the fit check adds to `min_vram_mb`), and `compatibility.min_client_version: "0.1.17"`:
   an older server would load it text-only and answer image requests from the text alone. Set `image_min_tokens`
   for models that need more tokens per image than the mmproj's default (Qwen-VL: 1024 for grounding and OCR).
+- A model with LoRA adapters lists them in `lora_adapters` with their `file_size_mb` and default `scale`, and sets
+  `compatibility.min_client_version: "0.1.17"`: an older server would load the base model without them.
 - For a model whose card recommends sampling settings (Qwen3's temperature 0.6, top_k 20, …), put them in
   `runtime_options.sampling`; a model that must stay greedy by default sets `runtime_options.sampling.temperature: 0`.
