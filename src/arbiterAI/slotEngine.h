@@ -244,8 +244,8 @@ private:
     /// Samples \p slot from the logits at \p index of the last decode.
     void sample(Slot &slot, int index);
 
-    /// Drafts the next tokens of every generating slot that speculates, each
-    /// within its share of \p budget batch entries.
+    /// Drafts the next tokens of every generating slot of the step's LoRA set
+    /// that speculates, each within its share of \p budget batch entries.
     void draftSlots(int budget);
 
     /// Verifies the draft \p slot decoded with its pending token: keeps the
