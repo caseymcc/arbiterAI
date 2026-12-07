@@ -25,6 +25,7 @@
 struct llama_model;
 struct llama_context;
 struct mtmd_context;
+struct llama_adapter_lora;
 
 namespace arbiterAI
 {
@@ -75,6 +76,14 @@ struct DeviceAllocation {
     int totalMb=0;
 };
 
+/// A LoRA adapter loaded with a model (its config's lora_adapters).
+struct LoadedLora {
+    std::string name;
+    std::string path;
+    float scale=0.0f; // the scale requests apply it at unless they give one
+    llama_adapter_lora *adapter=nullptr; // freed with the model
+};
+
 struct LoadedModel {
     std::string modelName;
     std::string variant;
@@ -95,6 +104,7 @@ struct LoadedModel {
     std::shared_ptr<SlotEngine> engine; // owns the llama_context and serves its slots; null in Ready and in getModelState(s)' copies
     std::vector<SlotStatus> slots; // the engine's slots, in getModelState(s)' copies
     mtmd_context *mtmdCtx=nullptr; // the variant's projector (vision models), null otherwise
+    std::vector<LoadedLora> loraAdapters; // in the config's order
     RuntimeOptions activeOptions; // llama.cpp options active for this loaded model
     std::shared_ptr<ChatFormat> chatFormat; // the chat template (chat_template, else the GGUF's, else ChatML)
 };
@@ -315,6 +325,7 @@ private:
     /// @param backendPriority   Ordered backend preference (e.g. ["vulkan","rocm"]).
     ///                          Empty = use all available backends (default).
     /// @param mmprojPath        The variant's projector, loaded beside the model; empty: none.
+    /// @param loraAdapters      The model's LoRA adapters, loaded with it from the models dir.
     ErrorCode loadLlamaModel(
         const std::string &model,
         const std::string &filePath,
@@ -323,7 +334,8 @@ private:
         int maxHardwareContext=0,
         const RuntimeOptions &options=RuntimeOptions{},
         const std::vector<std::string> &backendPriority={},
-        const std::string &mmprojPath="");
+        const std::string &mmprojPath="",
+        const std::vector<LoraAdapterConfig> &loraAdapters={});
 
     /// Free llama.cpp resources for a model.
     void freeLlamaModel(LoadedModel &entry);

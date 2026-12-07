@@ -473,6 +473,68 @@ TEST_F(ModelManagerConfigInjectionTest, VariantMmprojIsReadWrittenAndDownloadedL
     EXPECT_EQ(written["runtime_options"]["image_min_tokens"], 1024);
 }
 
+TEST_F(ModelManagerConfigInjectionTest, LoraAdaptersAreReadWrittenMergedAndDownloadedWithEveryVariant)
+{
+    nlohmann::json modelJson={
+        {"model", "lora-gguf"},
+        {"provider", "llama"},
+        {"lora_adapters", {
+            {{"name", "shakespeare"}, {"download", {{"url", "https://example.com/shakespeare.gguf"}, {"sha256", std::string(64, 'b')},
+                {"filename", "shakespeare.gguf"}}}, {"file_size_mb", 16}, {"scale", 0.5}},
+            {{"download", {{"url", ""}, {"filename", "local.gguf"}}}}
+        }},
+        {"variants", {
+            {{"quantization", "Q8_0"}, {"file_size_mb", 38}, {"download", {{"url", "https://example.com/m-q8.gguf"}, {"filename", "m-q8.gguf"}}}},
+            {{"quantization", "F16"}, {"file_size_mb", 70}, {"download", {{"url", "https://example.com/m-f16.gguf"}, {"filename", "m-f16.gguf"}}}}
+        }}
+    };
+
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(modelJson, error))<<error;
+
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo("lora-gguf");
+    ASSERT_TRUE(info.has_value());
+    ASSERT_EQ(info->loraAdapters.size(), 2u);
+    EXPECT_EQ(info->loraAdapters[0].name, "shakespeare");
+    EXPECT_EQ(info->loraAdapters[0].fileSizeMb, 16);
+    EXPECT_DOUBLE_EQ(info->loraAdapters[0].scale, 0.5);
+    // unnamed: the filename; no scale: 1
+    EXPECT_EQ(info->loraAdapters[1].name, "local.gguf");
+    EXPECT_DOUBLE_EQ(info->loraAdapters[1].scale, 1.0);
+
+    // every variant downloads the adapters, after its own files
+    constexpr int64_t MiB=1024*1024;
+    for(const ModelVariant &variant:info->variants)
+    {
+        std::vector<VariantDownload> downloads=info->downloadFiles(variant);
+        ASSERT_EQ(downloads.size(), 3u);
+        EXPECT_EQ(downloads[0].filename, variant.getPrimaryFilename());
+        EXPECT_EQ(downloads[1].filename, "shakespeare.gguf");
+        EXPECT_EQ(downloads[2].filename, "local.gguf");
+        EXPECT_EQ(info->expectedBytes(variant, downloads[1]), 16*MiB);
+        EXPECT_EQ(info->expectedBytes(variant, downloads[0]), variant.fileSizeMb*MiB);
+        EXPECT_EQ(info->expectedDownloadBytes(variant), (variant.fileSizeMb+16)*MiB);
+    }
+
+    nlohmann::json written=ModelManager::modelInfoToJson(info.value());
+    EXPECT_EQ(written["lora_adapters"][0], modelJson["lora_adapters"][0]);
+    EXPECT_EQ(written["lora_adapters"][1]["name"], "local.gguf");
+
+    // an update without the field keeps them
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson({{"model", "lora-gguf"}, {"provider", "llama"}, {"ranking", 60}}, error))<<error;
+    EXPECT_EQ(ModelManager::instance().getModelInfo("lora-gguf")->loraAdapters.size(), 2u);
+
+    // a model without adapters downloads its variant's files alone and writes none
+    std::optional<ModelInfo> existing=ModelManager::instance().getModelInfo("existing-model");
+    ASSERT_TRUE(existing.has_value());
+    EXPECT_FALSE(ModelManager::modelInfoToJson(existing.value()).contains("lora_adapters"));
+
+    EXPECT_FALSE(ModelManager::instance().addModelFromJson({{"model", "bad-lora"}, {"provider", "llama"},
+        {"lora_adapters", {{{"name", "no-download"}}}}}, error));
+    EXPECT_FALSE(ModelManager::instance().addModelFromJson({{"model", "bad-lora"}, {"provider", "llama"},
+        {"lora_adapters", {{{"download", {{"url", ""}, {"filename", "x.gguf"}}}, {"scale", "high"}}}}}, error));
+}
+
 TEST_F(ModelManagerConfigInjectionTest, VariantWithMmprojIsNotSkippedAsAProjector)
 {
     // a projector-looking primary file is skipped unless the variant names its projector

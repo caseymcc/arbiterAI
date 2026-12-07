@@ -575,6 +575,92 @@ TEST_F(LlamaMoeOverrideTest, AnUnknownBufferTypeIsRefused)
     EXPECT_NE(error.summary.find("unknown buffer type 'NoSuchBuffer0'"), std::string::npos)<<error.summary;
 }
 
+// stories15M_MOE with its LoRA adapter moe_shakespeare15M.gguf (MOE_MODEL_PATH
+// and MOE_LORA_PATH; mm ref stories15m-moe and stories15m-moe-shakespeare-lora).
+// Both files are linked into one models dir, as a download puts them.
+class LlamaLoraTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        ModelRuntime::reset();
+        ArbiterAI::instance().initialize({"tests/config"});
+        m_modelFile=modelFileFromEnv("MOE_MODEL_PATH");
+        m_loraFile=modelFileFromEnv("MOE_LORA_PATH");
+        if(m_modelFile.empty()||m_loraFile.empty())
+            GTEST_SKIP()<<"MOE_MODEL_PATH or MOE_LORA_PATH not set or file missing";
+        m_dir=std::filesystem::temp_directory_path()/"arbiterai_lora_test";
+        std::filesystem::remove_all(m_dir);
+        std::filesystem::create_directories(m_dir);
+        std::filesystem::create_symlink(std::filesystem::absolute(m_modelFile), m_dir/m_modelFile.filename());
+        std::filesystem::create_symlink(std::filesystem::absolute(m_loraFile), m_dir/m_loraFile.filename());
+    }
+
+    void TearDown() override
+    {
+        ModelRuntime::reset();
+        if(!m_dir.empty())
+            std::filesystem::remove_all(m_dir);
+    }
+
+    /// Registers the model as \p name, with the adapter at \p scale unless it is unset.
+    void registerModel(const std::string &name, std::optional<double> scale)
+    {
+        nlohmann::json extra=nlohmann::json::object();
+        if(scale.has_value())
+            extra["lora_adapters"]={{{"name", "shakespeare"}, {"scale", scale.value()},
+                {"download", {{"url", ""}, {"filename", m_loraFile.filename().string()}}}}};
+        ASSERT_TRUE(registerModelFile(m_dir/m_modelFile.filename(), name, "Q8_0", extra));
+    }
+
+    /// \p model's greedy continuation of a story's start; unloads after.
+    std::string complete(const std::string &model)
+    {
+        EXPECT_EQ(ModelRuntime::instance().loadModel(model, "Q8_0", 256), ErrorCode::Success);
+        CompletionRequest request;
+        request.model=model;
+        request.max_tokens=48;
+        request.temperature=0.0;
+        request.messages={{"user", "Once upon a time"}};
+        CompletionResponse response;
+        EXPECT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+        ModelRuntime::instance().unloadModel(model);
+        std::cout<<model<<": "<<response.text<<std::endl;
+        return response.text;
+    }
+
+    std::filesystem::path m_modelFile;
+    std::filesystem::path m_loraFile;
+    std::filesystem::path m_dir;
+};
+
+TEST_F(LlamaLoraTest, TheConfigScaleAppliesTheAdapter)
+{
+    registerModel("lora-none", std::nullopt);
+    registerModel("lora-scale-0", 0.0);
+    registerModel("lora-scale-1", 1.0);
+    const std::string base=complete("lora-none");
+    ASSERT_FALSE(base.empty());
+
+    EXPECT_EQ(complete("lora-scale-0"), base);
+
+    LogCapture log;
+    const std::string styled=complete("lora-scale-1");
+    EXPECT_FALSE(styled.empty());
+    EXPECT_NE(styled, base);
+    EXPECT_NE(log.text().find("Model 'lora-scale-1' LoRA adapters loaded: 'shakespeare' ("+(m_dir/m_loraFile.filename()).string()+", scale 1)"),
+        std::string::npos)<<log.text();
+}
+
+TEST_F(LlamaLoraTest, AnAdapterThatIsMissingFailsTheLoad)
+{
+    registerModel("lora-missing", 1.0);
+    std::filesystem::remove(m_dir/m_loraFile.filename());
+    EXPECT_EQ(ModelRuntime::instance().loadModel("lora-missing", "Q8_0", 256), ErrorCode::ModelLoadError);
+    LoadErrorDetail error=ModelRuntime::instance().getLastLoadError();
+    EXPECT_EQ(error.reason, LoadFailureReason::FileNotFound);
+    EXPECT_NE(error.summary.find("'shakespeare'"), std::string::npos)<<error.summary;
+}
+
 /// free memory of every GPU ggml sees, in MiB
 static double gpuFreeMib()
 {

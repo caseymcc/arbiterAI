@@ -88,6 +88,42 @@ int64_t ModelVariant::expectedDownloadBytes() const
     return (static_cast<int64_t>(fileSizeMb)+(hasMmproj()?mmprojFileSizeMb:0))*1024*1024;
 }
 
+std::vector<VariantDownload> ModelInfo::downloadFiles(const ModelVariant &variant) const
+{
+    std::vector<VariantDownload> all=variant.getDownloadFiles();
+    if(all.empty())
+    {
+        return all;
+    }
+    for(const LoraAdapterConfig &lora:loraAdapters)
+    {
+        all.push_back(lora.download);
+    }
+    return all;
+}
+
+int64_t ModelInfo::expectedBytes(const ModelVariant &variant, const VariantDownload &file) const
+{
+    for(const LoraAdapterConfig &lora:loraAdapters)
+    {
+        if(file.filename==lora.download.filename)
+        {
+            return static_cast<int64_t>(lora.fileSizeMb)*1024*1024;
+        }
+    }
+    return variant.expectedBytes(file);
+}
+
+int64_t ModelInfo::expectedDownloadBytes(const ModelVariant &variant) const
+{
+    int64_t bytes=variant.expectedDownloadBytes();
+    for(const LoraAdapterConfig &lora:loraAdapters)
+    {
+        bytes+=static_cast<int64_t>(lora.fileSizeMb)*1024*1024;
+    }
+    return bytes;
+}
+
 std::string ModelVariant::getPrimaryFilename() const
 {
     if(!files.empty())
@@ -485,6 +521,34 @@ bool ModelManager::parseModelInfo(const nlohmann::json &modelJson, ModelInfo &in
         }
     }
 
+    if(modelJson.contains("lora_adapters")&&modelJson["lora_adapters"].is_array())
+    {
+        for(const auto &lj:modelJson["lora_adapters"])
+        {
+            if(!lj.is_object()||!lj.contains("download")||!lj["download"].is_object())
+            {
+                continue;
+            }
+            LoraAdapterConfig lora;
+            lora.name=lj.value("name", "");
+            const auto &dl=lj["download"];
+            lora.download.url=dl.value("url", "");
+            lora.download.sha256=dl.value("sha256", "");
+            lora.download.filename=dl.value("filename", "");
+            lora.fileSizeMb=lj.value("file_size_mb", 0);
+            lora.scale=lj.value("scale", 1.0);
+            if(lora.download.filename.empty())
+            {
+                continue;
+            }
+            if(lora.name.empty())
+            {
+                lora.name=lora.download.filename;
+            }
+            info.loraAdapters.push_back(lora);
+        }
+    }
+
     // Context to allocate when a load doesn't give one
     if(modelJson.contains("default_context")&&modelJson["default_context"].is_number_integer())
     {
@@ -760,6 +824,8 @@ void ModelManager::mergeModelInfo(ModelInfo &existing, const ModelInfo &source, 
         existing.inputModalities=source.inputModalities;
     if(sourceJson.contains("default_context"))
         existing.defaultContext=source.defaultContext;
+    if(sourceJson.contains("lora_adapters"))
+        existing.loraAdapters=source.loraAdapters;
     if(sourceJson.contains("whisper_options"))
         existing.whisperOptions=source.whisperOptions;
     if(sourceJson.contains("sd_options"))
@@ -1145,6 +1211,22 @@ nlohmann::json ModelManager::modelInfoToJson(const ModelInfo &info)
     if(!info.inputModalities.empty())
     {
         j["input_modalities"]=info.inputModalities;
+    }
+
+    if(!info.loraAdapters.empty())
+    {
+        nlohmann::json adapters=nlohmann::json::array();
+        for(const LoraAdapterConfig &lora:info.loraAdapters)
+        {
+            nlohmann::json dl={{"url", lora.download.url}, {"filename", lora.download.filename}};
+            if(!lora.download.sha256.empty())
+                dl["sha256"]=lora.download.sha256;
+            nlohmann::json lj={{"name", lora.name}, {"download", dl}, {"scale", lora.scale}};
+            if(lora.fileSizeMb>0)
+                lj["file_size_mb"]=lora.fileSizeMb;
+            adapters.push_back(lj);
+        }
+        j["lora_adapters"]=adapters;
     }
 
     if(info.defaultContext>0)

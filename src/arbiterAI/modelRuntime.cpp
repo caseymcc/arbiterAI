@@ -42,6 +42,22 @@ static void refreshInferenceOptions(const std::string &model, LoadedModel &entry
     entry.activeOptions=updated;
 }
 
+/// Sets \p loras on \p ctx at their scales; an adapter at scale 0 is left out,
+/// as llama-server does.
+static void applyLoraAdapters(llama_context *ctx, const std::vector<LoadedLora> &loras)
+{
+    std::vector<llama_adapter_lora *> adapters;
+    std::vector<float> scales;
+    for(const LoadedLora &lora:loras)
+    {
+        if(lora.scale==0.0f)
+            continue;
+        adapters.push_back(lora.adapter);
+        scales.push_back(lora.scale);
+    }
+    llama_set_adapters_lora(ctx, adapters.data(), adapters.size(), scales.data());
+}
+
 /// llama.cpp names each tensor a buffer override moved at debug level
 /// ("tensor blk.0.ffn_up_exps.weight (2 MiB q8_0) buffer type overridden to
 /// CPU_REPACK"); the server log gets them at info, in one line.
@@ -448,6 +464,7 @@ ErrorCode ModelRuntime::loadModel(
                     spdlog::error("Failed to recreate llama context for model: {}", model);
                     return ErrorCode::ModelLoadError;
                 }
+                applyLoraAdapters(llamaCtx, it->second.loraAdapters);
                 it->second.engine=std::make_shared<SlotEngine>(it->second.llamaModel, llamaCtx, m_inferenceMutex);
             }
             it->second.state=ModelState::Loaded;
@@ -585,7 +602,7 @@ ErrorCode ModelRuntime::loadModel(
             }
 
             // Check if all model files exist, initiate async download for any missing ones
-            std::vector<VariantDownload> allFiles=selectedVar->getDownloadFiles();
+            std::vector<VariantDownload> allFiles=modelInfo->downloadFiles(*selectedVar);
             std::string primaryFilename=selectedVar->getPrimaryFilename();
 
             if(!allFiles.empty())
@@ -604,7 +621,7 @@ ErrorCode ModelRuntime::loadModel(
                 if(anyMissing)
                 {
                     // Check storage quota for total missing file size
-                    int64_t totalDownloadBytes=selectedVar->expectedDownloadBytes();
+                    int64_t totalDownloadBytes=modelInfo->expectedDownloadBytes(*selectedVar);
                     if(!StorageManager::instance().canDownload(totalDownloadBytes))
                     {
                         StorageManager::instance().runCleanup();
@@ -670,7 +687,7 @@ ErrorCode ModelRuntime::loadModel(
                 std::string filePath=m_modelsDir+primaryFilename;
                 std::string mmprojPath=selectedVar->hasMmproj()?m_modelsDir+selectedVar->mmproj->filename:"";
                 ErrorCode loadResult=loadLlamaModel(model, filePath, entry.contextSize, entry.gpuIndices,
-                    fit.maxContextSize, resolvedOptions, effectiveBackendPriority, mmprojPath);
+                    fit.maxContextSize, resolvedOptions, effectiveBackendPriority, mmprojPath, modelInfo->loraAdapters);
                 if(loadResult!=ErrorCode::Success)
                 {
                     m_models.erase(model);
@@ -774,7 +791,7 @@ ErrorCode ModelRuntime::downloadModel(
     }
 
     // Check if all files are already present
-    std::vector<VariantDownload> allFiles=selectedVar->getDownloadFiles();
+    std::vector<VariantDownload> allFiles=modelInfo->downloadFiles(*selectedVar);
     bool anyMissing=false;
     for(const VariantDownload &file:allFiles)
     {
@@ -792,7 +809,7 @@ ErrorCode ModelRuntime::downloadModel(
     }
 
     // Check storage quota
-    int64_t totalDownloadBytes=selectedVar->expectedDownloadBytes();
+    int64_t totalDownloadBytes=modelInfo->expectedDownloadBytes(*selectedVar);
     if(!StorageManager::instance().canDownload(totalDownloadBytes))
     {
         StorageManager::instance().runCleanup();
@@ -863,7 +880,7 @@ void ModelRuntime::runBackgroundDownload(
         return;
     }
 
-    std::vector<VariantDownload> allFiles=selectedVar->getDownloadFiles();
+    std::vector<VariantDownload> allFiles=info.downloadFiles(*selectedVar);
     std::string primaryFilename=selectedVar->getPrimaryFilename();
 
     // Collect files that need downloading
@@ -892,14 +909,14 @@ void ModelRuntime::runBackgroundDownload(
     DownloadSpan span;
     for(const VariantDownload *file:missingFiles)
     {
-        span.bytesAfter+=selectedVar->expectedBytes(*file);
+        span.bytesAfter+=info.expectedBytes(*selectedVar, *file);
     }
 
     bool allDownloadsOk=true;
     for(const VariantDownload *file:missingFiles)
     {
         std::string filePath=m_modelsDir+file->filename;
-        span.bytesAfter-=selectedVar->expectedBytes(*file);
+        span.bytesAfter-=info.expectedBytes(*selectedVar, *file);
         span.bytesAfter=std::max<int64_t>(span.bytesAfter, 0);
         bool downloadOk=downloadModelFile(
             file->url,
@@ -1730,7 +1747,8 @@ ErrorCode ModelRuntime::loadLlamaModel(
     int maxHardwareContext,
     const RuntimeOptions &options,
     const std::vector<std::string> &backendPriority,
-    const std::string &mmprojPath)
+    const std::string &mmprojPath,
+    const std::vector<LoraAdapterConfig> &loraAdapters)
 {
     // Apply Vulkan environment variable overrides before backend init.
     // These are read by ggml-vulkan.cpp via getenv() during device initialization.
@@ -2252,8 +2270,52 @@ ErrorCode ModelRuntime::loadLlamaModel(
                 mtmd_decode_use_mrope(mtmdCtx)?"yes":"no");
         }
 
+        // An adapter the config names is part of the model it serves, so one
+        // that does not load fails the load
+        std::vector<LoadedLora> loras;
+        for(const LoraAdapterConfig &config:loraAdapters)
+        {
+            LoadedLora lora;
+            lora.name=config.name;
+            lora.path=m_modelsDir+config.download.filename;
+            lora.scale=static_cast<float>(config.scale);
+            lora.adapter=llama_adapter_lora_init(llamaModel, lora.path.c_str());
+            if(!lora.adapter)
+            {
+                bool missing=!std::filesystem::exists(lora.path);
+                m_lastLoadError=LoadErrorDetail{};
+                m_lastLoadError.reason=missing?LoadFailureReason::FileNotFound:LoadFailureReason::FileCorrupt;
+                m_lastLoadError.summary=(missing?"The LoRA adapter file is missing: '":"Failed to load the LoRA adapter '")
+                    +lora.name+"' ("+lora.path+")";
+                m_lastLoadError.suggestion="Check that the adapter downloaded fully and was trained for this base model "
+                    "(its architecture and tensor shapes must match), or remove it from lora_adapters.";
+                m_lastLoadError.action="redownload";
+                m_lastLoadError.recoverable=true;
+                spdlog::error("Not loading model '{}': {}", model, m_lastLoadError.summary);
+                if(mtmdCtx)
+                    mtmd_free(mtmdCtx);
+                llama_free(llamaCtx);
+                llama_model_free(llamaModel);
+                return ErrorCode::ModelLoadError;
+            }
+            loras.push_back(lora);
+        }
+        if(!loras.empty())
+        {
+            std::string list;
+            for(const LoadedLora &lora:loras)
+            {
+                if(!list.empty())
+                    list+=", ";
+                list+=fmt::format("'{}' ({}, scale {})", lora.name, lora.path, lora.scale);
+            }
+            spdlog::info("Model '{}' LoRA adapters loaded: {}", model, list);
+        }
+        applyLoraAdapters(llamaCtx, loras);
+
         LoadedModel &entry=m_models[model];
         entry.llamaModel=llamaModel;
+        entry.loraAdapters=std::move(loras);
         entry.engine=std::make_shared<SlotEngine>(llamaModel, llamaCtx, m_inferenceMutex);
         entry.mtmdCtx=mtmdCtx;
         entry.chatFormat=std::move(chatFormat);
@@ -2300,6 +2362,8 @@ void ModelRuntime::freeLlamaModel(LoadedModel &entry)
         mtmd_free(entry.mtmdCtx);
         entry.mtmdCtx=nullptr;
     }
+    // the model frees its adapters
+    entry.loraAdapters.clear();
     if(entry.llamaModel)
     {
         llama_model_free(entry.llamaModel);

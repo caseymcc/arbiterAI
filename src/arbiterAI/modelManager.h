@@ -78,6 +78,15 @@ struct ModelVariant {
     bool isSplit() const;
 };
 
+/// A LoRA adapter of a model (lora_adapters): it belongs to the base model, so
+/// every variant downloads and loads it.
+struct LoraAdapterConfig {
+    std::string name;
+    VariantDownload download;
+    int fileSizeMb=0;
+    double scale=1.0; // the scale requests get unless they give one
+};
+
 struct Pricing
 {
     double prompt_token_cost=0.0;
@@ -142,6 +151,14 @@ struct ModelInfo
     nlohmann::json whisperOptions;              // Engine-specific whisper (STT) defaults (whisper_options)
     nlohmann::json sdOptions;                   // Engine-specific stable-diffusion (image) defaults (sd_options)
     nlohmann::json sherpaOptions;               // sherpa-onnx STT model spec (sherpa_options)
+    std::vector<LoraAdapterConfig> loraAdapters; // LoRA adapters loaded with every variant (lora_adapters)
+
+    /// Every file \p variant downloads: its own, then the LoRA adapters'.
+    std::vector<VariantDownload> downloadFiles(const ModelVariant &variant) const;
+    /// The expected size of one of downloadFiles(\p variant).
+    int64_t expectedBytes(const ModelVariant &variant, const VariantDownload &file) const;
+    /// The variant's expectedDownloadBytes() plus the adapters'.
+    int64_t expectedDownloadBytes(const ModelVariant &variant) const;
 
     bool isCompatible(const std::string &clientVersion) const;
     bool isSchemaCompatible(const std::string &schemaVersion) const;

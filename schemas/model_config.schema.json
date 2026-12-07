@@ -55,6 +55,53 @@
             "uniqueItems": true,
             "default": ["text"]
           },
+          "lora_adapters": {
+            "type": "array",
+            "description": "LoRA adapters of the base model (llama provider). They download with whichever variant loads and load with it (llama_adapter_lora_init); each request applies them at its scales (the request's lora field, else these).",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "The adapter's name, shown by GET /api/models/{m}/lora. Unset: the filename."
+                },
+                "download": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string",
+                      "anyOf": [{"const": ""}, {"format": "uri"}],
+                      "description": "Download URL (empty: the file is provided locally)"
+                    },
+                    "sha256": {
+                      "type": "string",
+                      "pattern": "^([a-f0-9]{64})?$",
+                      "description": "SHA256 checksum"
+                    },
+                    "filename": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Local filename of the adapter GGUF"
+                    }
+                  },
+                  "required": ["url", "filename"],
+                  "additionalProperties": false
+                },
+                "file_size_mb": {
+                  "type": "integer",
+                  "description": "Adapter file size in MB (storage check and download progress)",
+                  "minimum": 0
+                },
+                "scale": {
+                  "type": "number",
+                  "description": "The scale a request applies the adapter at unless its lora field gives one (--lora-scaled). 0 leaves it out.",
+                  "default": 1.0
+                }
+              },
+              "required": ["download"],
+              "additionalProperties": false
+            }
+          },
           "api_base": {
             "type": "string",
             "description": "Custom API endpoint URL"

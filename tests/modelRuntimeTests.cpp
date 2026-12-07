@@ -1075,4 +1075,108 @@ TEST_F(ModelRuntimeTest, ProjectorDownloadsWithTheVariantAndItsProgressCoversIt)
     EXPECT_EQ(rt.downloadModel("test-vision", "Q4_K_M"), ErrorCode::ModelDownloading);
 }
 
+TEST_F(ModelRuntimeTest, LoraAdaptersDownloadWithTheVariantAndAreStoredWithIt)
+{
+    const std::string modelBytes(4096, 'm');
+    const std::string loraBytes(3072, 'l');
+
+    // the adapter's body waits, so its progress can be read meanwhile
+    std::atomic<bool> releaseLora{false};
+    httplib::Server server;
+    server.Get("/model.gguf", [&](const httplib::Request &, httplib::Response &res)
+    {
+        res.set_content(modelBytes, "application/octet-stream");
+    });
+    server.Get("/lora.gguf", [&](const httplib::Request &, httplib::Response &res)
+    {
+        res.set_content_provider(loraBytes.size(), "application/octet-stream",
+            [&](size_t offset, size_t length, httplib::DataSink &sink)
+            {
+                while(!releaseLora)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                sink.write(loraBytes.data()+offset, length);
+                return true;
+            });
+    });
+    int port=server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    std::thread serverThread([&]() { server.listen_after_bind(); });
+    server.wait_until_ready();
+
+    struct Cleanup {
+        httplib::Server &server;
+        std::thread &thread;
+        std::atomic<bool> &release;
+        ~Cleanup()
+        {
+            release=true;
+            ModelRuntime::reset();
+            server.stop();
+            thread.join();
+            std::filesystem::remove_all("rt_test_models_lora");
+        }
+    } cleanup{server, serverThread, releaseLora};
+
+    const std::string base="http://127.0.0.1:"+std::to_string(port);
+    std::ofstream config("rt_config/models/lora_model.json");
+    config<<R"({"models": [{
+        "model": "test-lora",
+        "provider": "llama",
+        "lora_adapters": [{"name": "style", "download": {"url": ")"<<base<<R"(/lora.gguf", "filename": "test-lora-style.gguf"}, "file_size_mb": 1, "scale": 0.5}],
+        "variants": [{
+            "quantization": "Q4_K_M",
+            "file_size_mb": 1,
+            "download": {"url": ")"<<base<<R"(/model.gguf", "filename": "test-lora-q4.gguf"}
+        }]
+    }]})";
+    config.close();
+
+    ModelManager::reset();
+    ModelManager::instance().initialize({"rt_config"});
+    ModelRuntime::reset();
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    std::filesystem::remove_all("rt_test_models_lora");
+    std::filesystem::create_directories("rt_test_models_lora");
+    StorageManager::instance().initialize("rt_test_models_lora");
+    StorageManager::instance().setStorageLimit(static_cast<int64_t>(10)*1024*1024*1024);
+    rt.setModelsDir("rt_test_models_lora");
+
+    ASSERT_EQ(rt.downloadModel("test-lora", "Q4_K_M"), ErrorCode::ModelDownloading);
+
+    std::optional<DownloadProgressSnapshot> snapshot;
+    std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+    while(std::chrono::steady_clock::now()<deadline)
+    {
+        snapshot=rt.getDownloadSnapshot("test-lora");
+        if(snapshot.has_value()&&snapshot->bytesDownloaded>=static_cast<int64_t>(modelBytes.size())
+            &&snapshot->totalBytes==static_cast<int64_t>(modelBytes.size()+loraBytes.size()))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    releaseLora=true;
+    ASSERT_TRUE(snapshot.has_value());
+    EXPECT_EQ(snapshot->bytesDownloaded, static_cast<int64_t>(modelBytes.size()));
+    EXPECT_EQ(snapshot->totalBytes, static_cast<int64_t>(modelBytes.size()+loraBytes.size()));
+
+    deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+    while(std::chrono::steady_clock::now()<deadline)
+    {
+        std::optional<LoadedModel> state=rt.getModelState("test-lora");
+        if(state.has_value()&&state->state==ModelState::Unloaded)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(std::filesystem::exists("rt_test_models_lora/test-lora-style.gguf"));
+
+    std::optional<DownloadedModelFile> stored=StorageManager::instance().getVariantStats("test-lora", "Q4_K_M");
+    ASSERT_TRUE(stored.has_value());
+    EXPECT_EQ(stored->additionalFiles, std::vector<std::string>{"test-lora-style.gguf"});
+    EXPECT_EQ(stored->fileSizeBytes, static_cast<int64_t>(modelBytes.size()+loraBytes.size()));
+
+    // the adapter missing alone is a download of the variant
+    std::filesystem::remove("rt_test_models_lora/test-lora-style.gguf");
+    EXPECT_EQ(rt.downloadModel("test-lora", "Q4_K_M"), ErrorCode::ModelDownloading);
+}
+
 } // namespace arbiterAI
