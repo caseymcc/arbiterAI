@@ -84,6 +84,15 @@ struct LoadedLora {
     llama_adapter_lora *adapter=nullptr; // freed with the model
 };
 
+/// The scales a lora field (a request's, or POST /api/models/{m}/lora's)
+/// gives \p loras, by index: those it leaves out get 0.  An id that is not
+/// an adapter of the model is an error.
+bool resolveLoraScales(const std::vector<LoadedLora> &loras, const std::vector<LoraRequest> &requested,
+    std::vector<float> &scales, std::string &error);
+
+/// The adapters of \p loras whose scale in \p scales is not 0, for a SlotJob.
+LoraSet loraSet(const std::vector<LoadedLora> &loras, const std::vector<float> &scales);
+
 struct LoadedModel {
     std::string modelName;
     std::string variant;
@@ -238,6 +247,16 @@ public:
     /// The engine that owns a loaded local model's llama_context and runs its
     /// generations; nullptr if not loaded or not a local model.
     std::shared_ptr<SlotEngine> getSlotEngine(const std::string &model) const;
+
+    /// A loaded local model's LoRA adapters with their current scales; empty
+    /// when it has none or is not loaded.
+    std::vector<LoadedLora> getLoraAdapters(const std::string &model) const;
+
+    /// Sets a loaded model's adapter scales, the ones its requests get unless
+    /// they give their own; adapters \p scales leaves out get 0 (llama-server's
+    /// POST /lora-adapters).  They hold until the model unloads.  Returns
+    /// ModelNotLoaded or InvalidRequest (an unknown id) with \p error.
+    ErrorCode setLoraScales(const std::string &model, const std::vector<LoraRequest> &scales, std::string &error);
 
     /// The chat template of a loaded model, which renders its prompts and
     /// parses its replies; nullptr unless the model is loaded.

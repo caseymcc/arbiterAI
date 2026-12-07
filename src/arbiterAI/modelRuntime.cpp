@@ -42,22 +42,6 @@ static void refreshInferenceOptions(const std::string &model, LoadedModel &entry
     entry.activeOptions=updated;
 }
 
-/// Sets \p loras on \p ctx at their scales; an adapter at scale 0 is left out,
-/// as llama-server does.
-static void applyLoraAdapters(llama_context *ctx, const std::vector<LoadedLora> &loras)
-{
-    std::vector<llama_adapter_lora *> adapters;
-    std::vector<float> scales;
-    for(const LoadedLora &lora:loras)
-    {
-        if(lora.scale==0.0f)
-            continue;
-        adapters.push_back(lora.adapter);
-        scales.push_back(lora.scale);
-    }
-    llama_set_adapters_lora(ctx, adapters.data(), adapters.size(), scales.data());
-}
-
 /// llama.cpp names each tensor a buffer override moved at debug level
 /// ("tensor blk.0.ffn_up_exps.weight (2 MiB q8_0) buffer type overridden to
 /// CPU_REPACK"); the server log gets them at info, in one line.
@@ -464,7 +448,6 @@ ErrorCode ModelRuntime::loadModel(
                     spdlog::error("Failed to recreate llama context for model: {}", model);
                     return ErrorCode::ModelLoadError;
                 }
-                applyLoraAdapters(llamaCtx, it->second.loraAdapters);
                 it->second.engine=std::make_shared<SlotEngine>(it->second.llamaModel, llamaCtx, m_inferenceMutex);
             }
             it->second.state=ModelState::Loaded;
@@ -2311,7 +2294,6 @@ ErrorCode ModelRuntime::loadLlamaModel(
             }
             spdlog::info("Model '{}' LoRA adapters loaded: {}", model, list);
         }
-        applyLoraAdapters(llamaCtx, loras);
 
         LoadedModel &entry=m_models[model];
         entry.llamaModel=llamaModel;
@@ -2453,6 +2435,75 @@ llama_model *ModelRuntime::getLlamaModel(const std::string &model) const
         return it->second.llamaModel;
     }
     return nullptr;
+}
+
+std::vector<LoadedLora> ModelRuntime::getLoraAdapters(const std::string &model) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it==m_models.end()||!it->second.llamaModel)
+        return {};
+    return it->second.loraAdapters;
+}
+
+ErrorCode ModelRuntime::setLoraScales(const std::string &model, const std::vector<LoraRequest> &scales, std::string &error)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it==m_models.end()||!it->second.llamaModel)
+    {
+        error="model '"+model+"' is not loaded";
+        return ErrorCode::ModelNotLoaded;
+    }
+    std::vector<LoadedLora> &loras=it->second.loraAdapters;
+    std::vector<float> updated(loras.size(), 0.0f);
+    if(!resolveLoraScales(loras, scales, updated, error))
+        return ErrorCode::InvalidRequest;
+    for(size_t i=0; i<loras.size(); ++i)
+        loras[i].scale=updated[i];
+
+    std::string list;
+    for(const LoadedLora &lora:loras)
+    {
+        if(!list.empty())
+            list+=", ";
+        list+=fmt::format("'{}' {}", lora.name, lora.scale);
+    }
+    spdlog::info("Model '{}' LoRA scales are now: {}", model, list.empty()?"(no adapters)":list);
+    return ErrorCode::Success;
+}
+
+bool resolveLoraScales(const std::vector<LoadedLora> &loras, const std::vector<LoraRequest> &requested,
+    std::vector<float> &scales, std::string &error)
+{
+    scales.assign(loras.size(), 0.0f);
+    for(const LoraRequest &entry:requested)
+    {
+        if(entry.id<0||entry.id>=static_cast<int>(loras.size()))
+        {
+            error="lora id "+std::to_string(entry.id)+" is not an adapter of the model ("
+                +(loras.empty()?std::string("it has none"):"ids 0 to "+std::to_string(loras.size()-1))+")";
+            return false;
+        }
+        scales[entry.id]=static_cast<float>(entry.scale);
+    }
+    return true;
+}
+
+LoraSet loraSet(const std::vector<LoadedLora> &loras, const std::vector<float> &scales)
+{
+    LoraSet set;
+    for(size_t i=0; i<loras.size()&&i<scales.size(); ++i)
+    {
+        // an adapter at scale 0 is left out, as llama-server does
+        if(scales[i]==0.0f)
+            continue;
+        set.adapters.push_back(loras[i].adapter);
+        set.scales.push_back(scales[i]);
+    }
+    return set;
 }
 
 std::shared_ptr<SlotEngine> ModelRuntime::getSlotEngine(const std::string &model) const

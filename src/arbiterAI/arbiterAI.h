@@ -530,6 +530,25 @@ inline void from_json(const nlohmann::json &j, ProviderConfig &p)
     if (j.contains("models")) j.at("models").get_to(p.models);
 }
 
+/// One entry of a request's lora field: the adapter's index in the model's
+/// lora_adapters and its scale (llama-server's names).
+struct LoraRequest
+{
+    int id=0;
+    double scale=0.0;
+};
+
+inline void to_json(nlohmann::json &j, const LoraRequest &l)
+{
+    j = nlohmann::json{{"id", l.id}, {"scale", l.scale}};
+}
+
+inline void from_json(const nlohmann::json &j, LoraRequest &l)
+{
+    j.at("id").get_to(l.id);
+    j.at("scale").get_to(l.scale);
+}
+
 /**
  * @struct CompletionRequest
 * @brief Parameters for text completion requests
@@ -583,6 +602,7 @@ struct CompletionRequest
     std::optional<int> timeout_ms;                              ///< Per-request HTTP timeout in milliseconds (0 or absent = 300s default)
     std::optional<int> low_speed_time_s;                        ///< Low-speed abort threshold in seconds (0 = disabled, absent = 60s default)
     std::optional<bool> cache_prompt;                           ///< llama.cpp server extension: reuse the KV cache for the common prompt prefix. Only sent when set — OpenAI itself rejects unknown arguments.
+    std::optional<std::vector<LoraRequest>> lora;               ///< Local models: the LoRA adapters' scales for this request; adapters it leaves out get 0. Unset: the model's current scales.
 };
 
 /// Writes the sampling fields of \p r that are set, under llama-server's names.
@@ -660,6 +680,7 @@ inline void to_json(nlohmann::json &j, const CompletionRequest &r)
     if (r.json_schema.has_value()) j["json_schema"] = r.json_schema.value();
     if (r.grammar.has_value()) j["grammar"] = r.grammar.value();
     if (r.cache_prompt.has_value()) j["cache_prompt"] = r.cache_prompt.value();
+    if (r.lora.has_value()) j["lora"] = r.lora.value();
     samplingFieldsToJson(j, r);
 }
 
@@ -682,6 +703,7 @@ inline void from_json(const nlohmann::json &j, CompletionRequest &r)
     if (j.contains("json_schema")) r.json_schema = j.at("json_schema");
     if (j.contains("grammar")) r.grammar = j.at("grammar").get<std::string>();
     if (j.contains("cache_prompt")) r.cache_prompt = j.at("cache_prompt").get<bool>();
+    if (j.contains("lora")) r.lora = j.at("lora").get<std::vector<LoraRequest>>();
     samplingFieldsFromJson(j, r);
 }
 

@@ -1179,4 +1179,32 @@ TEST_F(ModelRuntimeTest, LoraAdaptersDownloadWithTheVariantAndAreStoredWithIt)
     EXPECT_EQ(rt.downloadModel("test-lora", "Q4_K_M"), ErrorCode::ModelDownloading);
 }
 
+TEST(LoraScales, ARequestListSetsItsAdaptersAndLeavesTheRestAtZero)
+{
+    std::vector<LoadedLora> loras(3);
+    for(size_t i=0; i<loras.size(); ++i)
+    {
+        loras[i].scale=1.0f;
+        loras[i].adapter=reinterpret_cast<llama_adapter_lora *>(0x1000*(i+1));
+    }
+
+    std::vector<float> scales;
+    std::string error;
+    ASSERT_TRUE(resolveLoraScales(loras, {{2, 0.5}}, scales, error))<<error;
+    EXPECT_EQ(scales, (std::vector<float>{0.0f, 0.0f, 0.5f}));
+
+    // adapters at 0 are not in the set a decode applies
+    LoraSet set=loraSet(loras, scales);
+    ASSERT_EQ(set.adapters.size(), 1u);
+    EXPECT_EQ(set.adapters[0], loras[2].adapter);
+    EXPECT_EQ(set.scales, std::vector<float>{0.5f});
+    EXPECT_TRUE(loraSet(loras, {0.0f, 0.0f, 0.0f})==LoraSet());
+    EXPECT_TRUE(loraSet(loras, {1.0f, 0.0f, 0.5f})!=loraSet(loras, {1.0f, 0.0f, 0.25f}));
+
+    EXPECT_FALSE(resolveLoraScales(loras, {{3, 1.0}}, scales, error));
+    EXPECT_NE(error.find("lora id 3 is not an adapter of the model (ids 0 to 2)"), std::string::npos)<<error;
+    EXPECT_FALSE(resolveLoraScales({}, {{0, 1.0}}, scales, error));
+    EXPECT_NE(error.find("it has none"), std::string::npos)<<error;
+}
+
 } // namespace arbiterAI

@@ -18,6 +18,7 @@
 struct llama_model;
 struct llama_context;
 struct llama_batch_ext;
+struct llama_adapter_lora;
 
 namespace arbiterAI
 {
@@ -36,6 +37,15 @@ struct SlotStatus {
     int tokens=0;
 };
 
+/// The LoRA adapters a decode applies, at their scales; empty: none.
+struct LoraSet {
+    std::vector<llama_adapter_lora *> adapters;
+    std::vector<float> scales;
+
+    bool operator==(const LoraSet &other) const { return adapters==other.adapters&&scales==other.scales; }
+    bool operator!=(const LoraSet &other) const { return !(*this==other); }
+};
+
 /// One generation on a slot of a SlotEngine: what the caller gives it, and
 /// what it reports back once SlotEngine::run returns.
 struct SlotJob {
@@ -46,6 +56,8 @@ struct SlotJob {
     const MultimodalPrompt *multimodal=nullptr;
     /// Keep the KV prefix the slot's record shares with the prompt (cache_prompt).
     bool cachePrompt=false;
+    /// The adapters every decode of the job applies.
+    LoraSet lora;
     int maxTokens=0;
     /// Samples the slot's tokens; the caller has accepted the prompt into it.
     LlamaSampler *sampler=nullptr;
@@ -79,9 +91,11 @@ struct SlotJob {
 /// models take turns on the GPU while one model's jobs share its steps.  A
 /// step gathers the prefill chunks and one token of every generating
 /// slot into one llama_batch_ext within n_batch, decodes it, and samples each
-/// slot from its own output.  An image chunk is evaluated alone, into its
-/// slot's sequence.  Each slot keeps the record of the tokens its KV cells
-/// hold, for cache_prompt.
+/// slot from its own output.  A batch holds only slots with the same LoRA
+/// set: a step takes the set of the slot that waited longest for a decode.
+/// An image chunk is evaluated alone, into its slot's sequence.  Each slot
+/// keeps the record of the tokens its KV cells hold, and the LoRA set they
+/// were decoded with, for cache_prompt.
 class SlotEngine {
 public:
     /// Takes ownership of \p ctx, which serves llama_n_seq_max(ctx) slots;
@@ -140,6 +154,7 @@ private:
         std::vector<int32_t> record;        // the tokens the slot's KV cells hold; written under m_recordMutex
         std::vector<int32_t> promptRecord;  // the record the prompt leaves behind it
         int recordPromptCells=0;            // how much of record is the last prompt
+        LoraSet recordLora;                 // the adapters record was decoded with
 
         // prefill: the next chunk (multimodal) and the next token in it
         size_t chunk=0;
@@ -151,6 +166,7 @@ private:
         int outputIndex=-1;                 // batch index of the slot's logits in the last decode
         int generated=0;
         std::vector<int32_t> generatedInKv;
+        uint64_t lastDecode=0;              // the step that last decoded the slot
 
         std::chrono::steady_clock::time_point startTime;
         std::chrono::steady_clock::time_point generationStart;
@@ -183,8 +199,12 @@ private:
     /// context ends the job (GenerationError) instead: false.
     bool start(Slot &slot, const std::shared_ptr<SlotJob> &job);
 
-    /// One decode of every active slot.
+    /// One decode of the active slots that share the LoRA set of the one
+    /// that waited longest.
     void step();
+
+    /// Sets \p lora on the context unless it is the one set.
+    void applyLora(const LoraSet &lora);
 
     /// Evaluates the image chunks \p slot's prefill has reached; false when it failed.
     bool evalImages(Slot &slot, int nBatch);
@@ -218,6 +238,8 @@ private:
     llama_context *m_ctx;
     llama_batch_ext *m_batch;
     int m_slotContext; // the cells one slot may hold: one request's context
+    LoraSet m_lora;    // the set on the context
+    uint64_t m_steps=0;
     std::timed_mutex &m_gpuLock;
     std::vector<Slot> m_slots; // the engine's thread's alone
 

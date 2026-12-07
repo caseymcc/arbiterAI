@@ -1102,6 +1102,20 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
         maxOutputTokens=std::min(minHarmonyTokens, modelInfo.maxOutputTokens>0?modelInfo.maxOutputTokens:131072);
     }
 
+    // the request's adapter scales, else the model's current ones
+    std::vector<LoadedLora> loras=ModelRuntime::instance().getLoraAdapters(request.model);
+    std::vector<float> loraScales;
+    if(request.lora.has_value())
+    {
+        if(!resolveLoraScales(loras, request.lora.value(), loraScales, m_lastErrorDetail))
+            return ErrorCode::InvalidRequest;
+    }
+    else
+    {
+        for(const LoadedLora &lora:loras)
+            loraScales.push_back(lora.scale);
+    }
+
     std::unique_ptr<LlamaSampler> sampler=std::make_unique<LlamaSampler>(engine.model(), request,
         ModelRuntime::instance().getActiveOptions(request.model), session, reasoningBudget);
     if(!sampler->valid())
@@ -1140,6 +1154,7 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     generation->promptTokens=&promptTokens;
     generation->multimodal=multimodal&&multimodal->valid()?multimodal:nullptr;
     generation->cachePrompt=request.cache_prompt.value_or(false);
+    generation->lora=loraSet(loras, loraScales);
     generation->maxTokens=maxOutputTokens;
     generation->sampler=state->sampler.get();
     generation->shouldAbort=std::move(shouldAbort);

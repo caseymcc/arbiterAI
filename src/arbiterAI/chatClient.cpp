@@ -253,6 +253,7 @@ CompletionRequest ChatClient::buildRequest(const CompletionRequest& userRequest)
     fullRequest.cache_prompt = userRequest.cache_prompt.has_value()
         ? userRequest.cache_prompt
         : m_config.cachePrompt;
+    fullRequest.lora = userRequest.lora;
 
     fullRequest.logit_bias = userRequest.logit_bias;
     fullRequest.top_k = userRequest.top_k;

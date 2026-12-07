@@ -65,6 +65,8 @@ void handleGetLoadedModels(const httplib::Request &req, httplib::Response &res);
 nlohmann::json loadedModelsSnapshot();
 void handleLoadModel(const httplib::Request &req, httplib::Response &res);
 void handleUnloadModel(const httplib::Request &req, httplib::Response &res);
+void handleGetLora(const httplib::Request &req, httplib::Response &res);
+void handleSetLora(const httplib::Request &req, httplib::Response &res);
 void handlePinModel(const httplib::Request &req, httplib::Response &res);
 void handleUnpinModel(const httplib::Request &req, httplib::Response &res);
 void handleDownloadModel(const httplib::Request &req, httplib::Response &res);

@@ -612,20 +612,45 @@ protected:
         ASSERT_TRUE(registerModelFile(m_dir/m_modelFile.filename(), name, "Q8_0", extra));
     }
 
-    /// \p model's greedy continuation of a story's start; unloads after.
-    std::string complete(const std::string &model)
+    /// A greedy continuation of a story's start on \p model, at \p lora's scales when it is set.
+    static CompletionRequest story(const std::string &model, std::optional<std::vector<LoraRequest>> lora=std::nullopt)
     {
-        EXPECT_EQ(ModelRuntime::instance().loadModel(model, "Q8_0", 256), ErrorCode::Success);
         CompletionRequest request;
         request.model=model;
         request.max_tokens=48;
         request.temperature=0.0;
         request.messages={{"user", "Once upon a time"}};
+        request.lora=std::move(lora);
+        return request;
+    }
+
+    static std::string generate(const CompletionRequest &request)
+    {
         CompletionResponse response;
         EXPECT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
-        ModelRuntime::instance().unloadModel(model);
-        std::cout<<model<<": "<<response.text<<std::endl;
+        std::cout<<request.model<<(request.lora.has_value()?" (request lora "+nlohmann::json(request.lora.value()).dump()+")":"")
+            <<": "<<response.text<<std::endl;
         return response.text;
+    }
+
+    /// \p model's story; unloads after.
+    std::string complete(const std::string &model)
+    {
+        EXPECT_EQ(ModelRuntime::instance().loadModel(model, "Q8_0", 256), ErrorCode::Success);
+        std::string text=generate(story(model));
+        ModelRuntime::instance().unloadModel(model);
+        return text;
+    }
+
+    /// The stories without the adapter and with it at scale 1, from a model of their own.
+    void references(std::string &base, std::string &styled)
+    {
+        registerModel("lora-reference-0", 0.0);
+        registerModel("lora-reference-1", 1.0);
+        base=complete("lora-reference-0");
+        styled=complete("lora-reference-1");
+        ASSERT_FALSE(base.empty());
+        ASSERT_NE(base, styled);
     }
 
     std::filesystem::path m_modelFile;
@@ -649,6 +674,124 @@ TEST_F(LlamaLoraTest, TheConfigScaleAppliesTheAdapter)
     EXPECT_NE(styled, base);
     EXPECT_NE(log.text().find("Model 'lora-scale-1' LoRA adapters loaded: 'shakespeare' ("+(m_dir/m_loraFile.filename()).string()+", scale 1)"),
         std::string::npos)<<log.text();
+}
+
+TEST_F(LlamaLoraTest, TheRequestLoraFieldAppliesToThatRequestOnly)
+{
+    std::string base, styled;
+    references(base, styled);
+
+    registerModel("lora-request", 0.0);
+    ASSERT_EQ(ModelRuntime::instance().loadModel("lora-request", "Q8_0", 256), ErrorCode::Success);
+    EXPECT_EQ(generate(story("lora-request", std::vector<LoraRequest>{{0, 1.0}})), styled);
+    // the next request without the field has the model's scale again
+    EXPECT_EQ(generate(story("lora-request")), base);
+    EXPECT_EQ(generate(story("lora-request", std::vector<LoraRequest>{{0, 0.0}})), base);
+    ModelRuntime::instance().unloadModel("lora-request");
+
+    // an adapter the field leaves out gets 0, as llama-server's
+    registerModel("lora-request-1", 1.0);
+    ASSERT_EQ(ModelRuntime::instance().loadModel("lora-request-1", "Q8_0", 256), ErrorCode::Success);
+    EXPECT_EQ(generate(story("lora-request-1", std::vector<LoraRequest>{})), base);
+    EXPECT_EQ(generate(story("lora-request-1")), styled);
+
+    CompletionResponse response;
+    EXPECT_EQ(ArbiterAI::instance().completion(story("lora-request-1", std::vector<LoraRequest>{{1, 1.0}}), response),
+        ErrorCode::InvalidRequest);
+}
+
+TEST_F(LlamaLoraTest, LiveScalesChangeWithoutAReload)
+{
+    std::string base, styled;
+    references(base, styled);
+
+    registerModel("lora-live", 0.0);
+    std::string error;
+    EXPECT_EQ(ModelRuntime::instance().setLoraScales("lora-live", {{0, 1.0}}, error), ErrorCode::ModelNotLoaded);
+    ASSERT_EQ(ModelRuntime::instance().loadModel("lora-live", "Q8_0", 256), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine("lora-live");
+    EXPECT_EQ(generate(story("lora-live")), base);
+
+    ASSERT_EQ(ModelRuntime::instance().setLoraScales("lora-live", {{0, 1.0}}, error), ErrorCode::Success)<<error;
+    EXPECT_FLOAT_EQ(ModelRuntime::instance().getLoraAdapters("lora-live").at(0).scale, 1.0f);
+    EXPECT_EQ(generate(story("lora-live")), styled);
+    // a request's field still wins
+    EXPECT_EQ(generate(story("lora-live", std::vector<LoraRequest>{{0, 0.0}})), base);
+
+    ASSERT_EQ(ModelRuntime::instance().setLoraScales("lora-live", {}, error), ErrorCode::Success)<<error;
+    EXPECT_EQ(generate(story("lora-live")), base);
+    EXPECT_EQ(ModelRuntime::instance().getSlotEngine("lora-live"), engine);
+
+    EXPECT_EQ(ModelRuntime::instance().setLoraScales("lora-live", {{3, 1.0}}, error), ErrorCode::InvalidRequest);
+    EXPECT_NE(error.find("lora id 3"), std::string::npos)<<error;
+}
+
+TEST_F(LlamaLoraTest, CachePromptDoesNotReuseCellsAnotherAdapterSetMade)
+{
+    std::string base, styled;
+    references(base, styled);
+
+    registerModel("lora-cache", 0.0);
+    ASSERT_EQ(ModelRuntime::instance().loadModel("lora-cache", "Q8_0", 256), ErrorCode::Success);
+    CompletionRequest plain=story("lora-cache");
+    plain.cache_prompt=true;
+    CompletionRequest adapted=story("lora-cache", std::vector<LoraRequest>{{0, 1.0}});
+    adapted.cache_prompt=true;
+    EXPECT_EQ(generate(plain), base);
+    LogCapture log;
+    EXPECT_EQ(generate(adapted), styled);
+    EXPECT_EQ(log.text().find("cache_prompt: reusing"), std::string::npos)<<log.text();
+    // the same set again does reuse them (its text is not compared: with the
+    // adapter, the last prompt token decoded alone instead of in the prompt's
+    // batch moves the greedy text some tokens in, on the CPU too)
+    generate(adapted);
+    EXPECT_NE(log.text().find("cache_prompt: reusing 31 of 32 prompt tokens"), std::string::npos)<<log.text();
+}
+
+TEST_F(LlamaLoraTest, TwoConcurrentRequestsWithDifferentSetsEachGetTheirOwn)
+{
+    registerModel("lora-parallel", 0.0);
+    RuntimeOptions options;
+    options.nParallel=2;
+    ASSERT_EQ(ModelRuntime::instance().loadModel("lora-parallel", "Q8_0", 256, options), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().getSlotEngine("lora-parallel")->slotCount(), 2);
+
+    // long enough to overlap: neither ends at its end-of-story token
+    CompletionRequest plain=story("lora-parallel", std::vector<LoraRequest>{{0, 0.0}});
+    CompletionRequest adapted=story("lora-parallel", std::vector<LoraRequest>{{0, 1.0}});
+    plain.ignore_eos=true;
+    adapted.ignore_eos=true;
+    const std::string base=generate(plain);
+    const std::string styled=generate(adapted);
+    ASSERT_NE(base, styled);
+
+    std::atomic<int> busy{0};
+    std::atomic<int> mostBusy{0};
+    std::string texts[2];
+    std::vector<std::thread> threads;
+    for(int i=0; i<2; ++i)
+    {
+        threads.emplace_back([&, i]()
+        {
+            bool counted=false;
+            ArbiterAI::instance().streamingCompletion(i==0?plain:adapted, [&](const std::string &chunk)
+            {
+                if(!counted)
+                {
+                    counted=true;
+                    mostBusy=std::max(mostBusy.load(), ++busy);
+                }
+                texts[i]+=chunk;
+            });
+            --busy;
+        });
+    }
+    for(std::thread &thread:threads)
+        thread.join();
+
+    EXPECT_EQ(mostBusy.load(), 2)<<"the two requests did not run at once";
+    EXPECT_EQ(texts[0], base);
+    EXPECT_EQ(texts[1], styled);
 }
 
 TEST_F(LlamaLoraTest, AnAdapterThatIsMissingFailsTheLoad)

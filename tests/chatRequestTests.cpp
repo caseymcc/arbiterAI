@@ -125,5 +125,21 @@ TEST_F(ChatRequestTest, RefusesOversizedImage)
     EXPECT_NE(error.message.find("maximum accepted size"), std::string::npos)<<error.message;
 }
 
+TEST(ChatRequestLora, ParseLoraListReadsIdsAndScales)
+{
+    std::vector<LoraRequest> lora;
+    std::string error;
+    ASSERT_TRUE(parseLoraList(nlohmann::json::parse(R"([{"id": 0, "scale": 1}, {"id": 2, "scale": 0.25}])"), lora, error))<<error;
+    ASSERT_EQ(lora.size(), 2u);
+    EXPECT_EQ(lora[1].id, 2);
+    EXPECT_DOUBLE_EQ(lora[1].scale, 0.25);
+
+    for(const char *bad:{R"({"id": 0, "scale": 1})", R"([{"id": 0}])", R"([{"id": "0", "scale": 1}])", R"([{"id": 0.5, "scale": 1}])", R"([{"scale": 1}])"})
+    {
+        std::vector<LoraRequest> refused;
+        EXPECT_FALSE(parseLoraList(nlohmann::json::parse(bad), refused, error))<<bad;
+    }
+}
+
 } // namespace server
 } // namespace arbiterAI

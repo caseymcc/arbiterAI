@@ -322,7 +322,8 @@ void SlotEngine::publishStatus()
 
 int SlotEngine::reuseLength(const Slot &slot, const SlotJob &job) const
 {
-    if(!job.cachePrompt||slot.record.empty())
+    // the cells hold what the record's adapters made of it
+    if(!job.cachePrompt||slot.record.empty()||slot.recordLora!=job.lora)
         return 0;
     if(job.multimodal&&job.multimodal->valid())
         return multimodalReuseLength(slot.record, job.multimodal->kvRecord(), job.multimodal->imageSpans(),
@@ -442,6 +443,7 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
     slot.outputIndex=-1;
     slot.generated=0;
     slot.generatedInKv.clear();
+    slot.lastDecode=0;
     slot.startTime=std::chrono::steady_clock::now();
     slot.lastUsed=slot.startTime;
 
@@ -545,9 +547,19 @@ int SlotEngine::addPrefill(Slot &slot, int budget)
     return added;
 }
 
+void SlotEngine::applyLora(const LoraSet &lora)
+{
+    if(lora==m_lora)
+        return;
+    llama_set_adapters_lora(m_ctx, const_cast<llama_adapter_lora **>(lora.adapters.data()), lora.adapters.size(),
+        const_cast<float *>(lora.scales.data()));
+    m_lora=lora;
+}
+
 void SlotEngine::step()
 {
     const int nBatch=static_cast<int>(llama_n_batch(m_ctx));
+    ++m_steps;
 
     for(Slot &slot:m_slots)
     {
@@ -561,11 +573,25 @@ void SlotEngine::step()
         finish(slot, ErrorCode::Cancelled);
     }
 
+    // this step's adapters: those of the slot that waited longest for a decode
+    const Slot *longest=nullptr;
+    for(const Slot &slot:m_slots)
+    {
+        if(slot.state!=SlotState::Idle&&(!longest||slot.lastDecode<longest->lastDecode))
+            longest=&slot;
+    }
+    if(!longest)
+        return;
+    const LoraSet lora=longest->job->lora;
+    applyLora(lora);
+
     // images are evaluated alone; one that ends the prompt leaves the
     // slot's logits as the last output
     for(Slot &slot:m_slots)
     {
-        if(slot.state!=SlotState::Prefill||!evalImages(slot, nBatch)||!prefillDone(slot))
+        if(slot.state!=SlotState::Prefill||slot.job->lora!=lora)
+            continue;
+        if(!evalImages(slot, nBatch)||!prefillDone(slot))
             continue;
         beginGeneration(slot);
         if(slot.state==SlotState::Generating)
@@ -577,7 +603,7 @@ void SlotEngine::step()
     std::vector<Slot *> decoded;
     for(Slot &slot:m_slots)
     {
-        if(slot.state!=SlotState::Generating||!slot.hasPending||budget<=0)
+        if(slot.state!=SlotState::Generating||!slot.hasPending||budget<=0||slot.job->lora!=lora)
             continue;
         if(static_cast<int>(slot.promptRecord.size()+slot.generatedInKv.size())>=m_slotContext)
         {
@@ -601,7 +627,7 @@ void SlotEngine::step()
     }
     for(Slot &slot:m_slots)
     {
-        if(slot.state!=SlotState::Prefill||budget<=0||prefillDone(slot))
+        if(slot.state!=SlotState::Prefill||budget<=0||prefillDone(slot)||slot.job->lora!=lora)
             continue;
         slot.outputIndex=-1;
         int added=addPrefill(slot, budget);
@@ -613,6 +639,8 @@ void SlotEngine::step()
     }
     if(decoded.empty())
         return;
+    for(Slot *slot:decoded)
+        slot->lastDecode=m_steps;
 
     int32_t result=llama_process(m_ctx, LLAMA_PROCESS_TYPE_DECODE, m_batch);
     if(result!=0)
@@ -699,6 +727,7 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
         record.insert(record.end(), slot.generatedInKv.begin(), slot.generatedInKv.end());
         std::lock_guard<std::mutex> lock(m_recordMutex);
         slot.record.swap(record);
+        slot.recordLora=job.lora;
     }
     slot.promptRecord.clear();
     slot.generatedInKv.clear();
@@ -737,6 +766,7 @@ ErrorCode SlotEngine::embedNow(const std::vector<int32_t> &tokens, std::vector<f
         }
     }
     llama_memory_clear(llama_get_memory(m_ctx), true);
+    applyLora(LoraSet());
 
     const int nTokens=static_cast<int>(tokens.size());
     const int nBatch=static_cast<int>(llama_n_batch(m_ctx));

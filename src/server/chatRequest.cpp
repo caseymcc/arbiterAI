@@ -85,5 +85,25 @@ bool checkImageInput(const std::vector<Message> &messages, const std::string &mo
     return false;
 }
 
+bool parseLoraList(const nlohmann::json &j, std::vector<LoraRequest> &lora, std::string &error)
+{
+    if(!j.is_array())
+    {
+        error="lora must be an array of {id, scale}";
+        return false;
+    }
+    for(const nlohmann::json &entry:j)
+    {
+        if(!entry.is_object()||!entry.contains("id")||!entry["id"].is_number_integer()
+            ||!entry.contains("scale")||!entry["scale"].is_number())
+        {
+            error="each lora entry is {\"id\": <integer>, \"scale\": <number>}";
+            return false;
+        }
+        lora.push_back(LoraRequest{entry["id"].get<int>(), entry["scale"].get<double>()});
+    }
+    return true;
+}
+
 } // namespace server
 } // namespace arbiterAI

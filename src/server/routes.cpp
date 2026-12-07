@@ -1502,6 +1502,8 @@ void registerRoutes(httplib::Server &server)
     server.Post(R"(/api/models/([^/]+)/unpin)", handleUnpinModel);
     server.Post(R"(/api/models/([^/]+)/download)", handleDownloadModel);
     server.Get(R"(/api/models/([^/]+)/download)", handleGetDownloadStatus);
+    server.Get(R"(/api/models/([^/]+)/lora)", handleGetLora);
+    server.Post(R"(/api/models/([^/]+)/lora)", handleSetLora);
 
     // Model config injection
     server.Post("/api/models/config", handleAddModelConfig);
@@ -1634,6 +1636,20 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
         // llama.cpp extension: reuse the KV cache for the common prompt prefix
         if(requestJson.contains("cache_prompt"))
             arbiterRequest.cache_prompt=requestJson.at("cache_prompt").get<bool>();
+
+        // llama-server's per-request LoRA scales: [{id, scale}]
+        if(requestJson.contains("lora"))
+        {
+            std::vector<LoraRequest> lora;
+            std::string loraError;
+            if(!parseLoraList(requestJson.at("lora"), lora, loraError))
+            {
+                res.status=400;
+                res.set_content(errorJson(loraError, "invalid_request_error", "lora", "invalid_request").dump(), "application/json");
+                return;
+            }
+            arbiterRequest.lora=lora;
+        }
 
         // llama-server's sampling fields; logit_bias is OpenAI's map of token id to bias
         samplingFieldsFromJson(requestJson, arbiterRequest);
@@ -3486,6 +3502,83 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
         res.status=500;
         res.set_content(errorJson(std::string("Internal error: ")+e.what(), "server_error").dump(), "application/json");
     }
+}
+
+/// GET /api/models/{m}/lora's body: the adapters with their current scales
+/// (a loaded model's), else the config's.
+static nlohmann::json loraAdaptersJson(const std::string &modelName, const ModelInfo &info)
+{
+    std::vector<LoadedLora> loaded=ModelRuntime::instance().getLoraAdapters(modelName);
+    nlohmann::json adapters=nlohmann::json::array();
+    for(size_t i=0; i<info.loraAdapters.size(); ++i)
+    {
+        const LoraAdapterConfig &config=info.loraAdapters[i];
+        nlohmann::json adapter={
+            {"id", static_cast<int>(i)},
+            {"name", config.name},
+            {"filename", config.download.filename},
+            {"default_scale", config.scale},
+            {"scale", config.scale}
+        };
+        if(i<loaded.size())
+        {
+            adapter["scale"]=loaded[i].scale;
+            adapter["path"]=loaded[i].path;
+        }
+        adapters.push_back(adapter);
+    }
+    return nlohmann::json{{"model", modelName}, {"loaded", !loaded.empty()}, {"adapters", adapters}};
+}
+
+void handleGetLora(const httplib::Request &req, httplib::Response &res)
+{
+    std::string modelName=req.matches[1];
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(modelName);
+    if(!info.has_value())
+    {
+        res.status=404;
+        res.set_content(errorJson("Model '"+modelName+"' not found", "invalid_request_error", "model", "model_not_found").dump(), "application/json");
+        return;
+    }
+    res.set_content(loraAdaptersJson(modelName, info.value()).dump(), "application/json");
+}
+
+void handleSetLora(const httplib::Request &req, httplib::Response &res)
+{
+    std::string modelName=req.matches[1];
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(modelName);
+    if(!info.has_value())
+    {
+        res.status=404;
+        res.set_content(errorJson("Model '"+modelName+"' not found", "invalid_request_error", "model", "model_not_found").dump(), "application/json");
+        return;
+    }
+
+    nlohmann::json body=nlohmann::json::parse(req.body, nullptr, false);
+    std::vector<LoraRequest> scales;
+    std::string error;
+    if(body.is_discarded())
+    {
+        res.status=400;
+        res.set_content(errorJson("Failed to parse JSON body", "invalid_request_error", "", "parse_error").dump(), "application/json");
+        return;
+    }
+    // llama-server's POST /lora-adapters body, or the same list under "lora"
+    if(!parseLoraList(body.is_object()&&body.contains("lora")?body["lora"]:body, scales, error))
+    {
+        res.status=400;
+        res.set_content(errorJson(error, "invalid_request_error", "lora", "invalid_request").dump(), "application/json");
+        return;
+    }
+
+    ErrorCode err=ModelRuntime::instance().setLoraScales(modelName, scales, error);
+    if(err!=ErrorCode::Success)
+    {
+        res.status=err==ErrorCode::ModelNotLoaded?409:400;
+        res.set_content(errorJson(error, "invalid_request_error", "lora", errorCodeToString(err)).dump(), "application/json");
+        return;
+    }
+    res.set_content(loraAdaptersJson(modelName, info.value()).dump(), "application/json");
 }
 
 void handleUnloadModel(const httplib::Request &req, httplib::Response &res)

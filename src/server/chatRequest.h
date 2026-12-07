@@ -28,6 +28,10 @@ bool parseChatMessages(const nlohmann::json &messagesJson, std::vector<Message> 
 /// input_modalities.
 bool checkImageInput(const std::vector<Message> &messages, const std::string &model, RequestError &error);
 
+/// Reads a lora list [{id, scale}]: a request's lora field, or the body of
+/// POST /api/models/{m}/lora.
+bool parseLoraList(const nlohmann::json &j, std::vector<LoraRequest> &lora, std::string &error);
+
 } // namespace server
 } // namespace arbiterAI
 
