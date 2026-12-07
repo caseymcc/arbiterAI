@@ -1,5 +1,6 @@
 #include "arbiterAI/slotEngine.h"
 #include "arbiterAI/llamaSampler.h"
+#include "arbiterAI/llamaSpeculative.h"
 #include "arbiterAI/providers/llama.h"
 
 #include <llama.h>
@@ -22,9 +23,11 @@ double msSince(std::chrono::steady_clock::time_point start)
 
 } // namespace
 
-SlotEngine::SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock):
+SlotEngine::SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock,
+    std::unique_ptr<LlamaSpeculative> speculative):
     m_model(model),
     m_ctx(ctx),
+    m_speculative(std::move(speculative)),
     m_batch(llama_batch_ext_init(ctx)),
     m_gpuLock(gpuLock)
 {
@@ -164,6 +167,7 @@ void SlotEngine::stop()
     // hold the engine after its model is freed
     llama_batch_ext_free(m_batch);
     m_batch=nullptr;
+    m_speculative.reset();
     llama_free(m_ctx);
     m_ctx=nullptr;
 }
@@ -444,6 +448,10 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
     slot.generated=0;
     slot.generatedInKv.clear();
     slot.lastDecode=0;
+    slot.speculating=m_speculative&&!multimodal;
+    slot.history.clear();
+    slot.draft.clear();
+    slot.draftIndices.clear();
     slot.startTime=std::chrono::steady_clock::now();
     slot.lastUsed=slot.startTime;
 
@@ -451,6 +459,8 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
     job.stopped=false;
     job.promptTimeMs=0.0;
     job.generationTimeMs=0.0;
+    job.draftTokens=0;
+    job.acceptedTokens=0;
     job.errorDetail.clear();
     return true;
 }
@@ -598,6 +608,9 @@ void SlotEngine::step()
             sample(slot, -1);
     }
 
+    if(m_speculative)
+        draftSlots(nBatch);
+
     llama_batch_ext_clear(m_batch);
     int budget=nBatch;
     std::vector<Slot *> decoded;
@@ -621,8 +634,26 @@ void SlotEngine::step()
         llama_batch_ext_set_pos(m_batch, index, &pos);
         llama_batch_ext_set_output_logits(m_batch, index, true);
         slot.outputIndex=index;
-        ++slot.nPast;
         --budget;
+        if(!slot.draft.empty())
+        {
+            slot.draftIndices.assign(1, index);
+            for(size_t i=0; i<slot.draft.size(); ++i)
+            {
+                int32_t draftIndex=budget>0?llama_batch_ext_add_token(m_batch, slot.id, slot.draft[i]):-1;
+                if(draftIndex<0)
+                {
+                    slot.draft.resize(i);
+                    break;
+                }
+                llama_pos draftPos=slot.nPast+1+static_cast<int>(i);
+                llama_batch_ext_set_pos(m_batch, draftIndex, &draftPos);
+                llama_batch_ext_set_output_logits(m_batch, draftIndex, true);
+                slot.draftIndices.push_back(draftIndex);
+                --budget;
+            }
+        }
+        ++slot.nPast;
         decoded.push_back(&slot);
     }
     for(Slot &slot:m_slots)
@@ -668,9 +699,15 @@ void SlotEngine::step()
 
     for(Slot *slot:decoded)
     {
-        if(slot->state==SlotState::Generating)
+        if(slot->state==SlotState::Generating&&!slot->draft.empty())
+        {
+            verifyDraft(*slot);
+        }
+        else if(slot->state==SlotState::Generating)
         {
             slot->generatedInKv.push_back(slot->pending);
+            if(slot->speculating)
+                slot->history.push_back(slot->pending);
             slot->hasPending=false;
             if(++slot->generated>=slot->job->maxTokens)
                 finish(*slot, ErrorCode::Success);
@@ -692,6 +729,11 @@ void SlotEngine::beginGeneration(Slot &slot)
     slot.job->promptTimeMs=msSince(slot.startTime);
     slot.generationStart=std::chrono::steady_clock::now();
     slot.state=SlotState::Generating;
+    if(slot.speculating)
+    {
+        slot.history=slot.promptRecord;
+        m_speculative->begin(slot.id, slot.history);
+    }
     if(slot.job->maxTokens<=0)
         finish(slot, ErrorCode::Success);
 }
@@ -711,6 +753,84 @@ void SlotEngine::sample(Slot &slot, int index)
     slot.hasPending=true;
 }
 
+void SlotEngine::draftSlots(int budget)
+{
+    const int generating=static_cast<int>(std::count_if(m_slots.begin(), m_slots.end(),
+        [](const Slot &slot) { return slot.state==SlotState::Generating&&slot.hasPending; }));
+    bool drafting=false;
+    for(Slot &slot:m_slots)
+    {
+        if(!slot.speculating||slot.state!=SlotState::Generating||!slot.hasPending)
+            continue;
+        // the draft fits the slot's context and the request's max_tokens, past the pending token
+        const int cells=static_cast<int>(slot.promptRecord.size()+slot.generatedInKv.size());
+        int nMax=std::min({m_slotContext-cells-2, slot.job->maxTokens-slot.generated-1, budget/generating-1});
+        if(nMax<=0)
+            continue;
+        slot.draft.clear();
+        m_speculative->request(slot.id, &slot.history, slot.pending, slot.nPast, nMax, &slot.draft);
+        drafting=true;
+    }
+    if(drafting)
+        m_speculative->draft();
+}
+
+void SlotEngine::verifyDraft(Slot &slot)
+{
+    SlotJob &job=*slot.job;
+    std::vector<int32_t> tokens=job.sampler->sampleAndAccept(m_ctx, slot.draftIndices, slot.draft);
+    const int kept=static_cast<int>(tokens.size())-1;
+    m_speculative->accept(slot.id, kept);
+    job.draftTokens+=static_cast<int>(slot.draft.size());
+    job.acceptedTokens+=kept;
+    slot.draft.clear();
+    slot.draftIndices.clear();
+
+    // nPast is past the pending token; the kept draft tokens follow it
+    llama_memory_t mem=llama_get_memory(m_ctx);
+    llama_memory_seq_rm(mem, slot.id, slot.nPast+kept, -1);
+
+    slot.generatedInKv.push_back(slot.pending);
+    slot.history.push_back(slot.pending);
+    slot.hasPending=false;
+    if(++slot.generated>=job.maxTokens)
+    {
+        llama_memory_seq_rm(mem, slot.id, slot.nPast, -1);
+        finish(slot, ErrorCode::Success);
+        return;
+    }
+    for(int i=0; i<kept; ++i)
+    {
+        if(job.onToken(tokens[i]))
+        {
+            // the cells end with the last token the generation keeps
+            llama_memory_seq_rm(mem, slot.id, slot.nPast, -1);
+            job.stopped=true;
+            finish(slot, ErrorCode::Success);
+            return;
+        }
+        slot.generatedInKv.push_back(tokens[i]);
+        slot.history.push_back(tokens[i]);
+        ++slot.nPast;
+        if(++slot.generated>=job.maxTokens)
+        {
+            llama_memory_seq_rm(mem, slot.id, slot.nPast, -1);
+            finish(slot, ErrorCode::Success);
+            return;
+        }
+    }
+
+    const int32_t next=tokens.back();
+    if(job.onToken(next))
+    {
+        job.stopped=true;
+        finish(slot, ErrorCode::Success);
+        return;
+    }
+    slot.pending=next;
+    slot.hasPending=true;
+}
+
 void SlotEngine::finish(Slot &slot, ErrorCode result)
 {
     SlotJob &job=*slot.job;
@@ -718,6 +838,9 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
         job.generationTimeMs=msSince(slot.generationStart);
     else
         job.promptTimeMs=msSince(slot.startTime);
+    if(slot.speculating)
+        spdlog::info("[llama] slot {}: speculative decoding kept {} of {} drafted tokens", slot.id,
+            job.acceptedTokens, job.draftTokens);
 
     if(result==ErrorCode::Success)
     {
@@ -731,6 +854,9 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
     }
     slot.promptRecord.clear();
     slot.generatedInKv.clear();
+    slot.history.clear();
+    slot.draft.clear();
+    slot.draftIndices.clear();
     slot.hasPending=false;
     slot.state=SlotState::Idle;
 

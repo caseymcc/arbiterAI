@@ -530,6 +530,87 @@
         "xtc",
         "temperature"
       ]
+    },
+    {
+      "apply": "load",
+      "default": [
+        "none"
+      ],
+      "description": "The proposers of speculative decoding (--spec-type). Each step the first that has a guess proposes the next tokens, n-gram types before draft and mtp, and the model checks them in one batch: the output is what the model alone samples, faster when the guesses hold. ngram_simple, ngram_map_k, ngram_map_k4v, ngram_mod and ngram_cache look the guess up in the request's own tokens (repetitive text, code edits); draft runs draft_model; mtp the model's own multi-token-prediction layers. none, or unset: off. Requests with images are not speculated.",
+      "group": "speculative",
+      "items": "string",
+      "label": "Types",
+      "name": "types",
+      "type": "array",
+      "valid_values": [
+        "none",
+        "draft",
+        "mtp",
+        "ngram_simple",
+        "ngram_map_k",
+        "ngram_map_k4v",
+        "ngram_mod",
+        "ngram_cache"
+      ]
+    },
+    {
+      "apply": "load",
+      "default": null,
+      "description": "draft: the model config whose model drafts (-md); it must share the model's vocabulary. It downloads and loads with the model.",
+      "group": "speculative",
+      "label": "Draft Model",
+      "name": "draft_model",
+      "type": "string"
+    },
+    {
+      "apply": "load",
+      "default": null,
+      "description": "draft: the variant of draft_model. Unset: its default variant.",
+      "group": "speculative",
+      "label": "Draft Variant",
+      "name": "draft_variant",
+      "type": "string"
+    },
+    {
+      "apply": "load",
+      "default": null,
+      "description": "draft: the layers of the draft model offloaded to the GPU (-ngld). Unset: the model's n_gpu_layers.",
+      "group": "speculative",
+      "label": "Draft GPU Layers",
+      "minimum": 0,
+      "name": "draft_n_gpu_layers",
+      "type": "integer"
+    },
+    {
+      "apply": "load",
+      "default": 3,
+      "description": "The most tokens drafted in one step (--spec-draft-n-max). draft and mtp only: the n-gram types draft as much as their match holds.",
+      "group": "speculative",
+      "label": "Max Draft",
+      "minimum": 0,
+      "name": "n_max",
+      "type": "integer"
+    },
+    {
+      "apply": "load",
+      "default": 0,
+      "description": "A shorter draft is not checked (--spec-draft-n-min). draft and mtp only: the n-gram types draft as much as their match holds.",
+      "group": "speculative",
+      "label": "Min Draft",
+      "minimum": 0,
+      "name": "n_min",
+      "type": "integer"
+    },
+    {
+      "apply": "load",
+      "default": 0.0,
+      "description": "Drafting stops at a token the drafter is less sure of (--spec-draft-p-min). draft and mtp only: the n-gram types draft as much as their match holds.",
+      "group": "speculative",
+      "label": "Min Draft Probability",
+      "maximum": 1,
+      "minimum": 0,
+      "name": "p_min",
+      "type": "number"
     }
   ],
   "backend_priority": {

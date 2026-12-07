@@ -2912,4 +2912,79 @@ TEST_F(LlamaParallelSlotsTest, AggregateThroughputOnOneAndFourSlots)
     }
 }
 
+// ─── speculative decoding ───────────────────────────────────────────────
+// NOTHINK_MODEL_PATH (Qwen2.5-1.5B): at temperature 0 a model that speculates
+// writes what it writes alone.
+
+static const std::string SPECULATIVE_CODE=
+    "def summarize(orders):\n"
+    "    total = 0\n"
+    "    count = 0\n"
+    "    for order in orders:\n"
+    "        if order.status == \"paid\":\n"
+    "            total += order.amount\n"
+    "            count += 1\n"
+    "    average = total / count if count else 0\n"
+    "    return {\"total\": total, \"count\": count, \"average\": average}\n";
+
+class LlamaSpeculativeTest : public LlamaReasoningBudgetTest {
+protected:
+    ErrorCode loadSpeculative(const std::vector<std::string> &types, int slots=1)
+    {
+        ModelRuntime::instance().unloadModel(NOTHINK_MODEL_NAME);
+        RuntimeOptions options;
+        options.specTypes=types;
+        options.nParallel=slots;
+        return ArbiterAI::instance().loadModel(NOTHINK_MODEL_NAME, "test", 4096, &options);
+    }
+
+    /// A code edit: the reply repeats most of the prompt, as n-gram lookup wants.
+    CompletionRequest editRequest() const
+    {
+        CompletionRequest request=LlamaReasoningBudgetTest::request(NOTHINK_MODEL_NAME);
+        request.max_tokens=200;
+        request.messages={{"user", "Rename the variable `total` to `paid_total` in this Python function and reply "
+            "with the whole function only:\n```python\n"+SPECULATIVE_CODE+"```"}};
+        return request;
+    }
+
+    /// The drafted and kept tokens of the last request in \p log; -1, -1 for none.
+    static std::pair<int, int> draftStats(const std::string &log)
+    {
+        static const std::regex statsRe(R"(speculative decoding kept (\d+) of (\d+) drafted tokens)");
+        std::pair<int, int> stats{-1, -1};
+        for(std::sregex_iterator it(log.begin(), log.end(), statsRe), end; it!=end; ++it)
+            stats={std::stoi((*it)[2].str()), std::stoi((*it)[1].str())};
+        return stats;
+    }
+};
+
+TEST_F(LlamaSpeculativeTest, EachNgramTypeWritesWhatTheModelWritesAlone)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+
+    ASSERT_EQ(loadSpeculative({"none"}), ErrorCode::Success);
+    CompletionResponse alone;
+    ASSERT_EQ(ArbiterAI::instance().completion(editRequest(), alone), ErrorCode::Success);
+    ASSERT_NE(alone.text.find("paid_total"), std::string::npos)<<alone.text;
+
+    for(const std::string type:{"ngram_simple", "ngram_map_k", "ngram_map_k4v", "ngram_mod", "ngram_cache"})
+    {
+        LogCapture log;
+        ASSERT_EQ(loadSpeculative({type}), ErrorCode::Success)<<type;
+        CompletionResponse speculated;
+        ASSERT_EQ(ArbiterAI::instance().completion(editRequest(), speculated), ErrorCode::Success)<<type;
+        EXPECT_EQ(speculated.text, alone.text)<<type;
+        EXPECT_EQ(speculated.usage.completion_tokens, alone.usage.completion_tokens)<<type;
+
+        // the drafts were decoded and checked, and some held
+        std::pair<int, int> stats=draftStats(log.text());
+        std::cout<<type<<": kept "<<stats.second<<" of "<<stats.first<<" drafted tokens, "
+            <<alone.usage.completion_tokens<<" generated"<<std::endl;
+        EXPECT_GT(stats.first, 0)<<type;
+        EXPECT_GT(stats.second, 0)<<type;
+    }
+}
+
 } // namespace arbiterAI

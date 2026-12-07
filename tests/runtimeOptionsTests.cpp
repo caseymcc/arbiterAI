@@ -13,7 +13,7 @@ namespace
 {
 
 // A valid value for every registered option, derived from the registry alone;
-// the sampling group's in its "sampling" object.
+// a group's in the group's object.
 nlohmann::json sampleOptions()
 {
     nlohmann::json sample=nlohmann::json::object();
@@ -135,7 +135,14 @@ TEST_F(RuntimeOptionsRegistryTest, InvalidValuesAreRejected)
         {{"sampling", {{"top_k", 1.5}}}},
         {{"sampling", {{"mirostat", 3}}}},
         {{"sampling", {{"samplers", {"top_k", "bogus"}}}}},
-        {{"sampling", {{"dry_sequence_breakers", {"\n", 1}}}}}
+        {{"sampling", {{"dry_sequence_breakers", {"\n", 1}}}}},
+        {{"speculative", 3}},
+        {{"n_max", 4}},
+        {{"speculative", {{"temperature", 0.5}}}},
+        {{"speculative", {{"types", {"ngram_simple", "eagle3"}}}}},
+        {{"speculative", {{"types", "ngram_simple"}}}},
+        {{"speculative", {{"n_max", -1}}}},
+        {{"speculative", {{"p_min", 1.5}}}}
     };
 
     for(const nlohmann::json &input:invalid)

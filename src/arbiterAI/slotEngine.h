@@ -24,6 +24,7 @@ namespace arbiterAI
 {
 
 class LlamaSampler;
+class LlamaSpeculative;
 class MultimodalPrompt;
 
 /// One slot of a loaded model, as GET /api/models/loaded shows it.
@@ -80,6 +81,9 @@ struct SlotJob {
     bool stopped=false;
     double promptTimeMs=0.0;
     double generationTimeMs=0.0;
+    /// Speculative decoding: the tokens drafted, and those of them the model kept.
+    int draftTokens=0;
+    int acceptedTokens=0;
     /// Why the job failed; empty on success.
     std::string errorDetail;
 };
@@ -95,12 +99,16 @@ struct SlotJob {
 /// set: a step takes the set of the slot that waited longest for a decode.
 /// An image chunk is evaluated alone, into its slot's sequence.  Each slot
 /// keeps the record of the tokens its KV cells hold, and the LoRA set they
-/// were decoded with, for cache_prompt.
+/// were decoded with, for cache_prompt.  With speculative decoding a generating slot
+/// decodes its pending token with a draft of the next ones, and keeps the
+/// draft tokens the model would have sampled itself.
 class SlotEngine {
 public:
-    /// Takes ownership of \p ctx, which serves llama_n_seq_max(ctx) slots;
+    /// Takes ownership of \p ctx, which serves llama_n_seq_max(ctx) slots, and
+    /// of \p speculative (null: no speculative decoding), built on \p ctx;
     /// \p gpuLock is held for each step (ModelRuntime's inference mutex).
-    SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock);
+    SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock,
+        std::unique_ptr<LlamaSpeculative> speculative=nullptr);
     ~SlotEngine();
 
     SlotEngine(const SlotEngine &)=delete;
@@ -168,6 +176,12 @@ private:
         std::vector<int32_t> generatedInKv;
         uint64_t lastDecode=0;              // the step that last decoded the slot
 
+        // speculative decoding, for a text prompt
+        bool speculating=false;
+        std::vector<int32_t> history;       // the tokens in the slot's cells: the prompt and generatedInKv
+        std::vector<int32_t> draft;         // decoded with pending, not yet verified
+        std::vector<int> draftIndices;      // batch indices of pending and of each draft token
+
         std::chrono::steady_clock::time_point startTime;
         std::chrono::steady_clock::time_point generationStart;
         std::chrono::steady_clock::time_point lastUsed; // when its last job started
@@ -218,6 +232,14 @@ private:
     /// Samples \p slot from the logits at \p index of the last decode.
     void sample(Slot &slot, int index);
 
+    /// Drafts the next tokens of every generating slot that speculates, each
+    /// within its share of \p budget batch entries.
+    void draftSlots(int budget);
+
+    /// Verifies the draft \p slot decoded with its pending token: keeps the
+    /// draft tokens the model samples too, drops the rest from its cells.
+    void verifyDraft(Slot &slot);
+
     /// The prompt is decoded: start generating, or end at maxTokens 0.
     void beginGeneration(Slot &slot);
 
@@ -236,6 +258,7 @@ private:
 
     llama_model *m_model;
     llama_context *m_ctx;
+    std::unique_ptr<LlamaSpeculative> m_speculative;
     llama_batch_ext *m_batch;
     int m_slotContext; // the cells one slot may hold: one request's context
     LoraSet m_lora;    // the set on the context

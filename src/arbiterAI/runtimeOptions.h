@@ -68,6 +68,15 @@ struct RuntimeOptions {
     std::optional<double> dynatempExponent;
     std::optional<std::vector<std::string>> samplers;
 
+    // the "speculative" group: speculative decoding
+    std::optional<std::vector<std::string>> specTypes;
+    std::optional<std::string> specDraftModel;
+    std::optional<std::string> specDraftVariant;
+    std::optional<int> specDraftNGpuLayers;
+    std::optional<int> specNMax;
+    std::optional<int> specNMin;
+    std::optional<double> specPMin;
+
     /// Merge another set of options on top of this one (override only non-empty fields).
     void mergeFrom(const RuntimeOptions &other);
     /// Take \p other's value of every live option (set or unset); load-time
@@ -98,8 +107,19 @@ using RuntimeOptionField=std::variant<
     std::optional<double> RuntimeOptions::*,
     std::optional<std::vector<std::string>> RuntimeOptions::*>;
 
-/// The group whose options a runtime_options object holds in its "sampling" object.
+/// The groups whose options a runtime_options object holds in an object of
+/// the group's name.
 extern const char *const SamplingGroup;
+extern const char *const SpeculativeGroup;
+
+struct RuntimeOptionGroup {
+    std::string name;
+    std::string label;          ///< the dashboard's header of the group
+    std::string description;    ///< the schema's description of the group's object
+};
+
+/// The groups, in the registry's order.
+const std::vector<RuntimeOptionGroup> &runtimeOptionGroups();
 
 struct RuntimeOptionSpec {
     std::string name;                       ///< JSON name
@@ -111,7 +131,7 @@ struct RuntimeOptionSpec {
     std::optional<double> minimum;          ///< numbers, and each number of a list
     std::optional<double> maximum;          ///< numbers, and each number of a list
     std::string description;
-    std::string group;                      ///< empty, or SamplingGroup
+    std::string group;                      ///< empty, or a runtimeOptionGroups() name
 
     /// JSON Schema type name: "boolean", "integer", "string", "number" or "array".
     std::string typeName() const;
@@ -121,10 +141,11 @@ struct RuntimeOptionSpec {
 
 /// The one table of runtime options.
 const std::vector<RuntimeOptionSpec> &runtimeOptionRegistry();
-const RuntimeOptionSpec *findRuntimeOption(const std::string &name);
+/// The option \p name of \p group (empty: a top-level option); null when none.
+const RuntimeOptionSpec *findRuntimeOption(const std::string &name, const std::string &group=std::string());
 
-/// Parse a runtime_options object into opts; the sampling group's options are
-/// read from its "sampling" object. Unknown names, wrong types and values
+/// Parse a runtime_options object into opts; a group's options are read from
+/// the group's object. Unknown names, wrong types and values
 /// outside the valid values/range are reported in errors and skipped; the valid
 /// options are still set. Returns true when errors is empty.
 bool parseRuntimeOptions(const nlohmann::json &j, RuntimeOptions &opts, std::vector<std::string> &errors);
@@ -135,11 +156,11 @@ bool parseRuntimeOptions(const nlohmann::json &j, RuntimeOptions &opts, std::vec
 bool checkSamplingFields(const nlohmann::json &fields, std::vector<std::string> &errors);
 
 /// The set options as a runtime_options object (unset options are left out;
-/// the sampling group's go in a "sampling" object).
+/// a group's go in the group's object).
 nlohmann::json runtimeOptionsToJson(const RuntimeOptions &opts);
 
-/// The GET /api/runtime-options catalog: one entry per registered option (the
-/// sampling group's carry "group": "sampling").
+/// The GET /api/runtime-options catalog: one entry per registered option (a
+/// group's carry "group": its name).
 nlohmann::json runtimeOptionCatalog();
 
 /// The runtime_options object of the model config schema, generated from the registry.

@@ -168,6 +168,18 @@ const nlohmann::json &optionGroup(const nlohmann::json &options, const nlohmann:
     return options[group];
 }
 
+/// the header above the rows of the options of \p group
+std::string groupHeader(const std::string &group)
+{
+    if(group=="sampling")
+        return "Sampling (defaults of a request's fields)";
+    if(group=="speculative")
+        return "Speculative Decoding";
+    if(group.empty())
+        return "Runtime Options";
+    return group;
+}
+
 /// a saved option as the text a row shows; empty when unset
 std::string optionText(const nlohmann::json &options, const std::string &key)
 {
@@ -1089,14 +1101,14 @@ void ConfigPanel::renderModels()
                 "The runtime options are unavailable: "+m_catalogError, LabelHeight, m_catalogError.empty()?palette::muted:palette::bad);
             height+=LabelHeight;
         }
-        bool samplingHeader=false;
+        std::string group;
         for(const nlohmann::json &option:m_catalog)
         {
-            if(!samplingHeader && !text(option, "group").empty())
+            if(text(option, "group")!=group)
             {
-                addLine(view.box, "Sampling (defaults of a request's fields)", LabelHeight);
+                group=text(option, "group");
+                addLine(view.box, groupHeader(group), LabelHeight);
                 height+=LabelHeight;
-                samplingHeader=true;
             }
             height+=addRuntimeRow(view, i, option);
         }

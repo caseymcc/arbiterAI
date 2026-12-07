@@ -1,6 +1,7 @@
 #include "arbiterAI/runtimeOptions.h"
 
 #include <algorithm>
+#include <map>
 #include <sstream>
 #include <type_traits>
 
@@ -8,6 +9,7 @@ namespace arbiterAI
 {
 
 const char *const SamplingGroup="sampling";
+const char *const SpeculativeGroup="speculative";
 
 namespace
 {
@@ -137,7 +139,42 @@ std::vector<RuntimeOptionSpec> buildRegistry()
         {"penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature"}, {}, {},
         "The samplers of the chain, in order; a sampler left out does not run. A seeded random pick always ends the chain."+fromGguf});
 
+    // The speculative group: a proposer guesses the next tokens and the model
+    // checks them in one batch (llama-server's --spec-*)
+    auto speculative=[&specs](RuntimeOptionSpec spec)
+    {
+        spec.apply=RuntimeOptionApply::LoadTime;
+        spec.group=SpeculativeGroup;
+        specs.push_back(std::move(spec));
+    };
+    const std::string draftOnly=" draft and mtp only: the n-gram types draft as much as their match holds.";
+    speculative({"types", "Types", &RuntimeOptions::specTypes, {}, {"none"},
+        {"none", "draft", "mtp", "ngram_simple", "ngram_map_k", "ngram_map_k4v", "ngram_mod", "ngram_cache"}, {}, {},
+        "The proposers of speculative decoding (--spec-type). Each step the first that has a guess proposes the next tokens, "
+        "n-gram types before draft and mtp, and the model checks them in one batch: the output is what the model alone "
+        "samples, faster when the guesses hold. ngram_simple, ngram_map_k, ngram_map_k4v, ngram_mod and ngram_cache look the "
+        "guess up in the request's own tokens (repetitive text, code edits); draft runs draft_model; mtp the model's own "
+        "multi-token-prediction layers. none, or unset: off. Requests with images are not speculated."});
+    speculative({"draft_model", "Draft Model", &RuntimeOptions::specDraftModel, {}, nullptr, {}, {}, {},
+        "draft: the model config whose model drafts (-md); it must share the model's vocabulary. It downloads and loads with the model."});
+    speculative({"draft_variant", "Draft Variant", &RuntimeOptions::specDraftVariant, {}, nullptr, {}, {}, {},
+        "draft: the variant of draft_model. Unset: its default variant."});
+    speculative({"draft_n_gpu_layers", "Draft GPU Layers", &RuntimeOptions::specDraftNGpuLayers, {}, nullptr, {}, 0, {},
+        "draft: the layers of the draft model offloaded to the GPU (-ngld). Unset: the model's n_gpu_layers."});
+    speculative({"n_max", "Max Draft", &RuntimeOptions::specNMax, {}, 3, {}, 0, {},
+        "The most tokens drafted in one step (--spec-draft-n-max)."+draftOnly});
+    speculative({"n_min", "Min Draft", &RuntimeOptions::specNMin, {}, 0, {}, 0, {},
+        "A shorter draft is not checked (--spec-draft-n-min)."+draftOnly});
+    speculative({"p_min", "Min Draft Probability", &RuntimeOptions::specPMin, {}, 0.0, {}, 0, 1,
+        "Drafting stops at a token the drafter is less sure of (--spec-draft-p-min)."+draftOnly});
+
     return specs;
+}
+
+bool isGroupName(const std::string &name)
+{
+    const std::vector<RuntimeOptionGroup> &groups=runtimeOptionGroups();
+    return std::any_of(groups.begin(), groups.end(), [&name](const RuntimeOptionGroup &group) { return group.name==name; });
 }
 
 template<typename T>
@@ -247,17 +284,28 @@ std::string RuntimeOptionSpec::itemTypeName() const
     }
 }
 
+const std::vector<RuntimeOptionGroup> &runtimeOptionGroups()
+{
+    static const std::vector<RuntimeOptionGroup> groups={
+        {SamplingGroup, "Sampling (defaults of a request's fields)",
+            "Per-model defaults of the sampling fields of a request, by the request's names. A request's field wins, then these, then the GGUF's general.sampling.* values, then llama.cpp's defaults. Apply live on a load call to a loaded model."},
+        {SpeculativeGroup, "Speculative Decoding",
+            "Speculative decoding: a proposer guesses the next tokens and the model checks them in one batch, so the output is the same, sooner. Load-time options."}
+    };
+    return groups;
+}
+
 const std::vector<RuntimeOptionSpec> &runtimeOptionRegistry()
 {
     static const std::vector<RuntimeOptionSpec> registry=buildRegistry();
     return registry;
 }
 
-const RuntimeOptionSpec *findRuntimeOption(const std::string &name)
+const RuntimeOptionSpec *findRuntimeOption(const std::string &name, const std::string &group)
 {
     for(const RuntimeOptionSpec &spec:runtimeOptionRegistry())
     {
-        if(spec.name==name)
+        if(spec.name==name&&spec.group==group)
             return &spec;
     }
     return nullptr;
@@ -330,19 +378,19 @@ bool parseRuntimeOptions(const nlohmann::json &j, RuntimeOptions &opts, std::vec
     {
         for(auto it=object.begin(); it!=object.end(); ++it)
         {
-            if(group.empty()&&it.key()==SamplingGroup)
+            if(group.empty()&&isGroupName(it.key()))
             {
                 if(it.value().is_object())
                     continue;
-                errors.push_back("runtime option 'sampling' must be an object");
+                errors.push_back("runtime option '"+it.key()+"' must be an object");
                 continue;
             }
 
-            const RuntimeOptionSpec *spec=findRuntimeOption(it.key());
-            if(!spec||spec->group!=group)
+            const RuntimeOptionSpec *spec=findRuntimeOption(it.key(), group);
+            if(!spec)
             {
                 errors.push_back(group.empty()?"unknown runtime option '"+it.key()+"'"
-                    :"unknown sampling option '"+it.key()+"'");
+                    :"unknown "+group+" option '"+it.key()+"'");
                 continue;
             }
 
@@ -353,8 +401,11 @@ bool parseRuntimeOptions(const nlohmann::json &j, RuntimeOptions &opts, std::vec
     };
 
     parseGroup(j, std::string());
-    if(j.contains(SamplingGroup)&&j[SamplingGroup].is_object())
-        parseGroup(j[SamplingGroup], SamplingGroup);
+    for(const RuntimeOptionGroup &group:runtimeOptionGroups())
+    {
+        if(j.contains(group.name)&&j[group.name].is_object())
+            parseGroup(j[group.name], group.name);
+    }
 
     return errors.size()==errorCount;
 }
@@ -366,8 +417,8 @@ bool checkSamplingFields(const nlohmann::json &fields, std::vector<std::string> 
 
     for(auto it=fields.begin(); it!=fields.end(); ++it)
     {
-        const RuntimeOptionSpec *spec=findRuntimeOption(it.key());
-        if(!spec||spec->group!=SamplingGroup)
+        const RuntimeOptionSpec *spec=findRuntimeOption(it.key(), SamplingGroup);
+        if(!spec)
             continue;
 
         std::string error;
@@ -424,7 +475,7 @@ nlohmann::json runtimeOptionCatalog()
 nlohmann::json runtimeOptionsSchema()
 {
     nlohmann::json properties=nlohmann::json::object();
-    nlohmann::json samplingProperties=nlohmann::json::object();
+    std::map<std::string, nlohmann::json> groupProperties;
 
     for(const RuntimeOptionSpec &spec:runtimeOptionRegistry())
     {
@@ -442,15 +493,18 @@ nlohmann::json runtimeOptionsSchema()
             bounded["maximum"]=boundJson(spec.maximum.value());
         if(!spec.defaultValue.is_null())
             property["default"]=spec.defaultValue;
-        (spec.group.empty()?properties:samplingProperties)[spec.name]=property;
+        (spec.group.empty()?properties:groupProperties[spec.group])[spec.name]=property;
     }
 
-    properties[SamplingGroup]={
-        {"type", "object"},
-        {"description", "Per-model defaults of the sampling fields of a request, by the request's names. A request's field wins, then these, then the GGUF's general.sampling.* values, then llama.cpp's defaults. Apply live on a load call to a loaded model."},
-        {"properties", samplingProperties},
-        {"additionalProperties", false}
-    };
+    for(const RuntimeOptionGroup &group:runtimeOptionGroups())
+    {
+        properties[group.name]={
+            {"type", "object"},
+            {"description", group.description},
+            {"properties", groupProperties[group.name]},
+            {"additionalProperties", false}
+        };
+    }
 
     return {
         {"type", "object"},

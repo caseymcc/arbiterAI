@@ -9,6 +9,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <vector>
 
 struct common_sampler;
 
@@ -71,6 +72,14 @@ public:
 
     /// Samples the next token from the logits at \p idx of the last decode.
     llama_token sample(llama_context *ctx, int idx=-1);
+
+    /// Verifies \p draft against the logits at \p indices of the last decode:
+    /// the pending token's, then each draft token's.  Samples and accepts each
+    /// token, as sample and accept do, until one differs from the draft (or
+    /// ends the generation); returns them: the draft tokens the model kept,
+    /// then its own next token.
+    std::vector<llama_token> sampleAndAccept(llama_context *ctx, const std::vector<int> &indices,
+        const std::vector<llama_token> &draft);
 
     /// Records \p token in the sampler's history (penalties, DRY); a prompt
     /// token is not \p generated.

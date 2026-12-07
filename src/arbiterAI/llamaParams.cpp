@@ -1,4 +1,5 @@
 #include "arbiterAI/llamaParams.h"
+#include "arbiterAI/llamaSpeculative.h"
 
 #include <ggml.h>
 #include <gguf.h>
@@ -291,6 +292,9 @@ llama_context_params buildContextParams(const RuntimeOptions &options, uint32_t 
         params.n_batch=static_cast<uint32_t>(options.nBatch.value());
     if(options.nUbatch.has_value())
         params.n_ubatch=static_cast<uint32_t>(options.nUbatch.value());
+    // a speculating slot reads the logits of its pending token and of each draft token
+    if(speculationEnabled(options))
+        params.n_outputs_max_per_seq=static_cast<uint32_t>(1+speculativeDraftMax(options));
 
     if(options.flashAttn.has_value())
         params.flash_attn_type=options.flashAttn.value()?LLAMA_FLASH_ATTN_TYPE_ENABLED:LLAMA_FLASH_ATTN_TYPE_DISABLED;

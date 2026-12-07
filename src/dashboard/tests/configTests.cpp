@@ -367,7 +367,8 @@ nlohmann::json editEveryRuntimeOption(ConfigPanel &panel, size_t index)
             else if(type=="number")
                 value=option.contains("maximum")?"0.5":"1.25";
             else if(type=="array" && strings)
-                value=option.contains("valid_values")?"top_k;temperature":"\\n;.";
+                value=option.contains("valid_values")?option["valid_values"].back().get<std::string>()+";"
+                    +option["valid_values"][1].get<std::string>():"\\n;.";
             else if(type=="array")
                 value="3,1";
             else
@@ -383,7 +384,8 @@ nlohmann::json editEveryRuntimeOption(ConfigPanel &panel, size_t index)
         else if(type=="number")
             saved[name]=std::stod(value);
         else if(type=="array" && arbiterAI::dashboard::text(option, "items")=="string")
-            saved[name]=option.contains("valid_values")?nlohmann::json({"top_k", "temperature"}):nlohmann::json({"\n", "."});
+            saved[name]=option.contains("valid_values")?nlohmann::json({option["valid_values"].back(), option["valid_values"][1]})
+                :nlohmann::json({"\n", "."});
         else if(type=="array")
             saved[name]={3.0, 1.0};
         else
@@ -443,7 +445,8 @@ TEST_F(ConfigTest, EveryCatalogOptionEditReachesBothSavePaths)
     ASSERT_FALSE(config().catalog().empty());
 
     const nlohmann::json expected=editEveryRuntimeOption(config(), 0);
-    ASSERT_EQ(expected.size()-1+expected.value("sampling", nlohmann::json::object()).size(), config().catalog().size());
+    ASSERT_EQ(expected.size()-2+expected.value("sampling", nlohmann::json::object()).size()
+        +expected.value("speculative", nlohmann::json::object()).size(), config().catalog().size());
     frames(2);
     click(config().entries()[0].save);
 
@@ -562,6 +565,18 @@ TEST_F(ConfigTest, RuntimeOptionsShot)
     config().scroll()->setVerticalScrollOffset(top-60);
     frames(4);
     shot("runtime-options");
+}
+
+// the rows after the sampling group's last
+TEST_F(ConfigTest, RuntimeOptionsAfterSamplingShot)
+{
+    start("/dashboard/config");
+    frames(2);
+    gweni::controls::Base *anchor=config().entries()[0].runtimeFields.at("samplers")->getParent();
+    const int top=anchor->localPosToCanvas(gweni::Point(0, 0)).y-config().scroll()->localPosToCanvas(gweni::Point(0, 0)).y;
+    config().scroll()->setVerticalScrollOffset(top-60);
+    frames(4);
+    shot("runtime-options-after-sampling");
 }
 
 TEST_F(ConfigTest, DefaultReasoningBudgetRemovesTheKey)

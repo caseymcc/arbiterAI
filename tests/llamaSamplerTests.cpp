@@ -244,7 +244,7 @@ TEST(LlamaSamplingDefaultsTest, RegistryDefaultsAreLlamaCpps)
 
 TEST(LlamaSamplingDefaultsTest, RegistrySamplerNamesAreLlamaCpps)
 {
-    const RuntimeOptionSpec *samplers=findRuntimeOption("samplers");
+    const RuntimeOptionSpec *samplers=findRuntimeOption("samplers", SamplingGroup);
     ASSERT_NE(samplers, nullptr);
     for(const std::string &name:samplers->validValues)
         EXPECT_TRUE(isLlamaSamplerName(name))<<name;

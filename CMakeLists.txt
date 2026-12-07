@@ -176,6 +176,8 @@ if(ARBITERAI_ENABLE_LLAMA)
         ./src/arbiterAI/llamaParams.cpp
         ./src/arbiterAI/llamaSampler.h
         ./src/arbiterAI/llamaSampler.cpp
+        ./src/arbiterAI/llamaSpeculative.h
+        ./src/arbiterAI/llamaSpeculative.cpp
         ./src/arbiterAI/chatFormat.h
         ./src/arbiterAI/chatFormat.cpp
         ./src/arbiterAI/slotEngine.h

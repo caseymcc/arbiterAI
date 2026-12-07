@@ -685,6 +685,65 @@
                 },
                 "type": "object"
               },
+              "speculative": {
+                "additionalProperties": false,
+                "description": "Speculative decoding: a proposer guesses the next tokens and the model checks them in one batch, so the output is the same, sooner. Load-time options.",
+                "properties": {
+                  "draft_model": {
+                    "description": "draft: the model config whose model drafts (-md); it must share the model's vocabulary. It downloads and loads with the model.",
+                    "type": "string"
+                  },
+                  "draft_n_gpu_layers": {
+                    "description": "draft: the layers of the draft model offloaded to the GPU (-ngld). Unset: the model's n_gpu_layers.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "draft_variant": {
+                    "description": "draft: the variant of draft_model. Unset: its default variant.",
+                    "type": "string"
+                  },
+                  "n_max": {
+                    "default": 3,
+                    "description": "The most tokens drafted in one step (--spec-draft-n-max). draft and mtp only: the n-gram types draft as much as their match holds.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "n_min": {
+                    "default": 0,
+                    "description": "A shorter draft is not checked (--spec-draft-n-min). draft and mtp only: the n-gram types draft as much as their match holds.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "p_min": {
+                    "default": 0.0,
+                    "description": "Drafting stops at a token the drafter is less sure of (--spec-draft-p-min). draft and mtp only: the n-gram types draft as much as their match holds.",
+                    "maximum": 1,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "types": {
+                    "default": [
+                      "none"
+                    ],
+                    "description": "The proposers of speculative decoding (--spec-type). Each step the first that has a guess proposes the next tokens, n-gram types before draft and mtp, and the model checks them in one batch: the output is what the model alone samples, faster when the guesses hold. ngram_simple, ngram_map_k, ngram_map_k4v, ngram_mod and ngram_cache look the guess up in the request's own tokens (repetitive text, code edits); draft runs draft_model; mtp the model's own multi-token-prediction layers. none, or unset: off. Requests with images are not speculated.",
+                    "items": {
+                      "enum": [
+                        "none",
+                        "draft",
+                        "mtp",
+                        "ngram_simple",
+                        "ngram_map_k",
+                        "ngram_map_k4v",
+                        "ngram_mod",
+                        "ngram_cache"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              },
               "split_mode": {
                 "default": "layer",
                 "description": "How the model is split across several GPUs (-sm): none (main_gpu only), layer, row, tensor (experimental).",

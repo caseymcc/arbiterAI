@@ -7,6 +7,7 @@
 #include "arbiterAI/llamaParams.h"
 #include "arbiterAI/chatFormat.h"
 #include "arbiterAI/slotEngine.h"
+#include "arbiterAI/llamaSpeculative.h"
 
 #include <llama.h>
 #include <mtmd.h>
@@ -448,7 +449,12 @@ ErrorCode ModelRuntime::loadModel(
                     spdlog::error("Failed to recreate llama context for model: {}", model);
                     return ErrorCode::ModelLoadError;
                 }
-                it->second.engine=std::make_shared<SlotEngine>(it->second.llamaModel, llamaCtx, m_inferenceMutex);
+                // the options loaded once, so they build again
+                std::string speculativeError;
+                std::unique_ptr<LlamaSpeculative> speculative=LlamaSpeculative::create(it->second.activeOptions,
+                    llamaCtx, speculativeError);
+                it->second.engine=std::make_shared<SlotEngine>(it->second.llamaModel, llamaCtx, m_inferenceMutex,
+                    std::move(speculative));
             }
             it->second.state=ModelState::Loaded;
             it->second.lastUsed=std::chrono::steady_clock::now();
@@ -2212,6 +2218,21 @@ ErrorCode ModelRuntime::loadLlamaModel(
         spdlog::info("Model '{}' chat template: {}", model,
             options.chatTemplate.has_value()?"chat_template":chatFormat&&chatFormat->explicitTemplate()?"the GGUF's":"ChatML");
 
+        std::string speculativeError;
+        std::unique_ptr<LlamaSpeculative> speculative=LlamaSpeculative::create(options, llamaCtx, speculativeError);
+        if(!speculativeError.empty())
+        {
+            m_lastLoadError=LoadErrorDetail{};
+            m_lastLoadError.reason=LoadFailureReason::UnsupportedOption;
+            m_lastLoadError.summary=speculativeError;
+            m_lastLoadError.suggestion="Fix runtime_options.speculative, or set its types to [\"none\"] to load without speculative decoding.";
+            m_lastLoadError.action="change_runtime_options";
+            spdlog::error("Not loading model '{}': {}", model, m_lastLoadError.summary);
+            llama_free(llamaCtx);
+            llama_model_free(llamaModel);
+            return ErrorCode::ModelLoadError;
+        }
+
         // The projector of a vision model: without it the model would answer
         // an image request from the text alone, so a failure fails the load
         mtmd_context *mtmdCtx=nullptr;
@@ -2299,7 +2320,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
         LoadedModel &entry=m_models[model];
         entry.llamaModel=llamaModel;
         entry.loraAdapters=std::move(loras);
-        entry.engine=std::make_shared<SlotEngine>(llamaModel, llamaCtx, m_inferenceMutex);
+        entry.engine=std::make_shared<SlotEngine>(llamaModel, llamaCtx, m_inferenceMutex, std::move(speculative));
         entry.mtmdCtx=mtmdCtx;
         entry.chatFormat=std::move(chatFormat);
         entry.maxContextSize=nativeContext;

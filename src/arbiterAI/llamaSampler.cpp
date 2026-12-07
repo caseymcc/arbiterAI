@@ -331,6 +331,12 @@ llama_token LlamaSampler::sample(llama_context *ctx, int idx)
     return common_sampler_sample(m_sampler, ctx, idx);
 }
 
+std::vector<llama_token> LlamaSampler::sampleAndAccept(llama_context *ctx, const std::vector<int> &indices,
+    const std::vector<llama_token> &draft)
+{
+    return common_sampler_sample_and_accept_n(m_sampler, ctx, indices, draft);
+}
+
 void LlamaSampler::accept(llama_token token, bool generated)
 {
     common_sampler_accept(m_sampler, token, generated);
