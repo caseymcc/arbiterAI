@@ -239,6 +239,7 @@ parse, so a caller that must refuse them calls `contentToParts` (the server's `p
 | `tool_choice` | `std::optional<std::string>` | Tool selection mode |
 | `logit_bias` | `std::optional<std::map<std::string, double>>` | Token id (as a string) → bias (local models) |
 | `cache_prompt` | `std::optional<bool>` | Reuse the KV cache for the common prompt prefix |
+| `speculative_n_max`, `speculative_n_min` | `std::optional<int>` | llama-server's `speculative.n_max` / `speculative.n_min`: bound this request's drafts on a local model that speculates (`n_max` at most the load-time value). JSON through `speculativeFieldsToJson` / `speculativeFieldsFromJson`; checked against the speculative group with `checkSamplingFields(fields, errors, SpeculativeGroup)` |
 
 llama-server's sampling fields, all `std::optional`, honoured by local (llama) models and ignored by cloud
 providers: `top_k`, `min_p`, `typical_p`, `top_n_sigma`, `min_keep`, `repeat_penalty`, `repeat_last_n`,
@@ -271,8 +272,12 @@ struct Usage {
     int prompt_tokens;
     int completion_tokens;
     int total_tokens;
+    int draft_tokens=0;             // speculative decoding (local models): the tokens drafted
+    int draft_accepted_tokens=0;    // and those of them the model kept
 };
 ```
+
+Its JSON leaves `draft_tokens` and `draft_accepted_tokens` out when nothing was drafted.
 
 ### `UsageStats`
 
@@ -614,6 +619,40 @@ the `id` of a request's `lora` field and of `GET`/`POST /api/models/:name/lora`.
 - **Per request.** `Llama::prepareGeneration` takes the request's `lora` (`CompletionRequest::lora`, copied by
   `ChatClient` and part of the response cache key) or the model's current scales, and sets the job's `LoraSet`;
   the engine applies it per step (above). An unknown id is `InvalidRequest`.
+
+#### Speculative decoding (`LlamaSpeculative`)
+
+[`LlamaSpeculative`](../src/arbiterAI/llamaSpeculative.h) wraps llama-common's `common_speculative` (and its
+`common_sampler_sample_and_accept_n` through `LlamaSampler::sampleAndAccept`); it is the only code that includes
+`<speculative.h>`. `ModelRuntime` creates it with the context when `runtime_options.speculative.types` turn
+speculation on (`LlamaSpeculative::create`), and the `SlotEngine` owns it. `common_speculative` keeps the draft
+state of each sequence, so every slot speculates on its own.
+
+- **Load.** `draft`: `resolveDraftModel` finds `speculative.draft_model` (a llama config; `draft_variant`, else its
+  best variant), `downloadMissingFiles` fetches it with the model, `calculateModelFit(..., companionVramMb)` adds
+  its `min_vram_mb`, and `loadLlamaModel` loads it on the model's devices with `draft_n_gpu_layers`;
+  `draftVocabCompatible` (`common_speculative_are_compatible`) false fails the load with
+  `LoadFailureReason::DraftVocabMismatch`. `mtp`: `ggufHasMtpLayers` (`common_speculative_types_from_gguf`)
+  false fails it with `UnsupportedOption` before the weights load; otherwise the model loads with `load_mtp` and
+  the drafter gets a `LLAMA_CONTEXT_TYPE_MTP` context (`ctx_other` = the model's). On a hybrid model the model's
+  context keeps `n_rs_seq` = `speculativeRollbackCells(options)`, and `maxDraft()` is that. A context that cannot
+  drop a rejected draft's cells (`common_context_can_seq_rm`) gets no speculation, with a warning.
+- **A step.** `draftSlots` asks a draft of each generating slot that speculates (`request`: at most the room left
+  in its context and `max_tokens`, its share of `n_batch`, `maxDraft()` and the job's `draftMax`), drafts them at
+  once (`draft`) and drops drafts shorter than the job's `draftMin`. The batch puts the speculating slots'
+  tokens first (MTP reads the model's hidden state by batch index): the pending token and the draft, each with
+  an output. After the decode, `verifyDraft` samples them (`sampleAndAccept`), keeps the accepted prefix and the
+  model's next token, reports `accept`, and removes the rejected cells (`removeCells`, mirrored on the draft
+  context). The draft context decodes every token the model does (`add` / `process`).
+- **Counts.** `SlotJob::draftTokens` / `acceptedTokens` reach `Usage::draft_tokens` / `draft_accepted_tokens`,
+  `InferenceJob::draftTokens` / `draftAcceptedTokens` (the server's `usage` and `timings.draft_n` /
+  `draft_n_accepted`) and `InferenceStats::draftTokens` / `draftAcceptedTokens` (`/api/stats/history`, the
+  dashboard's Accepted column); the log line `slot N: speculative decoding kept K of D drafted tokens` ends each
+  request.
+- Images are not speculated. Tests: `LlamaSpeculativeTest.*` (lossless at `temperature: 0` per type, the failure
+  reasons, the counts, request bounds, four slots, json_schema) and the opt-in measurement
+  `BenchGenerationSpeedWithAndWithoutSpeculation` (`SPECULATIVE_BENCH=all` or a list of types), with
+  `NOTHINK_MODEL_PATH`, `THINK_MODEL_PATH` + `DRAFT_TARGET_MODEL_PATH` and `MTP_MODEL_PATH`.
 
 #### Sampling (`LlamaSampler`)
 

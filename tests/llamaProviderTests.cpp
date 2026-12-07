@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <iostream>
 #include <regex>
@@ -3316,6 +3317,62 @@ TEST_F(LlamaSpeculativeTest, WithAJsonSchemaEachSetupWritesWhatTheModelWritesAlo
         EXPECT_TRUE(reply.contains("function")&&reply["function"].is_string())<<setup.name<<": "<<speculated.text;
         EXPECT_TRUE(reply.contains("renamed")&&reply["renamed"].is_array())<<setup.name<<": "<<speculated.text;
     }
+}
+
+// Generation tok/s with and without speculation on the code-edit prompt: the
+// median of 3 runs after a warm-up, from telemetry. A measurement, not a check:
+// it runs only when SPECULATIVE_BENCH names the setups ("all", or a comma list
+// of ngram_simple, ngram_map_k, ngram_map_k4v, ngram_mod, ngram_cache, draft,
+// mtp), one per `mm run --lock gpu` for a quiet GPU.
+TEST_F(LlamaSpeculativeTest, BenchGenerationSpeedWithAndWithoutSpeculation)
+{
+    const char *only=std::getenv("SPECULATIVE_BENCH");
+    if(!only)
+        GTEST_SKIP()<<"SPECULATIVE_BENCH not set";
+    std::vector<Setup> setups;
+    for(const Setup &setup:availableSetups())
+    {
+        if(setup.name!="ngram_cache")
+        {
+            setups.push_back(setup);
+            continue;
+        }
+        for(const char *type:{"ngram_simple", "ngram_map_k", "ngram_map_k4v", "ngram_mod", "ngram_cache"})
+            setups.push_back({type, setup.model, {type}, ""});
+    }
+    const std::string wanted=std::string(",")+only+",";
+    auto speed=[this](const Setup &setup, CompletionResponse &last)
+    {
+        std::vector<double> runs;
+        for(int i=0; i<4; ++i)
+        {
+            EXPECT_EQ(ArbiterAI::instance().completion(editRequest(setup.model), last), ErrorCode::Success);
+            if(i>0)
+                runs.push_back(TelemetryCollector::instance().getHistory(std::chrono::minutes(60)).back().generationTokensPerSecond);
+        }
+        std::sort(runs.begin(), runs.end());
+        return runs[runs.size()/2];
+    };
+    int measured=0;
+    for(const Setup &setup:setups)
+    {
+        if(wanted!=",all,"&&wanted.find(","+setup.name+",")==std::string::npos)
+            continue;
+        ASSERT_EQ(load(setup, false), ErrorCode::Success)<<setup.name;
+        CompletionResponse alone;
+        const double without=speed(setup, alone);
+        ASSERT_EQ(load(setup, true), ErrorCode::Success)<<setup.name;
+        CompletionResponse speculated;
+        const double with=speed(setup, speculated);
+        ++measured;
+        std::cout<<"BENCH "<<setup.name<<" ("<<setup.model<<(setup.draft.empty()?"":" drafted by "+setup.draft)<<"): "
+            <<std::fixed<<std::setprecision(1)<<without<<" tok/s without, "<<with<<" tok/s with ("
+            <<std::setprecision(2)<<(without>0.0?with/without:0.0)<<"x); kept "<<speculated.usage.draft_accepted_tokens
+            <<" of "<<speculated.usage.draft_tokens<<" drafted; "<<speculated.usage.completion_tokens<<" tokens; same text: "
+            <<(speculated.text==alone.text&&speculated.reasoningContent==alone.reasoningContent?"yes":"no")<<std::endl;
+    }
+    if(measured==0)
+        GTEST_SKIP()<<"no setup of SPECULATIVE_BENCH='"<<only<<"' has its model";
 }
 
 } // namespace arbiterAI

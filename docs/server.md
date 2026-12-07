@@ -454,6 +454,11 @@ Create a chat completion. Supports both streaming and non-streaming modes.
 }
 ```
 
+A local model's response also carries llama-server's `timings` (`prompt_n`, `prompt_ms`, `prompt_per_second`,
+`predicted_n`, `predicted_ms`, `predicted_per_second`), streaming in the chunk with the `finish_reason`. When it
+speculated, `usage` adds `draft_tokens` and `draft_accepted_tokens`, and `timings` adds `draft_n` and
+`draft_n_accepted`: the tokens drafted and those the model kept.
+
 **Streaming response** (`stream: true`):
 
 Returns `text/event-stream` with Server-Sent Events. Each event is a `data:` line containing a JSON chunk:
@@ -530,6 +535,17 @@ Requests with different adapter sets never share a decode batch: on a model with
 decodes the slots whose set is that of the slot that waited longest, so the sets take turns. `cache_prompt`
 reuses a slot's cells only for a request with the set that made them. Reused cells can still move the greedy
 text of a request with an adapter a few tokens in (its last prompt token is decoded alone), as with any KV reuse.
+
+**Speculative fields.** A local model loaded with `runtime_options.speculative` takes llama-server's per-request
+fields; others ignore them. Each must be an integer ≥ 0 (else 400).
+
+| Field | Effect |
+|-------|--------|
+| `speculative.n_max` | The most tokens a draft holds for this request; at most the load-time `n_max`. 0 turns speculation off for the request. |
+| `speculative.n_min` | A shorter draft is not checked. |
+
+`speculative.p_min` is refused with 400 (`param: speculative.p_min`): llama.cpp's drafters read it only when the
+model loads, so it is set in `runtime_options.speculative.p_min`.
 
 **Local models: chat template, reasoning and tool calls.** A local (llama) model's prompt is rendered by its
 own jinja chat template (the GGUF's `tokenizer.chat_template`, or the config's `runtime_options.chat_template`;
@@ -813,6 +829,7 @@ Load a model into VRAM for inference.
 | `vulkan_no_host_visible_vram` | boolean | `false` | Vulkan: skip the host-visible (BAR) heap, device-local memory only. |
 | `reasoning_budget` | integer ≥ -1 | unlimited | Live: see below. |
 | `sampling` | object | none | Live: the model's defaults of the request's sampling fields, by the same names (`{"temperature": 0.6, "top_k": 20}`); see *Sampling fields* under `POST /v1/chat/completions`. Catalog entries carry `"group": "sampling"`. |
+| `speculative` | object | off | Load-time: speculative decoding (`--spec-*`); see *Speculative decoding* below. Catalog entries carry `"group": "speculative"`. |
 
 `override_tensor`, `cpu_moe` and `n_cpu_moe` are applied in that order. The server log lists the tensors they moved (`Model 'gpt-oss-20b': 144 tensors on overridden buffer types: blk.0.ffn_gate_exps.weight (134 MiB mxfp4) -> Vulkan_Host, …`; a CPU override lands in the GPU backend's pinned host buffer) and the load line prints every effective setting (`ngl=99, load_mode=none, split_mode=layer, …, tensor_overrides=[…], n_batch=2048, …, type_k=f16, …`) and `runtime_options={…}`. Measured on gpt-oss-20b Q4_K_M: the GPU model buffer is 10694 MiB, 5840 MiB with `n_cpu_moe: 12` and 987 MiB with `cpu_moe: true`.
 
@@ -833,6 +850,63 @@ GPU), so `min_vram_mb` counts the model alone.
 - `cache_prompt` keeps a record of each slot's cells. A request goes to the idle slot whose record its prompt continues (a follow-up turn keeps its whole previous prompt), else to an empty slot, else to the slot used longest ago; the log names it: `cache_prompt: reusing 51 of 66 prompt tokens from KV cache on slot 0`. An image is evaluated into its slot's sequence, and its record is the image's SHA-256, so another image never reuses its cells.
 - With `n_parallel` 1 (the default) a request clears the whole cache as before, so replies are unchanged; with several slots a slot is cleared alone, and a long reply at `temperature: 0` may differ slightly from the one-slot reply (the cells land elsewhere in the cache).
 - Measured on Qwen2.5-1.5B-Instruct Q4_K_M (Radeon 8060S, Vulkan), 8 concurrent requests of 128 tokens: 159 tokens/s in total with `n_parallel` 1, 358 with 4.
+
+**Speculative decoding.** `runtime_options.speculative` lets a proposer guess the next tokens of a reply, and
+the model checks the guesses in one batch, as llama-server's `--spec-*` (llama.cpp's `common_speculative`). The
+model keeps the guesses its own sampler picks and its first own token after them, so the reply is the one it
+writes alone (at `temperature: 0`, the same text), sooner when the guesses hold. Each slot speculates on its own.
+
+| Option | Type | Default | Effect (llama.cpp flag) |
+|--------|------|---------|-------------------------|
+| `types` | array of `none`, `draft`, `mtp`, `ngram_simple`, `ngram_map_k`, `ngram_map_k4v`, `ngram_mod`, `ngram_cache` | `["none"]` | The proposers (`--spec-type`). Each step the first that has a guess proposes, n-gram types before `draft` and `mtp`. The n-gram types look the guess up in the request's own tokens (code edits, repetitive text); `draft` runs `draft_model`; `mtp` the model's own multi-token-prediction layers. `draft` and `mtp` together are refused. |
+| `draft_model` | string | none | `draft`: the model config whose model drafts (`-md`). |
+| `draft_variant` | string | its default | `draft`: the variant of `draft_model`. |
+| `draft_n_gpu_layers` | integer ≥ 0 | the model's `n_gpu_layers` | `draft`: the draft model's offloaded layers (`-ngld`). |
+| `n_max` | integer ≥ 0 | 3 | The most tokens drafted in one step (`--spec-draft-n-max`); `draft` and `mtp` only, the n-gram types draft as much as their match holds. |
+| `n_min` | integer ≥ 0 | 0 | A shorter draft is not checked (`--spec-draft-n-min`); `draft` and `mtp` only. |
+| `p_min` | number 0–1 | 0 | Drafting stops at a token the drafter is less sure of (`--spec-draft-p-min`); `draft` and `mtp` only. |
+
+- **`draft`.** The draft model is another entry of the model configs: it downloads with the model (from a load or
+  `POST /api/models/:name/download`), is stored under its own name (and kept by cleanup while its model is loaded),
+  and loads beside the model on the same devices. The fit check adds its variant's `min_vram_mb` to the model's,
+  which also lowers the largest context offered (0 with `draft_n_gpu_layers: 0`); the log says so (`Fit check of
+  'm' variant 'Q4_K_M' counts its draft model 'd' variant 'Q8_0': 1000 MiB of VRAM`). It must share the model's
+  vocabulary: otherwise the load fails with `draft_vocab_mismatch`. A `draft_model` that is not a llama model config fails it
+  with `unsupported_option`.
+- **`mtp`** loads the model with its MTP layers (`load_mtp`) and drafts on an MTP context beside it. A GGUF without
+  them (`common_speculative_types_from_gguf`) fails the load before the weights load, with `unsupported_option`:
+  `Model 'm' has no MTP (multi-token prediction) layers: speculative type mtp needs a GGUF with them`. On a
+  hybrid model (Qwen3.5) the context keeps `n_rs_seq` recurrent states per slot to drop a rejected draft, so
+  drafts are at most that long. The other types are switched off with a warning on recurrent and hybrid models.
+- Requests with images are not speculated. Grammars (`json_schema`, `response_format`, `grammar`, tool calls)
+  check the drafted tokens as they do the model's own.
+- **Per request**, `speculative.n_max` (at most the load-time `n_max`: the context is sized for it) and
+  `speculative.n_min` override the options, by llama-server's names; see *Speculative fields* under
+  `POST /v1/chat/completions`.
+- The load log shows the proposers (`[llama] speculative decoding: ngram-cache (at most 8 tokens drafted per
+  step)`), and each request what it kept (`[llama] slot 0: speculative decoding kept 68 of 84 drafted tokens`).
+  The counts are in the response's `usage` and `timings` and in `GET /api/stats/history`.
+- With `n_parallel` > 1 every slot speculates. On a GPU whose kernels depend on the batch size (Vulkan), a model's
+  `temperature: 0` reply can change with the number of requests at once, with or without speculation.
+
+Measured on a Radeon 8060S (Vulkan, b12977) with one request: the generation tokens/s of a code edit (rename a
+variable in a 9-line Python function and reply with the function, 80 to 200 tokens), the median of 3 runs. Each
+reply is the same text as without speculation (`LlamaSpeculativeTest.BenchGenerationSpeedWithAndWithoutSpeculation`).
+
+| Model | Types | Without | With | Kept of drafted |
+|-------|-------|---------|------|-----------------|
+| Qwen2.5-1.5B-Instruct Q4_K_M | `ngram_cache` | 162.6 | 285.7 (1.76×) | 68 of 84 |
+| | `ngram_mod` | 162.6 | 237.3 (1.46×) | 35 of 64 |
+| | `ngram_map_k4v` | 161.9 | 178.6 (1.10×) | 13 of 13 |
+| | `ngram_map_k` | 162.1 | 177.4 (1.09×) | 13 of 13 |
+| | `ngram_simple` | 161.7 | 141.8 (0.88×) | 15 of 192 |
+| Qwen3-8B Q4_K_M, drafted by Qwen3-0.6B Q8_0 | `draft` | 41.7 | 55.2 (1.32×) | 130 of 206 |
+| Qwen3-1.7B Q8_0, drafted by Qwen3-0.6B Q8_0 | `draft` | 100.7 | 80.7 (0.80×) | 130 of 209 |
+| Qwen3.5-0.8B Q8_0 | `mtp` | 163.3 | 213.2 (1.31×) | 139 of 182 |
+
+`ngram_simple` drafts upstream's 48-token continuations of a 12-token match, which a short edit rarely
+continues. A draft model pays off when it is much cheaper than the model: on this GPU Qwen3-0.6B costs about
+60% of Qwen3-1.7B per token, but a seventh of Qwen3-8B.
 
 **Runtime options on a loaded model.** Load-time options (`apply: load` in the catalog: everything but `reasoning_budget` and `sampling`) take effect only when the model is loaded, and again when a pinned model's context is recreated (`Ready` → `Loaded`), with the options it first loaded with. A load call on a model that is already loaded does not change them. `reasoning_budget` and the `sampling` options (`apply: live`) are the exception: such a call resolves them again (model config merged with this call's `runtime_options`), and the new values apply from the next request, with no reload. Leaving the key out returns to the config's value. A request that is already generating keeps the budget it started with.
 
@@ -890,7 +964,8 @@ curl -X POST http://localhost:8080/api/models/qwen3-8b/load \
 | `insufficient_ram` | Not enough system RAM | Yes |
 | `context_too_large` | Requested context size exceeds model or hardware limits | Yes |
 | `unsupported_arch` | Model architecture not supported by this llama.cpp build | No |
-| `unsupported_option` | A runtime option the devices cannot honour (a KV cache type the GPU cannot write) or that is malformed (`override_tensor`'s buffer type or syntax); `action: change_runtime_options` | No |
+| `unsupported_option` | A runtime option the devices cannot honour (a KV cache type the GPU cannot write), that is malformed (`override_tensor`'s buffer type or syntax), or that the model cannot use (`speculative.draft_model` that is not a llama model config, `mtp` on a GGUF without MTP layers); `action: change_runtime_options` | No |
+| `draft_vocab_mismatch` | `speculative.draft_model` does not share the model's vocabulary (llama.cpp's `common_speculative_are_compatible`); `action: change_runtime_options` | No |
 | `backend_error` | Generic llama.cpp internal error | No |
 | `unknown` | Could not classify the failure | No |
 
@@ -1241,10 +1316,15 @@ Inference history within a time window.
     "prompt_tokens": 120,
     "completion_tokens": 80,
     "latency_ms": 150.0,
-    "total_time_ms": 1800.0
+    "total_time_ms": 1800.0,
+    "draft_tokens": 84,
+    "draft_accepted_tokens": 68
   }
 ]
 ```
+
+`draft_tokens` and `draft_accepted_tokens` are the tokens a local model's speculative decoding drafted and kept
+(0 without speculation).
 
 #### `GET /api/scheduler/jobs`
 
@@ -1864,6 +1944,8 @@ Installing it (see [`POST /api/update/apply`](#post-apiupdateapply)):
   set/clear), the loaded models (load/unload/pin/unpin, the per-device allocation as a tooltip),
   their parallel slots (state, job and tokens of each) and LoRA adapters (current scale of each; 0 shows as
   off), active requests with the downloads in progress, and the last ten inferences and swaps.
+  An inference that speculated shows its acceptance rate in the **Accepted** column (`draft_accepted_tokens`
+  of `draft_tokens`), the others `-`.
 - **Storage** — the storage bar (used against the limit, or the free space), auto-cleanup and the
   cleanup preview, active downloads (progress, size, speed, ETA), and the model files with size,
   download and last-use dates, uses and state, coloured by age (green up to 14 days, amber up to

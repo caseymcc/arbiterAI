@@ -9,7 +9,7 @@ it: older servers ignore fields they don't know.
 
 ---
 
-## 0.1.17: llama.cpp b9204 → b12977, runtime options from one registry, sampling, chat templates, vision, LoRA adapters
+## 0.1.17: llama.cpp b9204 → b12977, runtime options from one registry, sampling, chat templates, vision, LoRA adapters, speculative decoding
 
 **llama.cpp build:** b12977 (v1.1.1, 2026-12-04, ggml 1.2.0). VibeVoice is built against the same ggml.
 
@@ -76,8 +76,8 @@ llama.cpp tools may name them:
   `mmap`, `mlock`, `mmap+mlock`, `dio` (the names llama-server's `--load-mode` takes). ArbiterAI sets it from
   `runtime_options.load_mode` or its alias `no_mmap` (above); the load log prints it (`load_mode=none`).
 - `defrag_thold` is gone (it was already deprecated and ignored).
-- New, left at their defaults: `lazy_mode` (`auto`), `load_mtp`, `n_outputs_max`, `moe_cache_size`,
-  `moe_cache_cpu_share`, `ctx_other`.
+- New, left at their defaults: `lazy_mode` (`auto`), `n_outputs_max`, `moe_cache_size`,
+  `moe_cache_cpu_share`. `load_mtp` and `ctx_other` are set by speculative type `mtp` (below).
 
 ### Behaviour a config author may notice
 
@@ -169,6 +169,35 @@ Behaviour a config author may notice:
 - **The fit check does not count the adapters' VRAM** (`file_size_mb` is used for storage and progress only);
   leave room for them in `min_vram_mb` when they are large.
 
+### Speculative decoding
+
+| field | default | what it does |
+|-------|---------|--------------|
+| `runtime_options.speculative` (added) | absent: off | Speculative decoding (llama-server's `--spec-*`), load-time. The reply is the model's own (the same text at `temperature: 0`), sooner when the guesses hold. |
+| `runtime_options.speculative.types` | `["none"]` | Array of `none`, `draft`, `mtp`, `ngram_simple`, `ngram_map_k`, `ngram_map_k4v`, `ngram_mod`, `ngram_cache` (`--spec-type`; `draft` is upstream's `draft-simple`). `draft` and `mtp` together are refused. |
+| `runtime_options.speculative.draft_model` | absent | `draft`: the name of another llama model config, which drafts (`-md`). It must share the model's vocabulary. |
+| `runtime_options.speculative.draft_variant` | its default variant | `draft`: the variant of `draft_model`. |
+| `runtime_options.speculative.draft_n_gpu_layers` | the model's `n_gpu_layers` | `draft`: integer ≥ 0 (`-ngld`). |
+| `runtime_options.speculative.n_max` | 3 | Integer ≥ 0, the most tokens drafted per step (`--spec-draft-n-max`); `draft` and `mtp`. |
+| `runtime_options.speculative.n_min` | 0 | Integer ≥ 0, a shorter draft is not checked (`--spec-draft-n-min`); `draft` and `mtp`. |
+| `runtime_options.speculative.p_min` | 0 | Number 0–1, drafting stops at a less likely token (`--spec-draft-p-min`); `draft` and `mtp`. |
+
+Behaviour a config author may notice:
+- **`draft`.** The draft model downloads, is stored and loads with the model, and the fit check adds its
+  variant's `min_vram_mb` to the model's (so the largest context offered is smaller). A draft of another
+  vocabulary fails the load with the new reason `draft_vocab_mismatch`; a `draft_model` that is not a llama
+  config with `unsupported_option`. Pick a draft much cheaper than the model: on a Radeon 8060S Qwen3-0.6B speeds
+  Qwen3-8B up 1.32× but slows Qwen3-1.7B down (0.80×).
+- **`mtp`** needs a GGUF with MTP layers (e.g. Qwen3.5's `nextn_predict_layers`); one without them fails the
+  load with `unsupported_option`. Qwen3.5-0.8B: 1.31×.
+- **n-gram types** need no other model; on a code edit `ngram_cache` gave 1.76×, `ngram_mod` 1.46×,
+  `ngram_map_k`/`ngram_map_k4v` 1.1×, `ngram_simple` 0.88×.
+- Other types than `mtp` are switched off, with a warning, on recurrent and hybrid models (Qwen3.5, Mamba, …).
+- **New request fields** (local models): `speculative.n_max` (at most the config's) and `speculative.n_min`;
+  `speculative.p_min` per request is refused with 400. Responses add `usage.draft_tokens` /
+  `draft_accepted_tokens` and `timings.draft_n` / `draft_n_accepted`; `/api/stats/history` adds
+  `draft_tokens` / `draft_accepted_tokens`.
+
 ### Default configs (`arbiterAI_config`)
 
 The submodule moves to the config repo's `main` with this version: it adds Qwen3-VL-32B-Thinking and
@@ -196,5 +225,8 @@ Nothing is required for the upgrade. For this version's fields:
   for models that need more tokens per image than the mmproj's default (Qwen-VL: 1024 for grounding and OCR).
 - A model with LoRA adapters lists them in `lora_adapters` with their `file_size_mb` and default `scale`, and sets
   `compatibility.min_client_version: "0.1.17"`: an older server would load the base model without them.
+- To speculate, set `runtime_options.speculative.types` (`["ngram_cache"]` needs nothing else; `["draft"]` also
+  `draft_model`, a config of the same family that is much smaller; `["mtp"]` a GGUF with MTP layers) and
+  `compatibility.min_client_version: "0.1.17"`.
 - For a model whose card recommends sampling settings (Qwen3's temperature 0.6, top_k 20, …), put them in
   `runtime_options.sampling`; a model that must stay greedy by default sets `runtime_options.sampling.temperature: 0`.
