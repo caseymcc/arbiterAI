@@ -1,0 +1,293 @@
+#ifndef _ARBITERAI_SLOTENGINE_H_
+#define _ARBITERAI_SLOTENGINE_H_
+
+#include "arbiterAI/arbiterAI.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+struct llama_model;
+struct llama_context;
+struct llama_batch_ext;
+struct llama_adapter_lora;
+
+namespace arbiterAI
+{
+
+class LlamaSampler;
+class LlamaSpeculative;
+class MultimodalPrompt;
+
+/// One slot of a loaded model, as GET /api/models/loaded shows it.
+struct SlotStatus {
+    int id=0;
+    /// "idle", "prefill" or "generating"
+    std::string state;
+    /// The scheduler's job on the slot; 0 when idle, or for a library request.
+    uint64_t jobId=0;
+    /// The KV cells the slot holds; an idle slot keeps its last request's for cache_prompt.
+    int tokens=0;
+};
+
+/// The LoRA adapters a decode applies, at their scales; empty: none.
+struct LoraSet {
+    std::vector<llama_adapter_lora *> adapters;
+    std::vector<float> scales;
+
+    bool operator==(const LoraSet &other) const { return adapters==other.adapters&&scales==other.scales; }
+    bool operator!=(const LoraSet &other) const { return !(*this==other); }
+};
+
+/// One generation on a slot of a SlotEngine: what the caller gives it, and
+/// what it reports back once SlotEngine::run returns.
+struct SlotJob {
+    /// The scheduler's job id, shown in the slot's status; 0 for none.
+    uint64_t jobId=0;
+    /// The prompt's tokens; with \p multimodal it is prefilled from its chunks instead.
+    const std::vector<int32_t> *promptTokens=nullptr;
+    const MultimodalPrompt *multimodal=nullptr;
+    /// Keep the KV prefix the slot's record shares with the prompt (cache_prompt).
+    bool cachePrompt=false;
+    /// The adapters every decode of the job applies.
+    LoraSet lora;
+    int maxTokens=0;
+    /// Samples the slot's tokens; the caller has accepted the prompt into it.
+    LlamaSampler *sampler=nullptr;
+    /// Each sampled token, before it is decoded; true ends the generation
+    /// (the token is not decoded).
+    std::function<bool(int32_t token)> onToken;
+    /// Polled before each decode of the slot, and while the job waits for
+    /// one; true cancels the job.
+    std::function<bool()> shouldAbort;
+    /// Called on the engine's thread when the job gets its slot.
+    std::function<void()> onStart;
+    /// Called once when the job ends, with its result: on the engine's thread,
+    /// or on stop()'s.  It must not wait for the engine or take the model
+    /// runtime's locks (an unload stops the engine under them).
+    std::function<void(ErrorCode)> onFinish;
+
+    /// KV cells of the prompt (an image takes several).
+    int promptCells=0;
+    /// onToken ended the generation; false: it reached maxTokens.
+    bool stopped=false;
+    double promptTimeMs=0.0;
+    double generationTimeMs=0.0;
+    /// Speculative decoding: the most tokens a draft of the job holds (-1: the
+    /// load-time n_max), and the fewest a draft must hold to be checked.
+    int draftMax=-1;
+    int draftMin=0;
+
+    /// Speculative decoding: the tokens drafted, and those of them the model kept.
+    int draftTokens=0;
+    int acceptedTokens=0;
+    /// Why the job failed; empty on success.
+    std::string errorDetail;
+};
+
+/// The inference engine of one loaded model: it owns the model's
+/// llama_context and serves its slots, one sequence (seq_id) of the context
+/// each, on a thread of its own.  Jobs wait in its queue for a free slot.
+/// The thread holds the GPU lock for each step, so the engines of different
+/// models take turns on the GPU while one model's jobs share its steps.  A
+/// step gathers the prefill chunks and one token of every generating
+/// slot into one llama_batch_ext within n_batch, decodes it, and samples each
+/// slot from its own output.  A batch holds only slots with the same LoRA
+/// set: a step takes the set of the slot that waited longest for a decode.
+/// An image chunk is evaluated alone, into its slot's sequence.  Each slot
+/// keeps the record of the tokens its KV cells hold, and the LoRA set they
+/// were decoded with, for cache_prompt.  With speculative decoding a generating
+/// slot decodes its pending token with a draft of the next ones, and keeps
+/// the draft tokens the model would have sampled itself.
+class SlotEngine {
+public:
+    /// Takes ownership of \p ctx, which serves llama_n_seq_max(ctx) slots, and
+    /// of \p speculative (null: no speculative decoding), built on \p ctx;
+    /// \p gpuLock is held for each step (ModelRuntime's inference mutex).
+    SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock,
+        std::unique_ptr<LlamaSpeculative> speculative=nullptr);
+    ~SlotEngine();
+
+    SlotEngine(const SlotEngine &)=delete;
+    SlotEngine &operator=(const SlotEngine &)=delete;
+
+    llama_model *model() const { return m_model; }
+    llama_context *context() const { return m_ctx; }
+    int slotCount() const { return static_cast<int>(m_slots.size()); }
+
+    /// Queues \p job for a slot and returns: Success, or InvalidRequest (an
+    /// empty prompt) and ModelNotLoaded (the engine stopped) with the job's
+    /// errorDetail, and then its onFinish is not called.  Otherwise onFinish
+    /// is called exactly once: Success, Cancelled, ModelNotLoaded (stop()) or
+    /// GenerationError.
+    ErrorCode submit(std::shared_ptr<SlotJob> job);
+
+    /// Submits \p job and waits for it to end; its onStart and onFinish are
+    /// the wait's.  While it waits for a slot, \p waitCallback is called
+    /// every 500 ms; a job that has no slot after \p startTimeout (0: no
+    /// limit) leaves the queue with ServerOverloaded.
+    ErrorCode run(SlotJob &job, const std::function<void()> &waitCallback=nullptr,
+        std::chrono::milliseconds startTimeout=std::chrono::milliseconds(0));
+
+    /// Ends every job (ModelNotLoaded, the running ones after their current
+    /// step), stops the thread and frees the context; the engine takes no
+    /// jobs after it.
+    void stop();
+
+    /// A copy of the tokens \p slot's KV cells hold, an image's as
+    /// MultimodalPrompt records it; empty for a slot that does not exist.
+    std::vector<int32_t> kvRecord(int slot) const;
+
+    /// The embedding of \p tokens, decoded on sequence 0 after every slot's
+    /// KV cells are cleared, once no slot is busy.
+    ErrorCode embed(const std::vector<int32_t> &tokens, std::vector<float> &embedding, std::string &errorDetail);
+
+    /// Each slot's state as of the engine's last step.
+    std::vector<SlotStatus> slotStatus() const;
+
+private:
+    enum class SlotState {
+        Idle,
+        Prefill,
+        Generating
+    };
+
+    struct Slot {
+        int id=0;
+        SlotState state=SlotState::Idle;
+        std::shared_ptr<SlotJob> job;
+        std::vector<int32_t> record;        // the tokens the slot's KV cells hold; written under m_recordMutex
+        std::vector<int32_t> promptRecord;  // the record the prompt leaves behind it
+        int recordPromptCells=0;            // how much of record is the last prompt
+        LoraSet recordLora;                 // the adapters record was decoded with
+
+        // prefill: the next chunk (multimodal) and the next token in it
+        size_t chunk=0;
+        int chunkPos=0;
+        int nPast=0;                        // position of the next cell
+
+        int32_t pending=-1;                 // sampled, waiting to be decoded
+        bool hasPending=false;
+        int outputIndex=-1;                 // batch index of the slot's logits in the last decode
+        int generated=0;
+        std::vector<int32_t> generatedInKv;
+        uint64_t lastDecode=0;              // the step that last decoded the slot
+
+        // speculative decoding, for a text prompt
+        bool speculating=false;
+        std::vector<int32_t> history;       // the tokens in the slot's cells: the prompt and generatedInKv
+        std::vector<int32_t> draft;         // decoded with pending, not yet verified
+        std::vector<int> draftIndices;      // batch indices of pending and of each draft token
+        bool draftInSync=true;              // the draft context holds the slot's cells (a draft model's)
+
+        std::chrono::steady_clock::time_point startTime;
+        std::chrono::steady_clock::time_point generationStart;
+        std::chrono::steady_clock::time_point lastUsed; // when its last job started
+    };
+
+    /// The engine's thread: starts queued jobs on free slots, runs the
+    /// exclusive tasks once every slot is idle, and steps while a slot is busy.
+    void workerLoop();
+
+    /// Removes \p job from the queue; false when it is not there (it started).
+    bool withdraw(const SlotJob *job);
+
+    /// Runs \p task on the engine's thread under the GPU lock, once no slot
+    /// is busy, and waits for it; false when the engine stopped.
+    bool runExclusive(const std::function<void()> &task);
+
+    /// How many cells of \p slot's record \p job keeps with cache_prompt
+    /// (kvPrefixReuseLength, multimodalReuseLength with images); 0 without.
+    int reuseLength(const Slot &slot, const SlotJob &job) const;
+
+    /// The idle slot for \p job: the one whose record it continues (it keeps
+    /// the record's whole prompt, as a follow-up turn does), else an empty
+    /// one, else the one used longest ago, so a conversation that shares only
+    /// the system prompt does not overwrite a cached one.
+    Slot &chooseSlot(const SlotJob &job);
+
+    /// Places \p job on \p slot: keeps the KV prefix cache_prompt allows and
+    /// clears the rest of the slot's sequence.  A prompt larger than a slot's
+    /// context ends the job (GenerationError) instead: false.
+    bool start(Slot &slot, const std::shared_ptr<SlotJob> &job);
+
+    /// Drops \p seq's cells from \p p0 to \p p1 (-1: the end), from the
+    /// draft context too; false when the context cannot.
+    bool removeCells(int seq, int p0, int p1);
+    /// Drops every cell, from the draft context too.
+    void clearCells();
+
+    /// One decode of the active slots that share the LoRA set of the one
+    /// that waited longest.
+    void step();
+
+    /// Sets \p lora on the context unless it is the one set.
+    void applyLora(const LoraSet &lora);
+
+    /// Evaluates the image chunks \p slot's prefill has reached; false when it failed.
+    bool evalImages(Slot &slot, int nBatch);
+
+    /// Adds \p slot's next prefill tokens, at most \p budget; returns how many.
+    int addPrefill(Slot &slot, int budget);
+
+    /// True when \p slot has no prompt left to decode.
+    bool prefillDone(const Slot &slot) const;
+
+    /// Samples \p slot from the logits at \p index of the last decode.
+    void sample(Slot &slot, int index);
+
+    /// Drafts the next tokens of every generating slot of the step's LoRA set
+    /// that speculates, each within its share of \p budget batch entries.
+    void draftSlots(int budget);
+
+    /// Verifies the draft \p slot decoded with its pending token: keeps the
+    /// draft tokens the model samples too, drops the rest from its cells.
+    void verifyDraft(Slot &slot);
+
+    /// The prompt is decoded: start generating, or end at maxTokens 0.
+    void beginGeneration(Slot &slot);
+
+    void finish(Slot &slot, ErrorCode result);
+
+    /// embed's work, on the engine's thread under the GPU lock.
+    ErrorCode embedNow(const std::vector<int32_t> &tokens, std::vector<float> &embedding, std::string &errorDetail);
+
+    /// Ends a job that never got a slot.
+    static void finishQueued(const std::shared_ptr<SlotJob> &job, ErrorCode result);
+
+    bool busy() const;
+
+    /// Publishes the slots' state for slotStatus().
+    void publishStatus();
+
+    llama_model *m_model;
+    llama_context *m_ctx;
+    std::unique_ptr<LlamaSpeculative> m_speculative;
+    llama_batch_ext *m_batch;
+    int m_slotContext; // the cells one slot may hold: one request's context
+    LoraSet m_lora;    // the set on the context
+    uint64_t m_steps=0;
+    std::timed_mutex &m_gpuLock;
+    std::vector<Slot> m_slots; // the engine's thread's alone
+
+    std::mutex m_mutex; // guards the queue, the tasks and m_stopping
+    mutable std::mutex m_recordMutex; // guards the slots' records and m_status against their readers
+    std::vector<SlotStatus> m_status;
+    std::condition_variable m_cv;
+    std::deque<std::shared_ptr<SlotJob>> m_queue;
+    std::deque<std::function<void()>> m_tasks;
+    std::atomic<bool> m_stopping{false}; // set under m_mutex
+    std::thread m_thread;
+};
+
+} // namespace arbiterAI
+
+#endif//_ARBITERAI_SLOTENGINE_H_

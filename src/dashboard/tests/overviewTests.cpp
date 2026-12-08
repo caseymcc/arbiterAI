@@ -1,9 +1,11 @@
 #include "dashboardTest.h"
+#include "panels/widgets.h"
 
 #include <gweni/controls/textBox.h>
 #include <gweni/controls/toast.h>
 
 using arbiterAI::dashboard::OverviewPanel;
+namespace palette=arbiterAI::dashboard::palette;
 
 namespace
 {
@@ -211,6 +213,31 @@ TEST_F(OverviewTest, ModelsTableRowsAndTheirActions)
     EXPECT_EQ(m_data.count("/api/models/gpt-oss-120b/unload", "POST"), 1u);
 }
 
+TEST_F(OverviewTest, SlotsTableShowsEachSlotOfTheLoadedModels)
+{
+    start();
+    gweni::controls::DataTable *slots=overview().slotsTable();
+    ASSERT_EQ(slots->rowCount(), 5);
+    EXPECT_EQ(rowCells(slots, 0), std::vector<std::string>({"gpt-oss-120b", "#0", "Generating", "#113", "15,646"}));
+    EXPECT_EQ(rowCells(slots, 1), std::vector<std::string>({"gpt-oss-120b", "#1", "Prefill", "#115", "2,048"}));
+    // an idle slot has no job and keeps its last request's cells
+    EXPECT_EQ(rowCells(slots, 2), std::vector<std::string>({"gpt-oss-120b", "#2", "Idle", "-", "1,621"}));
+    EXPECT_EQ(rowCells(slots, 4), std::vector<std::string>({"llama-3.1-8b", "#0", "Idle", "-", "0"}));
+    EXPECT_TRUE(slots->getRow(0)->getCell(2)->getTextColor()==palette::good);
+    EXPECT_TRUE(slots->getRow(2)->getCell(2)->getTextColor()==palette::muted);
+}
+
+TEST_F(OverviewTest, LoraTableShowsEachAdapterOfTheLoadedModelsAndItsScale)
+{
+    start();
+    gweni::controls::DataTable *lora=overview().loraTable();
+    ASSERT_EQ(lora->rowCount(), 2);
+    EXPECT_EQ(rowCells(lora, 0), std::vector<std::string>({"gpt-oss-120b", "#0", "shakespeare", "0.75"}));
+    EXPECT_EQ(rowCells(lora, 1), std::vector<std::string>({"gpt-oss-120b", "#1", "sql-assistant", "0 (off)"}));
+    EXPECT_TRUE(lora->getRow(0)->getCell(3)->getTextColor()==palette::good);
+    EXPECT_TRUE(lora->getRow(1)->getCell(3)->getTextColor()==palette::muted);
+}
+
 TEST_F(OverviewTest, ModelActionEncodesTheName)
 {
     start();
@@ -258,7 +285,9 @@ TEST_F(OverviewTest, RecentInferencesAndSwapsNewestFirst)
     start();
     gweni::controls::DataTable *inferences=overview().inferencesTable();
     ASSERT_EQ(inferences->rowCount(), 10);
-    EXPECT_EQ(rowCells(inferences, 0), std::vector<std::string>({"#111", "Cancelled", "gpt-oss-120b", "811.0", "41.1", "1310", "311", "361ms"}));
+    // the draft acceptance rate of a run that speculated; "-" for one that did not
+    EXPECT_EQ(rowCells(inferences, 0), std::vector<std::string>({"#111", "Cancelled", "gpt-oss-120b", "811.0", "41.1", "1310", "311", "70%", "361ms"}));
+    EXPECT_EQ(rowCells(inferences, 1)[7], "-");
     EXPECT_EQ(rowCells(inferences, 9)[0], "#102");
 
     gweni::controls::DataTable *swaps=overview().swapsTable();
@@ -289,6 +318,10 @@ TEST_F(OverviewTest, WritesTheWholeOverview)
 {
     start();
     shot("overview-top");
+    // the parallel slots and LoRA adapters cards
+    overview().scroll()->setVerticalScrollOffset(660);
+    frames(2);
+    shot("overview-middle");
     overview().scroll()->scrollToBottom();
     frames(2);
     shot("overview-bottom");

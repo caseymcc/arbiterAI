@@ -1,0 +1,379 @@
+#include "arbiterAI/llamaParams.h"
+#include "arbiterAI/llamaSpeculative.h"
+
+#include <ggml.h>
+#include <gguf.h>
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <map>
+#include <regex>
+#include <sstream>
+#include <thread>
+
+namespace arbiterAI
+{
+
+namespace
+{
+
+llama_load_mode loadModeFromName(const std::string &name)
+{
+    if(name=="none") return LLAMA_LOAD_MODE_NONE;
+    if(name=="mmap") return LLAMA_LOAD_MODE_MMAP;
+    if(name=="mlock") return LLAMA_LOAD_MODE_MLOCK;
+    if(name=="mmap_mlock") return LLAMA_LOAD_MODE_MMAP_MLOCK;
+    if(name=="direct_io") return LLAMA_LOAD_MODE_DIRECT_IO;
+    return LLAMA_LOAD_MODE_AUTO;
+}
+
+llama_split_mode splitModeFromName(const std::string &name)
+{
+    if(name=="none") return LLAMA_SPLIT_MODE_NONE;
+    if(name=="row") return LLAMA_SPLIT_MODE_ROW;
+    if(name=="tensor") return LLAMA_SPLIT_MODE_TENSOR;
+    return LLAMA_SPLIT_MODE_LAYER;
+}
+
+const char *splitModeName(llama_split_mode mode)
+{
+    switch(mode)
+    {
+        case LLAMA_SPLIT_MODE_NONE:   return "none";
+        case LLAMA_SPLIT_MODE_ROW:    return "row";
+        case LLAMA_SPLIT_MODE_TENSOR: return "tensor";
+        default:                      return "layer";
+    }
+}
+
+const char *flashAttnName(llama_flash_attn_type type)
+{
+    switch(type)
+    {
+        case LLAMA_FLASH_ATTN_TYPE_ENABLED:  return "enabled";
+        case LLAMA_FLASH_ATTN_TYPE_DISABLED: return "disabled";
+        default:                             return "auto";
+    }
+}
+
+} // namespace
+
+ggml_type kvCacheType(const std::string &name)
+{
+    for(int type=0; type<GGML_TYPE_COUNT; ++type)
+    {
+        const char *typeName=ggml_type_name(static_cast<ggml_type>(type));
+        if(typeName&&name==typeName)
+            return static_cast<ggml_type>(type);
+    }
+    return GGML_TYPE_COUNT;
+}
+
+std::string deviceWithoutKvCacheType(ggml_type type, ggml_backend_dev_t *devices)
+{
+    std::vector<ggml_backend_dev_t> checked;
+    if(devices)
+    {
+        for(ggml_backend_dev_t *device=devices; *device; ++device)
+            checked.push_back(*device);
+    }
+    else
+    {
+        for(size_t i=0; i<ggml_backend_dev_count(); ++i)
+        {
+            ggml_backend_dev_t device=ggml_backend_dev_get(i);
+            const enum ggml_backend_dev_type kind=ggml_backend_dev_type(device);
+            if(kind==GGML_BACKEND_DEVICE_TYPE_GPU||kind==GGML_BACKEND_DEVICE_TYPE_IGPU)
+                checked.push_back(device);
+        }
+    }
+    if(checked.empty())
+        return std::string();
+
+    // the op llama.cpp writes the cache with: rows of f32 set into the cache type
+    ggml_init_params init={8*ggml_tensor_overhead(), nullptr, true};
+    ggml_context *context=ggml_init(init);
+    const int64_t rowSize=ggml_blck_size(type)*8;
+    ggml_tensor *cache=ggml_new_tensor_2d(context, type, rowSize, 4);
+    ggml_tensor *rows=ggml_new_tensor_2d(context, GGML_TYPE_F32, rowSize, 1);
+    ggml_tensor *indices=ggml_new_tensor_1d(context, GGML_TYPE_I64, 1);
+    ggml_tensor *op=ggml_set_rows(context, cache, rows, indices);
+
+    std::string unsupported;
+    for(ggml_backend_dev_t device:checked)
+    {
+        if(!ggml_backend_dev_supports_op(device, op))
+        {
+            unsupported=ggml_backend_dev_name(device);
+            break;
+        }
+    }
+    ggml_free(context);
+    return unsupported;
+}
+
+const char *const MoeExpertsPattern="\\.ffn_(up|down|gate|gate_up)_(ch|)exps";
+
+bool tensorOverrides(const RuntimeOptions &options, std::vector<TensorOverride> &overrides, std::string &error)
+{
+    overrides.clear();
+    if(options.overrideTensor.has_value())
+    {
+        std::istringstream list(options.overrideTensor.value());
+        std::string item;
+        while(std::getline(list, item, ','))
+        {
+            const size_t equals=item.find('=');
+            if(equals==std::string::npos||equals==0||equals+1==item.size())
+            {
+                error="override_tensor entry '"+item+"' is not <tensor name pattern>=<buffer type>";
+                return false;
+            }
+            const std::string pattern=item.substr(0, equals);
+            try
+            {
+                std::regex check(pattern);
+            }
+            catch(const std::regex_error &failure)
+            {
+                error="override_tensor pattern '"+pattern+"' is not a regular expression: "+failure.what();
+                return false;
+            }
+            overrides.push_back({pattern, item.substr(equals+1)});
+        }
+    }
+
+    if(options.cpuMoe.value_or(false))
+    {
+        overrides.push_back({MoeExpertsPattern, "CPU"});
+    }
+    else
+    {
+        for(int layer=0; layer<options.nCpuMoe.value_or(0); ++layer)
+            overrides.push_back({"blk\\."+std::to_string(layer)+MoeExpertsPattern, "CPU"});
+    }
+    return true;
+}
+
+bool readWeightPlacement(const std::vector<std::string> &files, const RuntimeOptions &options,
+    WeightPlacement &placement, std::string &error)
+{
+    placement=WeightPlacement{};
+    std::vector<TensorOverride> overrides;
+    if(!tensorOverrides(options, overrides, error))
+        return false;
+    std::vector<std::pair<std::regex, bool>> patterns;
+    for(const TensorOverride &item:overrides)
+        patterns.push_back({std::regex(item.pattern), item.bufferType.compare(0, 3, "CPU")==0});
+
+    static const std::regex layerRe(R"(^blk\.(\d+)\.)");
+    const int gpuLayers=options.nGpuLayers.value_or(99);
+    int layerCount=-1;
+    for(const std::string &file:files)
+    {
+        gguf_init_params params={true, nullptr};
+        gguf_context *gguf=gguf_init_from_file(file.c_str(), params);
+        if(!gguf)
+        {
+            error="cannot read the GGUF tensor table of "+file;
+            return false;
+        }
+        if(layerCount<0)
+        {
+            const int64_t archKey=gguf_find_key(gguf, "general.architecture");
+            const int64_t countKey=archKey<0?-1:gguf_find_key(gguf, (std::string(gguf_get_val_str(gguf, archKey))+".block_count").c_str());
+            layerCount=countKey<0?0:static_cast<int>(gguf_get_val_u32(gguf, countKey));
+        }
+        // llama.cpp counts the output layer as layer n_layer and offloads the
+        // last n_gpu_layers of the n_layer+1
+        const int firstGpuLayer=gpuLayers<0?0:std::max(0, layerCount+1-gpuLayers);
+        const bool outputOnGpu=gpuLayers<0||gpuLayers>=1;
+        placement.layersOffGpu=placement.layersOffGpu||firstGpuLayer>0;
+
+        for(int64_t i=0; i<gguf_get_n_tensors(gguf); ++i)
+        {
+            const std::string name=gguf_get_tensor_name(gguf, i);
+            const int64_t bytes=static_cast<int64_t>(gguf_get_tensor_size(gguf, i));
+
+            bool onGpu;
+            auto match=std::find_if(patterns.begin(), patterns.end(), [&name](const auto &item) { return std::regex_search(name, item.first); });
+            std::smatch layer;
+            if(match!=patterns.end())
+                onGpu=!match->second;
+            else if(std::regex_search(name, layer, layerRe))
+                onGpu=std::stoi(layer[1].str())>=firstGpuLayer;
+            else if(name.compare(0, 6, "token_")==0)
+                onGpu=false; // the input layer stays on the CPU
+            else
+                onGpu=outputOnGpu;
+            (onGpu?placement.gpuBytes:placement.cpuBytes)+=bytes;
+        }
+        gguf_free(gguf);
+    }
+    return true;
+}
+
+llama_model_params buildModelParams(const RuntimeOptions &options, LlamaModelStorage &storage)
+{
+    llama_model_params params=llama_model_default_params();
+    params.n_gpu_layers=options.nGpuLayers.value_or(99);
+    params.load_mtp=speculationUsesMtp(options);
+
+    // unset keeps upstream's auto mode, which maps the file unless a device
+    // lacks mmap support
+    std::optional<std::string> loadMode=options.resolvedLoadMode();
+    if(loadMode.has_value())
+        params.load_mode=loadModeFromName(loadMode.value());
+
+    if(options.splitMode.has_value())
+        params.split_mode=splitModeFromName(options.splitMode.value());
+    if(options.mainGpu.has_value())
+        params.main_gpu=options.mainGpu.value();
+
+    storage.tensorSplit.clear();
+    if(options.tensorSplit.has_value())
+    {
+        const size_t maxDevices=llama_max_devices();
+        if(options.tensorSplit->size()>maxDevices)
+            spdlog::warn("tensor_split has {} entries, llama.cpp takes {}: the rest are ignored", options.tensorSplit->size(), maxDevices);
+        storage.tensorSplit.assign(maxDevices, 0.0f);
+        for(size_t i=0; i<maxDevices&&i<options.tensorSplit->size(); ++i)
+            storage.tensorSplit[i]=static_cast<float>((*options.tensorSplit)[i]);
+        params.tensor_split=storage.tensorSplit.data();
+    }
+
+    storage.error.clear();
+    storage.bufferOverrides.clear();
+    if(!tensorOverrides(options, storage.overrides, storage.error))
+        return params;
+    if(!storage.overrides.empty())
+    {
+        // the buffer types by name, as upstream's --override-tensor finds them
+        std::map<std::string, ggml_backend_buffer_type_t> bufferTypes;
+        for(size_t i=0; i<ggml_backend_dev_count(); ++i)
+        {
+            ggml_backend_buffer_type_t type=ggml_backend_dev_buffer_type(ggml_backend_dev_get(i));
+            if(type)
+                bufferTypes[ggml_backend_buft_name(type)]=type;
+        }
+        for(const TensorOverride &item:storage.overrides)
+        {
+            auto type=bufferTypes.find(item.bufferType);
+            if(type==bufferTypes.end())
+            {
+                std::string known;
+                for(const auto &[name, buffer]:bufferTypes)
+                    known+=(known.empty()?"":", ")+name;
+                storage.error="unknown buffer type '"+item.bufferType+"' in the tensor overrides (this host has: "+known+")";
+                storage.bufferOverrides.clear();
+                return params;
+            }
+            storage.bufferOverrides.push_back({item.pattern.c_str(), type->second});
+        }
+        storage.bufferOverrides.push_back({nullptr, nullptr});
+        params.tensor_buft_overrides=storage.bufferOverrides.data();
+    }
+    return params;
+}
+
+llama_context_params buildContextParams(const RuntimeOptions &options, uint32_t contextSize)
+{
+    llama_context_params params=llama_context_default_params();
+    // contextSize is one request's: each slot gets as much
+    const uint32_t slots=static_cast<uint32_t>(std::max(1, options.nParallel.value_or(1)));
+    params.n_seq_max=slots;
+    params.n_ctx=contextSize*slots;
+    if(options.kvUnified.has_value())
+        params.kv_unified=options.kvUnified.value();
+    const int cores=static_cast<int>(std::thread::hardware_concurrency());
+    params.n_threads=options.nThreads.value_or(cores);
+    params.n_threads_batch=options.nThreadsBatch.value_or(cores);
+
+    if(options.nBatch.has_value())
+        params.n_batch=static_cast<uint32_t>(options.nBatch.value());
+    if(options.nUbatch.has_value())
+        params.n_ubatch=static_cast<uint32_t>(options.nUbatch.value());
+    // a speculating slot reads the logits of its pending token and of each draft token
+    if(speculationEnabled(options))
+        params.n_outputs_max_per_seq=static_cast<uint32_t>(1+speculativeDraftMax(options));
+    // a hybrid model keeps the recurrent states it needs to drop an MTP draft
+    params.n_rs_seq=static_cast<uint32_t>(speculativeRollbackCells(options));
+
+    if(options.flashAttn.has_value())
+        params.flash_attn_type=options.flashAttn.value()?LLAMA_FLASH_ATTN_TYPE_ENABLED:LLAMA_FLASH_ATTN_TYPE_DISABLED;
+
+    if(options.kvCacheTypeK.has_value())
+    {
+        ggml_type type=kvCacheType(options.kvCacheTypeK.value());
+        if(type!=GGML_TYPE_COUNT)
+            params.type_k=type;
+        else
+            spdlog::warn("Unknown KV cache type '{}', ignoring", options.kvCacheTypeK.value());
+    }
+    if(options.kvCacheTypeV.has_value())
+    {
+        ggml_type type=kvCacheType(options.kvCacheTypeV.value());
+        if(type!=GGML_TYPE_COUNT)
+            params.type_v=type;
+        else
+            spdlog::warn("Unknown KV cache type '{}', ignoring", options.kvCacheTypeV.value());
+    }
+
+    if(options.swaFull.has_value())
+        params.swa_full=options.swaFull.value();
+    if(options.noKvOffload.has_value())
+        params.offload_kqv=!options.noKvOffload.value();
+    return params;
+}
+
+std::string describeModelParams(const llama_model_params &model)
+{
+    std::ostringstream out;
+    out<<"ngl="<<model.n_gpu_layers
+        <<", load_mode="<<llama_load_mode_name(model.load_mode)
+        <<", split_mode="<<splitModeName(model.split_mode)
+        <<", main_gpu="<<model.main_gpu
+        <<(model.load_mtp?", load_mtp=true":"")
+        <<", tensor_split=";
+    if(model.tensor_split)
+    {
+        size_t last=llama_max_devices();
+        while(last>0&&model.tensor_split[last-1]==0.0f)
+            --last;
+        out<<"[";
+        for(size_t i=0; i<last; ++i)
+            out<<(i?",":"")<<model.tensor_split[i];
+        out<<"]";
+    }
+    else
+    {
+        out<<"auto";
+    }
+    out<<", tensor_overrides=[";
+    for(const llama_model_tensor_buft_override *item=model.tensor_buft_overrides; item&&item->pattern; ++item)
+        out<<(item==model.tensor_buft_overrides?"":", ")<<item->pattern<<"="<<ggml_backend_buft_name(item->buft);
+    out<<"]";
+    return out.str();
+}
+
+std::string describeContextParams(const llama_context_params &context)
+{
+    std::ostringstream out;
+    out<<"n_ctx="<<context.n_ctx
+        <<", n_batch="<<context.n_batch
+        <<", n_ubatch="<<context.n_ubatch
+        <<", n_threads="<<context.n_threads
+        <<", n_threads_batch="<<context.n_threads_batch
+        <<", flash_attn="<<flashAttnName(context.flash_attn_type)
+        <<", type_k="<<ggml_type_name(context.type_k)
+        <<", type_v="<<ggml_type_name(context.type_v)
+        <<", swa_full="<<(context.swa_full?"true":"false")
+        <<", kv_offload="<<(context.offload_kqv?"true":"false")
+        <<", n_seq_max="<<context.n_seq_max
+        <<", kv_unified="<<(context.kv_unified?"true":"false");
+    if(context.n_rs_seq>0)
+        out<<", n_rs_seq="<<context.n_rs_seq;
+    return out.str();
+}
+
+} // namespace arbiterAI

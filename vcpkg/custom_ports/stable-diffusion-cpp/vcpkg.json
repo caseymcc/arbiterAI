@@ -1,6 +1,6 @@
 {
     "name": "stable-diffusion-cpp",
-    "version-date": "2025-01-01",
+    "version-date": "2026-12-06",
     "port-version": 0,
     "description": "Stable Diffusion and Flux in pure C/C++ (ggml)",
     "homepage": "https://github.com/leejet/stable-diffusion.cpp",

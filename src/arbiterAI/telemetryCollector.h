@@ -50,6 +50,8 @@ struct InferenceStats {
     double totalTimeMs=0.0;    // total request time
     double promptTimeMs=0.0;   // time spent processing prompt
     double generationTimeMs=0.0; // time spent generating tokens
+    int draftTokens=0;          // speculative decoding: tokens drafted
+    int draftAcceptedTokens=0;  // speculative decoding: drafted tokens the model kept
     std::chrono::system_clock::time_point timestamp;
 };
 

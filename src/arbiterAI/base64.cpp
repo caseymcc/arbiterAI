@@ -68,4 +68,35 @@ bool base64Decode(const std::string &input, std::vector<uint8_t> &out)
     return true;
 }
 
+std::string base64Encode(const std::vector<uint8_t> &input)
+{
+    static const char alphabet[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    std::string out;
+    out.reserve(((input.size()+2)/3)*4);
+
+    size_t i=0;
+    for(; i+2<input.size(); i+=3)
+    {
+        uint32_t triple=(uint32_t(input[i])<<16)|(uint32_t(input[i+1])<<8)|uint32_t(input[i+2]);
+        out.push_back(alphabet[(triple>>18)&0x3F]);
+        out.push_back(alphabet[(triple>>12)&0x3F]);
+        out.push_back(alphabet[(triple>>6)&0x3F]);
+        out.push_back(alphabet[triple&0x3F]);
+    }
+
+    size_t remaining=input.size()-i;
+    if(remaining>0)
+    {
+        uint32_t triple=uint32_t(input[i])<<16;
+        if(remaining==2)
+            triple|=uint32_t(input[i+1])<<8;
+        out.push_back(alphabet[(triple>>18)&0x3F]);
+        out.push_back(alphabet[(triple>>12)&0x3F]);
+        out.push_back(remaining==2?alphabet[(triple>>6)&0x3F]:'=');
+        out.push_back('=');
+    }
+    return out;
+}
+
 } // namespace arbiterAI

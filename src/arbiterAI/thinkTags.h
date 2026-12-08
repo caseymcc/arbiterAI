@@ -1,5 +1,5 @@
-#ifndef _ARBITERAI_THINKTAGS_H_
-#define _ARBITERAI_THINKTAGS_H_
+#ifndef _arbiterAI_thinkTags_h_
+#define _arbiterAI_thinkTags_h_
 
 #include <string>
 
@@ -48,4 +48,4 @@ private:
 
 } // namespace arbiterAI
 
-#endif//_ARBITERAI_THINKTAGS_H_
+#endif//_arbiterAI_thinkTags_h_

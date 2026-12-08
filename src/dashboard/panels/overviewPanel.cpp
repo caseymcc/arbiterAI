@@ -14,6 +14,7 @@ namespace
 
 const int TopRowHeight=150;
 const int TableHeight=170;
+const int LoraTableHeight=110;
 
 std::string heapToolTip(const nlohmann::json &gpu)
 {
@@ -82,6 +83,16 @@ std::string joinIndices(const nlohmann::json &indices)
     return out;
 }
 
+/// A slot's state as the table shows it, and its colour.
+std::pair<std::string, gweni::Color> slotState(const std::string &state)
+{
+    if(state=="generating")
+        return {"Generating", palette::good};
+    if(state=="prefill")
+        return {"Prefill", palette::accent};
+    return {state=="idle"?"Idle":state, palette::muted};
+}
+
 std::string stageName(const std::string &stage)
 {
     static const std::map<std::string, std::string> names={
@@ -104,7 +115,7 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
 
     gweni::controls::Base *content=m_scroll->newChild<gweni::controls::Base>();
     content->setDock(gweni::DockPosition::Top);
-    content->setHeight(TopRowHeight+12+170+12+TableHeight+40+12+TableHeight+60+12+TableHeight+40);
+    content->setHeight(TopRowHeight+12+170+12+TableHeight+40+12+TableHeight+40+12+LoraTableHeight+40+12+TableHeight+60+12+TableHeight+40);
 
     gweni::controls::Base *topRow=content->newChild<gweni::controls::Base>();
     topRow->setDock(gweni::DockPosition::Top);
@@ -149,6 +160,14 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
         {"GPU(s)", 70}, {"VRAM (MB)", 160}, {"RAM (MB)", 80}, {"Pinned", 60}, {"Actions", 160}});
     setRows(m_models, {}, "No models loaded");
 
+    gweni::controls::Base *slots=addCard(content, "PARALLEL SLOTS", gweni::DockPosition::Top, 0, TableHeight+40);
+    m_slots=addTable(slots, TableHeight, {{"Model", 200}, {"Slot", 60}, {"State", 100}, {"Job", 80}, {"Tokens", 100}});
+    setRows(m_slots, {}, "No slots");
+
+    gweni::controls::Base *lora=addCard(content, "LORA ADAPTERS", gweni::DockPosition::Top, 0, LoraTableHeight+40);
+    m_lora=addTable(lora, LoraTableHeight, {{"Model", 200}, {"Id", 60}, {"Adapter", 300}, {"Scale", 100}});
+    setRows(m_lora, {}, "No LoRA adapters loaded");
+
     gweni::controls::Base *requests=addCard(content, "ACTIVE REQUESTS", gweni::DockPosition::Top, 0, TableHeight+60);
     m_downloads=requests->newChild<gweni::controls::Base>();
     m_downloads->setDock(gweni::DockPosition::Top);
@@ -160,12 +179,12 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
     gweni::controls::Base *recent=content->newChild<gweni::controls::Base>();
     recent->setDock(gweni::DockPosition::Top);
     recent->setHeight(TableHeight+40);
-    gweni::controls::Base *inferences=addCard(recent, "RECENT INFERENCES", gweni::DockPosition::Left, 760, 0);
-    m_inferences=addTable(inferences, TableHeight, {{"Job", 60}, {"Status", 90}, {"Model", 200}, {"Prompt t/s", 80},
-        {"Gen t/s", 80}, {"Input", 70}, {"Output", 70}, {"Latency", 80}});
+    gweni::controls::Base *inferences=addCard(recent, "RECENT INFERENCES", gweni::DockPosition::Left, 790, 0);
+    m_inferences=addTable(inferences, TableHeight, {{"Job", 60}, {"Status", 90}, {"Model", 170}, {"Prompt t/s", 80},
+        {"Gen t/s", 80}, {"Input", 70}, {"Output", 70}, {"Accepted", 70}, {"Latency", 80}});
     setRows(m_inferences, {}, "No recent inferences");
     gweni::controls::Base *swaps=addCard(recent, "RECENT SWAPS", gweni::DockPosition::Center, 0, 0);
-    m_swaps=addTable(swaps, TableHeight, {{"From", 160}, {"To", 160}, {"Time (ms)", 80}});
+    m_swaps=addTable(swaps, TableHeight, {{"From", 150}, {"To", 150}, {"Time (ms)", 80}});
     setRows(m_swaps, {}, "No recent swaps");
 
     updateStats(nlohmann::json::object());
@@ -256,6 +275,8 @@ void OverviewPanel::updateHistory(const nlohmann::json &history)
     {
         const nlohmann::json &run=history[history.size()-1-i];
         const bool cancelled=flag(run, "cancelled");
+        // speculative decoding: the share of the drafted tokens the model kept
+        const double drafted=number(run, "draft_tokens");
         rows.push_back({run.contains("job_id")?"#"+run["job_id"].dump():"-",
             cancelled?"Cancelled":"Complete",
             text(run, "model"),
@@ -263,6 +284,7 @@ void OverviewPanel::updateHistory(const nlohmann::json &history)
             formatFixed(number(run, "generation_tokens_per_second"), 1),
             formatFixed(number(run, "prompt_tokens"), 0),
             formatFixed(number(run, "completion_tokens"), 0),
+            drafted>0?formatFixed(100.0*number(run, "draft_accepted_tokens")/drafted, 0)+"%":"-",
             formatFixed(number(run, "latency_ms"), 0)+"ms"});
     }
     setRows(m_inferences, rows, "No recent inferences");
@@ -461,6 +483,8 @@ void OverviewPanel::renderModels(const nlohmann::json &models)
         return;
     m_shownModels=shown;
 
+    renderSlots(models);
+    renderLora(models);
     m_models->clear();
     if(models.empty())
     {
@@ -525,6 +549,52 @@ void OverviewPanel::renderModels(const nlohmann::json &models)
         }
         row->setCellContents(9, actions);
     }
+}
+
+void OverviewPanel::renderSlots(const nlohmann::json &models)
+{
+    std::vector<std::vector<std::string>> rows;
+    std::vector<gweni::Color> colors;
+    for(const nlohmann::json &model:models)
+    {
+        if(!model.is_object() || !model.contains("slots") || !model["slots"].is_array())
+            continue;
+        for(const nlohmann::json &slot:model["slots"])
+        {
+            const std::pair<std::string, gweni::Color> state=slotState(text(slot, "state"));
+            const bool hasJob=slot.contains("job_id") && slot["job_id"].is_number();
+            rows.push_back({text(model, "model"),
+                "#"+formatFixed(number(slot, "id"), 0),
+                state.first,
+                hasJob?"#"+slot["job_id"].dump():"-",
+                formatThousands(static_cast<long long>(number(slot, "tokens_used")))});
+            colors.push_back(state.second);
+        }
+    }
+    setRows(m_slots, rows, "No slots");
+    for(int i=0; i<static_cast<int>(rows.size()); ++i)
+        m_slots->getRow(i)->getCell(2)->setTextColor(colors[i]);
+}
+
+void OverviewPanel::renderLora(const nlohmann::json &models)
+{
+    std::vector<std::vector<std::string>> rows;
+    std::vector<bool> off;
+    for(const nlohmann::json &model:models)
+    {
+        if(!model.is_object() || !model.contains("lora_adapters") || !model["lora_adapters"].is_array())
+            continue;
+        for(const nlohmann::json &adapter:model["lora_adapters"])
+        {
+            const double scale=number(adapter, "scale");
+            rows.push_back({text(model, "model"), "#"+formatFixed(number(adapter, "id"), 0), text(adapter, "name"),
+                scale==0.0?"0 (off)":formatFixed(scale, 2)});
+            off.push_back(scale==0.0);
+        }
+    }
+    setRows(m_lora, rows, "No LoRA adapters loaded");
+    for(int i=0; i<static_cast<int>(rows.size()); ++i)
+        m_lora->getRow(i)->getCell(3)->setTextColor(off[i]?palette::muted:palette::good);
 }
 
 bool OverviewPanel::reportFailure(const Response &response, const std::string &what)

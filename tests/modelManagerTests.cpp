@@ -23,7 +23,7 @@ protected:
             "models": [
                 {
                     "model": "model1",
-                    "provider": "providerA",
+                    "provider": "openai",
                     "ranking": 90
                 }
             ]
@@ -37,7 +37,7 @@ protected:
             "models": [
                 {
                     "model": "model2",
-                    "provider": "providerB",
+                    "provider": "anthropic",
                     "ranking": 80
                 }
             ]
@@ -50,7 +50,7 @@ protected:
             "models": [
                 {
                     "model": "model1",
-                    "provider": "override_provider",
+                    "provider": "deepseek",
                     "ranking": 100
                 }
             ]
@@ -75,9 +75,9 @@ TEST_F(ModelManagerTest, InitializeWithMultipleConfigs)
     auto model2 = mm.getModelInfo("model2");
 
     ASSERT_TRUE(model1.has_value());
-    EXPECT_EQ(model1->provider, "providerA");
+    EXPECT_EQ(model1->provider, "openai");
     ASSERT_TRUE(model2.has_value());
-    EXPECT_EQ(model2->provider, "providerB");
+    EXPECT_EQ(model2->provider, "anthropic");
 }
 
 TEST_F(ModelManagerTest, InitializeWithOverride)
@@ -87,7 +87,7 @@ TEST_F(ModelManagerTest, InitializeWithOverride)
 
     auto model1 = mm.getModelInfo("model1");
     ASSERT_TRUE(model1.has_value());
-    EXPECT_EQ(model1->provider, "override_provider");
+    EXPECT_EQ(model1->provider, "deepseek");
 }
 
 TEST_F(ModelManagerTest, VersionCompatibility)
@@ -209,7 +209,7 @@ TEST_F(ModelManagerTest, ParseVariants)
                         "recommended_vram_mb": 12288,
                         "download": {
                             "url": "https://example.com/model-q8.gguf",
-                            "sha256": "def456abc123def456abc123def456abc123def456abc123def456abc123defg",
+                            "sha256": "def456abc123def456abc123def456abc123def456abc123def456abc123def0",
                             "filename": "model-q8_0.gguf"
                         }
                     }
@@ -367,6 +367,209 @@ TEST_F(ModelManagerConfigInjectionTest, AddModelFromJson_ValidModel)
     auto provider=ModelManager::instance().getProvider("new-model");
     ASSERT_TRUE(provider.has_value());
     EXPECT_EQ(provider.value(), "mock");
+}
+
+TEST_F(ModelManagerConfigInjectionTest, DefaultContextIsReadWrittenAndMerged)
+{
+    nlohmann::json modelJson={{"model", "default-context"}, {"provider", "mock"}, {"default_context", 65536}};
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(modelJson, error))<<error;
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo("default-context");
+    ASSERT_TRUE(info.has_value());
+    EXPECT_EQ(info->defaultContext, 65536);
+    EXPECT_EQ(ModelManager::modelInfoToJson(info.value())["default_context"], 65536);
+
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson({{"model", "default-context"}, {"provider", "mock"}, {"default_context", 8192}}, error))<<error;
+    EXPECT_EQ(ModelManager::instance().getModelInfo("default-context")->defaultContext, 8192);
+    // an update without the field keeps it
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson({{"model", "default-context"}, {"provider", "mock"}, {"ranking", 60}}, error))<<error;
+    EXPECT_EQ(ModelManager::instance().getModelInfo("default-context")->defaultContext, 8192);
+
+    // unset: absent from the JSON
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson({{"model", "no-default-context"}, {"provider", "mock"}}, error))<<error;
+    EXPECT_FALSE(ModelManager::modelInfoToJson(ModelManager::instance().getModelInfo("no-default-context").value()).contains("default_context"));
+
+    EXPECT_FALSE(ModelManager::instance().addModelFromJson({{"model", "bad-default-context"}, {"provider", "mock"}, {"default_context", -1}}, error));
+}
+
+TEST_F(ModelManagerConfigInjectionTest, InputModalitiesAreReadWrittenAndMerged)
+{
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson({{"model", "vision"}, {"provider", "mock"},
+        {"input_modalities", {"text", "image"}}}, error))<<error;
+
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo("vision");
+    ASSERT_TRUE(info.has_value());
+    EXPECT_TRUE(info->supportsImageInput());
+    EXPECT_EQ(ModelManager::modelInfoToJson(info.value())["input_modalities"], nlohmann::json({"text", "image"}));
+
+    // an update without the field keeps it
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson({{"model", "vision"}, {"provider", "mock"}, {"ranking", 60}}, error))<<error;
+    EXPECT_TRUE(ModelManager::instance().getModelInfo("vision")->supportsImageInput());
+
+    // unset: text only, absent from the JSON
+    std::optional<ModelInfo> existing=ModelManager::instance().getModelInfo("existing-model");
+    ASSERT_TRUE(existing.has_value());
+    EXPECT_FALSE(existing->supportsImageInput());
+    EXPECT_FALSE(ModelManager::modelInfoToJson(existing.value()).contains("input_modalities"));
+
+    EXPECT_FALSE(ModelManager::instance().addModelFromJson({{"model", "bad-modality"}, {"provider", "mock"},
+        {"input_modalities", {"video"}}}, error));
+}
+
+TEST_F(ModelManagerConfigInjectionTest, VariantMmprojIsReadWrittenAndDownloadedLast)
+{
+    // the shape of the config repo's vision entries (Qwen3-VL-32B-Thinking)
+    nlohmann::json modelJson={
+        {"model", "vision-gguf"},
+        {"provider", "llama"},
+        {"input_modalities", {"text", "image"}},
+        {"runtime_options", {{"mmproj_use_gpu", false}, {"image_min_tokens", 1024}, {"image_max_tokens", 4096}}},
+        {"variants", {{
+            {"quantization", "Q4_K_M"},
+            {"file_size_mb", 100},
+            {"files", {
+                {{"url", "https://example.com/m-00001-of-00002.gguf"}, {"filename", "m-00001-of-00002.gguf"}},
+                {{"url", "https://example.com/m-00002-of-00002.gguf"}, {"filename", "m-00002-of-00002.gguf"}}
+            }},
+            {"mmproj", {
+                {"url", "https://example.com/mmproj-m-F16.gguf"},
+                {"sha256", std::string(64, 'a')},
+                {"filename", "mmproj-m-F16.gguf"},
+                {"file_size_mb", 10}
+            }}
+        }}}
+    };
+
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(modelJson, error))<<error;
+
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo("vision-gguf");
+    ASSERT_TRUE(info.has_value());
+    ASSERT_EQ(info->variants.size(), 1u);
+    const ModelVariant &variant=info->variants.front();
+    ASSERT_TRUE(variant.hasMmproj());
+    EXPECT_EQ(variant.mmproj->filename, "mmproj-m-F16.gguf");
+    EXPECT_EQ(variant.mmprojFileSizeMb, 10);
+
+    // the projector is downloaded, last, but is never one of the model's files
+    EXPECT_EQ(variant.getAllFiles().size(), 2u);
+    std::vector<VariantDownload> downloads=variant.getDownloadFiles();
+    ASSERT_EQ(downloads.size(), 3u);
+    EXPECT_EQ(downloads.back().filename, "mmproj-m-F16.gguf");
+    EXPECT_EQ(variant.getPrimaryFilename(), "m-00001-of-00002.gguf");
+
+    constexpr int64_t MiB=1024*1024;
+    EXPECT_EQ(variant.expectedBytes(downloads[0]), 50*MiB);
+    EXPECT_EQ(variant.expectedBytes(downloads.back()), 10*MiB);
+    EXPECT_EQ(variant.expectedDownloadBytes(), 110*MiB);
+
+    EXPECT_EQ(info->runtimeOptions.mmprojUseGpu, std::optional<bool>(false));
+    EXPECT_EQ(info->runtimeOptions.imageMinTokens, std::optional<int>(1024));
+    EXPECT_EQ(info->runtimeOptions.imageMaxTokens, std::optional<int>(4096));
+
+    nlohmann::json written=ModelManager::modelInfoToJson(info.value());
+    EXPECT_EQ(written["variants"][0]["mmproj"], modelJson["variants"][0]["mmproj"]);
+    EXPECT_EQ(written["runtime_options"]["image_min_tokens"], 1024);
+}
+
+TEST_F(ModelManagerConfigInjectionTest, LoraAdaptersAreReadWrittenMergedAndDownloadedWithEveryVariant)
+{
+    nlohmann::json modelJson={
+        {"model", "lora-gguf"},
+        {"provider", "llama"},
+        {"lora_adapters", {
+            {{"name", "shakespeare"}, {"download", {{"url", "https://example.com/shakespeare.gguf"}, {"sha256", std::string(64, 'b')},
+                {"filename", "shakespeare.gguf"}}}, {"file_size_mb", 16}, {"scale", 0.5}},
+            {{"download", {{"url", ""}, {"filename", "local.gguf"}}}}
+        }},
+        {"variants", {
+            {{"quantization", "Q8_0"}, {"file_size_mb", 38}, {"download", {{"url", "https://example.com/m-q8.gguf"}, {"filename", "m-q8.gguf"}}}},
+            {{"quantization", "F16"}, {"file_size_mb", 70}, {"download", {{"url", "https://example.com/m-f16.gguf"}, {"filename", "m-f16.gguf"}}}}
+        }}
+    };
+
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(modelJson, error))<<error;
+
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo("lora-gguf");
+    ASSERT_TRUE(info.has_value());
+    ASSERT_EQ(info->loraAdapters.size(), 2u);
+    EXPECT_EQ(info->loraAdapters[0].name, "shakespeare");
+    EXPECT_EQ(info->loraAdapters[0].fileSizeMb, 16);
+    EXPECT_DOUBLE_EQ(info->loraAdapters[0].scale, 0.5);
+    // unnamed: the filename; no scale: 1
+    EXPECT_EQ(info->loraAdapters[1].name, "local.gguf");
+    EXPECT_DOUBLE_EQ(info->loraAdapters[1].scale, 1.0);
+
+    // every variant downloads the adapters, after its own files
+    constexpr int64_t MiB=1024*1024;
+    for(const ModelVariant &variant:info->variants)
+    {
+        std::vector<VariantDownload> downloads=info->downloadFiles(variant);
+        ASSERT_EQ(downloads.size(), 3u);
+        EXPECT_EQ(downloads[0].filename, variant.getPrimaryFilename());
+        EXPECT_EQ(downloads[1].filename, "shakespeare.gguf");
+        EXPECT_EQ(downloads[2].filename, "local.gguf");
+        EXPECT_EQ(info->expectedBytes(variant, downloads[1]), 16*MiB);
+        EXPECT_EQ(info->expectedBytes(variant, downloads[0]), variant.fileSizeMb*MiB);
+        EXPECT_EQ(info->expectedDownloadBytes(variant), (variant.fileSizeMb+16)*MiB);
+    }
+
+    nlohmann::json written=ModelManager::modelInfoToJson(info.value());
+    EXPECT_EQ(written["lora_adapters"][0], modelJson["lora_adapters"][0]);
+    EXPECT_EQ(written["lora_adapters"][1]["name"], "local.gguf");
+
+    // an update without the field keeps them
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson({{"model", "lora-gguf"}, {"provider", "llama"}, {"ranking", 60}}, error))<<error;
+    EXPECT_EQ(ModelManager::instance().getModelInfo("lora-gguf")->loraAdapters.size(), 2u);
+
+    // a model without adapters downloads its variant's files alone and writes none
+    std::optional<ModelInfo> existing=ModelManager::instance().getModelInfo("existing-model");
+    ASSERT_TRUE(existing.has_value());
+    EXPECT_FALSE(ModelManager::modelInfoToJson(existing.value()).contains("lora_adapters"));
+
+    EXPECT_FALSE(ModelManager::instance().addModelFromJson({{"model", "bad-lora"}, {"provider", "llama"},
+        {"lora_adapters", {{{"name", "no-download"}}}}}, error));
+    EXPECT_FALSE(ModelManager::instance().addModelFromJson({{"model", "bad-lora"}, {"provider", "llama"},
+        {"lora_adapters", {{{"download", {{"url", ""}, {"filename", "x.gguf"}}}, {"scale", "high"}}}}}, error));
+}
+
+TEST_F(ModelManagerConfigInjectionTest, ALocallyProvidedVariantKeepsItsFileThroughAWriteAndUpdate)
+{
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson({{"model", "local-variant"}, {"provider", "llama"},
+        {"variants", {{{"quantization", "Q8_0"}, {"download", {{"url", ""}, {"filename", "m.gguf"}}}}}}}, error))<<error;
+
+    // what the Config tab does: the written config back, with the adapters edited
+    nlohmann::json written=ModelManager::modelInfoToJson(ModelManager::instance().getModelInfo("local-variant").value());
+    written["lora_adapters"]={{{"download", {{"url", ""}, {"filename", "a.gguf"}}}}};
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson(written, error))<<error;
+
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo("local-variant");
+    ASSERT_TRUE(info.has_value());
+    ASSERT_EQ(info->variants.size(), 1u);
+    EXPECT_EQ(info->variants[0].getPrimaryFilename(), "m.gguf");
+    EXPECT_EQ(info->loraAdapters.size(), 1u);
+
+    // an empty list removes the adapters
+    written["lora_adapters"]=nlohmann::json::array();
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson(written, error))<<error;
+    EXPECT_TRUE(ModelManager::instance().getModelInfo("local-variant")->loraAdapters.empty());
+}
+
+TEST_F(ModelManagerConfigInjectionTest, VariantWithMmprojIsNotSkippedAsAProjector)
+{
+    // a projector-looking primary file is skipped unless the variant names its projector
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson({{"model", "clip-only"}, {"provider", "llama"},
+        {"variants", {{{"quantization", "F16"}, {"download", {{"url", "https://example.com/mmproj-x.gguf"}, {"filename", "mmproj-x.gguf"}}}}}}}, error))<<error;
+    EXPECT_TRUE(ModelManager::instance().getModelInfo("clip-only")->variants.empty());
+
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson({{"model", "vision-named"}, {"provider", "llama"},
+        {"variants", {{{"quantization", "F16"}, {"download", {{"url", "https://example.com/vision-x.gguf"}, {"filename", "vision-x.gguf"}}},
+            {"mmproj", {{"url", "https://example.com/mmproj-x.gguf"}, {"filename", "mmproj-x.gguf"}}}}}}}, error))<<error;
+    EXPECT_EQ(ModelManager::instance().getModelInfo("vision-named")->variants.size(), 1u);
 }
 
 TEST_F(ModelManagerConfigInjectionTest, AddModelFromJson_InvalidSchema)
@@ -557,7 +760,7 @@ TEST_F(ModelManagerConfigInjectionTest, SaveOverrides_WritesFile)
     std::ifstream file(overridePath);
     nlohmann::json saved=nlohmann::json::parse(file);
 
-    EXPECT_EQ(saved["schema_version"], "1.1.0");
+    EXPECT_EQ(saved["schema_version"], "1.2.0");
     ASSERT_TRUE(saved.contains("models"));
     ASSERT_EQ(saved["models"].size(), 1u);
     EXPECT_EQ(saved["models"][0]["model"], "runtime-model");
@@ -853,15 +1056,15 @@ TEST_F(ModelManagerTest, VisionModelMmprojParsing)
     const ModelVariant &v=info->variants[0];
 
     EXPECT_TRUE(v.hasMmproj());
-    EXPECT_EQ(v.getMmprojFilename(), "mmproj-vision-Q8_0.gguf");
+    EXPECT_EQ(v.mmproj->filename, "mmproj-vision-Q8_0.gguf");
     EXPECT_EQ(v.mmprojFileSizeMb, 737);
-    EXPECT_EQ(v.totalFileSizeMb(), 18847+737);
+    EXPECT_EQ(v.expectedDownloadBytes(), int64_t(18847+737)*1024*1024);
 
     // The projector must never be picked as the model load path, but must be
     // part of the download set (trailing the model shards).
     EXPECT_EQ(v.getPrimaryFilename(), "vision-Q4_K_M.gguf");
 
-    std::vector<VariantDownload> allFiles=v.getAllFiles();
+    std::vector<VariantDownload> allFiles=v.getDownloadFiles();
     ASSERT_EQ(allFiles.size(), 2u);
     EXPECT_EQ(allFiles[0].filename, "vision-Q4_K_M.gguf");
     EXPECT_EQ(allFiles[1].filename, "mmproj-vision-Q8_0.gguf");

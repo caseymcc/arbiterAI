@@ -59,7 +59,8 @@ Components supporting local (llama.cpp) models — see [Local Model Management T
 
 - **[`HardwareDetector`](../src/arbiterAI/hardwareDetector.h)** — GPU/RAM/CPU detection (NVML + Vulkan)
 - **[`ModelRuntime`](../src/arbiterAI/modelRuntime.h)** — Multi-model loading, swap queueing, LRU eviction, load-failure classification
-- **[`InferenceScheduler`](../src/arbiterAI/inferenceScheduler.h)** — Inference pipeline used by the server for local models. HTTP threads submit jobs; a tokenizer thread loads the model and pre-tokenizes the prompt; per-accelerator worker threads run inference. Streaming tokens flow back to the HTTP thread through a `TokenChannel`, and jobs are cancelled on client disconnect. Active jobs are exposed at `/api/scheduler/jobs`.
+- **[`SlotEngine`](../src/arbiterAI/slotEngine.h)** — One per loaded llama.cpp model: owns its `llama_context` and serves its `n_parallel` slots on a thread of its own (see *Slot engine* below)
+- **[`InferenceScheduler`](../src/arbiterAI/inferenceScheduler.h)** — Inference pipeline used by the server for local models. HTTP threads submit jobs; a tokenizer thread loads the model and pre-tokenizes the prompt; per-accelerator worker threads hand each job to its model's `SlotEngine` and finish it when the engine reports back. Streaming tokens flow back to the HTTP thread through a `TokenChannel`, and jobs are cancelled on client disconnect. Active jobs are exposed at `/api/scheduler/jobs`.
 - **[`TelemetryCollector`](../src/arbiterAI/telemetryCollector.h)** — Inference stats and system snapshots
 - **Standalone Server** — Separate `arbiterAI-server` application providing an OpenAI-compatible API, model management endpoints, and a live stats dashboard (see [Server Guide](server.md))
 
@@ -163,25 +164,46 @@ enum class ErrorCode {
 ### `Message`
 
 ```cpp
-struct Message {
-    std::string role;                   // "system", "user", "assistant", "tool"
-    std::string content;                // flattened text of all text parts
-    std::vector<ContentPart> parts;     // populated only for non-text content (images)
+struct ContentPart {
+    std::string type;               // "text" or "image"
+    std::string text;               // type "text"
+    std::vector<uint8_t> imageData; // type "image": the encoded file (PNG/JPEG bytes)
+    std::string mimeType;           // type "image": e.g. "image/png"
 };
 
-struct ContentPart {
-    std::string type;                   // "text" or "image"
-    std::string text;                   // type=="text"
-    std::vector<uint8_t> imageData;     // type=="image": encoded file bytes (PNG/JPEG/…)
-    std::string mimeType;               // type=="image"
+struct Message {
+    std::string role;       // "system", "user", "assistant", "tool"
+    std::string content;    // the text (of every text part)
+    std::optional<std::string> toolCallId;
+    std::optional<std::vector<ToolCall>> toolCalls;
+    std::optional<std::string> name;
+    std::vector<ContentPart> parts; // empty for text; with an image, every part in order
+
+    bool hasImageParts() const;
 };
 ```
 
-`content` always holds the text, so every text-only provider is unaffected by multi-part content.
-`parts` is populated only when a message carries an image, and today only the llama provider consumes
-it (via libmtmd). `contentToParts()` in [`arbiterAI.h`](../src/arbiterAI/arbiterAI.h) parses an OpenAI
-`content` array into parts; `hasImageContent(messages)` reports whether a request needs the multimodal
-path.
+A text message is `{role, content}` as before. A message with images carries all its parts in order in `parts`
+(text and images), and `content` still holds its text, which is what text-only providers read. To send an image
+through `ChatClient` (or `ArbiterAI::completion`), put the PNG or JPEG bytes in an `"image"` part:
+
+```cpp
+Message message;
+message.role="user";
+message.content="What is in this image?";
+message.parts.push_back({"image", "", pngBytes, "image/png"});
+message.parts.push_back({"text", "What is in this image?", {}, ""});
+```
+
+A model whose config has no `"image"` in `input_modalities` refuses it (`ErrorCode::InvalidRequest`); a local
+vision model encodes it with its projector. Cloud providers do not receive image parts.
+
+`contentToParts(json, parts, error)` parses an OpenAI `content` array (`text`, `image_url`, `input_image` parts) into
+`ContentPart`s; only base64 `data:` URIs of image types are decoded, up to `kMaxImagePartBytes` (20 MB), and a
+remote URL is an error (never fetched). `contentToString(json)` is the text alone. A `Message`'s JSON round-trips
+its image parts as `data:` URIs (so `CacheManager`'s key includes them); `from_json` leaves out parts it cannot
+parse, so a caller that must refuse them calls `contentToParts` (the server's `parseChatMessages` does).
+`hasImageContent(messages)` tells whether any message has an image.
 
 ### `ChatConfig` (defined in [`chatClient.h`](../src/arbiterAI/chatClient.h))
 
@@ -204,16 +226,31 @@ path.
 |-------|------|-------------|
 | `model` | `std::string` | Model identifier |
 | `messages` | `std::vector<Message>` | Conversation messages |
-| `temperature` | `std::optional<double>` | Sampling temperature |
+| `temperature` | `std::optional<double>` | Sampling temperature (local models: unset samples at the config's, the GGUF's or 0.8; 0 is greedy) |
 | `max_tokens` | `std::optional<int>` | Maximum tokens |
 | `api_key` | `std::optional<std::string>` | API key override |
 | `provider` | `std::optional<std::string>` | Provider override |
 | `top_p` | `std::optional<double>` | Top-p sampling |
+| `seed` | `std::optional<int64_t>` | Sampling seed (local models; unset = random) |
 | `presence_penalty` | `std::optional<double>` | Presence penalty |
 | `frequency_penalty` | `std::optional<double>` | Frequency penalty |
 | `stop` | `std::optional<std::vector<std::string>>` | Stop sequences |
 | `tools` | `std::optional<std::vector<ToolDefinition>>` | Available tools |
 | `tool_choice` | `std::optional<std::string>` | Tool selection mode |
+| `logit_bias` | `std::optional<std::map<std::string, double>>` | Token id (as a string) → bias (local models) |
+| `cache_prompt` | `std::optional<bool>` | Reuse the KV cache for the common prompt prefix |
+| `speculative_n_max`, `speculative_n_min` | `std::optional<int>` | llama-server's `speculative.n_max` / `speculative.n_min`: bound this request's drafts on a local model that speculates (`n_max` at most the load-time value). JSON through `speculativeFieldsToJson` / `speculativeFieldsFromJson`; checked against the speculative group with `checkSamplingFields(fields, errors, SpeculativeGroup)` |
+
+llama-server's sampling fields, all `std::optional`, honoured by local (llama) models and ignored by cloud
+providers: `top_k`, `min_p`, `typical_p`, `top_n_sigma`, `min_keep`, `repeat_penalty`, `repeat_last_n`,
+`ignore_eos`, `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n`, `dry_sequence_breakers`,
+`xtc_probability`, `xtc_threshold`, `mirostat`, `mirostat_tau`, `mirostat_eta`, `dynatemp_range`,
+`dynatemp_exponent` and `samplers`. Their names, meanings and defaults are llama-server's
+([`server.md`](server.md), *Sampling fields*). The JSON form uses the same names (`samplingFieldsToJson` /
+`samplingFieldsFromJson` in `arbiterAI.h`, shared with the server's request parser), and `ChatClient` copies
+each of them from the request it is given. `checkSamplingFields` (`runtimeOptions.h`) checks them against the
+sampling group's ranges and valid values: the server answers 400, and the llama provider returns
+`ErrorCode::InvalidRequest` with the message.
 
 ### `CompletionResponse`
 
@@ -225,7 +262,7 @@ path.
 | `provider` | `std::string` | Provider used |
 | `cost` | `double` | Estimated cost |
 | `toolCalls` | `std::vector<ToolCall>` | Tool calls from model |
-| `finishReason` | `std::string` | Reason completion finished |
+| `finishReason` | `std::string` | Reason completion finished: `stop`, `length` (local models at `max_tokens`), `tool_calls` |
 | `fromCache` | `bool` | Whether served from cache |
 
 ### `Usage`
@@ -235,8 +272,12 @@ struct Usage {
     int prompt_tokens;
     int completion_tokens;
     int total_tokens;
+    int draft_tokens=0;             // speculative decoding (local models): the tokens drafted
+    int draft_accepted_tokens=0;    // and those of them the model kept
 };
 ```
+
+Its JSON leaves `draft_tokens` and `draft_accepted_tokens` out when nothing was drafted.
 
 ### `UsageStats`
 
@@ -338,6 +379,8 @@ enum class DownloadStatus {
 | `maxInputTokens` | `int` | `3072` | Max input tokens |
 | `maxOutputTokens` | `int` | `1024` | Max output tokens |
 | `pricing` | `Pricing` | | Token costs |
+| `inputModalities` | `std::vector<std::string>` | empty (text) | `input_modalities`; `supportsImageInput()` when it has `"image"` |
+| `variants[].mmproj` | `std::optional<VariantDownload>` | | The variant's projector (`mmproj`), with `mmprojFileSizeMb`; `getDownloadFiles()` lists it after the model's files (`getAllFiles()`) |
 
 **`DownloadMetadata`:**
 
@@ -388,19 +431,263 @@ The provider system abstracts LLM backends using a strategy pattern.
 
 [`Llama`](../src/arbiterAI/providers/llama.h) delegates to [`LlamaInterface`](../src/arbiterAI/providers/llamaInterface.h) for local model inference via llama.cpp. Currently disabled in the build. See the [Local Model Management Task](tasks/local_model_management.md) for the planned refactor into `ModelRuntime` with multi-model and multi-GPU support.
 
-#### Reasoning budget (`<think>` models)
+#### llama.cpp build
 
-`RuntimeOptions::reasoningBudget` (`runtime_options.reasoning_budget`) limits the `<think>` block of local llama.cpp models:
+llama.cpp comes from our vcpkg port [`vcpkg/custom_ports/llama-cpp`](../vcpkg/custom_ports/llama-cpp), pinned by
+build number: **b12977** (v1.1.1, ggml 1.2.0). The port's `version` is what `GET /api/version` reports as
+`llamaCppBuild` and the dashboard shows in its top bar. Config-visible changes between builds are listed in
+[`configChanges.md`](configChanges.md).
 
-- **unset (or negative):** no limit; prompts and output are unchanged.
-- **`0`:** thinking off. `Llama::tokenizePrompt` appends an empty `<think>\n\n</think>\n\n` block after the generation prompt.
-- **`N` > 0:** [`ReasoningBudget`](../src/arbiterAI/providers/reasoningBudget.h) follows the generated tokens. After N tokens inside the block (deferred to the end of a multi-byte UTF-8 character), both generation loops inject `\n</think>\n\n` (decoded into the KV cache, accepted by the sampler, appended to the result and the stream, counted as completion tokens) and go on sampling.
+Besides `llama` and `ggml` (Vulkan), the port installs:
 
-It applies only to models whose vocabulary has `<think>` and `</think>` as single tokens; `ModelRuntime` detects them at load and stores the ids in `LoadedModel::thinkTokens`. A request reads the budget and the ids through `ModelRuntime::getReasoningBudget`, which copies nothing else (the KV token record is written by the generating thread). Generation starts inside a block only when the prompt ends with `<think>`. Other models and `api_format: harmony` models ignore it for every value, and the load logs that once.
+- **`llama-common`** (`libllama-common.a`), with its headers under `include/llama-common/` (upstream installs none,
+  and names like `common.h` and `chat.h` are too generic for the include root). It is private to arbiterAI:
+  include it only from `.cpp` files in `src/arbiterAI/`, never from a public header.
+- **`mtmd`** (`libmtmd.a`, `mtmd.h`, `mtmd-helper.h`), built through upstream's standalone `LLAMA_BUILD_MTMD`.
+- **ggml's private `ggml-impl.h` and `ggml-backend-impl.h`** under `include/ggml-private/`, for stable-diffusion.cpp.
 
-The value comes from `LoadedModel::activeOptions`, read once when each request starts. `ArbiterAI::loadModel(model, variant, context, &options)` on a model that is already loaded re-resolves only `reasoningBudget` (model config merged with `options`), so a change applies live from the next request. Passing no key returns to the config's value. A call with `optionsOverride == nullptr` (every inference makes one to ensure the model is loaded) leaves it alone. Load-time options (KV types, flash attention, GPU layers, …) are not changed on a loaded model.
+Neither `llama-common` nor `mtmd` is in llama's CMake export set: `CMakeLists.txt` finds them with
+`find_path`/`find_library` (`LLAMA_COMMON_*`, `MTMD_*`). Tools, server, app, UI, OpenSSL and subprocess support are off.
+
+The port carries one patch, `0001-ggml-default-GGML_MAX_NAME-to-160.patch`: ggml's tensor names hold 160 bytes
+instead of 64, because stable-diffusion.cpp's tensor names are longer and it asserts `GGML_MAX_NAME >= 160`. It
+changes the default in `ggml.h`, so the library and everything compiled against the installed header agree on the
+layout of `ggml_tensor`.
+
+VibeVoice ([`vcpkg/custom_ports/vibevoice-cpp`](../vcpkg/custom_ports/vibevoice-cpp)) is pinned to a commit and built
+against this ggml (`VIBEVOICE_USE_SYSTEM_GGML`). Our changes for the ggml 1.x API are `.patch` files in the port.
+
+whisper.cpp ([`vcpkg/custom_ports/whisper-cpp`](../vcpkg/custom_ports/whisper-cpp), off by default:
+`ARBITERAI_ENABLE_WHISPER`) is pinned to master commit **1978877** (2026-12-01, whisper 1.9.6-dev; no release is on
+ggml 1.2 yet). It is built against this ggml through upstream's `WHISPER_USE_SYSTEM_GGML`, so it compiles against the
+installed ggml headers and builds none of its bundled ggml. It needs no patches on ggml 1.2.0.
+
+stable-diffusion.cpp ([`vcpkg/custom_ports/stable-diffusion-cpp`](../vcpkg/custom_ports/stable-diffusion-cpp), off
+by default: `ARBITERAI_ENABLE_STABLE_DIFFUSION`) is pinned to the release tag **`master-1202-825c96f`** (2026-12-06).
+It bundles a patched ggml fork; we build it against this ggml instead (`SD_USE_SYSTEM_GGML`) in its upstream-ggml mode
+(`SD_USE_UPSTREAM_GGML`), which reads graph internals from the private headers above. That mode leaves out the fork's
+backend extensions: sd converts FP8 weights to F16 at load time and has no INT8 tensorwise/convrot. sd needs no patches.
+Its C API is the key/value one (`sd_ctx_create`, `sd_opt_set_*`, `sd_generate_image`); `providers/stableDiffusion.cpp`
+uses it.
+
+Load-failure classification (`ModelRuntime::classifyLoadFailure`) and the buffer sizes in `/api/models/loaded`
+(`ModelRuntime::parseDeviceAllocations`) scrape llama.cpp's log text. Their tests run on real b12977 logs in
+[`tests/data/llamaLogs/b12977`](../tests/data/llamaLogs/b12977). When the build changes, capture its text again.
+
+Real-model tests take their GGUFs from environment variables and skip without them:
+`NOTHINK_MODEL_PATH` (Qwen2.5-1.5B-Instruct), `THINK_MODEL_PATH` (Qwen3-0.6B), `LFM3_MODEL_PATH` (LFM3-1.7B, an
+architecture b9204 rejected), `VIBEVOICE_MODEL_PATH`, and `WHISPER_MODEL_PATH` with `WHISPER_AUDIO_PATH`
+(`mm ref get whisper-base-en-jfk`: `ggml-base.en.bin` and whisper.cpp's `jfk.wav`), and `SD_MODEL_PATH`
+(`mm ref get sd-turbo-q4-gguf`: SD-Turbo `sd_turbo_q4_0.gguf`).
+
+#### Chat templates (`ChatFormat`, `ChatSession`)
+
+[`chatFormat.h`](../src/arbiterAI/chatFormat.h) is the private adapter over llama-common's `common_chat`; only
+`chatFormat.cpp` includes `<chat.h>`, and the header forward-declares the llama-common types it names.
+
+- **`ChatFormat`**, one per loaded model (`LoadedModel::chatFormat`, `ModelRuntime::getChatFormat`), built at load
+  by `ChatFormat::create(model, chat_template)`: `runtime_options.chat_template`, else the GGUF's template, else
+  ChatML. A config template that does not compile refuses the load. `ChatFormat::fromTemplate(source)` builds one
+  without a model (no vocab: special tokens are matched as text), for tests.
+- **`ChatSession`**, one per request, from `ChatFormat::start(ChatInputs)` (messages, tools, `tool_choice`, JSON
+  schema, GBNF grammar, `enable_thinking`, stop strings) over `common_chat_session`. It holds the rendered prompt,
+  the generation prompt, the thinking tags, the grammar (`applySampling(common_params_sampling&)`, called by
+  `LlamaSampler`) and the reply's incremental parser: `feed(piece, token)` and `finish()` return `ChatDelta`s
+  (content, reasoning, a tool call's id and name once, then its argument fragments), and `result()` the parsed
+  reply (`ChatParseResult`, tool calls with ids minted when the format has none). It holds back text that may
+  start a stop string, and ends the reply at one (`stopped()`). Refusals (an unknown tool name, a schema with a
+  grammar, either with tools, a schema that is not JSON) are errors, not exceptions.
+- **`Llama::tokenizePrompt`** renders through the session and returns it, unless `api_format` is `harmony` (our
+  `formatHarmonyPrompt`, no session) or `think_tags` (the template's prompt, no session).
+- **Both generation loops** write each token's piece and id through `ReplyWriter` (`providers/llama.cpp`): to the
+  session, or with no session as raw content (split by `ThinkTagStreamParser` for `think_tags`). The deltas go to
+  a `std::function<void(const ChatDelta &)>`: the scheduler pushes them into the job's `TokenChannel`, which the
+  SSE path reads (`reasoning_content`, `content` and `tool_calls` deltas); the text streaming API gets the
+  content. The parsed reply is `CompletionResponse::{text, reasoningContent, toolCalls}` and `InferenceJob::reply`
+  (`Llama::rawReply` without a session).
+
+#### Vision (`MultimodalPrompt`)
+
+libmtmd (`mtmd.h`, `mtmd-helper.h`) is used from `modelRuntime.cpp` and `providers/llama.cpp` only.
+
+- **Load:** a variant with an `mmproj` gets `LoadedModel::mtmdCtx` (`ModelRuntime::getMtmdContext`) from
+  `mtmd_init_from_file`, with `mmproj_use_gpu`, `image_min_tokens`, `image_max_tokens` and `n_threads`; freed with
+  the model. libmtmd's helpers call a `hash_sha256_hex` that no installed llama.cpp archive defines;
+  `mtmdHash.cpp` supplies it beside the build-info objects.
+- **Tokenize:** `Llama::tokenizeMultimodalPrompt` (on the scheduler's tokenizer thread, like `tokenizePrompt`)
+  puts the media marker where each image part was, renders the prompt through the same `renderPrompt` (chat
+  template session, or harmony), decodes the images with `mtmd_helper_bitmap_init_from_buf` (its id is the file's
+  SHA-256) and runs `mtmd_tokenize`. The `MultimodalPrompt` it fills owns the chunks, and holds the KV record of
+  the prompt (`kvRecord()`: a text chunk's tokens; for an image's cells, negative ids from its hash,
+  `imageRecordIds`), the images' spans in it and the text tokens (for the sampler).
+- **Prefill:** `runInferenceWithTokens(..., multimodal)` evaluates the chunks on an explicit `seq_id`: text chunks
+  by `llama_decode`, image chunks by `mtmd_helper_eval_chunk_single` (b12977's helper returns a wrong
+  `new_n_past` for text chunks, so it is not used for them). `multimodalReuseLength` decides the `cache_prompt`
+  prefix: `kvPrefixReuseLength` over the records, cut back to the start of an image it ends inside, and with
+  M-RoPE (`mtmd_decode_use_mrope`) to the first image, where positions stop being cell indices.
+- `Llama::runInference` (the direct path of `ArbiterAI::completion` and `ChatClient`) tokenizes and then calls
+  `runInferenceWithTokens`, so both paths share one loop.
+
+#### Reasoning budget
+
+`RuntimeOptions::reasoningBudget` (`runtime_options.reasoning_budget`) limits the reasoning block of local llama.cpp
+models whose chat template has one (`ChatSession::supportsThinking()`: Qwen3's `<think>`, …). `LlamaSampler` turns
+it into llama.cpp's reasoning-budget sampler, part of `common_sampler`, as llama-server does: the start tag and
+the end tags come from the template (`ChatSession::thinkingStartTag()` / `thinkingEndTags()`), and the sampler is
+fed the generation prompt, so a template whose generation prompt already opens the block starts counting at the
+first token.
+
+- **unset (or negative):** no limit; no budget sampler.
+- **`0`:** thinking off: the template is rendered with `enable_thinking` false (Qwen3's closes an empty block in
+  the generation prompt), and the sampler forces the first end tag as soon as a block opens anyway. A template whose
+  generation prompt opens the block itself (`ChatSession::generationPromptOpensReasoning()`, llama.cpp's
+  `bailing-think`, #917) keeps thinking on, so no empty block is nested in it; the sampler closes it at the first
+  token (the forced sequence starts with the prompt's text after the start tag, which the sampler is fed).
+- **`N` > 0:** after N tokens inside the block (at the end of a UTF-8 character) the first end tag is forced, token
+  by token through the sampler, and the model goes on to its answer.
+
+The forced tokens are sampled like any other, so they are in the KV cache, the reply and the completion tokens; the
+template's parser reads the closed block as `reasoning_content`. Templates without a reasoning block and
+`api_format: harmony` models (no `ChatSession`) ignore it for every value.
+
+The value comes from `LoadedModel::activeOptions`, read once when each request starts (the scheduler keeps it on
+the job from tokenization on). `ArbiterAI::loadModel(model, variant, context, &options)` on a model that is already
+loaded re-resolves only the live options, `reasoningBudget` and the `sampling` group (model config merged with
+`options`), so a change applies live from the next request. Passing no key returns to the config's value. A call
+with `optionsOverride == nullptr` (every inference makes one to ensure the model is loaded) leaves it alone.
+Load-time options (KV types, flash attention, GPU layers, …) are not changed on a loaded model.
 
 Templated prompts are tokenized with special-token parsing, so the template's turn markers (`<|im_start|>`, …) are control tokens.
+
+#### Slot engine (`SlotEngine`, `LlamaGeneration`)
+
+Every local generation, the library's (`Llama::completion`, `streamingCompletion`) and the server's (the
+scheduler), runs on the loaded model's [`SlotEngine`](../src/arbiterAI/slotEngine.h). `ModelRuntime` creates it
+with the context (`LoadedModel::engine`; `getSlotEngine(model)`), and it owns the `llama_context`: its
+`llama_n_seq_max` sequences (`n_parallel`, `buildContextParams` makes `n_ctx` the per-request context times
+that) are its slots.
+
+- **Jobs.** A `SlotJob` carries the prompt (tokens, or a `MultimodalPrompt`), `cache_prompt`, its `LoraSet`, `max_tokens`, the
+  sampler, `onToken` (each sampled token, before it is decoded; true ends the reply), `shouldAbort`, `onStart`
+  and `onFinish`. `Llama::prepareGeneration` builds a `LlamaGeneration`, the `SlotJob` that owns one request's
+  `LlamaSampler`, reply writer (the template's `ChatSession`, harmony or raw text) and token handling;
+  `complete(Success)` flushes the writer. `submit()` queues a job and ends it through `onFinish`, exactly once;
+  `run()` (used by `Llama::runInferenceWithTokens`) submits and waits, with the library path's 5-minute start
+  limit (`ServerOverloaded`) and the streaming `waitCallback` every 500 ms while it waits.
+- **The thread.** Each iteration it drops queued jobs whose `shouldAbort` is set, gives each queued job a slot
+  (`chooseSlot`: the idle slot whose KV record the prompt continues, else an empty one, else the least recently
+  used), and, holding the GPU lock (`ModelRuntime`'s inference mutex, so models take turns on the GPU) runs one
+  `step()`:
+  1. a slot whose job's `shouldAbort` is set ends `Cancelled` (a disconnect frees its slot at once);
+  2. the step's LoRA set: that of the busy slot whose last decode is oldest (`Slot::lastDecode`; a new job's
+     is 0), set on the context with `llama_set_adapters_lora` when it differs from the one set (`applyLora`);
+     only slots with that set take part in the rest of the step, so sets take turns step by step;
+  3. an image chunk a slot's prefill has reached is evaluated alone, into the slot's `seq_id`
+     (`mtmd_helper_eval_chunk_single`);
+  4. one `llama_batch_ext`: the pending token of each generating slot, then prefill tokens, within `n_batch`;
+  5. `llama_process(DECODE)`;
+  6. each slot samples from its own output index of the batch.
+- **KV records.** Each slot keeps the record of the tokens its cells hold (an image's as ids from its hash) for
+  `cache_prompt`: `start()` keeps the prefix `kvPrefixReuseLength` / `multimodalReuseLength` allow and removes
+  the rest of the slot's sequence (with one slot, the whole cache is cleared as before). A record also keeps the
+  `LoraSet` its cells were decoded with (`Slot::recordLora`), and `reuseLength` is 0 for a job with another set.
+  Records are written
+  under a mutex; `kvRecord(slot)` and `ModelRuntime::kvCacheTokens(model)` (slot 0) return copies.
+- **Status.** After each step the engine publishes `slotStatus()` (state, job id, tokens), which
+  `getModelState(s)` copy into `LoadedModel::slots` for `GET /api/models/loaded` and `/api/stats`. The copies
+  never carry the engine, so they never keep a context alive.
+- **Stopping.** `stop()` ends every job (`ModelNotLoaded`), joins the thread and frees the context, so a request
+  that still holds the engine never frees a context after its model. An unload, a move to Ready, an
+  eviction and Vulkan device-lost recovery (`reinitLlamaBackend`, which frees every loaded model first) stop the
+  engine before the projector and the model are freed, even while a request still holds it. `onFinish` must not take the runtime's
+  locks: the scheduler's only queues the job id for its accelerator thread.
+- **Embeddings** run as an exclusive task once no slot is busy (`embed`), without adapters.
+
+#### LoRA adapters
+
+A model's `lora_adapters` (`ModelInfo::loraAdapters`, `LoraAdapterConfig`) belong to the base model: every
+variant downloads them after its own files (`ModelInfo::downloadFiles` / `expectedBytes` /
+`expectedDownloadBytes`, which add them to the variant's, and the storage entry's `additionalFiles`).
+`loadLlamaModel` initialises each on the model (`llama_adapter_lora_init`) after the projector; one that fails
+fails the load (`FileNotFound` or `FileCorrupt`). `LoadedModel::loraAdapters` (`LoadedLora`: name, path,
+current scale, the `llama_adapter_lora *`, freed with the model) keeps them in the config's order; their index is
+the `id` of a request's `lora` field and of `GET`/`POST /api/models/:name/lora`.
+
+- **Scales.** `getLoraAdapters(model)` returns them with their current scales; `setLoraScales(model, list)`
+  changes those live (until the model unloads). `resolveLoraScales(loras, list)` turns a `[{id, scale}]` list
+  into one scale per adapter, 0 for those it leaves out, as llama-server; `loraSet(loras, scales)` keeps the
+  non-zero ones as the `LoraSet` (adapters and scales) of a `SlotJob`.
+- **Per request.** `Llama::prepareGeneration` takes the request's `lora` (`CompletionRequest::lora`, copied by
+  `ChatClient` and part of the response cache key) or the model's current scales, and sets the job's `LoraSet`;
+  the engine applies it per step (above). An unknown id is `InvalidRequest`.
+
+#### Speculative decoding (`LlamaSpeculative`)
+
+[`LlamaSpeculative`](../src/arbiterAI/llamaSpeculative.h) wraps llama-common's `common_speculative` (and its
+`common_sampler_sample_and_accept_n` through `LlamaSampler::sampleAndAccept`); it is the only code that includes
+`<speculative.h>`. `ModelRuntime` creates it with the context when `runtime_options.speculative.types` turn
+speculation on (`LlamaSpeculative::create`), and the `SlotEngine` owns it. `common_speculative` keeps the draft
+state of each sequence, so every slot speculates on its own.
+
+- **Load.** `draft`: `resolveDraftModel` finds `speculative.draft_model` (a llama config; `draft_variant`, else its
+  best variant), `downloadMissingFiles` fetches it with the model, `calculateModelFit(..., companionVramMb,
+  companionVramPer1kContextMb)` adds its `min_vram_mb` (at the model's base context) and its per-1K KV cost per
+  slot, and `loadLlamaModel` loads it on the model's devices with `draft_n_gpu_layers`, after it has read the
+  model's device allocations from the load log;
+  `draftVocabCompatible` (`common_speculative_are_compatible`) false fails the load with
+  `LoadFailureReason::DraftVocabMismatch`. `mtp`: `ggufHasMtpLayers` (`common_speculative_types_from_gguf`, else
+  `<arch>.nextn_predict_layers`, for a split GGUF whose first file lacks the MTP tensors) false fails it with
+  `UnsupportedOption` before the weights load; otherwise the model loads with `load_mtp` and the drafter gets a
+  `LLAMA_CONTEXT_TYPE_MTP` context (`ctx_other` = the model's). On a hybrid model the model's context keeps
+  `n_rs_seq` = `speculativeRollbackCells(options)`, and `maxDraft()` is that. A context that cannot drop a
+  rejected draft's cells (`common_context_can_seq_rm`) gets no speculation, with a warning.
+- **A step.** Within the step's LoRA set, `draftSlots` asks a draft of each generating slot that speculates
+  (`request`: at most the room left in its context and `max_tokens`, its share of `n_batch`, `maxDraft()` and
+  the job's `draftMax`), drafts them at once (`draft`) and drops drafts shorter than the job's `draftMin`.
+  The batch puts the speculating slots'
+  tokens first (MTP reads the model's hidden state by batch index): the pending token and the draft, each with
+  an output. After the decode, `verifyDraft` samples them (`sampleAndAccept`), keeps the accepted prefix and the
+  model's next token, reports `accept`, and removes the rejected cells (`removeCells`, mirrored on the draft
+  context). The draft context decodes every token the model does (`add` / `process`).
+- **Counts.** `SlotJob::draftTokens` / `acceptedTokens` reach `Usage::draft_tokens` / `draft_accepted_tokens`,
+  `InferenceJob::draftTokens` / `draftAcceptedTokens` (the server's `usage` and `timings.draft_n` /
+  `draft_n_accepted`) and `InferenceStats::draftTokens` / `draftAcceptedTokens` (`/api/stats/history`, the
+  dashboard's Accepted column); the log line `slot N: speculative decoding kept K of D drafted tokens` ends each
+  request.
+- Images are not speculated. Tests: `LlamaSpeculativeTest.*` (lossless at `temperature: 0` per type, the failure
+  reasons, the counts, request bounds, four slots, json_schema) and the opt-in measurement
+  `BenchGenerationSpeedWithAndWithoutSpeculation` (`SPECULATIVE_BENCH=all` or a list of types), with
+  `NOTHINK_MODEL_PATH`, `THINK_MODEL_PATH` + `DRAFT_TARGET_MODEL_PATH` and `MTP_MODEL_PATH`.
+
+#### Sampling (`LlamaSampler`)
+
+Every generation samples through
+[`LlamaSampler`](../src/arbiterAI/llamaSampler.h), which wraps llama-common's `common_sampler`
+(`common_sampler_init` / `_sample` / `_accept`), the sampler llama-server uses. It is the only code that includes
+`<sampling.h>`; its header forward-declares `common_sampler`. Prompt tokens are accepted as not generated, sampled
+and injected tokens as generated. Linking `libllama-common.a` needs the build-info symbols upstream compiles into
+an OBJECT library and never archives; [`llamaBuildInfo.cpp`](../src/arbiterAI/llamaBuildInfo.cpp) defines them in
+`arbiterai_llama_buildinfo`, linked after llama-common.
+
+Each field of a request is resolved by `withSamplingDefaults(request, activeOptions, ggufSamplingDefaults(model))`,
+highest first:
+
+1. the request's field;
+2. the loaded model's `runtime_options.sampling` (`LoadedModel::activeOptions`: the model config merged with the
+   load call's; live, so a load call on a loaded model changes it);
+3. the GGUF's `general.sampling.*` values (`llama_model_meta_key` `LLAMA_MODEL_META_KEY_SAMPLING_*`: temp, top_k,
+   top_p, min_p, xtc_probability, xtc_threshold, penalty_repeat, penalty_last_n, mirostat, mirostat_tau,
+   mirostat_eta, and the `;`-separated sequence);
+4. llama.cpp's default (`common_params_sampling`); an unset temperature samples at 0.8.
+
+The `sampling` group of the option registry (`SamplingGroup` in `runtimeOptions.h`) declares the per-model fields
+once, by the request's names, with llama.cpp's defaults: the schema, the catalog (`"group": "sampling"`) and the
+dashboard's Config tab come from it, and `LlamaSamplingDefaultsTest.RegistryDefaultsAreLlamaCpps` checks the
+defaults and sampler names against `common_params_sampling`. `logit_bias` keys outside the vocabulary are ignored
+with a warning; `ignore_eos` adds a -inf bias on every end-of-generation token. A generation sets
+`Llama::lastFinishReason()` (`LlamaGeneration::finishReason()`): `"length"` when they reach `max_tokens`, `"stop"` at an end-of-generation token, a
+harmony stop token or a stop sequence; `completion()` returns it and the scheduler copies it to
+`InferenceJob::finishReason`.
 
 ### Testing Provider
 
@@ -546,34 +833,7 @@ ai.completion(request, response);
 
 Models are defined in JSON files validated against [`schemas/model_config.schema.json`](../schemas/model_config.schema.json). See [`examples/model_config_v2.json`](../examples/model_config_v2.json) for an example.
 
-**Vision-language models.** A VLM is two GGUF files: the language model and a multimodal projector
-(`mmproj`, the vision encoder). Declare the modality at the model level and pair a projector with each
-variant:
-
-```json
-{
-  "model": "Qwen3-VL-32B-Thinking",
-  "provider": "llama",
-  "input_modalities": ["text", "image"],
-  "runtime_options": { "mmproj_use_gpu": true },
-  "variants": [{
-    "quantization": "Q4_K_M",
-    "file_size_mb": 18847,
-    "min_vram_mb": 20480,
-    "download": { "url": "...", "sha256": "...", "filename": "model-Q4_K_M.gguf" },
-    "mmproj":   { "url": "...", "sha256": "...", "filename": "mmproj-Q8_0.gguf", "file_size_mb": 737 }
-  }]
-}
-```
-
-- The projector is downloaded with the variant (`getAllFiles()` includes it, always last) but is never
-  the llama.cpp load path (`getPrimaryFilename()` never returns it). `ModelRuntime` loads it via
-  `mtmd_init_from_file()` and keeps it in `LoadedModel::mtmdCtx`.
-- `min_vram_mb` should include the projector when it is GPU-offloaded (the default).
-- `runtime_options.mmproj_use_gpu: false` runs the vision encoder on CPU — the fallback when a GPU
-  backend is unstable for it.
-- A model that declares `"image"` but whose selected variant has no `mmproj` will load, but image
-  requests fail with a clear error; a projector that fails to load fails the whole model load.
+The schema is embedded in the library at build time. Each model entry of a config file is validated on load; an entry that does not match is skipped with a logged reason, and the rest of the file still loads. `addModelFromJson`/`updateModelFromJson` refuse an entry that does not match. The schema's `runtime_options` section must equal what the option registry generates (`runtimeOptionsSchema()` in `src/arbiterAI/runtimeOptions.cpp`); `ModelConfigSchemaTest.SchemaRuntimeOptionsMatchRegistry` fails with the expected section when they differ. Every config in `arbiterAI_config/configs/defaults/models` must validate (`ModelConfigSchemaTest.EveryDefaultConfigValidates`).
 
 ### Environment Variables
 

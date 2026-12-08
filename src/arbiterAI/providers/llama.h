@@ -2,47 +2,28 @@
 #define _ARBITERAI_PROVIDERS_LLAMA_H_
 
 #include "arbiterAI/providers/baseProvider.h"
-#include "arbiterAI/chatFormat.h"
-#include "arbiterAI/providers/reasoningBudget.h"
+#include "arbiterAI/slotEngine.h"
 
 #include <vector>
 #include <string>
+#include <chrono>
 #include <functional>
 #include <cstdint>
+#include <memory>
+#include <optional>
+#include <utility>
 
 // Forward declarations for llama.cpp types
 struct llama_model;
-struct llama_context;
 struct mtmd_context;
 struct mtmd_input_chunks;
 
 namespace arbiterAI
 {
 
-/// A tokenized multimodal prompt: interleaved text-token and image-embedding
-/// chunks produced by libmtmd.  Owns the chunk list.
-class MultimodalPrompt {
-public:
-    MultimodalPrompt()=default;
-    ~MultimodalPrompt();
-
-    MultimodalPrompt(const MultimodalPrompt &)=delete;
-    MultimodalPrompt &operator=(const MultimodalPrompt &)=delete;
-
-    /// Take ownership of a chunk list produced by mtmd_tokenize().
-    void reset(mtmd_context *ctx, mtmd_input_chunks *chunks);
-
-    mtmd_context *context() const { return m_ctx; }
-    mtmd_input_chunks *chunks() const { return m_chunks; }
-    bool valid() const { return m_ctx!=nullptr&&m_chunks!=nullptr; }
-
-    /// Total token count across all chunks (image chunks included).
-    size_t tokenCount() const;
-
-private:
-    mtmd_context *m_ctx=nullptr;      // not owned
-    mtmd_input_chunks *m_chunks=nullptr; // owned
-};
+class ChatSession;
+struct ChatDelta;
+struct ChatParseResult;
 
 /// How many leading tokens of promptTokens are already present in the KV
 /// cache (per cachedTokens) and can skip prefill.  Always leaves at least
@@ -51,16 +32,81 @@ int kvPrefixReuseLength(const std::vector<int32_t> &cachedTokens,
     const std::vector<int32_t> &promptTokens);
 
 /// Remove every occurrence of the given literal strings from text.
-/// Used to keep control-token markup out of message content: the templated
-/// prompt is tokenized with special-token parsing enabled, so a control token
-/// appearing inside user text would otherwise be tokenized as the real thing
-/// and let a caller forge turn boundaries.
+/// Keeps control-token markup out of message content: the rendered prompt is
+/// tokenized with special-token parsing, so a control token inside user text
+/// would otherwise be tokenized as the real thing and forge turn boundaries.
 std::string stripTokenStrings(const std::string &text,
     const std::vector<std::string> &tokenStrings);
 
-/// The model's <think> / </think> token ids, when each tag is a single token
-/// in its vocabulary; invalid otherwise.
-ThinkTokens detectThinkTokens(llama_model *model);
+/// A KV record entry range [first, second) that holds one image.
+using ImageSpan=std::pair<int, int>;
+
+/// The KV record entries of an image of \p nTokens cells: negative ids (never
+/// a token) taken from the image's SHA-256 \p hashHex in turns, so a record
+/// matches across a whole image only when the images are the same.  Without
+/// a hash the ids are unique and never match.
+std::vector<int32_t> imageRecordIds(const std::string &hashHex, size_t nTokens);
+
+/// How many leading entries of a multimodal prompt's \p record can be kept
+/// from \p cached: kvPrefixReuseLength, cut back to the start of an image it
+/// ends inside (an image is evaluated whole), and with M-RoPE to the first
+/// image (there positions after an image are not record indices).
+int multimodalReuseLength(const std::vector<int32_t> &cached, const std::vector<int32_t> &record,
+    const std::vector<ImageSpan> &imageSpans, bool mrope);
+
+/// A prompt with images, tokenized by libmtmd into text and image chunks.
+class MultimodalPrompt {
+public:
+    MultimodalPrompt()=default;
+    ~MultimodalPrompt();
+
+    MultimodalPrompt(const MultimodalPrompt &)=delete;
+    MultimodalPrompt &operator=(const MultimodalPrompt &)=delete;
+
+    /// Take ownership of \p chunks (mtmd_tokenize's) and build the KV record.
+    void reset(mtmd_context *ctx, mtmd_input_chunks *chunks);
+
+    mtmd_context *context() const { return m_ctx; }
+    mtmd_input_chunks *chunks() const { return m_chunks; }
+    bool valid() const { return m_ctx!=nullptr&&m_chunks!=nullptr; }
+
+    /// One entry per KV cell: a text chunk's tokens, an image chunk's imageRecordIds.
+    const std::vector<int32_t> &kvRecord() const { return m_kvRecord; }
+    const std::vector<ImageSpan> &imageSpans() const { return m_imageSpans; }
+    /// The text chunks' tokens, for the sampler.
+    const std::vector<int32_t> &textTokens() const { return m_textTokens; }
+
+private:
+    mtmd_context *m_ctx=nullptr;            // not owned
+    mtmd_input_chunks *m_chunks=nullptr;    // owned
+    std::vector<int32_t> m_kvRecord;
+    std::vector<ImageSpan> m_imageSpans;
+    std::vector<int32_t> m_textTokens;
+};
+
+/// One request's generation, the SlotJob a Llama hands to a SlotEngine: it
+/// owns the request's sampler, its reply writer and the token handling of
+/// its format.  Llama::prepareGeneration makes it.
+class LlamaGeneration : public SlotJob {
+public:
+    LlamaGeneration();
+    ~LlamaGeneration();
+
+    /// The reply's tokens; read it once the job ended.
+    int completionTokens() const;
+
+    /// Ends the reply once the job ended (after its onFinish, off the
+    /// engine's thread): with Success the writer sends what it held back.
+    void complete(ErrorCode result);
+
+    /// "stop" or "length", once complete(Success) ran.
+    const std::string &finishReason() const;
+
+private:
+    friend class Llama;
+    struct State;
+    std::unique_ptr<State> m_state;
+};
 
 class Llama : public BaseProvider {
 public:
@@ -91,98 +137,90 @@ public:
     /// generation failed rather than just the error code. Empty on success.
     const std::string &lastErrorDetail() const { return m_lastErrorDetail; }
 
-    /// The reasoning_budget that applies to a request on request.model, read
-    /// once when the request starts.  A no-op for harmony models and models
-    /// without think tokens.
-    static ReasoningBudget reasoningBudgetFor(const CompletionRequest &request,
-        const ModelInfo &modelInfo);
+    /// Why the last successful generation on this instance ended: "length"
+    /// when it reached max_tokens, "stop" otherwise (an end-of-generation
+    /// token or a stop sequence).
+    const std::string &lastFinishReason() const { return m_lastFinishReason; }
 
-    /// Tokenize the prompt outside of the inference mutex.
+    /// Tokenize the prompt before the request waits for a slot.
     /// Only reads llama_model/vocab (thread-safe without context lock).
-    /// A budget of 0 appends the empty thinking block; the budget is shown
-    /// the final prompt so it knows whether generation starts inside a block.
-    /// @param chatPrompt  Receives the template-derived prompt and its response
-    ///                    parser when the model has a usable chat template and
-    ///                    no api_format override; null otherwise.
+    /// The prompt is rendered by the model's chat template, which starts the
+    /// request's \p session (the parser of its reply); with api_format harmony
+    /// it is our harmony prompt and there is no session.  \p reasoningBudget
+    /// 0 renders the template with thinking off (enable_thinking false).
     ErrorCode tokenizePrompt(llama_model *model,
-        const CompletionRequest &request, const ModelInfo &modelInfo,
-        ReasoningBudget &budget,
+        const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
         std::vector<int32_t> &tokens, std::string &formattedPrompt,
-        std::shared_ptr<ChatPrompt> *chatPrompt=nullptr);
+        std::shared_ptr<ChatSession> *session=nullptr);
 
-    /// Tokenize a prompt that carries images into libmtmd chunks.
-    /// mtmd_tokenize() is thread-safe on a shared context, so this runs on the
-    /// tokenizer thread like its text-only counterpart.
-    /// @param textTokens  Receives the text-chunk tokens (no image tokens), used
-    ///                    to seed the sampler and for prompt statistics.
+    /// Tokenize a prompt with images into \p prompt's chunks, on the
+    /// tokenizer thread like tokenizePrompt (mtmd_tokenize is thread-safe on a
+    /// shared context).  Each image part becomes the projector's media marker
+    /// in its message, and the prompt is rendered like tokenizePrompt's.
     ErrorCode tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmdCtx,
-        const CompletionRequest &request, const ModelInfo &modelInfo,
-        ReasoningBudget &budget,
-        MultimodalPrompt &prompt, std::vector<int32_t> &textTokens,
-        std::string &formattedPrompt,
-        std::shared_ptr<ChatPrompt> *chatPrompt=nullptr);
+        const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
+        MultimodalPrompt &prompt, std::string &formattedPrompt,
+        std::shared_ptr<ChatSession> *session=nullptr);
 
-    /// Run inference with pre-tokenized prompt (requires inference lock held).
-    /// When `multimodal` is non-null the prompt is prefilled from its chunks
-    /// instead of promptTokens (which is then only used for the sampler).
-    ErrorCode runInferenceWithTokens(llama_model *model, llama_context *ctx,
+    /// The reply of a request without a ChatSession (an api_format override):
+    /// \p result as its content, split on <think> tags with api_format think_tags.
+    static ChatParseResult rawReply(const std::string &result, const ModelInfo &modelInfo);
+
+    /// The generation of a pre-tokenized prompt, for SlotEngine::submit:
+    /// InvalidRequest (with lastErrorDetail) when a sampling field is invalid.
+    /// \p request, \p promptTokens, \p session, \p multimodal and \p result
+    /// outlive it.  See runInferenceWithTokens for the rest.
+    ErrorCode prepareGeneration(SlotEngine &engine,
         const CompletionRequest &request, const ModelInfo &modelInfo,
-        const std::vector<int32_t> &promptTokens, ReasoningBudget budget,
+        const std::vector<int32_t> &promptTokens, std::optional<int> reasoningBudget, ChatSession *session,
+        std::string &result, std::function<void(const ChatDelta &)> deltaCallback,
+        std::function<bool()> shouldAbort, const MultimodalPrompt *multimodal,
+        std::shared_ptr<LlamaGeneration> &generation);
+
+    /// Run inference with pre-tokenized prompt on a slot of \p engine, and
+    /// wait for it (SlotEngine::run: \p waitCallback while it waits for a
+    /// slot, ServerOverloaded after \p startTimeout).  The reply goes through \p session (tokenizePrompt's) into \p deltaCallback;
+    /// without a session it goes out as raw content.  \p result is the raw
+    /// generated text.  \p reasoningBudget (runtime_options.reasoning_budget,
+    /// read when the request started) caps the session's reasoning block.
+    /// With \p multimodal the prompt is prefilled from its chunks, and
+    /// \p promptTokens are its text tokens.
+    ErrorCode runInferenceWithTokens(SlotEngine &engine,
+        const CompletionRequest &request, const ModelInfo &modelInfo,
+        const std::vector<int32_t> &promptTokens, std::optional<int> reasoningBudget, ChatSession *session,
         std::string &result, int &promptTokenCount, int &completionTokens,
         double &promptTimeMs, double &generationTimeMs,
-        std::function<void(const std::string &)> streamCallback,
+        std::function<void(const ChatDelta &)> deltaCallback,
         std::function<bool()> shouldAbort=nullptr,
         const MultimodalPrompt *multimodal=nullptr,
-        const ChatPrompt *chatPrompt=nullptr);
+        const std::function<void()> &waitCallback=nullptr,
+        std::chrono::milliseconds startTimeout=std::chrono::milliseconds(0));
 
 private:
-    /// Render a prompt through the model's template-derived chat format, or
-    /// null when an api_format override is set or the model has no template.
-    std::shared_ptr<ChatPrompt> applyChatFormat(const std::string &modelName,
-        const CompletionRequest &request, const ModelInfo &modelInfo,
-        bool enableThinking=true) const;
-
-    /// Append what a budget of 0 still needs to the prompt (and to the parser
-    /// travelling with it) and show the budget the final prompt.
-    void applyReasoningBudget(ReasoningBudget &budget, std::string &formattedPrompt,
-        ChatPrompt *chatPrompt) const;
-
-    /// Copy messages with any of the model's control-token strings removed from
-    /// their content (see stripTokenStrings).  `extraMarkers` are additional
-    /// literals to strip, e.g. the mtmd media marker.
-    std::vector<Message> sanitizeMessages(llama_model *model,
-        const std::vector<Message> &messages,
-        const std::vector<std::string> &extraMarkers={}) const;
-
-    /// Format messages into a prompt string using the model's chat template.
-    std::string applyTemplate(llama_model *model,
-        const std::vector<Message> &messages) const;
+    /// Render the request's prompt: the chat template's (starting \p session),
+    /// or our harmony prompt.
+    ErrorCode renderPrompt(const CompletionRequest &request, const ModelInfo &modelInfo,
+        std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session);
 
     /// Format messages into harmony special token format for gpt-oss models.
     std::string formatHarmonyPrompt(const CompletionRequest &request,
         const ModelInfo &modelInfo) const;
 
-    /// Route a request to the text or multimodal inference path (shared by the
-    /// direct completion/streaming entry points, which bypass the scheduler).
-    ErrorCode runInferenceDispatch(llama_model *model, llama_context *ctx,
+    /// Run the inference loop (shared by completion and streaming); \p reply
+    /// is the parsed reply, or \p result as its content with api_format harmony.
+    ErrorCode runInference(SlotEngine &engine,
         const CompletionRequest &request, const ModelInfo &modelInfo,
-        std::string &result, int &promptTokens, int &completionTokens,
+        std::string &result, ChatParseResult &reply, int &promptTokens, int &completionTokens,
         double &promptTimeMs, double &generationTimeMs,
-        std::function<void(const std::string &)> streamCallback,
-        std::shared_ptr<ChatPrompt> *chatPromptOut=nullptr);
-
-    /// Run the inference loop (shared by completion and streaming).
-    /// @param chatPromptOut  Receives the template-derived parser, so the caller
-    ///                       can split the reply the same way the server does.
-    ErrorCode runInference(llama_model *model, llama_context *ctx,
-        const CompletionRequest &request, const ModelInfo &modelInfo,
-        std::string &result, int &promptTokens, int &completionTokens,
-        double &promptTimeMs, double &generationTimeMs,
-        std::function<void(const std::string &)> streamCallback,
-        std::shared_ptr<ChatPrompt> *chatPromptOut=nullptr);
+        std::function<void(const ChatDelta &)> deltaCallback,
+        const std::function<void()> &waitCallback, std::chrono::milliseconds startTimeout);
 
     /// Detail for the most recent failure (see lastErrorDetail()).
     std::string m_lastErrorDetail;
+    std::string m_lastFinishReason;
+    // speculative decoding of the last generation: tokens drafted and kept
+    int m_lastDraftTokens=0;
+    int m_lastDraftAcceptedTokens=0;
 };
 
 } // namespace arbiterAI

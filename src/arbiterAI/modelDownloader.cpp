@@ -139,13 +139,44 @@ void ModelDownloader::saveToCache(const std::string &key, const nlohmann::json &
     }
 }
 
+int64_t DownloadSpan::totalBytes(int64_t fileTotal) const
+{
+    return bytesBefore+std::max<int64_t>(fileTotal, 0)+bytesAfter;
+}
+
+float DownloadSpan::percent(int64_t fileNow, int64_t fileTotal) const
+{
+    int64_t total=totalBytes(fileTotal);
+    if(total<=0)
+        return 0.0f;
+    return std::min(100.0f, (static_cast<float>(bytesBefore+fileNow)/total)*100.0f);
+}
+
+namespace
+{
+
+/// Once a file's size is known the whole download's total and percentage are,
+/// before any of its bytes arrive.
+void recordFileTotal(const std::shared_ptr<ActiveDownload> &download, int64_t fileTotal)
+{
+    if(fileTotal<=0)
+        return;
+    download->fileTotalBytes=fileTotal;
+    int64_t fileNow=std::max<int64_t>(download->bytesDownloaded.load()-download->span.bytesBefore, 0);
+    download->totalBytes=download->span.totalBytes(fileTotal);
+    download->percentComplete=download->span.percent(fileNow, fileTotal);
+}
+
+} // namespace
+
 std::future<bool> ModelDownloader::downloadModelWithProgress(
     const std::string &downloadUrl,
     const std::string &filePathStr,
     const std::optional<std::string> &fileHash,
     DownloadProgressCallback progressCallback,
     const std::string &modelName,
-    const std::string &variant)
+    const std::string &variant,
+    const DownloadSpan &span)
 {
     // Create tracking state
     auto downloadState=std::make_shared<ActiveDownload>();
@@ -153,13 +184,17 @@ std::future<bool> ModelDownloader::downloadModelWithProgress(
     downloadState->variant=variant;
     downloadState->status=DownloadStatus::Pending;
     downloadState->startTime=std::chrono::steady_clock::now();
+    downloadState->span=span;
+    downloadState->bytesDownloaded=span.bytesBefore;
+    downloadState->totalBytes=span.totalBytes(0);
+    downloadState->percentComplete=span.percent(0, 0);
 
     {
         std::lock_guard<std::mutex> lock(m_downloadsMutex);
         m_activeDownloads[downloadState->modelName]=downloadState;
     }
 
-    return std::async(std::launch::async, [this, downloadUrl, filePathStr, fileHash, progressCallback, downloadState]()
+    return std::async(std::launch::async, [this, downloadUrl, filePathStr, fileHash, progressCallback, downloadState, span]()
     {
         downloadState->status=DownloadStatus::InProgress;
         std::filesystem::path filePath(filePathStr);
@@ -171,7 +206,7 @@ std::future<bool> ModelDownloader::downloadModelWithProgress(
             {
                 spdlog::info("Model already exists and is verified: {}", filePath.string());
                 downloadState->status=DownloadStatus::Completed;
-                downloadState->percentComplete=100.0f;
+                downloadState->percentComplete=span.bytesAfter>0?downloadState->percentComplete.load():100.0f;
                 if(progressCallback)
                 {
                     progressCallback(0, 0, 100.0f);
@@ -225,7 +260,7 @@ std::future<bool> ModelDownloader::downloadModelWithProgress(
 
         if(probed&&remoteSize>0)
         {
-            downloadState->totalBytes=remoteSize;
+            recordFileTotal(downloadState, remoteSize);
         }
 
         if(connections>1)
@@ -354,7 +389,7 @@ std::future<bool> ModelDownloader::downloadModelWithProgress(
                     }
 
                     received+=static_cast<int64_t>(data.size());
-                    recordProgress(downloadState, received, downloadState->totalBytes.load(), progressCallback);
+                    recordProgress(downloadState, received, downloadState->fileTotalBytes.load(), progressCallback);
                     return true;
                 }),
                 cpr::ProgressCallback([&downloadState](cpr::cpr_off_t downloadTotal,
@@ -368,7 +403,7 @@ std::future<bool> ModelDownloader::downloadModelWithProgress(
                     (void)uploadNow;
                     (void)userdata;
 
-                    if(downloadTotal>0) downloadState->totalBytes=downloadTotal;
+                    recordFileTotal(downloadState, downloadTotal);
                     return !downloadState->cancelled.load();
                 })
             );
@@ -438,7 +473,7 @@ std::future<bool> ModelDownloader::downloadModelWithProgress(
             {
                 spdlog::info("Model downloaded and verified successfully: {}", filePath.string());
                 downloadState->status=DownloadStatus::Completed;
-                downloadState->percentComplete=100.0f;
+                downloadState->percentComplete=span.bytesAfter>0?downloadState->percentComplete.load():100.0f;
                 return true;
             }
             else
@@ -452,7 +487,7 @@ std::future<bool> ModelDownloader::downloadModelWithProgress(
 
         spdlog::info("Model downloaded successfully: {}", filePath.string());
         downloadState->status=DownloadStatus::Completed;
-        downloadState->percentComplete=100.0f;
+        downloadState->percentComplete=span.bytesAfter>0?downloadState->percentComplete.load():100.0f;
         return true;
     });
 }
@@ -463,14 +498,17 @@ void ModelDownloader::setMaxConnectionsPerDownload(int connections)
 }
 
 void ModelDownloader::recordProgress(const std::shared_ptr<ActiveDownload> &download,
-    int64_t bytesDownloaded, int64_t totalBytes,
+    int64_t fileBytes, int64_t fileTotalBytes,
     const DownloadProgressCallback &progressCallback)
 {
-    download->bytesDownloaded=bytesDownloaded;
-    if(totalBytes>0) download->totalBytes=totalBytes;
+    if(fileTotalBytes>0) download->fileTotalBytes=fileTotalBytes;
+    int64_t fileTotal=download->fileTotalBytes.load();
 
-    int64_t total=download->totalBytes.load();
-    float percent=total>0?(static_cast<float>(bytesDownloaded)/total)*100.0f:0.0f;
+    int64_t bytesDownloaded=download->span.bytesBefore+fileBytes;
+    int64_t total=download->span.totalBytes(fileTotal);
+    float percent=download->span.percent(fileBytes, fileTotal);
+    download->bytesDownloaded=bytesDownloaded;
+    download->totalBytes=total;
     download->percentComplete=percent;
 
     // Sampling is rate-limited: write callbacks fire every few KB, which would
@@ -596,7 +634,7 @@ bool ModelDownloader::downloadRange(const std::string &url, const std::string &f
             received+=static_cast<int64_t>(data.size());
             int64_t soFar=totalDownloaded.fetch_add(static_cast<int64_t>(data.size()))
                 +static_cast<int64_t>(data.size());
-            recordProgress(download, soFar, download->totalBytes.load(), progressCallback);
+            recordProgress(download, soFar, download->fileTotalBytes.load(), progressCallback);
             return true;
         }));
 

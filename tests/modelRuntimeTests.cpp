@@ -4,9 +4,12 @@
 #include "arbiterAI/hardwareDetector.h"
 #include "arbiterAI/storageManager.h"
 #include <gtest/gtest.h>
+#include <httplib.h>
 #include <fstream>
 #include <algorithm>
+#include <sstream>
 #include <filesystem>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <future>
@@ -52,7 +55,7 @@ protected:
                             "recommended_vram_mb": 256,
                             "download": {
                                 "url": "",
-                                "sha256": "abc123",
+                                "sha256": "abc1230000000000000000000000000000000000000000000000000000000000",
                                 "filename": "test-7b-q4.gguf"
                             }
                         },
@@ -63,7 +66,7 @@ protected:
                             "recommended_vram_mb": 512,
                             "download": {
                                 "url": "",
-                                "sha256": "def456",
+                                "sha256": "def4560000000000000000000000000000000000000000000000000000000000",
                                 "filename": "test-7b-q8.gguf"
                             }
                         }
@@ -223,7 +226,7 @@ TEST_F(ModelRuntimeTest, EnsureLoadedCallKeepsLoadTimeOverrides)
     rt.beginInference("mock-think");
     EXPECT_EQ(rt.loadModel("mock-think"), ErrorCode::Success);
     rt.endInference("mock-think");
-    EXPECT_EQ(rt.getModelState("mock-think")->requestedOptions, options);
+    EXPECT_EQ(runtimeOptionsToJson(rt.getModelState("mock-think")->requestedOptions), runtimeOptionsToJson(options));
 }
 
 TEST_F(ModelRuntimeTest, BudgetChangeAloneDoesNotReload)
@@ -239,7 +242,7 @@ TEST_F(ModelRuntimeTest, BudgetChangeAloneDoesNotReload)
     EXPECT_EQ(rt.loadModel("mock-think", "", 0, options, {}, true), ErrorCode::Success);
     rt.endInference("mock-think");
     EXPECT_EQ(rt.getModelState("mock-think")->activeOptions.reasoningBudget, std::optional<int>(32));
-    EXPECT_EQ(rt.getModelState("mock-think")->requestedOptions, options);
+    EXPECT_EQ(runtimeOptionsToJson(rt.getModelState("mock-think")->requestedOptions), runtimeOptionsToJson(options));
 }
 
 TEST_F(ModelRuntimeTest, LoadUnknownModelFails)
@@ -294,7 +297,7 @@ TEST_F(ModelRuntimeTest, LoadAlreadyLoadedWithNewOptionsReloads)
     RuntimeOptions options;
     options.flashAttn=true;
     EXPECT_EQ(rt.loadModel("mock-model", "", 4096, options), ErrorCode::Success);
-    EXPECT_EQ(rt.getModelState("mock-model")->requestedOptions, options);
+    EXPECT_EQ(runtimeOptionsToJson(rt.getModelState("mock-model")->requestedOptions), runtimeOptionsToJson(options));
 }
 
 TEST_F(ModelRuntimeTest, ReloadKeepsPin)
@@ -920,7 +923,7 @@ TEST_F(ModelRuntimeTest, LoadModelMissingFilesReturnsDownloading)
                         "recommended_vram_mb": 256,
                         "download": {
                             "url": "http://localhost:99999/fake.gguf",
-                            "sha256": "abc123",
+                            "sha256": "abc1230000000000000000000000000000000000000000000000000000000000",
                             "filename": "test-dl-7b-q4.gguf"
                         }
                     }
@@ -983,7 +986,7 @@ TEST_F(ModelRuntimeTest, DownloadModelMissingFilesReturnsDownloading)
                         "recommended_vram_mb": 256,
                         "download": {
                             "url": "http://localhost:99999/fake2.gguf",
-                            "sha256": "def456",
+                            "sha256": "def4560000000000000000000000000000000000000000000000000000000000",
                             "filename": "test-dl-7b-v2-q4.gguf"
                         }
                     }
@@ -1044,7 +1047,7 @@ TEST_F(ModelRuntimeTest, ResetClearsDownloadState)
                         "recommended_vram_mb": 256,
                         "download": {
                             "url": "http://localhost:99999/fake3.gguf",
-                            "sha256": "ghi789",
+                            "sha256": "0000000000000000000000000000000000000000000000000000000000a1b2c3",
                             "filename": "test-dl-reset-q4.gguf"
                         }
                     }
@@ -1101,7 +1104,7 @@ TEST(ProviderManagedModels, AppearInModelStates)
 
     // No llama handles: it lives in the provider, not here.
     EXPECT_EQ(it->llamaModel, nullptr);
-    EXPECT_EQ(it->llamaCtx, nullptr);
+    EXPECT_EQ(it->engine, nullptr);
 
     ModelRuntime::reset();
 }
@@ -1253,7 +1256,7 @@ TEST_F(ModelRuntimeTest, ExitAfterDownloadDoesNotAbort)
                         "recommended_vram_mb": 256,
                         "download": {
                             "url": "http://127.0.0.1:9/fake.gguf",
-                            "sha256": "abc123",
+                            "sha256": "abc1230000000000000000000000000000000000000000000000000000000000",
                             "filename": "test-dl-exit-q4.gguf"
                         }
                     }
@@ -1283,6 +1286,423 @@ TEST_F(ModelRuntimeTest, ExitAfterDownloadDoesNotAbort)
             std::exit(0);
         },
         ::testing::ExitedWithCode(0), "");
+}
+
+// ─── llama.cpp log scraping on captured b12977 text ──────────────────────
+// tests/data/llamaLogs/b12977/README.md says how each log was captured.
+
+static std::string capturedLlamaLog(const std::string &name)
+{
+    std::ifstream file(std::string(ARBITERAI_TEST_DATA_DIR)+"/llamaLogs/b12977/"+name+".log");
+    std::stringstream text;
+    text<<file.rdbuf();
+    EXPECT_FALSE(text.str().empty())<<"missing captured log "<<name;
+    return text.str();
+}
+
+static LoadFailureReason classifyCaptured(const std::string &name)
+{
+    return ModelRuntime::instance().classifyLoadFailure(capturedLlamaLog(name), "m", "/models/m.gguf", 4096).reason;
+}
+
+TEST(LlamaLoadFailureClassification, UnknownArchitectureIsUnsupportedArch)
+{
+    EXPECT_STREQ(loadFailureReasonToString(classifyCaptured("unsupported_arch")), "unsupported_arch");
+}
+
+TEST(LlamaLoadFailureClassification, TruncatedFileIsFileCorrupt)
+{
+    EXPECT_STREQ(loadFailureReasonToString(classifyCaptured("file_corrupt_truncated")), "file_corrupt");
+}
+
+TEST(LlamaLoadFailureClassification, BadMagicIsFileCorrupt)
+{
+    EXPECT_STREQ(loadFailureReasonToString(classifyCaptured("file_corrupt_magic")), "file_corrupt");
+}
+
+TEST(LlamaLoadFailureClassification, AllocationFailureIsInsufficientVram)
+{
+    EXPECT_STREQ(loadFailureReasonToString(classifyCaptured("insufficient_vram")), "insufficient_vram");
+}
+
+TEST(LlamaLoadFailureClassification, ContextBeyondTrainingThatFailsToAllocateIsContextTooLarge)
+{
+    EXPECT_STREQ(loadFailureReasonToString(classifyCaptured("context_too_large")), "context_too_large");
+}
+
+TEST(LlamaLoadLogParsing, BufferSizesAndGraphSplitsAreFound)
+{
+    LoadedModel entry;
+    ModelRuntime::instance().parseDeviceAllocations(entry, capturedLlamaLog("load_ok"));
+
+    ASSERT_EQ(entry.deviceAllocations.count("Vulkan0"), 1u);
+    const DeviceAllocation &gpu=entry.deviceAllocations.at("Vulkan0");
+    EXPECT_EQ(gpu.modelBufferMb, 604);
+    EXPECT_EQ(gpu.kvCacheBufferMb, 448);
+    EXPECT_EQ(gpu.computeBufferMb, 313);
+    EXPECT_EQ(gpu.totalMb, 604+448+313);
+    EXPECT_EQ(entry.graphSplits, 2);
+}
+
+TEST_F(ModelRuntimeTest, ProjectorDownloadsWithTheVariantAndItsProgressCoversIt)
+{
+    const std::string modelBytes(4096, 'm');
+    const std::string mmprojBytes(2048, 'p');
+
+    // the projector's body waits, so its progress can be read meanwhile
+    std::atomic<bool> releaseMmproj{false};
+    httplib::Server server;
+    server.Get("/model.gguf", [&](const httplib::Request &, httplib::Response &res)
+    {
+        res.set_content(modelBytes, "application/octet-stream");
+    });
+    server.Get("/mmproj.gguf", [&](const httplib::Request &, httplib::Response &res)
+    {
+        res.set_content_provider(mmprojBytes.size(), "application/octet-stream",
+            [&](size_t offset, size_t length, httplib::DataSink &sink)
+            {
+                while(!releaseMmproj)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                sink.write(mmprojBytes.data()+offset, length);
+                return true;
+            });
+    });
+    int port=server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    std::thread serverThread([&]() { server.listen_after_bind(); });
+    server.wait_until_ready();
+
+    // stopped on every way out, a failed ASSERT included
+    struct Cleanup {
+        httplib::Server &server;
+        std::thread &thread;
+        std::atomic<bool> &release;
+        ~Cleanup()
+        {
+            release=true;
+            ModelRuntime::reset();
+            server.stop();
+            thread.join();
+            std::filesystem::remove_all("rt_test_models_vision");
+        }
+    } cleanup{server, serverThread, releaseMmproj};
+
+    const std::string base="http://127.0.0.1:"+std::to_string(port);
+    std::ofstream config("rt_config/models/vision_model.json");
+    config<<R"({"models": [{
+        "model": "test-vision",
+        "provider": "llama",
+        "input_modalities": ["text", "image"],
+        "variants": [{
+            "quantization": "Q4_K_M",
+            "file_size_mb": 1,
+            "download": {"url": ")"<<base<<R"(/model.gguf", "filename": "test-vision-q4.gguf"},
+            "mmproj": {"url": ")"<<base<<R"(/mmproj.gguf", "filename": "mmproj-test-vision.gguf", "file_size_mb": 1}
+        }]
+    }]})";
+    config.close();
+
+    ModelManager::reset();
+    ModelManager::instance().initialize({"rt_config"});
+    ModelRuntime::reset();
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    std::filesystem::remove_all("rt_test_models_vision");
+    std::filesystem::create_directories("rt_test_models_vision");
+    StorageManager::instance().initialize("rt_test_models_vision");
+    StorageManager::instance().setStorageLimit(static_cast<int64_t>(10)*1024*1024*1024);
+    rt.setModelsDir("rt_test_models_vision");
+
+    ASSERT_EQ(rt.downloadModel("test-vision", "Q4_K_M"), ErrorCode::ModelDownloading);
+
+    // while the projector downloads, the snapshot is the variant's: the
+    // model's bytes are done and the projector's are in the total
+    std::optional<DownloadProgressSnapshot> snapshot;
+    std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+    while(std::chrono::steady_clock::now()<deadline)
+    {
+        snapshot=rt.getDownloadSnapshot("test-vision");
+        if(snapshot.has_value()&&snapshot->bytesDownloaded>=static_cast<int64_t>(modelBytes.size())
+            &&snapshot->totalBytes==static_cast<int64_t>(modelBytes.size()+mmprojBytes.size()))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    releaseMmproj=true;
+    ASSERT_TRUE(snapshot.has_value());
+    EXPECT_EQ(snapshot->bytesDownloaded, static_cast<int64_t>(modelBytes.size()));
+    EXPECT_EQ(snapshot->totalBytes, static_cast<int64_t>(modelBytes.size()+mmprojBytes.size()));
+    EXPECT_LT(snapshot->percentComplete, 100.0f);
+
+    deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+    while(std::chrono::steady_clock::now()<deadline)
+    {
+        std::optional<LoadedModel> state=rt.getModelState("test-vision");
+        if(state.has_value()&&state->state==ModelState::Unloaded)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    std::optional<LoadedModel> state=rt.getModelState("test-vision");
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->state, ModelState::Unloaded);
+    EXPECT_TRUE(std::filesystem::exists("rt_test_models_vision/test-vision-q4.gguf"));
+    EXPECT_TRUE(std::filesystem::exists("rt_test_models_vision/mmproj-test-vision.gguf"));
+
+    // with both on disk, nothing is left to download
+    EXPECT_EQ(rt.downloadModel("test-vision", "Q4_K_M"), ErrorCode::Success);
+
+    // the projector missing alone is a download of the variant
+    std::filesystem::remove("rt_test_models_vision/mmproj-test-vision.gguf");
+    EXPECT_EQ(rt.downloadModel("test-vision", "Q4_K_M"), ErrorCode::ModelDownloading);
+}
+
+TEST_F(ModelRuntimeTest, LoraAdaptersDownloadWithTheVariantAndAreStoredWithIt)
+{
+    const std::string modelBytes(4096, 'm');
+    const std::string loraBytes(3072, 'l');
+
+    // the adapter's body waits, so its progress can be read meanwhile
+    std::atomic<bool> releaseLora{false};
+    httplib::Server server;
+    server.Get("/model.gguf", [&](const httplib::Request &, httplib::Response &res)
+    {
+        res.set_content(modelBytes, "application/octet-stream");
+    });
+    server.Get("/lora.gguf", [&](const httplib::Request &, httplib::Response &res)
+    {
+        res.set_content_provider(loraBytes.size(), "application/octet-stream",
+            [&](size_t offset, size_t length, httplib::DataSink &sink)
+            {
+                while(!releaseLora)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                sink.write(loraBytes.data()+offset, length);
+                return true;
+            });
+    });
+    int port=server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    std::thread serverThread([&]() { server.listen_after_bind(); });
+    server.wait_until_ready();
+
+    struct Cleanup {
+        httplib::Server &server;
+        std::thread &thread;
+        std::atomic<bool> &release;
+        ~Cleanup()
+        {
+            release=true;
+            ModelRuntime::reset();
+            server.stop();
+            thread.join();
+            std::filesystem::remove_all("rt_test_models_lora");
+        }
+    } cleanup{server, serverThread, releaseLora};
+
+    const std::string base="http://127.0.0.1:"+std::to_string(port);
+    std::ofstream config("rt_config/models/lora_model.json");
+    config<<R"({"models": [{
+        "model": "test-lora",
+        "provider": "llama",
+        "lora_adapters": [{"name": "style", "download": {"url": ")"<<base<<R"(/lora.gguf", "filename": "test-lora-style.gguf"}, "file_size_mb": 1, "scale": 0.5}],
+        "variants": [{
+            "quantization": "Q4_K_M",
+            "file_size_mb": 1,
+            "download": {"url": ")"<<base<<R"(/model.gguf", "filename": "test-lora-q4.gguf"}
+        }]
+    }]})";
+    config.close();
+
+    ModelManager::reset();
+    ModelManager::instance().initialize({"rt_config"});
+    ModelRuntime::reset();
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    std::filesystem::remove_all("rt_test_models_lora");
+    std::filesystem::create_directories("rt_test_models_lora");
+    StorageManager::instance().initialize("rt_test_models_lora");
+    StorageManager::instance().setStorageLimit(static_cast<int64_t>(10)*1024*1024*1024);
+    rt.setModelsDir("rt_test_models_lora");
+
+    ASSERT_EQ(rt.downloadModel("test-lora", "Q4_K_M"), ErrorCode::ModelDownloading);
+
+    std::optional<DownloadProgressSnapshot> snapshot;
+    std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+    while(std::chrono::steady_clock::now()<deadline)
+    {
+        snapshot=rt.getDownloadSnapshot("test-lora");
+        if(snapshot.has_value()&&snapshot->bytesDownloaded>=static_cast<int64_t>(modelBytes.size())
+            &&snapshot->totalBytes==static_cast<int64_t>(modelBytes.size()+loraBytes.size()))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    releaseLora=true;
+    ASSERT_TRUE(snapshot.has_value());
+    EXPECT_EQ(snapshot->bytesDownloaded, static_cast<int64_t>(modelBytes.size()));
+    EXPECT_EQ(snapshot->totalBytes, static_cast<int64_t>(modelBytes.size()+loraBytes.size()));
+
+    deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+    while(std::chrono::steady_clock::now()<deadline)
+    {
+        std::optional<LoadedModel> state=rt.getModelState("test-lora");
+        if(state.has_value()&&state->state==ModelState::Unloaded)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(std::filesystem::exists("rt_test_models_lora/test-lora-style.gguf"));
+
+    std::optional<DownloadedModelFile> stored=StorageManager::instance().getVariantStats("test-lora", "Q4_K_M");
+    ASSERT_TRUE(stored.has_value());
+    EXPECT_EQ(stored->additionalFiles, std::vector<std::string>{"test-lora-style.gguf"});
+    EXPECT_EQ(stored->fileSizeBytes, static_cast<int64_t>(modelBytes.size()+loraBytes.size()));
+
+    // the adapter missing alone is a download of the variant
+    std::filesystem::remove("rt_test_models_lora/test-lora-style.gguf");
+    EXPECT_EQ(rt.downloadModel("test-lora", "Q4_K_M"), ErrorCode::ModelDownloading);
+}
+
+TEST(LoraScales, ARequestListSetsItsAdaptersAndLeavesTheRestAtZero)
+{
+    std::vector<LoadedLora> loras(3);
+    for(size_t i=0; i<loras.size(); ++i)
+    {
+        loras[i].scale=1.0f;
+        loras[i].adapter=reinterpret_cast<llama_adapter_lora *>(0x1000*(i+1));
+    }
+
+    std::vector<float> scales;
+    std::string error;
+    ASSERT_TRUE(resolveLoraScales(loras, {{2, 0.5}}, scales, error))<<error;
+    EXPECT_EQ(scales, (std::vector<float>{0.0f, 0.0f, 0.5f}));
+
+    // adapters at 0 are not in the set a decode applies
+    LoraSet set=loraSet(loras, scales);
+    ASSERT_EQ(set.adapters.size(), 1u);
+    EXPECT_EQ(set.adapters[0], loras[2].adapter);
+    EXPECT_EQ(set.scales, std::vector<float>{0.5f});
+    EXPECT_TRUE(loraSet(loras, {0.0f, 0.0f, 0.0f})==LoraSet());
+    EXPECT_TRUE(loraSet(loras, {1.0f, 0.0f, 0.5f})!=loraSet(loras, {1.0f, 0.0f, 0.25f}));
+
+    EXPECT_FALSE(resolveLoraScales(loras, {{3, 1.0}}, scales, error));
+    EXPECT_NE(error.find("lora id 3 is not an adapter of the model (ids 0 to 2)"), std::string::npos)<<error;
+    EXPECT_FALSE(resolveLoraScales({}, {{0, 1.0}}, scales, error));
+    EXPECT_NE(error.find("it has none"), std::string::npos)<<error;
+}
+
+// A model whose speculative block names a draft model: the draft model's
+// files download with the model's, whichever of them is missing.
+TEST_F(ModelRuntimeTest, TheDraftModelDownloadsWithTheModel)
+{
+    const std::string targetBytes(4096, 't');
+    const std::string draftBytes(2048, 'd');
+    httplib::Server server;
+    server.Get("/target.gguf", [&](const httplib::Request &, httplib::Response &res)
+    {
+        res.set_content(targetBytes, "application/octet-stream");
+    });
+    server.Get("/draft.gguf", [&](const httplib::Request &, httplib::Response &res)
+    {
+        res.set_content(draftBytes, "application/octet-stream");
+    });
+    int port=server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    std::thread serverThread([&]() { server.listen_after_bind(); });
+    server.wait_until_ready();
+
+    struct Cleanup {
+        httplib::Server &server;
+        std::thread &thread;
+        ~Cleanup()
+        {
+            ModelRuntime::reset();
+            server.stop();
+            thread.join();
+            std::filesystem::remove_all("rt_test_models_draft");
+        }
+    } cleanup{server, serverThread};
+
+    const std::string base="http://127.0.0.1:"+std::to_string(port);
+    std::ofstream config("rt_config/models/draft_models.json");
+    config<<R"({"models": [{
+        "model": "test-target",
+        "provider": "llama",
+        "runtime_options": {"speculative": {"types": ["draft"], "draft_model": "test-draft"}},
+        "variants": [{
+            "quantization": "Q8_0",
+            "file_size_mb": 1,
+            "download": {"url": ")"<<base<<R"(/target.gguf", "filename": "test-target-q8.gguf"}
+        }]
+    }, {
+        "model": "test-draft",
+        "provider": "llama",
+        "variants": [{
+            "quantization": "Q8_0",
+            "file_size_mb": 1,
+            "download": {"url": ")"<<base<<R"(/draft.gguf", "filename": "test-draft-q8.gguf"}
+        }]
+    }]})";
+    config.close();
+
+    ModelManager::reset();
+    ModelManager::instance().initialize({"rt_config"});
+    ModelRuntime::reset();
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    std::filesystem::remove_all("rt_test_models_draft");
+    std::filesystem::create_directories("rt_test_models_draft");
+    StorageManager::instance().initialize("rt_test_models_draft");
+    StorageManager::instance().setStorageLimit(static_cast<int64_t>(10)*1024*1024*1024);
+    rt.setModelsDir("rt_test_models_draft");
+
+    auto waitUnloaded=[&rt]()
+    {
+        std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+        while(std::chrono::steady_clock::now()<deadline)
+        {
+            std::optional<LoadedModel> state=rt.getModelState("test-target");
+            if(state.has_value()&&state->state!=ModelState::Downloading)
+                return state->state;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return ModelState::Downloading;
+    };
+
+    ASSERT_EQ(rt.downloadModel("test-target", "Q8_0"), ErrorCode::ModelDownloading);
+    EXPECT_EQ(waitUnloaded(), ModelState::Unloaded);
+    EXPECT_TRUE(std::filesystem::exists("rt_test_models_draft/test-target-q8.gguf"));
+    EXPECT_TRUE(std::filesystem::exists("rt_test_models_draft/test-draft-q8.gguf"));
+    EXPECT_FALSE(StorageManager::instance().getModelStats("test-draft").empty());
+
+    // the model on disk without its draft model: a load downloads the draft model first
+    std::filesystem::remove("rt_test_models_draft/test-draft-q8.gguf");
+    EXPECT_EQ(rt.loadModel("test-target", "Q8_0"), ErrorCode::ModelDownloading);
+    EXPECT_EQ(waitUnloaded(), ModelState::Unloaded);
+    EXPECT_TRUE(std::filesystem::exists("rt_test_models_draft/test-draft-q8.gguf"));
+}
+
+// A draft model that is not a usable config fails the load, with the reason.
+TEST_F(ModelRuntimeTest, AnUnknownDraftModelFailsTheLoad)
+{
+    std::ofstream config("rt_config/models/draft_missing.json");
+    config<<R"({"models": [{
+        "model": "test-target-nodraft",
+        "provider": "llama",
+        "runtime_options": {"speculative": {"types": ["draft"], "draft_model": "no-such-model"}},
+        "variants": [{
+            "quantization": "Q8_0",
+            "file_size_mb": 1,
+            "download": {"url": "http://localhost:99999/fake.gguf", "filename": "test-target-nodraft.gguf"}
+        }]
+    }]})";
+    config.close();
+    ModelManager::reset();
+    ModelManager::instance().initialize({"rt_config"});
+    ModelRuntime::reset();
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    EXPECT_EQ(rt.loadModel("test-target-nodraft", "Q8_0"), ErrorCode::ModelLoadError);
+    LoadErrorDetail error=rt.getLastLoadError();
+    EXPECT_EQ(error.reason, LoadFailureReason::UnsupportedOption);
+    EXPECT_EQ(error.summary, "speculative.draft_model 'no-such-model' is not a model config");
+    EXPECT_FALSE(rt.getModelState("test-target-nodraft").has_value());
 }
 
 } // namespace arbiterAI

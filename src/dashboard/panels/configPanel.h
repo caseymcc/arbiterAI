@@ -10,6 +10,7 @@
 #include <gweni/controls/comboBox.h>
 #include <gweni/controls/horizontalSlider.h>
 #include <gweni/controls/scrollControl.h>
+#include <gweni/controls/textBox.h>
 
 #include <nlohmann/json.hpp>
 
@@ -32,6 +33,10 @@ struct StartupModel {
     nlohmann::json runtimeOptions=nlohmann::json::object();
     std::vector<int> devices;
     std::string apiFormat;
+    /// the model's lora_adapters, from its startup option; saved to the
+    /// model config (not the startup entry) once edited
+    nlohmann::json loraAdapters=nlohmann::json::array();
+    bool loraEdited=false;
     /// the panel's handle for the entry while it is edited; not saved
     uint64_t id=0;
 
@@ -51,21 +56,25 @@ struct ContextFit {
 ContextFit contextFit(const nlohmann::json &option, double vramMb);
 
 /// The Config tab (the old Configuration page): the startup models, each with
-/// its model and variant, context size, compute devices, API format and
-/// runtime options (KV cache types, flash attention, no host-visible VRAM),
-/// saved to /api/server/config and loaded at once; the VRAM overrides; and
+/// its model and variant, context size, compute devices, API format, LoRA
+/// adapters (the model config's lora_adapters and their default scales) and
+/// runtime options (one row per option of /api/runtime-options), saved to
+/// /api/server/config and loaded at once; the VRAM overrides; and
 /// the update settings (UpdateSettings).
 /// It loads once (load()) and is not polled, so edits are never overwritten.
 class ConfigPanel {
 public:
     ConfigPanel(gweni::controls::Base *page, DataSource &data);
 
-    /// /api/server/config, /api/hardware and the vulkan and cuda startup
-    /// options; again until the config arrives (a server restarting)
+    /// /api/server/config, /api/hardware, the vulkan and cuda startup options
+    /// and /api/runtime-options; again until the config and the runtime
+    /// options catalog arrive (a server restarting)
     void load();
-    bool loaded() const { return m_loaded; }
+    bool loaded() const { return m_loaded && m_catalogLoaded; }
 
     void updateConfig(const nlohmann::json &config);
+    /// a /api/runtime-options reply: the runtime option rows of every entry
+    void updateCatalog(const nlohmann::json &catalog);
     void updateHardware(const nlohmann::json &hardware);
     /// a /api/server/startup-options reply, merged into the model list:
     /// Vulkan's entry wins for a model and variant both accelerators offer
@@ -74,8 +83,10 @@ public:
     void addModel();
     /// the model is unloaded and the config saved without it
     void removeModel(size_t index);
-    /// PUT /api/models/config (api_format), PUT /api/server/config, then
-    /// POST /api/models/<model>/load; each step's outcome in the entry's status
+    /// PUT /api/models/config (api_format); with edited adapters, the model's
+    /// config (GET /api/models/config/<model>) with them, PUT back; PUT
+    /// /api/server/config, then POST /api/models/<model>/load; each step's
+    /// outcome in the entry's status
     void saveAndLoad(size_t index);
     /// the edited entries as PUT /api/server/config takes them
     nlohmann::json configBody() const;
@@ -84,12 +95,20 @@ public:
     void setContextSize(size_t index, int contextSize);
     void setDevice(size_t index, int gpu, bool on);
     void setApiFormat(size_t index, const std::string &format);
-    /// \p option kv_cache_type_k, kv_cache_type_v, flash_attn or
-    /// vulkan_no_host_visible_vram; \p value "" (default), a type, "true" or "false"
-    void setRuntimeOption(size_t index, const std::string &option, const std::string &value);
+    /// \p option a catalog option; \p value "" (default: the key is removed) or
+    /// the value as text, stored as the catalog's type. \return why \p value
+    /// is not valid ("a whole number"), empty when it was stored
+    std::string setRuntimeOption(size_t index, const std::string &option, const std::string &value);
+    /// a new adapter (scale 1) at the end of the entry's list
+    void addLoraAdapter(size_t index);
+    void removeLoraAdapter(size_t index, size_t adapter);
+    /// \p field "name", "filename", "url" or "scale" of an adapter. \return
+    /// why \p value is not valid ("a number"), empty when it was stored
+    std::string setLoraField(size_t index, size_t adapter, const std::string &field, const std::string &value);
 
     const std::vector<StartupModel> &models() const { return m_models; }
     const std::vector<nlohmann::json> &options() const { return m_options; }
+    const std::vector<nlohmann::json> &catalog() const { return m_catalog; }
     const std::string &message() const { return m_message->getText(); }
 
     /// the controls of an entry, as built for it
@@ -107,11 +126,21 @@ public:
         std::vector<gweni::controls::CheckBoxWithLabel *> devices;
         gweni::controls::Label *noDevices=nullptr;
         gweni::controls::ComboBox *apiFormat=nullptr;
-        gweni::controls::ComboBox *kvk=nullptr;
-        gweni::controls::ComboBox *kvv=nullptr;
-        gweni::controls::ComboBox *flashAttn=nullptr;
-        gweni::controls::ComboBox *noHostVisible=nullptr;
-        gweni::controls::ComboBox *reasoningBudget=nullptr;
+        /// the runtime option rows by option name: a combo for booleans, value
+        /// lists and presets, a text box for the rest
+        std::map<std::string, gweni::controls::ComboBox *> runtimeChoices;
+        std::map<std::string, gweni::controls::TextBox *> runtimeFields;
+        /// "Loading..." or why the catalog is missing; null with the rows
+        gweni::controls::Label *runtimeNote=nullptr;
+        struct LoraRow {
+            gweni::controls::TextBox *name=nullptr;
+            gweni::controls::TextBox *filename=nullptr;
+            gweni::controls::TextBox *url=nullptr;
+            gweni::controls::TextBox *scale=nullptr;
+            gweni::controls::Button *remove=nullptr;
+        };
+        std::vector<LoraRow> lora;
+        gweni::controls::Button *addLora=nullptr;
     };
     const std::vector<Entry> &entries() const { return m_entries; }
     gweni::controls::Button *addButton() const { return m_add; }
@@ -128,6 +157,13 @@ public:
 
 private:
     const nlohmann::json *findOption(const std::string &model, const std::string &variant) const;
+    const nlohmann::json *findCatalogOption(const std::string &name) const;
+    /// the row of catalog \p option for entry \p index; \return its height
+    int addRuntimeRow(Entry &view, size_t index, const nlohmann::json &option);
+    /// the entry's LoRA adapter rows and their add button; \return their height
+    int addLoraRows(Entry &view, size_t index);
+    /// the edited adapters into the model's config; \p done with the outcome
+    void saveLora(const StartupModel &entry, std::function<void(bool ok, const std::string &error)> done);
     /// the devices' VRAM, or every GPU's with none chosen
     double devicesVram(const StartupModel &entry) const;
     void renderModels();
@@ -171,6 +207,11 @@ private:
     std::vector<nlohmann::json> m_options;
     /// each accelerator's options, as its reply gave them
     std::map<std::string, nlohmann::json> m_optionReplies;
+    /// /api/runtime-options' runtime_options, in its order
+    std::vector<nlohmann::json> m_catalog;
+    std::string m_catalogError;
+    bool m_catalogLoaded=false;
+    bool m_catalogLoading=false;
     nlohmann::json m_gpus=nlohmann::json::array();
     std::vector<GpuRow> m_gpuRows;
     int m_listHeight=0;

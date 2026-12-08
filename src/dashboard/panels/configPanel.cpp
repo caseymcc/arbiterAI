@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <sstream>
 
 namespace arbiterAI
 {
@@ -14,7 +16,14 @@ namespace
 
 const int RowHeight=24;
 const int LabelHeight=18;
-const char *KvTypes[]={"f16", "q8_0", "q4_0"};
+/// integer options shown as presets rather than typed; a saved value that is
+/// no preset shows as its own item, with the unit
+struct Presets {
+    std::vector<std::pair<std::string, std::string>> items;
+    std::string unit;
+};
+const std::map<std::string, Presets> IntegerPresets={
+    {"reasoning_budget", {{{"Off", "0"}, {"1K", "1024"}, {"4K", "4096"}, {"8K", "8192"}, {"16K", "16384"}}, " tokens"}}};
 
 std::string modelKey(const std::string &model, const std::string &variant)
 {
@@ -66,7 +75,24 @@ gweni::controls::ComboBox *addChoice(gweni::controls::Base *parent, const std::s
     return combo;
 }
 
-std::string boolOption(const nlohmann::json &options, const char *key)
+/// "name  [text box]" docked at the top of \p parent
+gweni::controls::TextBox *addField(gweni::controls::Base *parent, const std::string &name, const std::string &value, int labelWidth=170)
+{
+    gweni::controls::Base *row=parent->newChild<gweni::controls::Base>();
+    row->setDock(gweni::DockPosition::Top);
+    row->setHeight(RowHeight);
+    row->setMargin(gweni::Margin(0, 1, 0, 1));
+    gweni::controls::Label *label=row->newChild<gweni::controls::Label>();
+    label->setText(name);
+    label->setDock(gweni::DockPosition::Left);
+    fixWidth(label, labelWidth);
+    gweni::controls::TextBox *field=row->newChild<gweni::controls::TextBox>();
+    field->setDock(gweni::DockPosition::Center);
+    field->setText(value);
+    return field;
+}
+
+std::string boolOption(const nlohmann::json &options, const std::string &key)
 {
     if(!options.is_object() || !options.contains(key) || !options[key].is_boolean())
         return std::string();
@@ -74,11 +100,160 @@ std::string boolOption(const nlohmann::json &options, const char *key)
 }
 
 /// an integer option as the combo item name it selects; empty when unset
-std::string intOption(const nlohmann::json &options, const char *key)
+std::string intOption(const nlohmann::json &options, const std::string &key)
 {
     if(!options.is_object() || !options.contains(key) || !options[key].is_number_integer())
         return std::string();
     return std::to_string(options[key].get<int>());
+}
+
+/// \p value without trailing zeros: 3, 0.75
+std::string formatNumber(double value)
+{
+    std::ostringstream out;
+    out<<value;
+    return out.str();
+}
+
+/// a list of strings as a row shows it: ";"-separated, a newline as \n
+std::string stringListText(const nlohmann::json &value)
+{
+    std::string list;
+    for(const nlohmann::json &item:value)
+    {
+        std::string text=item.is_string()?item.get<std::string>():item.dump();
+        std::string escaped;
+        for(char c:text)
+            escaped+=c=='\n'?std::string("\\n"):std::string(1, c);
+        list+=(list.empty()?"":";")+escaped;
+    }
+    return list;
+}
+
+/// \p text as strings separated by ";", \n as a newline; false when it holds none
+bool stringList(const std::string &text, std::vector<std::string> &values)
+{
+    values.clear();
+    std::string item;
+    std::istringstream in(text);
+    while(std::getline(in, item, ';'))
+    {
+        std::string unescaped;
+        for(size_t i=0; i<item.size(); ++i)
+        {
+            if(item[i]=='\\' && i+1<item.size() && item[i+1]=='n')
+            {
+                unescaped+='\n';
+                ++i;
+            }
+            else
+                unescaped+=item[i];
+        }
+        if(!unescaped.empty())
+            values.push_back(unescaped);
+    }
+    return !values.empty();
+}
+
+/// the object of \p options that holds \p option: its "group" object (the
+/// sampling options' "sampling"), else \p options itself
+const nlohmann::json &optionGroup(const nlohmann::json &options, const nlohmann::json &option)
+{
+    static const nlohmann::json empty=nlohmann::json::object();
+    const std::string group=text(option, "group");
+    if(group.empty())
+        return options;
+    if(!options.is_object() || !options.contains(group))
+        return empty;
+    return options[group];
+}
+
+/// the header above the rows of the options of \p group
+std::string groupHeader(const std::string &group)
+{
+    if(group=="sampling")
+        return "Sampling (defaults of a request's fields)";
+    if(group=="speculative")
+        return "Speculative Decoding";
+    if(group.empty())
+        return "Runtime Options";
+    return group;
+}
+
+/// a saved option as the text a row shows; empty when unset
+std::string optionText(const nlohmann::json &options, const std::string &key)
+{
+    if(!options.is_object() || !options.contains(key))
+        return std::string();
+    const nlohmann::json &value=options[key];
+    if(value.is_string())
+        return value.get<std::string>();
+    if(value.is_boolean())
+        return value.get<bool>()?"true":"false";
+    if(value.is_array() && !value.empty() && value[0].is_string())
+        return stringListText(value);
+    if(value.is_array())
+    {
+        std::string list;
+        for(const nlohmann::json &item:value)
+            list+=(list.empty()?"":",")+formatNumber(item.is_number()?item.get<double>():0.0);
+        return list;
+    }
+    if(value.is_number_float())
+        return formatNumber(value.get<double>());
+    return value.dump();
+}
+
+/// "Default", with the catalog's default when it has one
+std::string defaultLabel(const nlohmann::json &option)
+{
+    if(!option.contains("default") || option["default"].is_null())
+        return "Default";
+    const nlohmann::json &value=option["default"];
+    if(value.is_boolean())
+        return std::string("Default (")+(value.get<bool>()?"Enabled":"Disabled")+")";
+    if(value.is_array() && !value.empty() && value[0].is_string())
+        return "Default ("+stringListText(value)+")";
+    if(value.is_number_float())
+        return "Default ("+formatNumber(value.get<double>())+")";
+    return "Default ("+(value.is_string()?value.get<std::string>():value.dump())+")";
+}
+
+/// \p text as numbers separated by "," or "/" (llama.cpp's -ts); false for
+/// anything else
+bool numberList(const std::string &text, std::vector<double> &values)
+{
+    values.clear();
+    std::string item;
+    std::istringstream in(text);
+    while(std::getline(in, item, ','))
+    {
+        std::istringstream parts(item);
+        std::string part;
+        while(std::getline(parts, part, '/'))
+        {
+            part.erase(0, part.find_first_not_of(' '));
+            part.erase(part.find_last_not_of(' ')+1);
+            char *end=nullptr;
+            const double value=std::strtod(part.c_str(), &end);
+            if(part.empty() || *end!='\0')
+                return false;
+            values.push_back(value);
+        }
+    }
+    return !values.empty();
+}
+
+/// \p text as a whole number; false for anything else
+bool integerValue(const std::string &text, long long &value)
+{
+    if(text.empty() || text.size()>10)
+        return false;
+    const size_t digits=text[0]=='-'?1:0;
+    if(digits==text.size() || text.find_first_not_of("0123456789", digits)!=std::string::npos)
+        return false;
+    value=std::stoll(text);
+    return true;
 }
 
 std::string selectedName(gweni::controls::ComboBox *combo)
@@ -198,7 +373,22 @@ ConfigPanel::ConfigPanel(gweni::controls::Base *page, DataSource &data):
 
 void ConfigPanel::load()
 {
-    if(m_loading)
+    if(!m_catalogLoaded && !m_catalogLoading)
+    {
+        m_catalogLoading=true;
+        m_data.getJson("/api/runtime-options", [this](const Response &response)
+        {
+            m_catalogLoading=false;
+            if(!response.ok)
+            {
+                m_catalogError=response.error;
+                renderModels();
+                return;
+            }
+            updateCatalog(response.json);
+        });
+    }
+    if(m_loaded || m_loading)
         return;
     m_loading=true;
 
@@ -248,6 +438,31 @@ void ConfigPanel::updateConfig(const nlohmann::json &config)
     if(config.contains("updates"))
         m_updates->updateConfig(config["updates"]);
     renderModels();
+}
+
+void ConfigPanel::updateCatalog(const nlohmann::json &catalog)
+{
+    if(!catalog.is_object() || !catalog.contains("runtime_options") || !catalog["runtime_options"].is_array())
+        return;
+    m_catalog.clear();
+    for(const nlohmann::json &option:catalog["runtime_options"])
+    {
+        if(option.is_object() && !text(option, "name").empty())
+            m_catalog.push_back(option);
+    }
+    m_catalogLoaded=true;
+    m_catalogError.clear();
+    renderModels();
+}
+
+const nlohmann::json *ConfigPanel::findCatalogOption(const std::string &name) const
+{
+    for(const nlohmann::json &option:m_catalog)
+    {
+        if(text(option, "name")==name)
+            return &option;
+    }
+    return nullptr;
 }
 
 void ConfigPanel::addEntry(StartupModel entry)
@@ -402,7 +617,7 @@ void ConfigPanel::saveAndLoad(size_t index)
     };
 
     // the catalog's api_format first (its outcome is not checked, as before)
-    m_data.putJson("/api/models/config", {{"model", entry.model}, {"api_format", entry.apiFormat}}, [this, entry, id, finish](const Response &)
+    auto saveConfig=[this, entry, id, finish]()
     {
         saveAll([this, entry, id, finish](bool ok, const std::string &error)
         {
@@ -423,6 +638,51 @@ void ConfigPanel::saveAndLoad(size_t index)
                 else
                     finish("Model loaded successfully.", palette::good);
             });
+        });
+    };
+    m_data.putJson("/api/models/config", {{"model", entry.model}, {"api_format", entry.apiFormat}}, [this, entry, finish, saveConfig](const Response &)
+    {
+        if(!entry.loraEdited)
+        {
+            saveConfig();
+            return;
+        }
+        saveLora(entry, [finish, saveConfig](bool ok, const std::string &error)
+        {
+            if(ok)
+                saveConfig();
+            else
+                finish("Failed to save the LoRA adapters: "+error, palette::bad);
+        });
+    });
+}
+
+void ConfigPanel::saveLora(const StartupModel &entry, std::function<void(bool ok, const std::string &error)> done)
+{
+    for(size_t i=0; i<entry.loraAdapters.size(); ++i)
+    {
+        const nlohmann::json &lora=entry.loraAdapters[i];
+        if(!lora.contains("download") || text(lora["download"], "filename").empty())
+        {
+            done(false, "adapter "+std::to_string(i)+" has no file name");
+            return;
+        }
+    }
+    // the whole config back with the new list, as the server validates a whole entry
+    const nlohmann::json adapters=entry.loraAdapters;
+    m_data.getJson("/api/models/config/"+urlEncode(entry.model), [this, adapters, done](const Response &response)
+    {
+        if(!response.ok || !response.json.is_object())
+        {
+            done(false, response.error.empty()?"the model's config is unavailable":response.error);
+            return;
+        }
+        nlohmann::json config=response.json;
+        // an empty list is sent too: a config without the field keeps its old adapters
+        config["lora_adapters"]=adapters.is_array()?adapters:nlohmann::json::array();
+        m_data.putJson("/api/models/config", config, [done](const Response &saved)
+        {
+            done(saved.ok, saved.error);
         });
     });
 }
@@ -445,6 +705,10 @@ void ConfigPanel::selectModel(size_t index, const std::string &model, const std:
     {
         entry.apiFormat.clear();
     }
+    const nlohmann::json *chosen=findOption(model, variant);
+    entry.loraAdapters=chosen && chosen->contains("lora_adapters") && (*chosen)["lora_adapters"].is_array()
+        ?(*chosen)["lora_adapters"]:nlohmann::json::array();
+    entry.loraEdited=false;
     renderModels();
 }
 
@@ -480,21 +744,140 @@ void ConfigPanel::setApiFormat(size_t index, const std::string &format)
         m_models[index].apiFormat=format;
 }
 
-void ConfigPanel::setRuntimeOption(size_t index, const std::string &option, const std::string &value)
+void ConfigPanel::addLoraAdapter(size_t index)
 {
     if(index>=m_models.size())
         return;
-    nlohmann::json &options=m_models[index].runtimeOptions;
-    if(!options.is_object())
-        options=nlohmann::json::object();
-    if(value.empty())
-        options.erase(option);
-    else if(value=="true" || value=="false")
-        options[option]=value=="true";
-    else if(std::all_of(value.begin(), value.end(), [](char c) { return c>='0' && c<='9'; }))
-        options[option]=std::stoi(value);
+    m_models[index].loraAdapters.push_back({{"name", ""}, {"download", {{"url", ""}, {"filename", ""}}}, {"scale", 1.0}});
+    m_models[index].loraEdited=true;
+    renderModels();
+}
+
+void ConfigPanel::removeLoraAdapter(size_t index, size_t adapter)
+{
+    if(index>=m_models.size() || adapter>=m_models[index].loraAdapters.size())
+        return;
+    m_models[index].loraAdapters.erase(adapter);
+    m_models[index].loraEdited=true;
+    renderModels();
+}
+
+std::string ConfigPanel::setLoraField(size_t index, size_t adapter, const std::string &field, const std::string &value)
+{
+    if(index>=m_models.size() || adapter>=m_models[index].loraAdapters.size())
+        return "no such adapter";
+    nlohmann::json &lora=m_models[index].loraAdapters[adapter];
+    if(field=="scale")
+    {
+        char *end=nullptr;
+        const double parsed=std::strtod(value.c_str(), &end);
+        if(value.empty() || *end!='\0')
+            return "a number";
+        lora["scale"]=parsed;
+    }
+    else if(field=="name")
+    {
+        lora["name"]=value;
+    }
+    else if(field=="filename" || field=="url")
+    {
+        if(!lora.contains("download") || !lora["download"].is_object())
+            lora["download"]=nlohmann::json::object();
+        lora["download"][field]=value;
+    }
     else
+    {
+        return "not an adapter field";
+    }
+    m_models[index].loraEdited=true;
+    return std::string();
+}
+
+std::string ConfigPanel::setRuntimeOption(size_t index, const std::string &option, const std::string &value)
+{
+    if(index>=m_models.size())
+        return "no such entry";
+    const nlohmann::json *spec=findCatalogOption(option);
+    if(!spec)
+        return "not in the server's catalog";
+    nlohmann::json &runtimeOptions=m_models[index].runtimeOptions;
+    if(!runtimeOptions.is_object())
+        runtimeOptions=nlohmann::json::object();
+    const std::string group=text(*spec, "group");
+    if(!group.empty() && (!runtimeOptions.contains(group) || !runtimeOptions[group].is_object()))
+        runtimeOptions[group]=nlohmann::json::object();
+    nlohmann::json &options=group.empty()?runtimeOptions:runtimeOptions[group];
+    if(value.empty())
+    {
+        options.erase(option);
+        if(!group.empty() && options.empty())
+            runtimeOptions.erase(group);
+        return std::string();
+    }
+
+    const std::string type=text(*spec, "type");
+    if(type=="boolean")
+    {
+        if(value!="true" && value!="false")
+            return "true or false";
+        options[option]=value=="true";
+    }
+    else if(type=="integer")
+    {
+        long long parsed=0;
+        if(!integerValue(value, parsed))
+            return "a whole number";
+        if(spec->contains("minimum") && parsed<(*spec)["minimum"].get<long long>())
+            return "at least "+(*spec)["minimum"].dump();
+        if(spec->contains("maximum") && parsed>(*spec)["maximum"].get<long long>())
+            return "at most "+(*spec)["maximum"].dump();
+        options[option]=parsed;
+    }
+    else if(type=="number")
+    {
+        char *end=nullptr;
+        const double parsed=std::strtod(value.c_str(), &end);
+        if(*end!='\0')
+            return "a number";
+        if(spec->contains("minimum") && parsed<(*spec)["minimum"].get<double>())
+            return "at least "+(*spec)["minimum"].dump();
+        if(spec->contains("maximum") && parsed>(*spec)["maximum"].get<double>())
+            return "at most "+(*spec)["maximum"].dump();
+        options[option]=parsed;
+    }
+    else if(type=="array" && text(*spec, "items")=="string")
+    {
+        std::vector<std::string> strings;
+        if(!stringList(value, strings))
+            return "strings separated by ;";
+        if(spec->contains("valid_values") && (*spec)["valid_values"].is_array())
+        {
+            const nlohmann::json &valid=(*spec)["valid_values"];
+            for(const std::string &item:strings)
+            {
+                if(std::find(valid.begin(), valid.end(), item)==valid.end())
+                    return "names of "+stringListText(valid);
+            }
+        }
+        options[option]=strings;
+    }
+    else if(type=="array")
+    {
+        std::vector<double> numbers;
+        if(!numberList(value, numbers))
+            return "numbers separated by commas";
+        for(double number:numbers)
+        {
+            if(spec->contains("minimum") && number<(*spec)["minimum"].get<double>())
+                return "numbers of at least "+(*spec)["minimum"].dump();
+        }
+        options[option]=numbers;
+    }
+    else
+    {
         options[option]=value;
+    }
+    return std::string();
 }
 
 void ConfigPanel::setStatus(uint64_t id, const std::string &text, const gweni::Color &color)
@@ -606,12 +989,6 @@ void ConfigPanel::renderModels()
     std::vector<std::pair<std::string, std::string>> modelItems={{"-- Select Model --", modelKey("", "")}};
     for(const nlohmann::json &option:m_options)
         modelItems.push_back({modelLabel(text(option, "model"), text(option, "variant")), modelKey(text(option, "model"), text(option, "variant"))});
-    const std::vector<std::pair<std::string, std::string>> defaults={{"Default", ""}, {"Enabled", "true"}, {"Disabled", "false"}};
-    const std::vector<std::pair<std::string, std::string>> budgets={{"Default", ""}, {"Off", "0"}, {"1K", "1024"},
-        {"4K", "4096"}, {"8K", "8192"}, {"16K", "16384"}};
-    std::vector<std::pair<std::string, std::string>> kvTypes={{"Default", ""}};
-    for(const char *type:KvTypes)
-        kvTypes.push_back({type, type});
 
     for(size_t i=0; i<m_models.size(); ++i)
     {
@@ -706,7 +1083,7 @@ void ConfigPanel::renderModels()
             if(const nlohmann::json *option=findOption(entry.model, entry.variant))
                 m_models[i].apiFormat=text(*option, "api_format");
         }
-        view.apiFormat=addChoice(view.box, "API Format", {{"Standard (OpenAI)", ""}, {"Harmony (auto-convert to OpenAI)", "harmony"}}, entry.apiFormat);
+        view.apiFormat=addChoice(view.box, "API Format", {{"Standard (OpenAI)", ""}, {"Harmony (auto-convert to OpenAI)", "harmony"}, {"Think tags (<think> as reasoning)", "think_tags"}}, entry.apiFormat);
         view.apiFormat->onSelection.addCallback(view.apiFormat, [this, i](gweni::event::Handler &, gweni::event::Info)
         {
             setApiFormat(i, selectedName(m_entries[i].apiFormat));
@@ -714,32 +1091,26 @@ void ConfigPanel::renderModels()
         addLine(view.box, "Harmony: the server parses the model's channel tags and converts the output to the OpenAI format.", LabelHeight);
         height+=RowHeight+2+LabelHeight;
 
+        height+=addLoraRows(view, i);
+
         addLine(view.box, "Runtime Options", LabelHeight);
         height+=LabelHeight;
-        const nlohmann::json &options=entry.runtimeOptions;
-        view.kvk=addChoice(view.box, "KV Cache (K)", kvTypes, text(options, "kv_cache_type_k"));
-        view.kvv=addChoice(view.box, "KV Cache (V)", kvTypes, text(options, "kv_cache_type_v"));
-        view.flashAttn=addChoice(view.box, "Flash Attention", defaults, boolOption(options, "flash_attn"));
-        view.noHostVisible=addChoice(view.box, "No Host-Visible VRAM", defaults, boolOption(options, "vulkan_no_host_visible_vram"));
-        view.noHostVisible->setToolTipText("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM: skip the BAR-mapped heap, device-local memory only");
-        const std::string budget=intOption(options, "reasoning_budget");
-        std::vector<std::pair<std::string, std::string>> budgetItems=budgets;
-        // a saved value that is no preset (hand-edited) shows as itself and is kept
-        if(std::none_of(budgetItems.begin(), budgetItems.end(), [&budget](const auto &item) { return item.second==budget; }))
-            budgetItems.push_back({budget+" tokens", budget});
-        view.reasoningBudget=addChoice(view.box, "Reasoning Budget", budgetItems, budget);
-        view.reasoningBudget->setToolTipText("reasoning_budget: caps the <think> block at this many tokens, Off skips thinking; "
-            "<think> models only (ignored with Harmony), applies to a loaded model on Save & Load");
-        height+=5*(RowHeight+2);
-        const std::pair<gweni::controls::ComboBox *, const char *> runtime[]={{view.kvk, "kv_cache_type_k"},
-            {view.kvv, "kv_cache_type_v"}, {view.flashAttn, "flash_attn"}, {view.noHostVisible, "vulkan_no_host_visible_vram"},
-            {view.reasoningBudget, "reasoning_budget"}};
-        for(const auto &[combo, key]:runtime)
+        if(m_catalog.empty())
         {
-            combo->onSelection.addCallback(combo, [this, i, combo=combo, key=std::string(key)](gweni::event::Handler &, gweni::event::Info)
+            view.runtimeNote=addLine(view.box, m_catalogError.empty()?"Loading the runtime options...":
+                "The runtime options are unavailable: "+m_catalogError, LabelHeight, m_catalogError.empty()?palette::muted:palette::bad);
+            height+=LabelHeight;
+        }
+        std::string group;
+        for(const nlohmann::json &option:m_catalog)
+        {
+            if(text(option, "group")!=group)
             {
-                setRuntimeOption(i, key, selectedName(combo));
-            });
+                group=text(option, "group");
+                addLine(view.box, groupHeader(group), LabelHeight);
+                height+=LabelHeight;
+            }
+            height+=addRuntimeRow(view, i, option);
         }
 
         view.box->setHeight(height+16);
@@ -759,6 +1130,155 @@ void ConfigPanel::renderModels()
     m_list->setHeight(listHeight);
     m_listHeight=listHeight;
     layoutContent();
+}
+
+int ConfigPanel::addLoraRows(Entry &view, size_t index)
+{
+    StartupModel &entry=m_models[index];
+    const nlohmann::json *option=findOption(entry.model, entry.variant);
+    // local models only: an adapter is a llama.cpp file
+    if(!option || text(*option, "provider")!="llama")
+        return 0;
+    if(!entry.loraEdited)
+    {
+        entry.loraAdapters=option->contains("lora_adapters") && (*option)["lora_adapters"].is_array()
+            ?(*option)["lora_adapters"]:nlohmann::json::array();
+    }
+
+    gweni::controls::Base *header=view.box->newChild<gweni::controls::Base>();
+    header->setDock(gweni::DockPosition::Top);
+    header->setHeight(RowHeight);
+    header->setMargin(gweni::Margin(0, 4, 0, 1));
+    gweni::controls::Label *title=header->newChild<gweni::controls::Label>();
+    title->setText("LoRA Adapters (default scales; a request's lora field or the Overview's live scales override them)");
+    title->setTextColor(palette::muted);
+    title->setDock(gweni::DockPosition::Center);
+    view.addLora=header->newChild<gweni::controls::Button>();
+    view.addLora->setText("+ Add Adapter");
+    view.addLora->setDock(gweni::DockPosition::Right);
+    fixWidth(view.addLora, 110);
+    view.addLora->onPressCaller.addCallback(view.addLora, [this, index](gweni::event::Handler &, gweni::event::Info) { addLoraAdapter(index); });
+    int height=RowHeight+5;
+
+    if(entry.loraAdapters.empty())
+    {
+        addLine(view.box, "No LoRA adapters.", LabelHeight);
+        return height+LabelHeight;
+    }
+
+    for(size_t a=0; a<entry.loraAdapters.size(); ++a)
+    {
+        const nlohmann::json &lora=entry.loraAdapters[a];
+        const nlohmann::json download=lora.contains("download") && lora["download"].is_object()?lora["download"]:nlohmann::json::object();
+        Entry::LoraRow row;
+
+        gweni::controls::Base *top=view.box->newChild<gweni::controls::Base>();
+        top->setDock(gweni::DockPosition::Top);
+        top->setHeight(RowHeight);
+        top->setMargin(gweni::Margin(0, 1, 0, 1));
+        gweni::controls::Label *label=top->newChild<gweni::controls::Label>();
+        label->setText("Adapter id "+std::to_string(a));
+        label->setTextColor(palette::accent);
+        label->setDock(gweni::DockPosition::Left);
+        fixWidth(label, 170);
+        row.remove=top->newChild<gweni::controls::Button>();
+        row.remove->setText("Remove");
+        row.remove->setTextColor(palette::bad);
+        row.remove->setDock(gweni::DockPosition::Right);
+        fixWidth(row.remove, 80);
+        row.remove->onPressCaller.addCallback(row.remove, [this, index, a](gweni::event::Handler &, gweni::event::Info) { removeLoraAdapter(index, a); });
+        row.name=top->newChild<gweni::controls::TextBox>();
+        row.name->setDock(gweni::DockPosition::Center);
+        row.name->setMargin(gweni::Margin(0, 0, 6, 0));
+        row.name->setText(text(lora, "name"));
+        row.name->setPlaceholder("Name (default: the file name)");
+
+        row.filename=addField(view.box, "  File", text(download, "filename"));
+        row.filename->setPlaceholder("adapter.gguf, in the models directory");
+        row.url=addField(view.box, "  Download URL", text(download, "url"));
+        row.url->setPlaceholder("None: the file is provided locally");
+        row.scale=addField(view.box, "  Default Scale", formatNumber(lora.contains("scale") && lora["scale"].is_number()?lora["scale"].get<double>():1.0));
+        row.scale->setToolTipText("The scale requests apply the adapter at; 0 leaves it out.");
+
+        const std::vector<std::pair<std::string, gweni::controls::TextBox *>> fields={
+            {"name", row.name}, {"filename", row.filename}, {"url", row.url}, {"scale", row.scale}};
+        for(const auto &[field, box]:fields)
+        {
+            const gweni::Color normal=box->getTextColor();
+            gweni::controls::TextBox *target=box;
+            const std::string name=field;
+            box->onTextChangedCaller.addCallback(box, [this, index, a, target, name, normal](gweni::event::Handler &, gweni::event::Info)
+            {
+                const std::string error=setLoraField(index, a, name, target->getText());
+                target->setTextColor(error.empty()?normal:palette::bad);
+                target->setToolTipText(error.empty()?std::string():"The "+name+" must be "+error);
+            });
+        }
+        view.lora.push_back(row);
+        height+=4*(RowHeight+2);
+    }
+    return height;
+}
+
+int ConfigPanel::addRuntimeRow(Entry &view, size_t index, const nlohmann::json &option)
+{
+    const std::string name=text(option, "name");
+    const std::string type=text(option, "type");
+    const std::string label=text(option, "label").empty()?name:text(option, "label");
+    const std::string tip=name+": "+text(option, "description")+(text(option, "apply")=="live"?" Applies to a loaded model on Save & Load.":"");
+    const std::string saved=optionText(optionGroup(m_models[index].runtimeOptions, option), name);
+
+    std::vector<std::pair<std::string, std::string>> items;
+    std::string unit;
+    if(type=="boolean")
+    {
+        items={{defaultLabel(option), ""}, {"Enabled", "true"}, {"Disabled", "false"}};
+    }
+    else if(type=="string" && option.contains("valid_values") && option["valid_values"].is_array() && !option["valid_values"].empty())
+    {
+        items.push_back({defaultLabel(option), ""});
+        for(const nlohmann::json &value:option["valid_values"])
+        {
+            if(value.is_string())
+                items.push_back({value.get<std::string>(), value.get<std::string>()});
+        }
+    }
+    else if(type=="integer" && IntegerPresets.count(name))
+    {
+        items.push_back({defaultLabel(option), ""});
+        const Presets &presets=IntegerPresets.at(name);
+        items.insert(items.end(), presets.items.begin(), presets.items.end());
+        unit=presets.unit;
+    }
+
+    if(!items.empty())
+    {
+        // a saved value that is no item (hand-edited) shows as itself and is kept
+        if(std::none_of(items.begin(), items.end(), [&saved](const auto &item) { return item.second==saved; }))
+            items.push_back({saved+unit, saved});
+        gweni::controls::ComboBox *combo=addChoice(view.box, label, items, saved);
+        combo->setToolTipText(tip);
+        combo->onSelection.addCallback(combo, [this, index, combo, name](gweni::event::Handler &, gweni::event::Info)
+        {
+            setRuntimeOption(index, name, selectedName(combo));
+        });
+        view.runtimeChoices[name]=combo;
+        return RowHeight+2;
+    }
+
+    gweni::controls::TextBox *field=addField(view.box, label, saved);
+    field->setPlaceholder(defaultLabel(option));
+    field->setToolTipText(tip);
+    const gweni::Color normal=field->getTextColor();
+    field->onTextChangedCaller.addCallback(field, [this, index, field, name, label, tip, normal](gweni::event::Handler &, gweni::event::Info)
+    {
+        const std::string error=setRuntimeOption(index, name, field->getText());
+        // not saved until it is valid: the saved value stays
+        field->setTextColor(error.empty()?normal:palette::bad);
+        field->setToolTipText(error.empty()?tip:label+" must be "+error);
+    });
+    view.runtimeFields[name]=field;
+    return RowHeight+2;
 }
 
 void ConfigPanel::layoutContent()

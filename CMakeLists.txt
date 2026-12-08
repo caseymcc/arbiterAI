@@ -94,13 +94,11 @@ find_package(nlohmann_json_schema_validator CONFIG REQUIRED)
 find_package(cxxopts CONFIG REQUIRED)
 if(ARBITERAI_ENABLE_LLAMA)
     find_package(llama CONFIG REQUIRED)
-    # libmtmd (multimodal projector) ships with llama.cpp but is not part of the
-    # llama CMake export set, so locate the library and headers directly.
+    # libmtmd and llama-common are installed by our llama-cpp port but are not in
+    # llama's CMake export set. llama-common is private to arbiterAI: its headers
+    # must not appear in any public arbiterAI header.
     find_path(MTMD_INCLUDE_DIR NAMES mtmd.h REQUIRED)
     find_library(MTMD_LIBRARY NAMES mtmd REQUIRED)
-    # llama.cpp's common utility library, used for chat-template-driven format
-    # detection and response parsing (common_chat_*).  Private to arbiterAI:
-    # these headers must not appear in any public arbiterAI header.
     find_path(LLAMA_COMMON_INCLUDE_DIR NAMES chat.h PATH_SUFFIXES llama-common REQUIRED)
     find_library(LLAMA_COMMON_LIBRARY NAMES llama-common REQUIRED)
 endif()
@@ -151,8 +149,6 @@ set(arbiterai_src
     ./src/arbiterAI/arbiterAI.cpp
     ./src/arbiterAI/base64.h
     ./src/arbiterAI/base64.cpp
-    ./src/arbiterAI/thinkTags.h
-    ./src/arbiterAI/thinkTags.cpp
     ./src/arbiterAI/chatClient.h
     ./src/arbiterAI/chatClient.cpp
     ./src/arbiterAI/cacheManager.h
@@ -161,6 +157,8 @@ set(arbiterai_src
     ./src/arbiterAI/costManager.cpp
     ./src/arbiterAI/modelManager.h
     ./src/arbiterAI/modelManager.cpp
+    ./src/arbiterAI/runtimeOptions.h
+    ./src/arbiterAI/runtimeOptions.cpp
     ./src/arbiterAI/modelDownloader.h
     ./src/arbiterAI/modelDownloader.cpp
     ./src/arbiterAI/fileVerifier.h
@@ -194,18 +192,26 @@ set(arbiterai_src
     ./src/arbiterAI/providers/deepseek.cpp
     ./src/arbiterAI/providers/mock.h
     ./src/arbiterAI/providers/mock.cpp
-    ./src/arbiterAI/providers/reasoningBudget.h
-    ./src/arbiterAI/providers/reasoningBudget.cpp
+    ./src/arbiterAI/thinkTags.h
+    ./src/arbiterAI/thinkTags.cpp
    ./src/arbiterAI/providers/openrouter.h
    ./src/arbiterAI/providers/openrouter.cpp
 )
 
 if(ARBITERAI_ENABLE_LLAMA)
     list(APPEND arbiterai_src
-        ./src/arbiterAI/chatFormat.h
-        ./src/arbiterAI/chatFormat.cpp
         ./src/arbiterAI/modelRuntime.h
         ./src/arbiterAI/modelRuntime.cpp
+        ./src/arbiterAI/llamaParams.h
+        ./src/arbiterAI/llamaParams.cpp
+        ./src/arbiterAI/llamaSampler.h
+        ./src/arbiterAI/llamaSampler.cpp
+        ./src/arbiterAI/llamaSpeculative.h
+        ./src/arbiterAI/llamaSpeculative.cpp
+        ./src/arbiterAI/chatFormat.h
+        ./src/arbiterAI/chatFormat.cpp
+        ./src/arbiterAI/slotEngine.h
+        ./src/arbiterAI/slotEngine.cpp
         ./src/arbiterAI/inferenceScheduler.h
         ./src/arbiterAI/inferenceScheduler.cpp
         ./src/arbiterAI/providers/llama.h
@@ -256,14 +262,30 @@ if(ARBITERAI_ENABLE_SHERPA)
     )
 endif()
 
+# Embed the model config schema, so validation does not depend on the working directory
+set(MODEL_CONFIG_SCHEMA "${CMAKE_CURRENT_SOURCE_DIR}/schemas/model_config.schema.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${MODEL_CONFIG_SCHEMA}")
+file(READ "${MODEL_CONFIG_SCHEMA}" MODEL_CONFIG_SCHEMA_HEX HEX)
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," MODEL_CONFIG_SCHEMA_BYTES "${MODEL_CONFIG_SCHEMA_HEX}")
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/arbiterAI/modelConfigSchemaData.cpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/arbiterAI/modelConfigSchemaData.cpp"
+    @ONLY
+)
+list(APPEND arbiterai_src "${CMAKE_CURRENT_BINARY_DIR}/generated/arbiterAI/modelConfigSchemaData.cpp")
+
 if(ARBITERAI_ENABLE_LLAMA)
     # llama.cpp compiles its generated build-info into an OBJECT library, whose
     # objects never reach the installed libllama-common.a.  Supplying them from
     # a separate archive keeps the definitions out of libarbiterai.a, which the
-    # linker has already passed by the time it needs them.
-    add_library(arbiterai_llama_buildinfo STATIC ./src/arbiterAI/llamaBuildInfo.cpp)
+    # linker has already passed by the time it needs them.  libmtmd's helpers
+    # lack their SHA-256 function the same way.
+    add_library(arbiterai_llama_buildinfo STATIC
+        ./src/arbiterAI/llamaBuildInfo.cpp
+        ./src/arbiterAI/mtmdHash.cpp)
     target_include_directories(arbiterai_llama_buildinfo PRIVATE
         ${LLAMA_COMMON_INCLUDE_DIR}
+        ${PICOSHA2_INCLUDE_DIRS}
         ${CMAKE_CURRENT_BINARY_DIR}/generated)
     set_property(TARGET arbiterai_llama_buildinfo PROPERTY POSITION_INDEPENDENT_CODE ON)
 endif()
@@ -288,6 +310,7 @@ target_include_directories(arbiterai
 
 if(ARBITERAI_ENABLE_LLAMA)
     target_include_directories(arbiterai PUBLIC ${LLAMA_INCLUDE_DIRS})
+    target_include_directories(arbiterai PRIVATE ${LLAMA_COMMON_INCLUDE_DIR} ${MTMD_INCLUDE_DIR})
     target_compile_definitions(arbiterai PUBLIC ARBITERAI_ENABLE_LLAMA=1)
 endif()
 
@@ -297,10 +320,6 @@ endif()
 
 if(ARBITERAI_ENABLE_STABLE_DIFFUSION)
     target_compile_definitions(arbiterai PUBLIC ARBITERAI_ENABLE_STABLE_DIFFUSION=1)
-endif()
-
-if(ARBITERAI_ENABLE_LLAMA)
-    target_include_directories(arbiterai PRIVATE ${MTMD_INCLUDE_DIR} ${LLAMA_COMMON_INCLUDE_DIR})
 endif()
 
 if(ARBITERAI_ENABLE_VIBEVOICE)
@@ -326,6 +345,7 @@ target_link_libraries(arbiterai
     PUBLIC
         cpr::cpr
         nlohmann_json::nlohmann_json
+        # libmtmd is static and calls into llama and ggml, so it comes first
         $<$<BOOL:${ARBITERAI_ENABLE_LLAMA}>:${MTMD_LIBRARY}>
         $<$<BOOL:${ARBITERAI_ENABLE_LLAMA}>:${LLAMA_COMMON_LIBRARY}>
         # Must follow llama-common: it references these symbols, and a static
@@ -360,15 +380,15 @@ endif()
     add_executable(arbiterai_tests
         tests/main.cpp
         tests/modelManagerTests.cpp
+        tests/modelConfigSchemaTests.cpp
         tests/modelDownloaderTests.cpp
         tests/configDownloaderTests.cpp
         tests/arbiterAITests.cpp
-        tests/contentPartsTests.cpp
-        tests/thinkTagsTests.cpp
         tests/chatClientTests.cpp
         tests/providerTests.cpp
         tests/mockProviderTests.cpp
-        tests/reasoningBudgetTests.cpp
+        tests/thinkTagsTests.cpp
+        tests/runtimeOptionsTests.cpp
         tests/hardwareDetectorTests.cpp
         tests/telemetryCollectorTests.cpp
         tests/storageManagerTests.cpp
@@ -385,16 +405,24 @@ endif()
         tests/updateApplierTests.cpp
         tests/autoUpdateTests.cpp
         tests/processEndTests.cpp
+        tests/contentPartsTests.cpp
+        tests/chatRequestTests.cpp
         src/server/drainController.cpp
+        src/server/chatRequest.cpp
     )
 
     if(ARBITERAI_ENABLE_LLAMA)
         target_sources(arbiterai_tests PRIVATE
             tests/modelRuntimeTests.cpp
-            tests/llamaProviderTests.cpp
+            tests/llamaParamsTests.cpp
+            tests/llamaSamplerTests.cpp
             tests/chatFormatTests.cpp
+            tests/llamaProviderTests.cpp
+            tests/llamaVisionTests.cpp
             tests/inferenceSchedulerTests.cpp
         )
+        target_compile_definitions(arbiterai_tests PRIVATE
+            ARBITERAI_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     endif()
 
     if(ARBITERAI_ENABLE_WHISPER)
@@ -439,6 +467,7 @@ endif()
             GTest::gmock
             ZLIB::ZLIB
     )
+    target_compile_definitions(arbiterai_tests PRIVATE ARBITERAI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     target_include_directories(arbiterai_tests PRIVATE ${PICOSHA2_INCLUDE_DIRS})
     if(ARBITERAI_WEB_DASHBOARD)
         target_compile_definitions(arbiterai_tests PRIVATE
@@ -511,6 +540,8 @@ add_executable(arbiterAI-server
     src/server/main.cpp
     src/server/routes.h
     src/server/routes.cpp
+    src/server/chatRequest.h
+    src/server/chatRequest.cpp
     src/server/drainController.h
     src/server/drainController.cpp
 )

@@ -1,137 +1,207 @@
-#ifndef _ARBITERAI_CHATFORMAT_H_
-#define _ARBITERAI_CHATFORMAT_H_
+#ifndef _arbiterAI_chatFormat_h_
+#define _arbiterAI_chatFormat_h_
 
 #include "arbiterAI/arbiterAI.h"
 
+#include <llama.h>
+
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
-// Forward declaration for llama.cpp types
-struct llama_model;
+struct common_chat_templates;
+struct common_params_sampling;
+class common_chat_session;
 
 namespace arbiterAI
 {
 
-/// Result of splitting a model's raw output into its parts.
+/// A reply split into its parts.
 struct ChatParseResult {
-    std::string content;            ///< The answer the client should see
-    std::string reasoningContent;   ///< Chain-of-thought, when the model emits one
+    std::string content;
+    std::string reasoningContent;
     std::vector<ToolCall> toolCalls;
 };
 
-/**
- * @class ChatPrompt
- * @brief A rendered prompt plus the parser its template implies.
- *
- * Response parsing is driven by the same template application that produced the
- * prompt, so the two travel together: a request holds its ChatPrompt from
- * tokenization through to parsing the reply.
- */
-class ChatPrompt {
-public:
-    ~ChatPrompt();
+/// One streamed change of the reply, in the shape of an OpenAI delta.  A tool
+/// call's first delta carries its id and name, the later ones only fragments
+/// of its arguments' JSON text.
+struct ChatDelta {
+    std::string content;
+    std::string reasoningContent;
+    std::optional<size_t> toolCallIndex;
+    std::string toolCallId;
+    std::string toolCallName;
+    std::string toolCallArguments;
 
-    ChatPrompt(const ChatPrompt &)=delete;
-    ChatPrompt &operator=(const ChatPrompt &)=delete;
+    bool empty() const { return content.empty()&&reasoningContent.empty()&&!toolCallIndex.has_value(); }
+};
+
+/// What a request gives the template besides its messages.
+struct ChatInputs {
+    std::vector<Message> messages;
+    std::vector<ToolDefinition> tools;
+    /// "auto", "none", "required" or the name of the one tool to call
+    std::string toolChoice="auto";
+    bool parallelToolCalls=false;
+    /// a JSON schema the reply must follow, as JSON text; "{}" is any object
+    std::string jsonSchema;
+    /// a GBNF grammar the reply must follow
+    std::string grammar;
+    bool enableThinking=true;
+    /// strings that end the reply, besides the template's own
+    std::vector<std::string> stop;
+};
+
+/**
+ * @class ChatSession
+ * @brief One request's rendered prompt and the incremental parser of its reply.
+ *
+ * Wraps llama.cpp's common_chat_session: the prompt, the parser and the
+ * sampling constraints (grammar, lazy triggers, the thinking tags) all come
+ * from the same application of the template, so they travel together from
+ * tokenization to the last token.
+ */
+class ChatSession {
+public:
+    ~ChatSession();
+
+    ChatSession(const ChatSession &)=delete;
+    ChatSession &operator=(const ChatSession &)=delete;
 
     /// The rendered prompt to tokenize.
-    const std::string &text() const;
+    const std::string &prompt() const { return m_prompt; }
 
-    /// Split a (possibly partial) model output into content, reasoning and
-    /// tool calls.  `isPartial` must be true mid-stream so an unterminated
-    /// block isn't treated as malformed.
-    ChatParseResult parse(const std::string &output, bool isPartial) const;
+    /// The start of the assistant turn the prompt ends with (Qwen3 with
+    /// thinking off closes an empty <think></think> here).
+    const std::string &generationPrompt() const;
 
-    /// True when the template indicates this model produces reasoning.
-    bool supportsThinking() const;
+    /// The tags around the reasoning; the end tags are empty when the template
+    /// has no reasoning.
+    const std::string &thinkingStartTag() const;
+    const std::vector<std::string> &thinkingEndTags() const;
+    bool supportsThinking() const { return !thinkingEndTags().empty(); }
 
-    /// Format name, for logging.
-    std::string formatName() const;
+    /// Whether the generation prompt leaves a reasoning block open: it has more
+    /// start tags than end tags, so the reply starts inside the block.
+    bool generationPromptOpensReasoning() const;
 
-    /// Stop strings the template declares beyond the vocab's EOG tokens.
+    /// Stop strings the template declares beyond the vocab's end-of-generation tokens.
     const std::vector<std::string> &additionalStops() const;
 
-    /// Whether the prompt actually fed to the model included this template's
-    /// generation prefix.  Templates may pre-fill the start of the assistant
-    /// turn (Qwen3-VL opens `<think>` for the model to continue inside), and
-    /// parsing prepends that prefix to the output to reconstruct the full turn.
-    /// A caller that built its own prompt — the multimodal path renders media
-    /// markers itself — must clear this, or the model's own opening tag is
-    /// parsed as reasoning *text* rather than as the tag.
-    void setGenerationPrefixApplied(bool applied);
+    /// The grammar the reply is constrained by (tool calls, a JSON schema or a
+    /// GBNF grammar), empty when it is free.
+    const std::string &grammar() const;
 
-    /// The pre-filled start of the assistant turn this template emits (Qwen3-VL
-    /// opens `<think>` for the model to continue inside).  A caller building its
-    /// own prompt must append this, or the model re-emits the opening tag and
-    /// the parser — which reconstructs the turn from this prefix — sees it twice.
-    const std::string &generationPrefix() const;
+    /// The parser's format, for logging.
+    std::string formatName() const;
 
-    /// Text the caller pre-filled after the template's own generation prefix
-    /// (the empty thinking block of reasoning_budget 0), so parsing
-    /// reconstructs the turn the model actually continued.
-    void appendGenerationPrefix(const std::string &text);
+    /// Puts the grammar, its lazy triggers, the preserved tokens and the
+    /// generation prompt on llama.cpp's sampling parameters.
+    void applySampling(common_params_sampling &sampling) const;
+
+    /// Feeds the next generated piece and returns what it changed.  \p token
+    /// is the piece's token, LLAMA_TOKEN_NULL for text that has none; formats
+    /// marked by special tokens (gpt-oss) only match the real tokens.  Text
+    /// that may be the start of a stop string is held back until the next
+    /// piece tells (the parser holds back a split UTF-8 character itself).
+    std::vector<ChatDelta> feed(const std::string &piece, llama_token token=LLAMA_TOKEN_NULL);
+
+    /// Whether a stop string (the request's or the template's) has ended the
+    /// reply; the stop string and what follows it are not part of the reply,
+    /// and later pieces are ignored.
+    bool stopped() const { return m_stopped; }
+
+    /// Parses the whole reply as complete, held-back text included, and
+    /// returns what that changed.  Feeding or finishing after that changes nothing.
+    std::vector<ChatDelta> finish();
+
+    /// The reply parsed so far, tool calls with their ids.
+    ChatParseResult result() const;
 
 private:
     friend class ChatFormat;
-    ChatPrompt();
+    ChatSession();
 
-    struct Impl;
-    std::unique_ptr<Impl> m_impl;
+    /// Parses the first \p length bytes of the held-back text as the next part of the reply.
+    std::vector<ChatDelta> release(size_t length, bool partial);
+
+    std::unique_ptr<common_chat_session> m_session;
+    std::string m_prompt;
+    std::string m_userGrammar;
+    std::vector<std::string> m_stops;
+    /// generated text not parsed yet, with the token of each piece on its first byte
+    std::string m_heldText;
+    std::vector<llama_token> m_heldTokens;
+    bool m_stopped=false;
+    /// the reply after the parser failed, passed on as content
+    std::string m_unparsed;
+    std::vector<std::string> m_toolCallIds;
+    std::set<size_t> m_announcedToolCalls;
+    bool m_failed=false;
+    bool m_finished=false;
 };
 
 /**
  * @class ChatFormat
- * @brief Chat-template-driven prompt building and response parsing.
+ * @brief A loaded model's chat template: renders prompts and parses replies.
  *
- * Models wrap reasoning and tool calls in their own markup — harmony channels
- * for gpt-oss, `<think>` tags for Qwen3 Thinking and the DeepSeek-R1 distills,
- * others elsewhere.  Rather than maintain a parser per family, the format is
- * derived from the model's own chat template (GGUF `tokenizer.chat_template`)
- * through llama.cpp's `common_chat`, so a new reasoning model works without a
- * code change here.
+ * Models mark reasoning and tool calls in their own way: harmony channels for
+ * gpt-oss, <think> tags for Qwen3 and the DeepSeek-R1 distills, and others.
+ * The format is derived from the model's own jinja template (the GGUF's
+ * tokenizer.chat_template, or the config's chat_template) through llama.cpp's
+ * common_chat, so a new model works without a parser of ours.
  *
- * llama.cpp's `common` is an internal utility library with no API stability
- * guarantee, so it is confined to chatFormat.cpp: none of its types appear in
- * this header, and nothing consuming libarbiterai needs its headers.
+ * llama-common has no stable API, so it is confined to chatFormat.cpp: none of
+ * its types appear here but as forward declarations.
  *
- * One ChatFormat per loaded model, shared across requests.  apply() is
- * serialised internally, so callers on different threads are safe.
+ * One ChatFormat per loaded model, shared by its requests; start() is
+ * serialised, so callers on different threads are safe.
  */
 class ChatFormat {
 public:
-    /// Build a ChatFormat for a loaded model.  Returns nullptr when the model
-    /// ships no usable chat template, so callers fall back to the built-in path.
-    static std::unique_ptr<ChatFormat> create(llama_model *model);
+    /// The template of \p model: \p chatTemplate when it is not empty, else
+    /// the GGUF's, else ChatML.  nullptr, with \p error, when the template
+    /// does not compile.
+    static std::unique_ptr<ChatFormat> create(const llama_model *model, const std::string &chatTemplate,
+        std::string &error);
 
-    /// Build a ChatFormat from jinja template source, without a model.
-    /// Returns nullptr when the template can't be used.
-    static std::unique_ptr<ChatFormat> fromTemplate(const std::string &source);
+    /// A template on its own, with no model: no vocab, so special tokens are
+    /// matched as text.  For tests and for checking a config's chat_template.
+    static std::unique_ptr<ChatFormat> fromTemplate(const std::string &chatTemplate, std::string &error,
+        const std::string &bosToken="", const std::string &eosToken="");
 
     ~ChatFormat();
 
     ChatFormat(const ChatFormat &)=delete;
     ChatFormat &operator=(const ChatFormat &)=delete;
 
-    /// Render messages into a prompt carrying its own parser.
-    /// enableThinking=false asks the template to turn thinking off; not every
-    /// template honours it.
-    /// Returns nullptr if the template could not be applied.
-    std::shared_ptr<ChatPrompt> apply(const std::vector<Message> &messages,
-        const std::vector<ToolDefinition> &tools, bool enableThinking=true) const;
+    /// Renders \p inputs into a session.  nullptr, with \p error, when the
+    /// template refuses them (an unknown tool_choice, tools with a grammar).
+    std::unique_ptr<ChatSession> start(const ChatInputs &inputs, std::string &error) const;
 
-    /// The template's origin (built-in name or "custom"), for logging.
+    /// Whether the template came from the GGUF or the config rather than the
+    /// ChatML fallback.
+    bool explicitTemplate() const;
+
+    /// The template's source text.
     std::string source() const;
 
 private:
     ChatFormat();
 
-    struct Impl;
-    std::unique_ptr<Impl> m_impl;
-    mutable std::mutex m_applyMutex;
+    struct TemplatesDeleter {
+        void operator()(common_chat_templates *templates) const;
+    };
+
+    std::unique_ptr<common_chat_templates, TemplatesDeleter> m_templates;
+    const llama_vocab *m_vocab=nullptr;
+    mutable std::mutex m_startMutex;
 };
 
 } // namespace arbiterAI
 
-#endif//_ARBITERAI_CHATFORMAT_H_
+#endif//_arbiterAI_chatFormat_h_

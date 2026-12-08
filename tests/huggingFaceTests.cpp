@@ -31,15 +31,15 @@ nlohmann::json qwenVlTree()
     return nlohmann::json::array({
         {{"type", "directory"}, {"path", "BF16"}, {"size", 0}},
         treeEntry(".gitattributes", 3692),
-        treeEntry("BF16/Qwen3-VL-32B-Thinking-BF16-00002-of-00002.gguf", 15659811424LL, "abc2"),
-        treeEntry("BF16/Qwen3-VL-32B-Thinking-BF16-00001-of-00002.gguf", 49871765536LL, "abc1"),
-        treeEntry("Qwen3-VL-32B-Thinking-Q4_K_M.gguf", 19762151104LL, "71a2"),
-        treeEntry("Qwen3-VL-32B-Thinking-Q8_0.gguf", 34817721024LL, "d037"),
-        treeEntry("Qwen3-VL-32B-Thinking-UD-Q4_K_XL.gguf", 20055506624LL, "37dd"),
+        treeEntry("BF16/Qwen3-VL-32B-Thinking-BF16-00002-of-00002.gguf", 15659811424LL, "abc2bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        treeEntry("BF16/Qwen3-VL-32B-Thinking-BF16-00001-of-00002.gguf", 49871765536LL, "abc1bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        treeEntry("Qwen3-VL-32B-Thinking-Q4_K_M.gguf", 19762151104LL, "71a2bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        treeEntry("Qwen3-VL-32B-Thinking-Q8_0.gguf", 34817721024LL, "d037bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        treeEntry("Qwen3-VL-32B-Thinking-UD-Q4_K_XL.gguf", 20055506624LL, "37ddbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
         treeEntry("README.md", 9113),
-        treeEntry("imatrix_unsloth.gguf", 15273248, "802c"),
-        treeEntry("mmproj-BF16.gguf", 1200334496, "5f22"),
-        treeEntry("mmproj-F16.gguf", 1196795552, "3a0d")
+        treeEntry("imatrix_unsloth.gguf", 15273248, "802cbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        treeEntry("mmproj-BF16.gguf", 1200334496, "5f22bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        treeEntry("mmproj-F16.gguf", 1196795552, "3a0dbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     });
 }
 
@@ -149,7 +149,7 @@ TEST(HuggingFaceTest, GroupsVariantsShardsAndProjectors)
     const huggingface::GgufVariant &bf16=variants[3];
     ASSERT_EQ(bf16.files.size(), 2u);
     EXPECT_NE(bf16.files[0].path.find("00001-of-00002"), std::string::npos);
-    EXPECT_EQ(bf16.files[0].sha256, "abc1");
+    EXPECT_EQ(bf16.files[0].sha256, "abc1bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
 
     ASSERT_EQ(projectors.size(), 2u);
     EXPECT_EQ(projectors[1].path, "mmproj-F16.gguf");
@@ -212,7 +212,7 @@ TEST(HuggingFaceTest, BuildsAValidModelConfig)
     EXPECT_EQ(q4["download"]["filename"], "unsloth/Qwen3-VL-32B-Thinking-GGUF/Qwen3-VL-32B-Thinking-Q4_K_M.gguf");
     EXPECT_EQ(q4["download"]["url"],
         "https://huggingface.co/unsloth/Qwen3-VL-32B-Thinking-GGUF/resolve/main/Qwen3-VL-32B-Thinking-Q4_K_M.gguf");
-    EXPECT_EQ(q4["download"]["sha256"], "71a2");
+    EXPECT_EQ(q4["download"]["sha256"], "71a2bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
     EXPECT_FALSE(q4.contains("files"));
     EXPECT_EQ(q4["mmproj"]["filename"], "unsloth/Qwen3-VL-32B-Thinking-GGUF/mmproj-F16.gguf");
     // Weights 18847 + projector 1142 + KV at 4096 (544) + 512, rounded up to 256.

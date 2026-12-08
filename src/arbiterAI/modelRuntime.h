@@ -5,12 +5,11 @@
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/modelFitCalculator.h"
 #include "arbiterAI/modelDownloader.h"
-#include "arbiterAI/chatFormat.h"
+#include "arbiterAI/slotEngine.h"
 // For RuntimeStateMap, the snapshot handed to StorageManager cleanup so the two
 // subsystems never take each other's locks. storageManager.h pulls in no
 // arbiterAI headers, so this direction cannot cycle.
 #include "arbiterAI/storageManager.h"
-#include "arbiterAI/providers/reasoningBudget.h"
 
 #include <string>
 #include <vector>
@@ -23,17 +22,23 @@
 #include <deque>
 #include <functional>
 #include <chrono>
+#include <optional>
 #include <sstream>
 #include <thread>
 #include <condition_variable>
+#include <memory>
 
 // Forward declarations for llama.cpp types
 struct llama_model;
 struct llama_context;
 struct mtmd_context;
+struct llama_adapter_lora;
 
 namespace arbiterAI
 {
+
+class ChatFormat;
+class SlotEngine;
 
 enum class ModelState {
     Unloaded,
@@ -54,7 +59,9 @@ enum class LoadFailureReason {
     ContextTooLarge,    // requested context exceeds model or hardware limits
     UnsupportedArch,    // model architecture not supported by this llama.cpp build
     BackendError,       // llama.cpp internal error
-    VulkanDeviceLost    // Vulkan device lost — GPU driver reset or hung pipeline
+    VulkanDeviceLost,   // Vulkan device lost — GPU driver reset or hung pipeline
+    UnsupportedOption,  // a runtime option the chosen devices cannot honour (e.g. a KV cache type)
+    DraftVocabMismatch  // the draft model of speculative decoding does not share the model's vocabulary
 };
 
 /// Convert a LoadFailureReason to a stable, snake_case string for API responses.
@@ -77,6 +84,24 @@ struct DeviceAllocation {
     int computeBufferMb=0;
     int totalMb=0;
 };
+
+/// A LoRA adapter loaded with a model (its config's lora_adapters).
+struct LoadedLora {
+    std::string name;
+    std::string filename; // the config's download filename
+    std::string path;
+    float scale=0.0f; // the scale requests apply it at unless they give one
+    llama_adapter_lora *adapter=nullptr; // freed with the model
+};
+
+/// The scales a lora field (a request's, or POST /api/models/{m}/lora's)
+/// gives \p loras, by index: those it leaves out get 0.  An id that is not
+/// an adapter of the model is an error.
+bool resolveLoraScales(const std::vector<LoadedLora> &loras, const std::vector<LoraRequest> &requested,
+    std::vector<float> &scales, std::string &error);
+
+/// The adapters of \p loras whose scale in \p scales is not 0, for a SlotJob.
+LoraSet loraSet(const std::vector<LoadedLora> &loras, const std::vector<float> &scales);
 
 struct LoadedModel {
     std::string modelName;
@@ -104,14 +129,15 @@ struct LoadedModel {
     std::chrono::steady_clock::time_point lastUsed;
     bool pinned=false;
     llama_model *llamaModel=nullptr;
-    llama_context *llamaCtx=nullptr;
-    mtmd_context *mtmdCtx=nullptr; // multimodal projector context (vision models), null otherwise
-    std::shared_ptr<ChatFormat> chatFormat; // response format derived from the model's chat template
+    std::shared_ptr<SlotEngine> engine; // owns the llama_context and serves its slots; null in Ready and in getModelState(s)' copies
+    std::vector<SlotStatus> slots; // the engine's slots, in getModelState(s)' copies
+    mtmd_context *mtmdCtx=nullptr; // the variant's projector (vision models), null otherwise
+    std::vector<LoadedLora> loraAdapters; // in the config's order
+    llama_model *draftModel=nullptr; // the draft model of speculative type draft, null otherwise
     RuntimeOptions activeOptions; // llama.cpp options active for this loaded model
+    std::shared_ptr<ChatFormat> chatFormat; // the chat template (chat_template, else the GGUF's, else ChatML)
     int requestedContextSize=0;      // context the last load asked for (0 = default), before fit clamping
     RuntimeOptions requestedOptions; // override the last load asked for, before merging config defaults
-    ThinkTokens thinkTokens; // single-token <think>/</think> ids, invalid when the vocab has none
-    std::vector<int32_t> kvCacheTokens; // tokens currently in llamaCtx's KV cache (seq 0), for cache_prompt prefix reuse
 };
 
 class ModelRuntime {
@@ -217,10 +243,13 @@ public:
     /// @return nullopt if the model is not tracked.
     std::optional<LoadedModel> getModelState(const std::string &model) const;
 
-    /// The model's active reasoning_budget and think tokens, read without
-    /// copying the rest of its state (safe while it is generating).
-    /// @return a disabled budget if the model is not tracked.
-    ReasoningBudget getReasoningBudget(const std::string &model) const;
+    /// Whether \p model drafts for a model that is loaded, ready or downloading
+    /// (its runtime_options.speculative.draft_model, with type draft).
+    bool isDraftModelInUse(const std::string &model) const;
+
+    /// The runtime options active for a loaded model (its config merged with
+    /// the load call's); empty when it is not loaded.
+    RuntimeOptions getActiveOptions(const std::string &model) const;
 
     /// Get model fit capabilities for all local models given current hardware.
     std::vector<ModelFit> getLocalModelCapabilities() const;
@@ -267,7 +296,8 @@ public:
     /// Mark inference as completed on a model and drain pending swaps.
     void endInference(const std::string &model);
 
-    /// Get the inference mutex for serializing llama_context access.
+    /// The GPU lock: each model's SlotEngine holds it for a step, so different
+    /// models take turns on the GPU; one model's requests share its steps.
     std::timed_mutex &getInferenceMutex() { return m_inferenceMutex; }
 
     /// Check if any inference is currently active.
@@ -283,24 +313,34 @@ public:
     /// Returns nullptr if not loaded or not a local model.
     llama_model *getLlamaModel(const std::string &model) const;
 
-    /// Get the llama_context handle for a loaded local model.
-    /// Returns nullptr if not loaded or not a local model.
-    llama_context *getLlamaContext(const std::string &model) const;
+    /// The engine that owns a loaded local model's llama_context and runs its
+    /// generations; nullptr if not loaded or not a local model.
+    std::shared_ptr<SlotEngine> getSlotEngine(const std::string &model) const;
 
-    /// Get the multimodal (libmtmd) context for a loaded local model.
-    /// Returns nullptr unless the model was loaded with a projector.
-    mtmd_context *getMtmdContext(const std::string &model) const;
+    /// A loaded local model's LoRA adapters with their current scales;
+    /// nullopt when it is not loaded.
+    std::optional<std::vector<LoadedLora>> getLoraAdapters(const std::string &model) const;
 
-    /// Get the chat format derived from a loaded model's chat template.
-    /// Returns nullptr when the model ships no usable template, so callers
-    /// fall back to the built-in prompt/parse path.
+    /// Sets a loaded model's adapter scales, the ones its requests get unless
+    /// they give their own; adapters \p scales leaves out get 0 (llama-server's
+    /// POST /lora-adapters).  They hold until the model unloads.  Returns
+    /// ModelNotLoaded or InvalidRequest (an unknown id) with \p error.
+    ErrorCode setLoraScales(const std::string &model, const std::vector<LoraRequest> &scales, std::string &error);
+
+    /// The chat template of a loaded model, which renders its prompts and
+    /// parses its replies; nullptr unless the model is loaded.
     std::shared_ptr<ChatFormat> getChatFormat(const std::string &model) const;
 
-    /// Access the KV-cache token record for a loaded model (nullptr if not
-    /// loaded).  Mirrors the tokens decoded into the context's KV cache on
-    /// sequence 0 so cache_prompt requests can reuse the common prefix.
-    /// Callers must hold the inference mutex while reading or mutating it.
-    std::vector<int32_t> *kvCacheTokens(const std::string &model);
+    /// The projector (libmtmd) context of a loaded vision model; nullptr
+    /// unless the model is loaded and its variant has an mmproj.
+    mtmd_context *getMtmdContext(const std::string &model) const;
+
+    /// A copy of the KV-cache token record of a loaded model's first slot
+    /// (nullopt if not loaded): SlotEngine::kvRecord(0).  It mirrors the
+    /// tokens decoded into the slot's KV cells so cache_prompt requests can
+    /// reuse the common prefix; an image's positions hold ids derived from its
+    /// hash (MultimodalPrompt).
+    std::optional<std::vector<int32_t>> kvCacheTokens(const std::string &model) const;
 
     /// Get the ModelInfo for a loaded model.
     std::optional<ModelInfo> getLoadedModelInfo(const std::string &model) const;
@@ -308,6 +348,18 @@ public:
     /// Get detailed information about the most recent model load failure.
     /// Cleared at the start of each loadModel() call.
     LoadErrorDetail getLastLoadError() const;
+
+    /// Parse per-device buffer allocations from llama.cpp log output.
+    /// Public so tests can feed it captured llama.cpp log text.
+    void parseDeviceAllocations(LoadedModel &entry, const std::string &logOutput);
+
+    /// Analyze captured llama.cpp log to classify the failure reason.
+    /// Public so tests can feed it captured llama.cpp log text.
+    LoadErrorDetail classifyLoadFailure(
+        const std::string &llamaLog,
+        const std::string &model,
+        const std::string &filePath,
+        int contextSize) const;
 
     /// Called from the llama.cpp log callback to append captured text.
     /// Public so the C-style callback can reach it; not intended for external use.
@@ -336,6 +388,18 @@ private:
     /// idle) counted as free, so a load can plan around models it may evict.
     /// Caller must hold m_mutex.
     SystemInfo hardwareWithReclaimableVramLocked() const;
+    /// The draft model of speculative type draft: another llama config entry
+    /// and the variant that drafts.
+    struct DraftModel {
+        ModelInfo info;
+        ModelVariant variant;
+    };
+
+    /// The draft model \p options' speculative block names for \p model:
+    /// draft_model's config and draft_variant (unset: its best variant).
+    /// Success with \p draft unset when the options use no draft model;
+    /// ModelLoadError with m_lastLoadError for a missing or unusable one.
+    ErrorCode resolveDraftModel(const std::string &model, const RuntimeOptions &options, std::optional<DraftModel> &draft);
 
     /// Execute a pending swap (called when inference completes).
     void drainPendingSwaps();
@@ -365,8 +429,9 @@ private:
     /// @param options           Resolved runtime options to apply.
     /// @param backendPriority   Ordered backend preference (e.g. ["vulkan","rocm"]).
     ///                          Empty = use all available backends (default).
-    /// @param mmprojPath        Multimodal projector GGUF to load alongside the
-    ///                          model (empty = text-only model).
+    /// @param mmprojPath        The variant's projector, loaded beside the model; empty: none.
+    /// @param loraAdapters      The model's LoRA adapters, loaded with it from the models dir.
+    /// @param draft             The draft model of speculative type draft, loaded beside it; null: none.
     ErrorCode loadLlamaModel(
         const std::string &model,
         const std::string &filePath,
@@ -375,7 +440,9 @@ private:
         int maxHardwareContext=0,
         const RuntimeOptions &options=RuntimeOptions{},
         const std::vector<std::string> &backendPriority={},
-        const std::string &mmprojPath="");
+        const std::string &mmprojPath="",
+        const std::vector<LoraAdapterConfig> &loraAdapters={},
+        const DraftModel *draft=nullptr);
 
     /// Free llama.cpp resources for a model.
     void freeLlamaModel(LoadedModel &entry);
@@ -396,10 +463,6 @@ private:
     /// Whether a load request asks for something the loaded entry does not have.
     static bool loadRequestDiffers(const LoadedModel &entry, const std::string &variant, int contextSize,
         const RuntimeOptions &optionsOverride, const std::vector<int> &targetDevices, bool applyToLoaded);
-
-    /// Parse per-device buffer allocations from llama.cpp log output.
-    void parseDeviceAllocations(LoadedModel &entry, const std::string &logOutput);
-
     /// Download a model file synchronously.
     /// @return true on success, false on failure.
     bool downloadModelFile(
@@ -407,7 +470,8 @@ private:
         const std::string &filePath,
         const std::string &sha256,
         const std::string &modelName,
-        const std::string &variant);
+        const std::string &variant,
+        const DownloadSpan &span={});
 
     /// Snapshot of every model's state, for handing to StorageManager.
     /// Caller must hold m_mutex; reads m_models directly so it never re-enters
@@ -418,12 +482,12 @@ private:
     std::map<std::string, LoadedModel> m_models;
     mutable std::mutex m_mutex;
     std::mutex m_loadMutex; // one load at a time; taken before m_mutex
-    mutable std::timed_mutex m_inferenceMutex; // serializes llama_context access
+    mutable std::timed_mutex m_inferenceMutex; // the GPU lock, held for each engine step
     mutable std::mutex m_activeInferenceMutex; // protects m_activeInference
     std::string m_modelsDir="/models/";
     int m_readyRamBudgetMb=0;
     std::vector<std::string> m_defaultBackendPriority;
-    std::set<std::string> m_activeInference; // models currently running inference
+    std::map<std::string, int> m_activeInference; // models currently running inference → their running requests
     bool m_llamaInitialized=false;
 
     struct SwapRequest {
@@ -455,7 +519,8 @@ private:
 
     /// Mark a variant as downloading and start its background download; caller
     /// holds m_mutex.  A loaded model keeps its state while the download runs.
-    void launchDownloadLocked(const std::string &model, const std::string &variant, const ModelInfo &info);
+    void launchDownloadLocked(const std::string &model, const std::string &variant, const ModelInfo &info,
+        const RuntimeOptions &options, std::optional<DraftModel> draft);
 
     /// downloadModel() body; caller holds m_mutex.
     ErrorCode downloadModelLocked(const std::string &model, const std::string &variant);
@@ -463,13 +528,25 @@ private:
     /// Start the next queued variant download for a model; caller holds m_mutex.
     void startQueuedDownloadLocked(const std::string &model);
 
-    /// Internal: run a background download for a model.  Respects the
-    /// concurrent download semaphore and registers files with StorageManager
-    /// on success.  Called on a detached background thread.
+    /// Internal: run a background download for a model, and for its \p draft
+    /// model's files after it.  Respects the concurrent download semaphore and
+    /// registers files with StorageManager on success.  Called on a detached
+    /// background thread.
     void runBackgroundDownload(
         const std::string &model,
         const std::string &variant,
-        const ModelInfo &info);
+        const ModelInfo &info,
+        std::optional<DraftModel> draft=std::nullopt);
+
+    /// Downloads the files of \p variant of \p info that are not on disk;
+    /// false when one fails.
+    bool downloadMissingFiles(const ModelInfo &info, const ModelVariant &variant);
+
+    /// Registers the files of \p variant of \p info with StorageManager.
+    void registerVariantFiles(const ModelInfo &info, const ModelVariant &variant);
+
+    /// Whether a file of \p variant that has a URL is not on disk.
+    bool missingFiles(const ModelInfo &info, const ModelVariant &variant) const;
 
     /// Last load error detail (set in loadLlamaModel, cleared in loadModel).
     LoadErrorDetail m_lastLoadError;
@@ -482,12 +559,6 @@ private:
     void beginLlamaLogCapture();
     void endLlamaLogCapture();
 
-    /// Analyze captured llama.cpp log to classify the failure reason.
-    LoadErrorDetail classifyLoadFailure(
-        const std::string &llamaLog,
-        const std::string &model,
-        const std::string &filePath,
-        int contextSize) const;
 };
 
 } // namespace arbiterAI

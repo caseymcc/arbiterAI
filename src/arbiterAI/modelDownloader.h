@@ -30,6 +30,19 @@ using DownloadProgressCallback = std::function<void(int64_t bytesDownloaded,
                                                       float percentComplete)>;
 
 /**
+ * @struct DownloadSpan
+ * @brief Where one file sits in a download of several (a variant's shards and
+ * projector), so its progress is reported as the whole download's
+ */
+struct DownloadSpan {
+    int64_t bytesBefore=0;      // bytes of the files already downloaded
+    int64_t bytesAfter=0;       // expected bytes of the files still to come
+
+    int64_t totalBytes(int64_t fileTotal) const;
+    float percent(int64_t fileNow, int64_t fileTotal) const;
+};
+
+/**
  * @struct ActiveDownload
  * @brief Tracks the state of an active download
  */
@@ -40,6 +53,8 @@ struct ActiveDownload {
     std::atomic<DownloadStatus> status{DownloadStatus::NotStarted};
     std::atomic<bool> cancelled{false};
     std::atomic<int> connections{1};   ///< Parallel connections in use
+    std::atomic<int64_t> fileTotalBytes{0}; ///< This file's size; totalBytes spans every file
+    DownloadSpan span;
     std::string error;
     std::string modelName;
     std::string variant;
@@ -64,6 +79,7 @@ struct DownloadProgressSnapshot {
     std::string modelName;
     std::string variant;
 };
+
 
 /**
  * @class ModelDownloader
@@ -104,6 +120,7 @@ public:
      * @param progressCallback Callback for progress updates
      * @param modelName Name for tracking in active downloads
      * @param variant Quantization variant name for tracking
+     * @param span The file's place in a download of several files
      * @return Future that resolves to true on success
      */
     std::future<bool> downloadModelWithProgress(const std::string &downloadUrl,
@@ -111,7 +128,8 @@ public:
                                                   const std::optional<std::string> &fileHash,
                                                   DownloadProgressCallback progressCallback,
                                                   const std::string &modelName = "",
-                                                  const std::string &variant = "");
+                                                  const std::string &variant = "",
+                                                  const DownloadSpan &span = {});
 
     /**
      * @brief Cancel an in-flight download
@@ -179,7 +197,7 @@ private:
     /// callback.  Rate-limits speed sampling so a fast transfer doesn't flood
     /// the sample deque.
     void recordProgress(const std::shared_ptr<ActiveDownload> &download,
-        int64_t bytesDownloaded, int64_t totalBytes,
+        int64_t fileBytes, int64_t fileTotalBytes,
         const DownloadProgressCallback &progressCallback);
 
     /// Probe a URL for its size and whether it supports range requests.

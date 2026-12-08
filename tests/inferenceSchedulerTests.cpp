@@ -3,6 +3,9 @@
 #include "arbiterAI/modelRuntime.h"
 
 #include <gtest/gtest.h>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <chrono>
 #include <string>
 #include <thread>
@@ -16,31 +19,31 @@ TEST(TokenChannelTest, PushPopOrder)
 {
     TokenChannel channel;
 
-    channel.push("alpha");
-    channel.push("beta");
+    channel.push(ChatDelta{"alpha"});
+    channel.push(ChatDelta{"beta"});
 
-    std::string token;
+    ChatDelta token;
     ASSERT_TRUE(channel.pop(token, std::chrono::milliseconds(100)));
-    EXPECT_EQ(token, "alpha");
+    EXPECT_EQ(token.content, "alpha");
 
     ASSERT_TRUE(channel.pop(token, std::chrono::milliseconds(100)));
-    EXPECT_EQ(token, "beta");
+    EXPECT_EQ(token.content, "beta");
 }
 
 TEST(TokenChannelTest, PopDrainsAfterFinish)
 {
     TokenChannel channel;
 
-    channel.push("alpha");
-    channel.push("beta");
+    channel.push(ChatDelta{"alpha"});
+    channel.push(ChatDelta{"beta"});
     channel.finish(ErrorCode::Success);
 
-    std::string token;
+    ChatDelta token;
     ASSERT_TRUE(channel.pop(token, std::chrono::milliseconds(100)));
-    EXPECT_EQ(token, "alpha");
+    EXPECT_EQ(token.content, "alpha");
 
     ASSERT_TRUE(channel.pop(token, std::chrono::milliseconds(100)));
-    EXPECT_EQ(token, "beta");
+    EXPECT_EQ(token.content, "beta");
 
     EXPECT_FALSE(channel.pop(token, std::chrono::milliseconds(100)));
     EXPECT_TRUE(channel.isDone());
@@ -53,7 +56,7 @@ TEST(TokenChannelTest, PopTimeoutKeepsAlive)
 
     // No tokens and not finished — pop times out but reports the
     // channel as still alive (caller uses this to send keepalives).
-    std::string token;
+    ChatDelta token;
     EXPECT_TRUE(channel.pop(token, std::chrono::milliseconds(50)));
     EXPECT_TRUE(token.empty());
     EXPECT_FALSE(channel.isDone());
@@ -65,7 +68,7 @@ TEST(TokenChannelTest, FinishStoresResult)
 
     channel.finish(ErrorCode::NetworkError);
 
-    std::string token;
+    ChatDelta token;
     EXPECT_FALSE(channel.pop(token, std::chrono::milliseconds(100)));
     EXPECT_TRUE(channel.isDone());
     EXPECT_EQ(channel.getResult(), ErrorCode::NetworkError);
@@ -81,7 +84,7 @@ TEST(TokenChannelTest, CancelWakesConsumer)
         channel.cancel();
     });
 
-    std::string token;
+    ChatDelta token;
     bool alive=channel.pop(token, std::chrono::seconds(5));
     canceller.join();
 
@@ -94,9 +97,9 @@ TEST(TokenChannelTest, PushAfterCancelIsDropped)
     TokenChannel channel;
 
     channel.cancel();
-    channel.push("alpha");
+    channel.push(ChatDelta{"alpha"});
 
-    std::string token;
+    ChatDelta token;
     EXPECT_FALSE(channel.pop(token, std::chrono::milliseconds(100)));
 }
 
@@ -109,7 +112,7 @@ TEST(TokenChannelTest, ConcurrentProducerConsumer)
     {
         for(int i=0; i<tokenCount; i++)
         {
-            channel.push("tok"+std::to_string(i));
+            channel.push(ChatDelta{"tok"+std::to_string(i)});
         }
         channel.finish(ErrorCode::Success);
     });
@@ -119,7 +122,7 @@ TEST(TokenChannelTest, ConcurrentProducerConsumer)
 
     while(idlePolls<100)
     {
-        std::string token;
+        ChatDelta token;
         if(!channel.pop(token, std::chrono::milliseconds(100)))
         {
             break;
@@ -135,6 +138,67 @@ TEST(TokenChannelTest, ConcurrentProducerConsumer)
 
     EXPECT_EQ(received, tokenCount);
     EXPECT_EQ(channel.getResult(), ErrorCode::Success);
+}
+
+namespace
+{
+
+// A lost wakeup does not change what pop() returns: once its timeout ends it
+// sees the flag and returns false, only late. So each pop is timed (#985).
+template<typename EndChannel>
+void raceEndAgainstPop(EndChannel endChannel)
+{
+    constexpr int rounds=50000;
+
+    for(int i=0; i<rounds; i++)
+    {
+        TokenChannel channel;
+        std::atomic<int> ready{0};
+        bool alive=true;
+        std::chrono::steady_clock::duration took{};
+
+        std::thread consumer([&]()
+        {
+            ready++;
+            while(ready.load()<2) {}
+            if(i%2==1)
+                std::this_thread::yield();
+
+            ChatDelta token;
+            std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+            alive=channel.pop(token, std::chrono::seconds(5));
+            took=std::chrono::steady_clock::now()-start;
+        });
+
+        ready++;
+        while(ready.load()<2) {}
+        if(i%2==0)
+            std::this_thread::yield();
+        endChannel(channel);
+        consumer.join();
+
+        long long tookMs=std::chrono::duration_cast<std::chrono::milliseconds>(took).count();
+        ASSERT_FALSE(alive)<<"round "<<i;
+        ASSERT_LT(tookMs, 1000)<<"round "<<i<<": pop took "<<tookMs<<" ms";
+    }
+}
+
+}
+
+TEST(TokenChannelTest, FinishRacingPopNeverWaitsOutTheTimeout)
+{
+    raceEndAgainstPop([](TokenChannel &channel)
+    {
+        channel.finish(ErrorCode::Success);
+    });
+}
+
+TEST(TokenChannelTest, CancelRacingPopNeverWaitsOutTheTimeout)
+{
+    raceEndAgainstPop([](TokenChannel &channel)
+    {
+        channel.cancel();
+    });
 }
 
 // ── InferenceScheduler ────────────────────────────────────────
@@ -213,7 +277,7 @@ TEST_F(InferenceSchedulerTest, StreamingFailureFinishesChannel)
 
     while(idlePolls<100)
     {
-        std::string token;
+        ChatDelta token;
         if(!job->channel->pop(token, std::chrono::milliseconds(100)))
         {
             finished=true;
@@ -270,6 +334,42 @@ TEST_F(InferenceSchedulerTest, JobIdsAreUnique)
 TEST_F(InferenceSchedulerTest, GetJobStageUnknownReturnsComplete)
 {
     EXPECT_EQ(InferenceScheduler::instance().getJobStage(123456789), InferenceStage::Complete);
+}
+
+// #915: a shutdown right after initialize, while the accelerator thread
+// reaches its first wait, must not lose the wake-up.  A hang aborts the run
+// with this test's name instead of blocking it.
+TEST(InferenceSchedulerShutdownTest, ShutdownRightAfterInitializeNeverHangs)
+{
+    ModelRuntime::reset();
+    ModelManager::reset();
+    std::atomic<bool> done{false};
+    std::thread watchdog([&done]()
+    {
+        std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::now()+std::chrono::seconds(60);
+        while(!done.load())
+        {
+            if(std::chrono::steady_clock::now()>deadline)
+            {
+                fprintf(stderr, "ShutdownRightAfterInitializeNeverHangs: shutdown hung\n");
+                std::abort();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    });
+
+    CompletionRequest request;
+    request.model="no-such-model";
+    request.messages={{"user", "hello"}};
+    for(int i=0; i<200; ++i)
+    {
+        InferenceScheduler::instance().initialize({});
+        std::shared_ptr<InferenceJob> job=InferenceScheduler::instance().submit(request, false);
+        InferenceScheduler::instance().shutdown();
+        EXPECT_TRUE(job->complete.load())<<"round "<<i;
+    }
+    done.store(true);
+    watchdog.join();
 }
 
 TEST_F(InferenceSchedulerTest, ShutdownIsIdempotent)

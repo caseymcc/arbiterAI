@@ -35,30 +35,109 @@ bool ModelInfo::isSchemaCompatible(const std::string &schemaVersion) const
            ModelManager::compareVersions(schemaVersion, configVersion) <= 0;
 }
 
+bool ModelInfo::supportsImageInput() const
+{
+    return std::find(inputModalities.begin(), inputModalities.end(), "image")!=inputModalities.end();
+}
+
 std::vector<VariantDownload> ModelVariant::getAllFiles() const
 {
-    std::vector<VariantDownload> all;
-
     if(!files.empty())
     {
-        all=files;
+        return files;
     }
-    else if(!download.filename.empty())
+    if(!download.filename.empty())
     {
-        all.push_back(download);
+        return {download};
     }
+    return {};
+}
 
-    // The projector is downloaded with the model but is never the load path,
-    // so it always trails the model shards.
-    if(all.empty())
-    {
-        return all;
-    }
-    if(mmproj.has_value()&&!mmproj->filename.empty())
+std::vector<VariantDownload> ModelVariant::getDownloadFiles() const
+{
+    std::vector<VariantDownload> all=getAllFiles();
+    if(!all.empty()&&hasMmproj())
     {
         all.push_back(*mmproj);
     }
     return all;
+}
+
+bool ModelVariant::hasMmproj() const
+{
+    return mmproj.has_value()&&!mmproj->filename.empty();
+}
+
+int64_t ModelVariant::expectedBytes(const VariantDownload &file) const
+{
+    constexpr int64_t MiB=1024*1024;
+    if(hasMmproj()&&file.filename==mmproj->filename)
+    {
+        return static_cast<int64_t>(mmprojFileSizeMb)*MiB;
+    }
+    std::vector<VariantDownload> shards=getAllFiles();
+    if(shards.empty())
+    {
+        return 0;
+    }
+    return static_cast<int64_t>(fileSizeMb)*MiB/static_cast<int64_t>(shards.size());
+}
+
+int64_t ModelVariant::expectedDownloadBytes() const
+{
+    return (static_cast<int64_t>(fileSizeMb)+(hasMmproj()?mmprojFileSizeMb:0))*1024*1024;
+}
+
+std::vector<VariantDownload> ModelInfo::downloadFiles(const ModelVariant &variant) const
+{
+    std::vector<VariantDownload> all=variant.getDownloadFiles();
+    if(all.empty())
+    {
+        return all;
+    }
+    for(const LoraAdapterConfig &lora:loraAdapters)
+    {
+        all.push_back(lora.download);
+    }
+    return all;
+}
+
+int64_t ModelInfo::expectedBytes(const ModelVariant &variant, const VariantDownload &file) const
+{
+    for(const LoraAdapterConfig &lora:loraAdapters)
+    {
+        if(file.filename==lora.download.filename)
+        {
+            return static_cast<int64_t>(lora.fileSizeMb)*1024*1024;
+        }
+    }
+    return variant.expectedBytes(file);
+}
+
+int64_t ModelInfo::expectedDownloadBytes(const ModelVariant &variant) const
+{
+    int64_t bytes=variant.expectedDownloadBytes();
+    for(const LoraAdapterConfig &lora:loraAdapters)
+    {
+        bytes+=static_cast<int64_t>(lora.fileSizeMb)*1024*1024;
+    }
+    return bytes;
+}
+
+nlohmann::json loraAdaptersToJson(const std::vector<LoraAdapterConfig> &adapters)
+{
+    nlohmann::json list=nlohmann::json::array();
+    for(const LoraAdapterConfig &lora:adapters)
+    {
+        nlohmann::json dl={{"url", lora.download.url}, {"filename", lora.download.filename}};
+        if(!lora.download.sha256.empty())
+            dl["sha256"]=lora.download.sha256;
+        nlohmann::json lj={{"name", lora.name}, {"download", dl}, {"scale", lora.scale}};
+        if(lora.fileSizeMb>0)
+            lj["file_size_mb"]=lora.fileSizeMb;
+        list.push_back(lj);
+    }
+    return list;
 }
 
 std::string ModelVariant::getPrimaryFilename() const
@@ -70,53 +149,9 @@ std::string ModelVariant::getPrimaryFilename() const
     return download.filename;
 }
 
-std::string ModelVariant::getMmprojFilename() const
-{
-    if(mmproj.has_value())
-    {
-        return mmproj->filename;
-    }
-    return {};
-}
-
-bool ModelVariant::hasMmproj() const
-{
-    return mmproj.has_value()&&!mmproj->filename.empty();
-}
-
 bool ModelVariant::isSplit() const
 {
     return files.size()>1;
-}
-
-bool ModelInfo::supportsImageInput() const
-{
-    return std::find(inputModalities.begin(), inputModalities.end(), "image")!=inputModalities.end();
-}
-
-void RuntimeOptions::mergeFrom(const RuntimeOptions &other)
-{
-    if(other.flashAttn.has_value()) flashAttn=other.flashAttn;
-    if(other.kvCacheTypeK.has_value()) kvCacheTypeK=other.kvCacheTypeK;
-    if(other.kvCacheTypeV.has_value()) kvCacheTypeV=other.kvCacheTypeV;
-    if(other.noMmap.has_value()) noMmap=other.noMmap;
-    if(other.reasoningBudget.has_value()) reasoningBudget=other.reasoningBudget;
-    if(other.swaFull.has_value()) swaFull=other.swaFull;
-    if(other.nGpuLayers.has_value()) nGpuLayers=other.nGpuLayers;
-    if(other.overrideTensor.has_value()) overrideTensor=other.overrideTensor;
-    if(other.vulkanNoHostVisibleVram.has_value()) vulkanNoHostVisibleVram=other.vulkanNoHostVisibleVram;
-    if(other.mmprojUseGpu.has_value()) mmprojUseGpu=other.mmprojUseGpu;
-    if(other.imageMinTokens.has_value()) imageMinTokens=other.imageMinTokens;
-    if(other.imageMaxTokens.has_value()) imageMaxTokens=other.imageMaxTokens;
-}
-
-bool RuntimeOptions::operator==(const RuntimeOptions &other) const
-{
-    return flashAttn==other.flashAttn&&kvCacheTypeK==other.kvCacheTypeK&&kvCacheTypeV==other.kvCacheTypeV
-        &&noMmap==other.noMmap&&reasoningBudget==other.reasoningBudget&&swaFull==other.swaFull
-        &&nGpuLayers==other.nGpuLayers&&overrideTensor==other.overrideTensor
-        &&vulkanNoHostVisibleVram==other.vulkanNoHostVisibleVram&&mmprojUseGpu==other.mmprojUseGpu
-        &&imageMinTokens==other.imageMinTokens&&imageMaxTokens==other.imageMaxTokens;
 }
 
 ModelManager &ModelManager::instance()
@@ -220,43 +255,28 @@ bool ModelManager::initialize(const std::vector<std::filesystem::path> &configPa
     return anyLoaded;
 }
 
-bool ModelManager::validateSchema(const nlohmann::json &config) const
+extern const unsigned char modelConfigSchemaData[];
+extern const size_t modelConfigSchemaSize;
+
+const nlohmann::json &ModelManager::modelConfigSchema()
 {
-    static nlohmann::json schema;
-    static bool schemaLoaded=false;
+    static const nlohmann::json schema=nlohmann::json::parse(modelConfigSchemaData, modelConfigSchemaData+modelConfigSchemaSize);
+    return schema;
+}
 
-    // Load schema once
-    if(!schemaLoaded)
-    {
-        try
-        {
-            std::ifstream schemaFile("schemas/model_config.schema.json");
-            if(!schemaFile.is_open())
-            {
-                spdlog::error("Failed to open schema file");
-                return false;
-            }
-            schema=nlohmann::json::parse(schemaFile);
-            schemaLoaded=true;
-        }
-        catch(const std::exception &e)
-        {
-            spdlog::error("Failed to load schema: {}", e.what());
-            return false;
-        }
-    }
+bool ModelManager::validateConfig(const nlohmann::json &config, std::string &error)
+{
+    static const nlohmann::json_schema::json_validator validator(modelConfigSchema(), nullptr,
+        nlohmann::json_schema::default_string_format_check);
 
-    // Validate against schema
     try
     {
-        nlohmann::json_schema::json_validator validator;
-        validator.set_root_schema(schema);
         validator.validate(config);
         return true;
     }
     catch(const std::exception &e)
     {
-        spdlog::warn("Schema validation failed: {}", e.what());
+        error=e.what();
         return false;
     }
 }
@@ -445,8 +465,8 @@ bool ModelManager::parseModelInfo(const nlohmann::json &modelJson, ModelInfo &in
             // Skip CLIP/mmproj variants — these are multimodal projection
             // files, not standalone models.  Loading them as the main model
             // causes llama.cpp to fail with "CLIP cannot be used as main model".
-            // A variant that names its projector explicitly has already told us
-            // which file is which, so the filename guess doesn't apply.
+            // A variant that names its projector has said which file is which,
+            // so the filename guess doesn't apply to it.
             std::string primaryFile=variant.getPrimaryFilename();
             std::string primaryLower=primaryFile;
             std::transform(primaryLower.begin(), primaryLower.end(), primaryLower.begin(), ::tolower);
@@ -467,30 +487,12 @@ bool ModelManager::parseModelInfo(const nlohmann::json &modelJson, ModelInfo &in
     // Runtime options (llama.cpp model load/inference parameters)
     if(modelJson.contains("runtime_options")&&modelJson["runtime_options"].is_object())
     {
-        auto &ro=modelJson["runtime_options"];
-
-        if(ro.contains("flash_attn")&&ro["flash_attn"].is_boolean())
-            info.runtimeOptions.flashAttn=ro["flash_attn"].get<bool>();
-        if(ro.contains("kv_cache_type_k")&&ro["kv_cache_type_k"].is_string())
-            info.runtimeOptions.kvCacheTypeK=ro["kv_cache_type_k"].get<std::string>();
-        if(ro.contains("kv_cache_type_v")&&ro["kv_cache_type_v"].is_string())
-            info.runtimeOptions.kvCacheTypeV=ro["kv_cache_type_v"].get<std::string>();
-        if(ro.contains("no_mmap")&&ro["no_mmap"].is_boolean())
-            info.runtimeOptions.noMmap=ro["no_mmap"].get<bool>();
-        if(ro.contains("reasoning_budget")&&ro["reasoning_budget"].is_number_integer())
-            info.runtimeOptions.reasoningBudget=ro["reasoning_budget"].get<int>();
-        if(ro.contains("swa_full")&&ro["swa_full"].is_boolean())
-            info.runtimeOptions.swaFull=ro["swa_full"].get<bool>();
-        if(ro.contains("n_gpu_layers")&&ro["n_gpu_layers"].is_number_integer())
-            info.runtimeOptions.nGpuLayers=ro["n_gpu_layers"].get<int>();
-        if(ro.contains("override_tensor")&&ro["override_tensor"].is_string())
-            info.runtimeOptions.overrideTensor=ro["override_tensor"].get<std::string>();
-        if(ro.contains("mmproj_use_gpu")&&ro["mmproj_use_gpu"].is_boolean())
-            info.runtimeOptions.mmprojUseGpu=ro["mmproj_use_gpu"].get<bool>();
-        if(ro.contains("image_min_tokens")&&ro["image_min_tokens"].is_number_integer())
-            info.runtimeOptions.imageMinTokens=ro["image_min_tokens"].get<int>();
-        if(ro.contains("image_max_tokens")&&ro["image_max_tokens"].is_number_integer())
-            info.runtimeOptions.imageMaxTokens=ro["image_max_tokens"].get<int>();
+        std::vector<std::string> errors;
+        if(!parseRuntimeOptions(modelJson["runtime_options"], info.runtimeOptions, errors))
+        {
+            for(const std::string &error:errors)
+                spdlog::warn("Model '{}': ignoring {}", info.model, error);
+        }
     }
 
     // Backend priority (ordered preference for GPU compute backends)
@@ -523,12 +525,6 @@ bool ModelManager::parseModelInfo(const nlohmann::json &modelJson, ModelInfo &in
         info.apiFormat=modelJson["api_format"].get<std::string>();
     }
 
-    // Preferred context when a load request doesn't specify one
-    if(modelJson.contains("default_context")&&modelJson["default_context"].is_number_integer())
-    {
-        info.defaultContext=modelJson["default_context"].get<int>();
-    }
-
     // Input modalities (accepted content types; absent = text only)
     if(modelJson.contains("input_modalities")&&modelJson["input_modalities"].is_array())
     {
@@ -539,6 +535,40 @@ bool ModelManager::parseModelInfo(const nlohmann::json &modelJson, ModelInfo &in
                 info.inputModalities.push_back(im.get<std::string>());
             }
         }
+    }
+
+    if(modelJson.contains("lora_adapters")&&modelJson["lora_adapters"].is_array())
+    {
+        for(const auto &lj:modelJson["lora_adapters"])
+        {
+            if(!lj.is_object()||!lj.contains("download")||!lj["download"].is_object())
+            {
+                continue;
+            }
+            LoraAdapterConfig lora;
+            lora.name=lj.value("name", "");
+            const auto &dl=lj["download"];
+            lora.download.url=dl.value("url", "");
+            lora.download.sha256=dl.value("sha256", "");
+            lora.download.filename=dl.value("filename", "");
+            lora.fileSizeMb=lj.value("file_size_mb", 0);
+            lora.scale=lj.value("scale", 1.0);
+            if(lora.download.filename.empty())
+            {
+                continue;
+            }
+            if(lora.name.empty())
+            {
+                lora.name=lora.download.filename;
+            }
+            info.loraAdapters.push_back(lora);
+        }
+    }
+
+    // Context to allocate when a load doesn't give one
+    if(modelJson.contains("default_context")&&modelJson["default_context"].is_number_integer())
+    {
+        info.defaultContext=modelJson["default_context"].get<int>();
     }
 
     if(modelJson.contains("whisper_options")&&modelJson["whisper_options"].is_object())
@@ -619,8 +649,19 @@ bool ModelManager::loadModelFile(const std::filesystem::path &filePath)
             return false;
         }
 
+        std::string schemaVersion=config.value("schema_version", MODEL_CONFIG_SCHEMA_VERSION);
+
         for(const auto &modelJson:config["models"])
         {
+            std::string schemaError;
+            nlohmann::json envelope={{"schema_version", schemaVersion}, {"models", nlohmann::json::array({modelJson})}};
+            if(!validateConfig(envelope, schemaError))
+            {
+                spdlog::warn("Skipping model '{}' in {}: it does not match the schema: {}",
+                    modelJson.value("model", std::string("?")), filePath.string(), schemaError);
+                continue;
+            }
+
             ModelInfo info;
             if(!parseModelInfo(modelJson, info))
             {
@@ -749,13 +790,17 @@ bool ModelManager::validateModelJson(const nlohmann::json &modelJson, std::strin
         return false;
     }
 
-    // Schema validation (best-effort — skipped if schema file not available)
     nlohmann::json envelope={
-        {"schema_version", "1.1.0"},
+        {"schema_version", MODEL_CONFIG_SCHEMA_VERSION},
         {"models", nlohmann::json::array({modelJson})}
     };
 
-    validateSchema(envelope);
+    std::string schemaError;
+    if(!validateConfig(envelope, schemaError))
+    {
+        error="Model config does not match the schema: "+schemaError;
+        return false;
+    }
     return true;
 }
 
@@ -800,6 +845,8 @@ void ModelManager::mergeModelInfo(ModelInfo &existing, const ModelInfo &source, 
         existing.inputModalities=source.inputModalities;
     if(sourceJson.contains("default_context"))
         existing.defaultContext=source.defaultContext;
+    if(sourceJson.contains("lora_adapters"))
+        existing.loraAdapters=source.loraAdapters;
     if(sourceJson.contains("whisper_options"))
         existing.whisperOptions=source.whisperOptions;
     if(sourceJson.contains("sd_options"))
@@ -1120,7 +1167,7 @@ nlohmann::json ModelManager::modelInfoToJson(const ModelInfo &info)
             vj["min_vram_mb"]=v.minVramMb;
             vj["recommended_vram_mb"]=v.recommendedVramMb;
 
-            if(!v.download.url.empty())
+            if(!v.download.url.empty() || !v.download.filename.empty())
             {
                 vj["download"]={
                     {"url", v.download.url},
@@ -1145,7 +1192,8 @@ nlohmann::json ModelManager::modelInfoToJson(const ModelInfo &info)
             {
                 nlohmann::json mj;
                 mj["url"]=v.mmproj->url;
-                mj["sha256"]=v.mmproj->sha256;
+                if(!v.mmproj->sha256.empty())
+                    mj["sha256"]=v.mmproj->sha256;
                 mj["filename"]=v.mmproj->filename;
                 if(v.mmprojFileSizeMb>0)
                     mj["file_size_mb"]=v.mmprojFileSizeMb;
@@ -1158,29 +1206,7 @@ nlohmann::json ModelManager::modelInfoToJson(const ModelInfo &info)
 
     // Runtime options
     {
-        nlohmann::json ro;
-        if(info.runtimeOptions.flashAttn.has_value())
-            ro["flash_attn"]=info.runtimeOptions.flashAttn.value();
-        if(info.runtimeOptions.kvCacheTypeK.has_value())
-            ro["kv_cache_type_k"]=info.runtimeOptions.kvCacheTypeK.value();
-        if(info.runtimeOptions.kvCacheTypeV.has_value())
-            ro["kv_cache_type_v"]=info.runtimeOptions.kvCacheTypeV.value();
-        if(info.runtimeOptions.noMmap.has_value())
-            ro["no_mmap"]=info.runtimeOptions.noMmap.value();
-        if(info.runtimeOptions.reasoningBudget.has_value())
-            ro["reasoning_budget"]=info.runtimeOptions.reasoningBudget.value();
-        if(info.runtimeOptions.swaFull.has_value())
-            ro["swa_full"]=info.runtimeOptions.swaFull.value();
-        if(info.runtimeOptions.nGpuLayers.has_value())
-            ro["n_gpu_layers"]=info.runtimeOptions.nGpuLayers.value();
-        if(info.runtimeOptions.overrideTensor.has_value())
-            ro["override_tensor"]=info.runtimeOptions.overrideTensor.value();
-        if(info.runtimeOptions.mmprojUseGpu.has_value())
-            ro["mmproj_use_gpu"]=info.runtimeOptions.mmprojUseGpu.value();
-        if(info.runtimeOptions.imageMinTokens.has_value())
-            ro["image_min_tokens"]=info.runtimeOptions.imageMinTokens.value();
-        if(info.runtimeOptions.imageMaxTokens.has_value())
-            ro["image_max_tokens"]=info.runtimeOptions.imageMaxTokens.value();
+        nlohmann::json ro=runtimeOptionsToJson(info.runtimeOptions);
         if(!ro.empty())
             j["runtime_options"]=ro;
     }
@@ -1203,10 +1229,14 @@ nlohmann::json ModelManager::modelInfoToJson(const ModelInfo &info)
         j["api_format"]=info.apiFormat;
     }
 
-    // Input modalities
     if(!info.inputModalities.empty())
     {
         j["input_modalities"]=info.inputModalities;
+    }
+
+    if(!info.loraAdapters.empty())
+    {
+        j["lora_adapters"]=loraAdaptersToJson(info.loraAdapters);
     }
 
     if(info.defaultContext>0)
@@ -1242,7 +1272,7 @@ bool ModelManager::saveOverrides(const std::filesystem::path &overridePath) cons
     }
 
     nlohmann::json config={
-        {"schema_version", "1.1.0"},
+        {"schema_version", MODEL_CONFIG_SCHEMA_VERSION},
         {"models", models}
     };
 

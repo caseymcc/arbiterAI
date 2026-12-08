@@ -426,6 +426,7 @@ Create a chat completion. Supports both streaming and non-streaming modes.
   "max_tokens": 1024,
   "stream": false,
   "top_p": 1.0,
+  "seed": 42,
   "presence_penalty": 0.0,
   "frequency_penalty": 0.0,
   "stop": ["\n"],
@@ -474,6 +475,11 @@ Create a chat completion. Supports both streaming and non-streaming modes.
   }
 }
 ```
+
+A local model's response also carries llama-server's `timings` (`prompt_n`, `prompt_ms`, `prompt_per_second`,
+`predicted_n`, `predicted_ms`, `predicted_per_second`), streaming in the chunk with the `finish_reason`. When it
+speculated, `usage` adds `draft_tokens` and `draft_accepted_tokens`, and `timings` adds `draft_n` and
+`draft_n_accepted`: the tokens drafted and those the model kept.
 
 **Streaming response** (`stream: true`):
 
@@ -542,12 +548,150 @@ analysis channel the same way.
 **Notes:**
 
 - `max_tokens` and `max_completion_tokens` are both accepted (OpenAI compatibility).
-- `n`, `response_format`, `logprobs`, `user`, and `seed` are accepted but ignored.
-- Tool calling follows the OpenAI `tools` array format.
+- `finish_reason` is `"length"` when the output stopped at `max_tokens` (local models, streaming and not), `"stop"` at the end of the answer or a `stop` sequence, and `"tool_calls"` when the model called tools.
+- Sampling on local models: see *Sampling fields* below.
+- Structured output on local models: see *Structured output* below.
+- Reasoning and tool calls on local models: see *Local models: chat template, reasoning and tool calls* below.
+- `n`, `logprobs` and `user` are accepted but ignored.
+- Tool calling follows the OpenAI `tools` array format; for local models see below.
+
+**Sampling fields.** Local (llama) models take llama-server's sampling fields, by llama-server's names; cloud
+providers ignore the ones they do not support. A field the request leaves out comes from the model's
+`runtime_options.sampling` (see *The options* under `POST /api/models/:name/load`), else from the GGUF's
+`general.sampling.*` metadata (temperature, top_k, top_p, min_p, xtc_probability, xtc_threshold,
+repeat_penalty, repeat_last_n, mirostat, mirostat_tau, mirostat_eta and the sampler order, as llama.cpp reads
+them), else from llama.cpp's default below. A llama-only field (`top_k` … `samplers`) of the wrong type, or
+outside the range or valid values `GET /api/runtime-options` lists for it, is refused with 400; a GGUF value
+outside the range is left out.
+
+| Field | Default | Effect | Honoured by |
+|-------|---------|--------|-------------|
+| `temperature` | 0.8 | 0 (or less) decodes greedily. With none from the request, the config or the GGUF, local models sample at 0.8, as llama-server does. | all |
+| `top_p` | 0.95 | Keep the likeliest tokens whose probabilities add up to P; 1 is off. | all |
+| `presence_penalty`, `frequency_penalty` | 0 | Penalties on the last `repeat_last_n` tokens: once per token, and per occurrence. | llama, OpenAI, DeepSeek, OpenRouter |
+| `seed` | random | The same seed and request give the same completion. | llama |
+| `logit_bias` | none | `{"<token id>": bias}` (OpenAI's map form); -100 bans a token. A key that is not a token id is refused with 400; an id outside the model's vocabulary is ignored. | llama |
+| `top_k` | 40 | Keep the K likeliest tokens; 0 keeps all. | llama |
+| `min_p` | 0.05 | Drop tokens less likely than P times the likeliest; 0 is off. | llama |
+| `typical_p` | 1 | Locally typical sampling; 1 is off. | llama |
+| `top_n_sigma` | -1 | Keep the tokens within n standard deviations of the top logit; -1 is off. | llama |
+| `min_keep` | 0 | The fewest tokens each sampler keeps. | llama |
+| `repeat_penalty` | 1 | Penalty on the tokens of the last `repeat_last_n`; 1 is off. | llama |
+| `repeat_last_n` | 64 | The window of the penalties; 0 is off, -1 the model's training context, which is also the most it takes. | llama |
+| `ignore_eos` | `false` | Ban the end-of-generation tokens: the output runs to `max_tokens`. | llama |
+| `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n` | 0, 1.75, 2, 64 | DRY ("don't repeat yourself"): a penalty of multiplier × base^(length − allowed length) on tokens that extend a repeated sequence; multiplier 0 is off; window -1 is the training context, which is also the most it takes. | llama |
+| `dry_sequence_breakers` | `["\n", ":", "\"", "*"]` | Strings that end a repeated sequence for DRY. | llama |
+| `xtc_probability`, `xtc_threshold` | 0, 0.1 | XTC ("exclude top choices"): with this probability, drop the tokens above the threshold but the least likely of them; probability 0 is off. | llama |
+| `mirostat`, `mirostat_tau`, `mirostat_eta` | 0, 5, 0.1 | Mirostat 1 or 2 (0 off) with its target entropy and learning rate; it replaces top_k, top_p, min_p, typical_p and XTC. | llama |
+| `dynatemp_range`, `dynatemp_exponent` | 0, 1 | Dynamic temperature: varies by up to the range with the entropy; 0 is off. | llama |
+| `samplers` | `["penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature"]` | The chain, in order; a sampler left out does not run. Names outside this list are refused with 400. A seeded random pick always ends the chain, so an order without `temperature` samples at temperature 1, not greedily. | llama |
+
+`stop`, `max_tokens` and `cache_prompt` are described above. `seed` and `logit_bias` are not forwarded to cloud
+providers.
+
+**`lora`** (local models; llama-server's field): `[{"id": 0, "scale": 1.0}, …]`, the scales of the model's LoRA
+adapters (its config's `lora_adapters`, by index; `GET /api/models/:name/lora` lists the ids) for this request
+only. Adapters the list leaves out get 0, so `[]` turns them all off; without the field the request takes the
+model's current scales. An `id` that is not one of the model's adapters, or an entry that is not
+`{id: integer, scale: number}`, is refused with 400. Cloud providers ignore it.
+
+```bash
+curl -X POST http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "stories15m-moe", "temperature": 0, "lora": [{"id": 0, "scale": 1.0}],
+       "messages": [{"role": "user", "content": "Once upon a time"}]}'
+```
+
+Requests with different adapter sets never share a decode batch: on a model with parallel slots, each step
+decodes the slots whose set is that of the slot that waited longest, so the sets take turns. `cache_prompt`
+reuses a slot's cells only for a request with the set that made them. Reused cells can still move the greedy
+text of a request with an adapter a few tokens in (its last prompt token is decoded alone), as with any KV reuse.
+
+**Speculative fields.** A local model loaded with `runtime_options.speculative` takes llama-server's per-request
+fields; others ignore them. Each must be an integer ≥ 0 (else 400).
+
+| Field | Effect |
+|-------|--------|
+| `speculative.n_max` | The most tokens a draft holds for this request; at most the load-time `n_max`. 0 turns speculation off for the request. |
+| `speculative.n_min` | A shorter draft is not checked. |
+
+`speculative.p_min` is refused with 400 (`param: speculative.p_min`): llama.cpp's drafters read it only when the
+model loads, so it is set in `runtime_options.speculative.p_min`.
+
+**Local models: chat template, reasoning and tool calls.** A local (llama) model's prompt is rendered by its
+own jinja chat template (the GGUF's `tokenizer.chat_template`, or the config's `runtime_options.chat_template`;
+ChatML when it has none), through llama.cpp's `common_chat`, as llama-server does with `--jinja`. The same
+template's parser reads the reply while it streams:
+
+- **`reasoning_content`.** A reasoning block (Qwen3's `<think>…</think>`, gpt-oss's analysis channel, …) goes to
+  `message.reasoning_content`, and while streaming to `delta.reasoning_content` chunks, before the `content`
+  ones. `content` is only the answer.
+- **`tools`** are rendered into the prompt in the template's own format, and a call comes back in
+  `message.tool_calls` with its `arguments` as JSON text and an id (`call_…`, minted when the format has none),
+  with `finish_reason: "tool_calls"`. `reasoning_content` is kept next to `tool_calls`. While streaming, a call's
+  first chunk carries `delta.tool_calls[0]` with `index`, `id`, `type` and `function.name`, and the following
+  chunks `function.arguments` fragments, which join to the call's JSON.
+- **`tool_choice`:** `"auto"` (default) lets the model choose. `"none"` leaves the tools out of the prompt, so the
+  model answers in text. `"required"` makes the reply unable to end without a call; as in llama-server, the model
+  may write some content first. A tool's name, or `{"type": "function", "function": {"name": ...}}`, gives only
+  that tool to choose. A name that matches no tool, or is not a string, is refused with 400. The calls are constrained by a grammar
+  built from the tools' parameter schemas.
+- **`max_tokens`** counts every generated token, reasoning included, as in llama-server (and OpenAI's
+  `max_completion_tokens`). A reasoning model given a small `max_tokens` can stop before its answer
+  (`finish_reason: "length"`, empty `content`); `runtime_options.reasoning_budget` caps the reasoning instead.
+- **`api_format`** in the model config is an override for a model whose template is missing or wrong:
+  `"harmony"` keeps ArbiterAI's own harmony prompt and parser for gpt-oss (and gives such a model eight times
+  `max_tokens`, at least 16384, so reasoning does not eat the answer's budget); `"think_tags"` keeps the
+  template's prompt but splits the reply on `<think>` tags, without tools or structured output. Without
+  `api_format`, gpt-oss-20b gives the same `reasoning_content` and `tool_calls` through its own template.
+
+**Images (vision models).** A user message's `content` may be an array of parts that mixes text and images,
+streaming or not:
+
+```json
+{"role": "user", "content": [
+  {"type": "text", "text": "What is in this image?"},
+  {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}}
+]}
+```
+
+The Responses-API spelling `{"type": "input_image", "image_url": "data:image/jpeg;base64,..."}` is accepted
+too. An image must be a base64 `data:` URI of an image type (PNG or JPEG; other formats stb_image reads may
+decode), at most 20 MB decoded. It goes to a local (llama) model whose config lists `"image"` in
+`input_modalities` and whose variant has an `mmproj`: the projector (libmtmd) encodes it in place of the part,
+and the prompt is rendered by the model's chat template as for text (reasoning, tools and structured output
+apply). Refused with 400 before any model loads:
+
+| Request | `code` | message |
+|---------|--------|---------|
+| an `http(s)` (or any non-`data:`) image URL; it is never fetched by the server | `invalid_content` | `only data: image URLs are supported (remote image URLs are not fetched)` |
+| an image to a model without `"image"` in `input_modalities` (cloud models included) | `unsupported_content` | `Model 'm' does not accept image input (its input_modalities has no "image")` |
+| an image over 20 MB decoded | `invalid_content` | `image exceeds the maximum accepted size of 20 MB` |
+| a `data:` URI that is not base64, not an image type, malformed or empty | `invalid_content` | says which |
+
+An image that the projector cannot decode is refused with 400 when the request reaches the model.
+`cache_prompt` keeps an image's KV cells only for the same image (the record holds its SHA-256): a request with
+the same text and another image reuses at most the text before the image, and on M-RoPE models (Qwen-VL) the
+reuse always stops at the first image. `usage.prompt_tokens` counts the image's tokens.
+
+**Structured output.** On local (llama) models these fields become a grammar the sampler follows, as in
+llama-server; cloud providers ignore them.
+
+| Field | Effect |
+|-------|--------|
+| `response_format: {"type": "json_object"}` | The answer is a JSON object (`{"type": "json_object", "schema": {...}}` also takes a schema). |
+| `response_format: {"type": "json_schema", "json_schema": {"name": ..., "schema": {...}}}` | The answer is JSON that follows the schema (llama.cpp's json-schema-to-grammar: types, `enum`, `required`, `minimum`/`maximum`, `pattern`, …). |
+| `response_format: {"type": "text"}` | No constraint (the default). |
+| `json_schema` | llama-server's field: a JSON schema, as `response_format` `json_schema`; `{}` is any object. |
+| `grammar` | A GBNF grammar the answer follows as written, e.g. `root ::= "yes" \| "no"`. It applies from the first token, so a thinking model does not think. |
+
+The template's grammar lets a thinking model reason first (in `reasoning_content`); the answer in `content` is
+what follows the schema. Refused with 400: a `response_format` type other than these three (or not a string),
+a schema with a `grammar`, either with `tools` (unless `tool_choice` is `"none"`), and a `grammar` that does not
+parse.
 
 #### `GET /v1/models`
 
-List all available models.
+List the loaded models.
 
 **Response:**
 
@@ -556,20 +700,19 @@ List all available models.
   "object": "list",
   "data": [
     {
-      "id": "gpt-4",
+      "id": "Qwen3-VL-32B-Thinking",
       "object": "model",
       "created": 1711000000,
-      "owned_by": "openai",
-      "input_modalities": ["text"],
-      "capabilities": {"vision": false}
+      "owned_by": "arbiterai",
+      "context_length": 65536,
+      "max_completion_tokens": 32768,
+      "input_modalities": ["text", "image"]
     }
   ]
 }
 ```
 
-`input_modalities` and `capabilities.vision` come from the model config's `input_modalities` field and
-let clients decide whether to offer image attachment. Models that don't declare it are advertised as
-`["text"]`.
+`input_modalities` is the model config's, `["text"]` when it sets none; `GET /v1/models/:id` has it too.
 
 #### `GET /v1/models/:id`
 
@@ -689,13 +832,34 @@ List currently loaded or tracked models.
       "estimated_vram_mb": 5120,
       "context_size": 4096,
       "gpu_indices": [0],
-      "pinned": false
+      "pinned": false,
+      "slots": [
+        {"id": 0, "state": "generating", "job_id": 113, "tokens_used": 1650},
+        {"id": 1, "state": "idle", "job_id": null, "tokens_used": 310}
+      ],
+      "lora_adapters": [
+        {"id": 0, "name": "shakespeare", "scale": 1.0}
+      ]
     }
   ]
 }
 ```
 
 Model states: `Unloaded`, `Downloading`, `Ready`, `Loaded`, `Unloading`.
+
+`slots` (a loaded local model; `n_parallel` of them) as of the model's last decode step:
+
+| Field | Description |
+|-------|-------------|
+| `id` | The slot (its llama.cpp sequence). |
+| `state` | `idle`, `prefill` (its prompt is being decoded) or `generating`. |
+| `job_id` | The `/api/scheduler/jobs` job on the slot; `null` when idle or for a library request (`ArbiterAI::completion`). |
+| `tokens_used` | The KV cells the slot holds: so far for a busy slot; an idle slot keeps its last request's for `cache_prompt`. |
+
+`lora_adapters` (a loaded local model with adapters): each adapter's `id` (its index in the config's
+`lora_adapters`, the `id` of a request's `lora`), `name` and current `scale` (see `GET /api/models/:name/lora`).
+
+`GET /api/stats` lists the same entries under `models`.
 
 #### `POST /api/models/:name/load`
 
@@ -706,25 +870,135 @@ Load a model into VRAM for inference.
 | Parameter | Description |
 |-----------|-------------|
 | `variant` | Quantization variant (e.g., `Q4_K_M`). Omit to auto-select. |
-| `context` | Context size. Omit for model default. |
+| `context` | Context size. Omit for the model config's `default_context`, or else the largest that fits. |
 
-**Request body (optional, JSON; takes precedence over the query string):** `variant`, `context` (or `context_size`), `devices` (array of GPU indices) and `runtime_options` (object). `GET /api/runtime-options` lists the options. A `runtime_options` value given here overrides the same key in the model config's `runtime_options`, and a key that is absent falls back to the config.
+**Request body (optional, JSON; takes precedence over the query string):** `variant`, `context` (or `context_size`), `devices` (array of GPU indices) and `runtime_options` (object). `GET /api/runtime-options` lists the options: each entry has `name`, `label` (a short display name), `type`, `default`, `description`, `apply` (`load` or `live`) and, where they apply, `valid_values`, `minimum` and `maximum`. An option that is not listed, or a value of the wrong type or outside its values or range, is refused with 400 (`code: invalid_runtime_option`). A `runtime_options` value given here overrides the same key in the model config's `runtime_options`, and a key that is absent falls back to the config.
 
 If the model is already loaded with the same settings this is a no-op. If the request asks for a
-different variant, context size, runtime options or devices, the model is unloaded and reloaded with them;
-if that reload fails, the previous settings are restored and the error is returned.
+different variant, context size, load-time runtime options or devices, the model is unloaded and reloaded
+with them; if that reload fails, the previous settings are restored and the error is returned. The live
+options (`reasoning_budget`, `sampling`) apply from the next request without a reload.
 
-**Runtime options on a loaded model.** Most options (`kv_cache_type_k`/`_v`, `flash_attn`, `n_gpu_layers`, `no_mmap`, …) take effect only when the model is loaded, so a load call that changes them reloads the model. `reasoning_budget` is the exception: a load call resolves it again (model config merged with this call's `runtime_options`), and the new value applies from the next request, with no reload. Leaving the key out returns to the config's value. A request that is already generating keeps the budget it started with.
+**The options** (`GET /api/runtime-options` is the authority; the schema's `runtime_options` and the dashboard's Config tab are built from the same registry, `src/arbiterAI/runtimeOptions.cpp`). All but `reasoning_budget` and the `sampling` object apply at load:
 
-**`reasoning_budget`** limits the `<think>` block of local llama.cpp models:
+| Option | Type | Default | Effect (llama.cpp flag) |
+|--------|------|---------|-------------------------|
+| `flash_attn` | boolean | llama.cpp's `auto` | Flash attention on/off (`-fa`). |
+| `kv_cache_type_k`, `kv_cache_type_v` | `f32`, `f16`, `bf16`, `f8_e4m3`, `q8_0`, `q4_0`, `q4_1`, `iq4_nl`, `q5_0`, `q5_1` | `f16` | KV cache types (`-ctk`/`-ctv`), b12977's list. A type the GPU cannot write (`f8_e4m3` on Vulkan, which would make llama.cpp abort the process) is refused at load with `unsupported_option`; with `no_kv_offload` it loads, the cache on the CPU. |
+| `n_gpu_layers` | integer ≥ 0 | 99 (all) | Layers offloaded (`-ngl`): llama.cpp counts the output layer as one more layer after the last and offloads the last N, so the output layer is on the GPU whenever N ≥ 1 and every layer is with N above the layer count. |
+| `load_mode` | `auto`, `none`, `mmap`, `mlock`, `mmap_mlock`, `direct_io` | `auto` (`none` on a unified-memory GPU) | How the file is loaded (`--load-mode`). |
+| `no_mmap` | boolean | unset | Alias of `load_mode`: `true` is `none`, `false` is `mmap`; `load_mode` wins when both are set. |
+| `n_batch`, `n_ubatch` | integer ≥ 1 | 2048, 512 | Logical and physical batch sizes (`-b`/`-ub`). |
+| `n_threads`, `n_threads_batch` | integer ≥ 1 | all CPU cores | Threads for generation and for prompt processing (`-t`/`-tb`). |
+| `no_kv_offload` | boolean | `false` | Keep the KV cache and KQV ops on the CPU (`-nkvo`). |
+| `split_mode` | `none`, `layer`, `row`, `tensor` | `layer` | How the model is split across GPUs (`-sm`). |
+| `tensor_split` | array of numbers ≥ 0 | even | Share of the model per GPU (`-ts`), e.g. `[3, 1]`. |
+| `main_gpu` | integer ≥ 0 | 0 | The GPU for the whole model with `split_mode: none`, or for KV and intermediate results with `row` (`-mg`). |
+| `override_tensor` | string | none | Tensor buffer overrides (`-ot`): `<tensor name pattern>=<buffer type>`, comma-separated. Patterns are regexes searched in the tensor name; buffer types are the devices' (`CPU`, `Vulkan0`, `CUDA0`, …). An unknown buffer type, an entry without `=` or a pattern that is not a valid regex is refused at load with `unsupported_option`. |
+| `cpu_moe` | boolean | `false` | Keep the Mixture-of-Experts weights of every layer on the CPU (`--cpu-moe`). |
+| `n_cpu_moe` | integer ≥ 0 | 0 | Keep those of the first N layers on the CPU (`--n-cpu-moe`). |
+| `chat_template` | string | the GGUF's, else ChatML | A jinja chat template that replaces the GGUF's (`--chat-template`): it renders the prompt and parses reasoning and tool calls (see `POST /v1/chat/completions`). One that does not compile refuses the load. |
+| `mmproj_use_gpu` | boolean | `true` | Vision models: the projector (the variant's `mmproj`) on the GPU; `false` runs the image encoder on the CPU (`--no-mmproj-offload`). |
+| `image_min_tokens`, `image_max_tokens` | integer ≥ 1 | the mmproj's | Vision models with dynamic resolution: the fewest and most tokens an image is encoded to (`--image-min-tokens`/`--image-max-tokens`). Qwen-VL wants 1024 or more for grounding and OCR. |
+| `swa_full` | boolean | llama.cpp's default | Full-size sliding-window attention cache (`--swa-full`). |
+| `n_parallel` | integer ≥ 1 | 1 | Slots: how many requests the model serves at once (`-np`). See *Parallel slots* below. |
+| `kv_unified` | boolean | llama.cpp's default (off) | With `n_parallel` > 1, one KV buffer the slots share (`-kvu`) instead of a fixed share per slot. |
+| `vulkan_no_host_visible_vram` | boolean | `false` | Vulkan: skip the host-visible (BAR) heap, device-local memory only. |
+| `reasoning_budget` | integer ≥ -1 | unlimited | Live: see below. |
+| `sampling` | object | none | Live: the model's defaults of the request's sampling fields, by the same names (`{"temperature": 0.6, "top_k": 20}`); see *Sampling fields* under `POST /v1/chat/completions`. Catalog entries carry `"group": "sampling"`. |
+| `speculative` | object | off | Load-time: speculative decoding (`--spec-*`); see *Speculative decoding* below. Catalog entries carry `"group": "speculative"`. |
+
+`override_tensor`, `cpu_moe` and `n_cpu_moe` are applied in that order. The server log lists the tensors they moved (`Model 'gpt-oss-20b': 144 tensors on overridden buffer types: blk.0.ffn_gate_exps.weight (134 MiB mxfp4) -> Vulkan_Host, …`; a CPU override lands in the GPU backend's pinned host buffer) and the load line prints every effective setting (`ngl=99, load_mode=none, split_mode=layer, …, tensor_overrides=[…], n_batch=2048, …, type_k=f16, …`) and `runtime_options={…}`. Measured on gpt-oss-20b Q4_K_M: the GPU model buffer is 10694 MiB, 5840 MiB with `n_cpu_moe: 12` and 987 MiB with `cpu_moe: true`.
+
+**The fit check and weights kept off the GPU.** With `cpu_moe`, `n_cpu_moe`, an `override_tensor` entry to a `CPU…` buffer type or an `n_gpu_layers` that leaves layers off the GPU, the load's fit check reads the variant's GGUF tensor tables (no weights are read) and places each tensor as llama.cpp does: the VRAM needed is the weights left on the GPU plus the variant's overhead (`min_vram_mb` less the weights), and the moved weights must fit in free RAM. Before the file is downloaded, free VRAM and RAM together are compared with `min_vram_mb` (not for `n_gpu_layers` alone: its effect takes the file's layer count); the check after the download then applies. On a unified-memory GPU the moved weights take the same memory, so they do not make a model fit. The log shows the result (`Fit check of 'm' variant 'Q4_K_M' with weights off the GPU (from the GGUF tensor table): needs 5437 MiB of VRAM and 6851 MiB of RAM for the moved weights: fits`).
+
+**Vision models.** A variant's `mmproj` (the projector GGUF) downloads with the variant, its bytes in the
+variant's download progress, and loads beside the model; a projector that fails to load fails the model's load.
+The log shows it: `Model 'm' projector loaded: <path> (on the GPU, image tokens 1024..the mmproj's, M-RoPE yes)`.
+The fit check adds the projector's `file_size_mb` to `min_vram_mb` when it is on the GPU (or on a unified-memory
+GPU), so `min_vram_mb` counts the model alone.
+
+**Context.** A load that gives no `context` uses the model config's `default_context` when it has one; otherwise the largest context that fits the free VRAM, capped by the model's training context.
+
+**Parallel slots.** A local model loaded with `n_parallel: N` serves N requests at once, each on a slot of its own (a sequence of one llama.cpp context), from the server and the library alike; more requests wait in its queue for a free slot. The slots share each decode step: the prompt chunks of the slots in prefill and one token of every generating slot go into one batch of at most `n_batch` tokens, and each slot samples and streams its own reply. Requests to different models still take turns on the GPU, step by step.
+- `context` (`context_size`) stays the context of **one** request: the KV cache holds `context × n_parallel` tokens (llama.cpp's `n_ctx`), and `context_size` in the responses is the per-slot context. The fit check counts every slot: each slot past the first adds its KV at the config's `base_context` to `min_vram_mb`, and the largest context offered is the one every slot can hold.
+- A request never takes more than its context, with `kv_unified` too: a prompt larger than it fails at once, and a reply that fills it ends with an error on its own slot while the other slots go on.
+- A client that disconnects frees its slot at once (at the next step), and the first queued request takes it.
+- `cache_prompt` keeps a record of each slot's cells. A request goes to the idle slot whose record its prompt continues (a follow-up turn keeps its whole previous prompt), else to an empty slot, else to the slot used longest ago; the log names it: `cache_prompt: reusing 51 of 66 prompt tokens from KV cache on slot 0`. An image is evaluated into its slot's sequence, and its record is the image's SHA-256, so another image never reuses its cells.
+- With `n_parallel` 1 (the default) a request clears the whole cache as before, so replies are unchanged; with several slots a slot is cleared alone, and a long reply at `temperature: 0` may differ slightly from the one-slot reply (the cells land elsewhere in the cache).
+- Measured on Qwen2.5-1.5B-Instruct Q4_K_M (Radeon 8060S, Vulkan), 8 concurrent requests of 128 tokens: 159 tokens/s in total with `n_parallel` 1, 358 with 4.
+
+**Speculative decoding.** `runtime_options.speculative` lets a proposer guess the next tokens of a reply, and
+the model checks the guesses in one batch, as llama-server's `--spec-*` (llama.cpp's `common_speculative`). The
+model keeps the guesses its own sampler picks and its first own token after them, so the reply is the one it
+writes alone (at `temperature: 0`, the same text), sooner when the guesses hold. Each slot speculates on its own.
+
+| Option | Type | Default | Effect (llama.cpp flag) |
+|--------|------|---------|-------------------------|
+| `types` | array of `none`, `draft`, `mtp`, `ngram_simple`, `ngram_map_k`, `ngram_map_k4v`, `ngram_mod`, `ngram_cache` | `["none"]` | The proposers (`--spec-type`). Each step the first that has a guess proposes, n-gram types before `draft` and `mtp`. The n-gram types look the guess up in the request's own tokens (code edits, repetitive text); `draft` runs `draft_model`; `mtp` the model's own multi-token-prediction layers. `draft` and `mtp` together are refused. |
+| `draft_model` | string | none | `draft`: the model config whose model drafts (`-md`). |
+| `draft_variant` | string | its default | `draft`: the variant of `draft_model`. |
+| `draft_n_gpu_layers` | integer ≥ 0 | the model's `n_gpu_layers` | `draft`: the draft model's offloaded layers (`-ngld`). |
+| `n_max` | integer ≥ 0 | 3 | The most tokens drafted in one step (`--spec-draft-n-max`); `draft` and `mtp` only, the n-gram types draft as much as their match holds. |
+| `n_min` | integer ≥ 0 | 0 | A shorter draft is not checked (`--spec-draft-n-min`); `draft` and `mtp` only. |
+| `p_min` | number 0–1 | 0 | Drafting stops at a token the drafter is less sure of (`--spec-draft-p-min`); `draft` and `mtp` only. |
+
+- **`draft`.** The draft model is another entry of the model configs: it downloads with the model (from a load or
+  `POST /api/models/:name/download`), is stored under its own name (and kept by cleanup while its model is loaded),
+  and loads beside the model on the same devices. The fit check adds its variant's `min_vram_mb` to the model's,
+  and its `context_scaling.vram_per_1k_context_mb` to each slot's cost per 1K context tokens (the draft context
+  has as many cells as the model's), which lowers the largest context offered (both 0 with `draft_n_gpu_layers:
+  0`); the log says so (`Fit check of 'm' variant 'Q4_K_M' counts its draft model 'd' variant 'Q8_0': 1000 MiB of
+  VRAM at the target's base context, plus 112 MiB per 1K context tokens per slot`). It must share the model's
+  vocabulary: otherwise the load fails with `draft_vocab_mismatch`. A `draft_model` that is not a llama model config fails it
+  with `unsupported_option`.
+- **`mtp`** loads the model with its MTP layers (`load_mtp`) and drafts on an MTP context beside it. A GGUF without
+  them (`common_speculative_types_from_gguf`, else `<arch>.nextn_predict_layers`, for a split GGUF whose first
+  file lacks the MTP tensors) fails the load before the weights load, with `unsupported_option`:
+  `Model 'm' has no MTP (multi-token prediction) layers: speculative type mtp needs a GGUF with them`. On a
+  hybrid model (Qwen3.5) the context keeps `n_rs_seq` recurrent states per slot to drop a rejected draft, so
+  drafts are at most that long. The other types are switched off with a warning on recurrent and hybrid models.
+- Requests with images are not speculated. Grammars (`json_schema`, `response_format`, `grammar`, tool calls)
+  check the drafted tokens as they do the model's own.
+- **Per request**, `speculative.n_max` (at most the load-time `n_max`: the context is sized for it) and
+  `speculative.n_min` override the options, by llama-server's names; see *Speculative fields* under
+  `POST /v1/chat/completions`.
+- The load log shows the proposers (`[llama] speculative decoding: ngram-cache (at most 8 tokens drafted per
+  step)`), and each request what it kept (`[llama] slot 0: speculative decoding kept 68 of 84 drafted tokens`).
+  The counts are in the response's `usage` and `timings` and in `GET /api/stats/history`.
+- With `n_parallel` > 1 every slot speculates. On a GPU whose kernels depend on the batch size (Vulkan), a model's
+  `temperature: 0` reply can change with the number of requests at once, with or without speculation.
+
+Measured on a Radeon 8060S (Vulkan, b12977) with one request: the generation tokens/s of a code edit (rename a
+variable in a 9-line Python function and reply with the function, 80 to 200 tokens), the median of 3 runs. Each
+reply is the same text as without speculation (`LlamaSpeculativeTest.BenchGenerationSpeedWithAndWithoutSpeculation`).
+
+| Model | Types | Without | With | Kept of drafted |
+|-------|-------|---------|------|-----------------|
+| Qwen2.5-1.5B-Instruct Q4_K_M | `ngram_cache` | 162.6 | 285.7 (1.76×) | 68 of 84 |
+| | `ngram_mod` | 162.6 | 237.3 (1.46×) | 35 of 64 |
+| | `ngram_map_k4v` | 161.9 | 178.6 (1.10×) | 13 of 13 |
+| | `ngram_map_k` | 162.1 | 177.4 (1.09×) | 13 of 13 |
+| | `ngram_simple` | 161.7 | 141.8 (0.88×) | 15 of 192 |
+| Qwen3-8B Q4_K_M, drafted by Qwen3-0.6B Q8_0 | `draft` | 41.7 | 55.2 (1.32×) | 130 of 206 |
+| Qwen3-1.7B Q8_0, drafted by Qwen3-0.6B Q8_0 | `draft` | 100.7 | 80.7 (0.80×) | 130 of 209 |
+| Qwen3.5-0.8B Q8_0 | `mtp` | 163.3 | 213.2 (1.31×) | 139 of 182 |
+
+`ngram_simple` drafts upstream's 48-token continuations of a 12-token match, which a short edit rarely
+continues. A draft model pays off when it is much cheaper than the model: on this GPU Qwen3-0.6B costs about
+60% of Qwen3-1.7B per token, but a seventh of Qwen3-8B.
+
+**Runtime options on a loaded model.** Load-time options (`apply: load` in the catalog: everything but `reasoning_budget` and `sampling`) take effect only when the model is loaded, and again when a pinned model's context is recreated (`Ready` → `Loaded`), with the options it first loaded with. A load call on a model that is already loaded does not change them. `reasoning_budget` and the `sampling` options (`apply: live`) are the exception: such a call resolves them again (model config merged with this call's `runtime_options`), and the new values apply from the next request, with no reload. Leaving the key out returns to the config's value. A request that is already generating keeps the budget it started with.
+
+**`reasoning_budget`** limits the reasoning block (`<think>` on the Qwen3 family) of local llama.cpp models, through llama.cpp's reasoning-budget sampler, as llama-server's `--reasoning-budget`. The tags come from the model's chat template:
 
 | Value | Effect |
 |-------|--------|
-| unset (or negative) | No limit; prompts and output are unchanged. |
-| `0` | Thinking off: the chat template is rendered with `enable_thinking=false`; when that leaves the block open or missing, the prompt is completed with an empty `<think>\n\n</think>\n\n` block. |
-| `N` > 0 | After N tokens inside the block (at the next complete UTF-8 character) the server injects `\n</think>\n\n`, and the model goes on to its answer. Its tokens count as completion tokens; responses split by the chat template carry the thinking in `reasoning_content`. |
+| unset or `-1` | No limit. |
+| `0` | Thinking off: the template renders its thinking-off prompt (`enable_thinking` false; Qwen3's closes an empty `<think>` block), and a block that opens anyway is closed at once, so `reasoning_content` is empty. |
+| `N` > 0 | After N tokens inside the block (at the next complete UTF-8 character) the end tag is forced and the model goes on to its answer. `reasoning_content` holds the N tokens; the forced end tag counts as completion tokens. |
 
-It applies only to models whose vocabulary has `<think>` and `</think>` as single tokens (e.g. the Qwen3 family), detected at load. For other models (Llama 3, Mistral, Qwen2.5, …) and for `api_format: harmony` models (gpt-oss, which keep `Reasoning: high`), it does nothing, whatever its value. Loading such a model with the option set logs once that it is ignored.
+A template whose generation prompt already opens the block counts from the first generated token. For models whose template has no reasoning block (Llama 3, Mistral, Qwen2.5, …) and for `api_format: harmony` models (gpt-oss, which keep `Reasoning: high`), it does nothing, whatever its value. Loading an `api_format: harmony` model with the option set logs once that it is ignored.
 
 ```bash
 curl -X POST http://localhost:8080/api/models/qwen3-8b/load \
@@ -773,6 +1047,8 @@ curl -X POST http://localhost:8080/api/models/qwen3-8b/load \
 | `insufficient_ram` | Not enough system RAM | Yes |
 | `context_too_large` | Requested context size exceeds model or hardware limits | Yes |
 | `unsupported_arch` | Model architecture not supported by this llama.cpp build | No |
+| `unsupported_option` | A runtime option the devices cannot honour (a KV cache type the GPU cannot write), that is malformed (`override_tensor`'s buffer type or syntax), or that the model cannot use (`speculative.draft_model` that is not a llama model config, `mtp` on a GGUF without MTP layers); `action: change_runtime_options` | No |
+| `draft_vocab_mismatch` | `speculative.draft_model` does not share the model's vocabulary (llama.cpp's `common_speculative_are_compatible`); `action: change_runtime_options` | No |
 | `backend_error` | Generic llama.cpp internal error | No |
 | `unknown` | Could not classify the failure | No |
 
@@ -786,6 +1062,7 @@ curl -X POST http://localhost:8080/api/models/qwen3-8b/load \
 | `use_smaller_variant` | Try a smaller quantization variant |
 | `update_server` | Update the server to a newer version |
 | `check_logs` | Inspect the `llama_log` field or server logs for details |
+| `change_runtime_options` | Change the runtime option `summary` names |
 
 **`details.recoverable`** is `true` when the caller can take an automated action (re-download, reduce context, switch variant) to resolve the failure. When `false`, human intervention or a server update is required.
 
@@ -872,6 +1149,46 @@ When not downloading:
   "state": "Loaded"
 }
 ```
+
+#### `GET /api/models/:name/lora`
+
+The model's LoRA adapters (its config's `lora_adapters`) with their current scales.
+
+**Response (200):**
+
+```json
+{
+  "model": "stories15m-moe",
+  "loaded": true,
+  "adapters": [
+    {"id": 0, "name": "shakespeare", "filename": "moe_shakespeare15M.gguf", "default_scale": 1.0, "scale": 0.5,
+     "path": "/models/moe_shakespeare15M.gguf"}
+  ]
+}
+```
+
+While the model is loaded (`loaded`), the list is the adapters it loaded, whose ids requests use, even when the
+config has changed since (the config's adapters apply from the next load); `default_scale` is the config's
+entry for the same file. Otherwise it is the config's `lora_adapters`. `scale` is the scale requests get unless
+they give their own: the loaded model's (`POST` below), else the config's `default_scale`; `path` is only there
+while the model is loaded. A model without adapters lists none.
+**Response (404):** the model is not in the catalog.
+
+#### `POST /api/models/:name/lora`
+
+Set a loaded model's adapter scales live, without a reload (llama-server's `POST /lora-adapters`). The body is
+`[{"id": 0, "scale": 0.5}, …]` (or the same list under `"lora"`); adapters it leaves out get 0. The scales hold
+until the model unloads (a pinned model's move to `Ready` keeps them); a reload starts from the config's again.
+A request's `lora` field still wins for that request.
+
+```bash
+curl -X POST http://localhost:8080/api/models/stories15m-moe/lora -H 'Content-Type: application/json' \
+  -d '[{"id": 0, "scale": 0.5}]'
+```
+
+**Response (200):** the `GET` body with the new scales. **Response (400):** a body that is not such a list, or an
+`id` that is not one of the model's adapters. **Response (404):** not in the catalog. **Response (409):** the
+model is not loaded.
 
 ---
 
@@ -1187,10 +1504,15 @@ Inference history within a time window.
     "prompt_tokens": 120,
     "completion_tokens": 80,
     "latency_ms": 150.0,
-    "total_time_ms": 1800.0
+    "total_time_ms": 1800.0,
+    "draft_tokens": 84,
+    "draft_accepted_tokens": 68
   }
 ]
 ```
+
+`draft_tokens` and `draft_accepted_tokens` are the tokens a local model's speculative decoding drafted and kept
+(0 without speculation).
 
 #### `GET /api/scheduler/jobs`
 
@@ -1821,14 +2143,22 @@ Installing it (see [`POST /api/update/apply`](#post-apiupdateapply)):
   the right, the last two minutes, 0 while idle), the GPUs (memory bar, unified-memory figures,
   the Vulkan heap breakdown as a tooltip, CUDA utilisation, the models on each GPU, VRAM override
   set/clear), the loaded models (load/unload/pin/unpin, the per-device allocation as a tooltip),
-  active requests with the downloads in progress, and the last ten inferences and swaps.
+  their parallel slots (state, job and tokens of each) and LoRA adapters (current scale of each; 0 shows as
+  off), active requests with the downloads in progress, and the last ten inferences and swaps.
+  An inference that speculated shows its acceptance rate in the **Accepted** column (`draft_accepted_tokens`
+  of `draft_tokens`), the others `-`.
 - **Storage** — the storage bar (used against the limit, or the free space), auto-cleanup and the
   cleanup preview, active downloads (progress, size, speed, ETA), and the model files with size,
   download and last-use dates, uses and state, coloured by age (green up to 14 days, amber up to
   30, red older or never used), Hot Ready / Protected toggles, and a delete that is disabled for
   a guarded variant and asks for confirmation. It polls only while it shows.
 - **Config** — the startup models (model and variant, context size with the fit on the chosen
-  devices, compute devices, API format, KV cache types, flash attention, no host-visible VRAM),
+  devices, compute devices, API format, a local model's LoRA adapters (name, file, download URL and
+  default scale, with add and remove; Save & Load writes them into the model's config with
+  `PUT /api/models/config` before the startup config), and one Runtime Options row per entry of
+  `GET /api/runtime-options`: a list for booleans, options with `valid_values` and the reasoning
+  budget presets, a text box for the other integers and strings, "Default (…)" for the
+  catalog's default; a number outside its type or range turns red and is not saved),
   **Save & Load** (saves `/api/server/config`, then loads the model; the outcome is shown on the
   entry) and **Remove**, and the VRAM overrides. It loads when first opened and is not polled, so
   edits are not overwritten.

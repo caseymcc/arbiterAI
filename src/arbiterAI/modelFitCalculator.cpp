@@ -65,7 +65,8 @@ std::vector<int> ModelFitCalculator::allGpuIndices(const SystemInfo &hw)
 int ModelFitCalculator::estimateMaxContext(
     int availableVramMb,
     int variantMinVramMb,
-    const ContextScaling &scaling)
+    const ContextScaling &scaling,
+    int slots)
 {
     if(scaling.vramPer1kContextMb<=0)
     {
@@ -79,8 +80,8 @@ int ModelFitCalculator::estimateMaxContext(
         return scaling.baseContext;
     }
 
-    // Each 1K additional context tokens costs vramPer1kContextMb MB
-    int extraContextTokens=(extraVramMb/scaling.vramPer1kContextMb)*1024;
+    // Each 1K additional context tokens costs vramPer1kContextMb MB, once per slot
+    int extraContextTokens=(extraVramMb/(scaling.vramPer1kContextMb*slots))*1024;
     int maxContext=scaling.baseContext+extraContextTokens;
 
     // Clamp to the model's maximum supported context
@@ -95,7 +96,11 @@ int ModelFitCalculator::estimateMaxContext(
 ModelFit ModelFitCalculator::calculateModelFit(
     const ModelInfo &model,
     const ModelVariant &variant,
-    const SystemInfo &hw)
+    const SystemInfo &hw,
+    const RuntimeOptions &options,
+    const std::optional<WeightPlacement> &placement,
+    int companionVramMb,
+    int companionVramPer1kContextMb)
 {
     ModelFit fit;
     fit.model=model.model;
@@ -118,15 +123,71 @@ ModelFit ModelFitCalculator::calculateModelFit(
     std::vector<int> gpuIndices=allGpuIndices(hw);
     int totalFreeVram=sumFreeVram(hw, gpuIndices);
 
-    // Check minimum VRAM requirement
-    if(variant.minVramMb>0)
+    // On a unified-memory GPU the weights kept off it take the same memory
+    bool unified=false;
+    for(int idx:gpuIndices)
+        unified=unified||hw.gpus[idx].unifiedMemory;
+
+    // Weights the options keep off the GPU: with the file's tensor table, the
+    // VRAM is the weights left on the GPU plus today's overhead (min_vram_mb
+    // less all the weights) and the moved ones need RAM; before the download
+    // the free VRAM and RAM together must hold min_vram_mb. Whether
+    // n_gpu_layers leaves layers off the GPU only the file's table says.
+    int minVramMb=variant.minVramMb;
+    const bool layersOffGpu=placement.has_value()&&placement->layersOffGpu;
+    if((options.movesWeightsOffGpu()||layersOffGpu)&&minVramMb>0)
     {
-        if(totalFreeVram<variant.minVramMb)
+        if(placement.has_value())
+        {
+            constexpr int64_t MiB=1024*1024;
+            const int gpuWeightsMb=static_cast<int>(placement->gpuBytes/MiB);
+            const int cpuWeightsMb=static_cast<int>(placement->cpuBytes/MiB);
+            const int overheadMb=std::max(0, variant.minVramMb-gpuWeightsMb-cpuWeightsMb);
+            minVramMb=gpuWeightsMb+overheadMb;
+            fit.cpuWeightsMb=cpuWeightsMb;
+            if(unified)
+            {
+                minVramMb+=cpuWeightsMb;
+            }
+            else if(cpuWeightsMb>hw.freeRamMb)
+            {
+                fit.limitingFactor="ram";
+                return fit;
+            }
+        }
+        else if(!unified&&totalFreeVram<minVramMb&&totalFreeVram+hw.freeRamMb>=minVramMb)
+        {
+            minVramMb=totalFreeVram;
+        }
+    }
+    // min_vram_mb holds one request's KV at the base context; each further
+    // slot of n_parallel holds as much
+    const int slots=std::max(1, options.nParallel.value_or(1));
+    const int vramPer1k=model.contextScaling.has_value()?model.contextScaling->vramPer1kContextMb:0;
+    if(minVramMb>0&&slots>1&&vramPer1k>0)
+    {
+        minVramMb+=(slots-1)*(model.contextScaling->baseContext/1024)*vramPer1k;
+    }
+    // The projector loads beside the model: min_vram_mb counts the model
+    // alone, so the projector adds its size when it is on the GPU (or on a
+    // unified-memory GPU, where its RAM is the same memory)
+    if(minVramMb>0&&variant.hasMmproj()&&(options.mmprojUseGpu.value_or(true)||unified))
+    {
+        minVramMb+=variant.mmprojFileSizeMb;
+    }
+    if(minVramMb>0)
+        minVramMb+=companionVramMb;
+    fit.minVramMb=minVramMb;
+
+    // Check minimum VRAM requirement
+    if(minVramMb>0)
+    {
+        if(totalFreeVram<minVramMb)
         {
             // Can't run even with all GPUs — check if CPU-only fallback is possible
             if(model.hardwareRequirements.has_value()&&
                 model.hardwareRequirements->minSystemRamMb>0&&
-                hw.freeRamMb>=variant.totalFileSizeMb())
+                hw.freeRamMb>=variant.fileSizeMb+variant.mmprojFileSizeMb)
             {
                 // CPU-only fallback: can run but slowly, with base context
                 fit.canRun=true;
@@ -183,7 +244,7 @@ ModelFit ModelFitCalculator::calculateModelFit(
                 accumulated+=gpu.vramFreeMb;
             }
 
-            if(accumulated>=variant.minVramMb)
+            if(accumulated>=minVramMb)
             {
                 break;
             }
@@ -197,22 +258,25 @@ ModelFit ModelFitCalculator::calculateModelFit(
     int availableVram=sumFreeVram(hw, selectedGpus);
     if(model.contextScaling.has_value())
     {
+        ContextScaling scaling=model.contextScaling.value();
+        scaling.vramPer1kContextMb+=companionVramPer1kContextMb;
         fit.maxContextSize=estimateMaxContext(
-            availableVram, variant.minVramMb, model.contextScaling.value());
+            availableVram, minVramMb, scaling, slots);
     }
     else
     {
         fit.maxContextSize=model.contextWindow;
     }
 
-    // Estimate VRAM usage at the calculated context size
-    fit.estimatedVramUsageMb=variant.minVramMb;
-    if(model.contextScaling.has_value()&&model.contextScaling->vramPer1kContextMb>0)
+    // Estimate VRAM usage at the calculated context size, in every slot
+    fit.estimatedVramUsageMb=minVramMb;
+    const int combinedVramPer1k=vramPer1k+companionVramPer1kContextMb;
+    if(model.contextScaling.has_value()&&combinedVramPer1k>0)
     {
         int extraContext=fit.maxContextSize-model.contextScaling->baseContext;
         if(extraContext>0)
         {
-            fit.estimatedVramUsageMb+=(extraContext/1024)*model.contextScaling->vramPer1kContextMb;
+            fit.estimatedVramUsageMb+=(extraContext/1024)*combinedVramPer1k*slots;
         }
     }
 

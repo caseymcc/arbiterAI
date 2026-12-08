@@ -11,9 +11,13 @@
 #include <nlohmann/json-schema.hpp>
 
 #include "configDownloader.h"
+#include "runtimeOptions.h"
 
 namespace arbiterAI
 {
+
+/// The schema_version written to and assumed for model configs.
+constexpr const char *MODEL_CONFIG_SCHEMA_VERSION="1.2.0";
 
 class ModelManager; // Forward declaration
 
@@ -40,29 +44,6 @@ struct VariantDownload {
     std::string filename;
 };
 
-/// Runtime options that control llama.cpp model loading and inference behavior.
-/// These can be set per-model in the config and overridden at load time via the API.
-struct RuntimeOptions {
-    std::optional<bool> flashAttn;              // -fa: enable/disable flash attention
-    std::optional<std::string> kvCacheTypeK;    // -ctk: KV cache type for keys (e.g. "f16", "q8_0", "q4_0")
-    std::optional<std::string> kvCacheTypeV;    // -ctv: KV cache type for values
-    std::optional<bool> noMmap;                 // --no-mmap: disable memory mapping
-    std::optional<int> reasoningBudget;         // <think> token budget (unset=unlimited, 0=off, N=close after N); <think> models only, applied live
-    std::optional<bool> swaFull;                // --swa-full: full SWA (sliding window attention)
-    std::optional<int> nGpuLayers;              // -ngl: number of GPU layers (99=all)
-    std::optional<std::string> overrideTensor;  // -ot: tensor override pattern (e.g. "per_layer_token_embd.weight=CPU")
-    std::optional<bool> vulkanNoHostVisibleVram; // GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM: skip BAR-mapped heap, force device-local only
-    std::optional<bool> mmprojUseGpu;           // offload the multimodal projector to GPU (inverse of --no-mmproj-offload)
-    std::optional<int> imageMinTokens;          // --image-min-tokens: floor on tokens per image (dynamic-resolution vision models)
-    std::optional<int> imageMaxTokens;          // --image-max-tokens: ceiling on tokens per image
-
-    /// Merge another set of options on top of this one (override only non-empty fields).
-    void mergeFrom(const RuntimeOptions &other);
-
-    bool operator==(const RuntimeOptions &other) const;
-    bool operator!=(const RuntimeOptions &other) const { return !(*this==other); }
-};
-
 struct ModelVariant {
     std::string quantization;
     int fileSizeMb=0;
@@ -70,30 +51,44 @@ struct ModelVariant {
     int recommendedVramMb=0;
     VariantDownload download; // Primary / single-file download (backward compat)
     std::vector<VariantDownload> files; // All shard files (split GGUF). Empty = use download field.
-    std::optional<VariantDownload> mmproj; // Multimodal projector (vision/audio encoder) GGUF
+    std::optional<VariantDownload> mmproj; // Multimodal projector (vision encoder) GGUF loaded beside the model
     int mmprojFileSizeMb=0;
 
-    /// Get the complete list of files to download for this variant, including
-    /// the multimodal projector when one is configured (always last).
+    /// Get the model's files (the GGUF shards; not the projector).
     /// Returns files if non-empty, otherwise a 1-element vector from download (if non-empty).
     std::vector<VariantDownload> getAllFiles() const;
 
-    /// Get the primary filename (first shard / single file) used as the llama.cpp load path.
-    /// Never returns the projector.  Returns empty string if no download info is configured.
-    std::string getPrimaryFilename() const;
+    /// Every file the variant downloads: the model's files, then the projector.
+    std::vector<VariantDownload> getDownloadFiles() const;
 
-    /// Get the multimodal projector filename, or an empty string if this variant has none.
-    std::string getMmprojFilename() const;
-
-    /// Check whether this variant carries a multimodal projector.
     bool hasMmproj() const;
 
-    /// On-disk size of everything this variant needs (model shards + projector).
-    int totalFileSizeMb() const { return fileSizeMb+mmprojFileSizeMb; }
+    /// The expected size of one of getDownloadFiles(): the projector's
+    /// file_size_mb, or the variant's file_size_mb shared among its shards.
+    int64_t expectedBytes(const VariantDownload &file) const;
+
+    /// file_size_mb plus the projector's.
+    int64_t expectedDownloadBytes() const;
+
+    /// Get the primary filename (first shard / single file) used as the llama.cpp load path.
+    /// Returns empty string if no download info is configured.
+    std::string getPrimaryFilename() const;
 
     /// Check whether this variant is a split (multi-file) GGUF.
     bool isSplit() const;
 };
+
+/// A LoRA adapter of a model (lora_adapters): it belongs to the base model, so
+/// every variant downloads and loads it.
+struct LoraAdapterConfig {
+    std::string name;
+    VariantDownload download;
+    int fileSizeMb=0;
+    double scale=1.0; // the scale requests get unless they give one
+};
+
+/// \p adapters as a config's lora_adapters.
+nlohmann::json loraAdaptersToJson(const std::vector<LoraAdapterConfig> &adapters);
 
 struct Pricing
 {
@@ -132,8 +127,7 @@ struct ModelInfo
     std::string model;
     std::string provider;
     std::string mode{ "chat" };
-    std::vector<std::string> inputModalities;   // Accepted input content types; empty = text only
-    std::string configVersion{ "1.1.0" }; // Current schema version
+    std::string configVersion{ MODEL_CONFIG_SCHEMA_VERSION }; // Current schema version
     std::string minSchemaVersion{ "1.0.0" }; // Minimum compatible schema version
     int ranking{ 50 }; // Default ranking (0-100)
     std::optional<std::string> apiBase;
@@ -144,7 +138,7 @@ struct ModelInfo
     std::optional<std::string> maxClientVersion;
     bool examplesAsSysMsg{ false };
     int contextWindow{ 4096 };
-    int defaultContext{ 0 };                    // Context to allocate when a load doesn't specify one (0 = auto-fit)
+    int defaultContext{ 0 };                    // Context to allocate when a load doesn't give one (0 = auto-fit)
     int maxTokens{ 2048 };
     int maxInputTokens{ 3072 };
     int maxOutputTokens{ 1024 };
@@ -156,15 +150,22 @@ struct ModelInfo
     std::vector<std::string> backendPriority;   // Ordered preference: ["vulkan", "rocm", "cuda"]
     std::vector<std::string> disabledBackends;  // Backends to exclude (model-level override)
     std::string apiFormat;                      // API output format: "" (default/openai) or "harmony"
+    std::vector<std::string> inputModalities;   // Accepted input content types (input_modalities); empty = text only
     nlohmann::json whisperOptions;              // Engine-specific whisper (STT) defaults (whisper_options)
     nlohmann::json sdOptions;                   // Engine-specific stable-diffusion (image) defaults (sd_options)
     nlohmann::json sherpaOptions;               // sherpa-onnx STT model spec (sherpa_options)
     nlohmann::json onnxOptions;                 // ONNX Runtime GenAI settings incl. execution providers (onnx_options)
+    std::vector<LoraAdapterConfig> loraAdapters; // LoRA adapters loaded with every variant (lora_adapters)
+
+    /// Every file \p variant downloads: its own, then the LoRA adapters'.
+    std::vector<VariantDownload> downloadFiles(const ModelVariant &variant) const;
+    /// The expected size of one of downloadFiles(\p variant).
+    int64_t expectedBytes(const ModelVariant &variant, const VariantDownload &file) const;
+    /// The variant's expectedDownloadBytes() plus the adapters'.
+    int64_t expectedDownloadBytes(const ModelVariant &variant) const;
 
     bool isCompatible(const std::string &clientVersion) const;
     bool isSchemaCompatible(const std::string &schemaVersion) const;
-
-    /// True when the model declares "image" in input_modalities.
     bool supportsImageInput() const;
 };
 
@@ -189,6 +190,9 @@ public:
     /// When false, initialize() reads the arbiterAI_config checkout in the
     /// current directory as it is and never clones or fetches it. Default: true.
     void setConfigSync(bool enabled) { m_configSync=enabled; }
+    /// The config sync of every ModelManager made from now on, reset() included.
+    /// The tests turn it off so they never move the arbiterAI_config checkout.
+    static void setDefaultConfigSync(bool enabled) { s_defaultConfigSync=enabled; }
     std::optional<std::string> getProvider(const std::string &model) const;
     std::optional<ModelInfo> getModelInfo(const std::string &model) const;
     std::vector<ModelInfo> getModels(const std::string &provider) const;
@@ -201,6 +205,11 @@ public:
     bool updateModelFromJson(const nlohmann::json &modelJson, std::string &error);
     bool removeModel(const std::string &modelName);
     static nlohmann::json modelInfoToJson(const ModelInfo &info);
+
+    /// The model config schema (schemas/model_config.schema.json, embedded at build time).
+    static const nlohmann::json &modelConfigSchema();
+    /// Validate a whole config file ({schema_version, models}) against the schema.
+    static bool validateConfig(const nlohmann::json &config, std::string &error);
     bool saveOverrides(const std::filesystem::path &overridePath) const;
 
     /// Set the directory where injected model configs are persisted as individual
@@ -231,7 +240,6 @@ private:
     ModelManager()=default;
     bool loadModelFile(const std::filesystem::path &filePath);
     bool parseModelInfo(const nlohmann::json &jsonData, ModelInfo &info) const;
-    bool validateSchema(const nlohmann::json &config) const;
     bool validateModelJson(const nlohmann::json &modelJson, std::string &error) const;
     void mergeModelInfo(ModelInfo &existing, const ModelInfo &source, const nlohmann::json &sourceJson) const;
 
@@ -249,7 +257,8 @@ private:
     std::set<std::string> m_runtimeModels;
     std::vector<GpuBackendRule> m_gpuBackendRules;
     ConfigDownloader m_configDownloader;
-    bool m_configSync{ true };
+    static inline bool s_defaultConfigSync{ true };
+    bool m_configSync{ s_defaultConfigSync };
     std::filesystem::path m_injectedConfigDir;
     bool m_initialized{ false };
 

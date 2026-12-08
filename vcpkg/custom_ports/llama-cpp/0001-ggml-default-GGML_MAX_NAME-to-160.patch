@@ -1,0 +1,25 @@
+From 111bb72b5807713cb473aa4f749e6597f1c0c889 Mon Sep 17 00:00:00 2001
+From: arbiterAI <noreply@arbiterai>
+Date: Sun, 6 Dec 2026 07:10:47 +0000
+Subject: [PATCH] ggml: default GGML_MAX_NAME to 160
+
+stable-diffusion.cpp names its tensors with up to 160 bytes and asserts
+GGML_MAX_NAME >= 160. Every consumer of the installed ggml compiles
+against this header, so they all agree on the size of ggml_tensor.
+---
+ ggml/include/ggml.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index a223d69..fdcc868 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -53,7 +53,7 @@
+ #define GGML_MAX_OP_PARAMS      64
+ 
+ #ifndef GGML_MAX_NAME
+-#   define GGML_MAX_NAME        64
++#   define GGML_MAX_NAME        160
+ #endif
+ 
+ #define GGML_DEFAULT_N_THREADS  4

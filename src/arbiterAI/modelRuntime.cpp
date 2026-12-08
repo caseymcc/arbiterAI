@@ -4,10 +4,13 @@
 #include "arbiterAI/telemetryCollector.h"
 #include "arbiterAI/storageManager.h"
 #include "arbiterAI/providers/llama.h"
+#include "arbiterAI/llamaParams.h"
+#include "arbiterAI/chatFormat.h"
+#include "arbiterAI/slotEngine.h"
+#include "arbiterAI/llamaSpeculative.h"
 
 #include <llama.h>
 #include <mtmd.h>
-#include "arbiterAI/chatFormat.h"
 #include <ggml.h>
 #include <ggml-backend.h>
 #include <spdlog/spdlog.h>
@@ -20,7 +23,7 @@
 namespace arbiterAI
 {
 
-/// Re-resolves the options that apply per request (today reasoning_budget) on
+/// Re-resolves the live options (the registry's RuntimeOptionApply::Live) on
 /// a model that is already loaded: the model config merged with this load
 /// call's override.  Load-time options keep the values the model loaded with.
 static void refreshInferenceOptions(const std::string &model, LoadedModel &entry,
@@ -33,30 +36,29 @@ static void refreshInferenceOptions(const std::string &model, LoadedModel &entry
     RuntimeOptions resolved=modelInfo->runtimeOptions;
     resolved.mergeFrom(optionsOverride);
 
-    if(resolved.reasoningBudget!=entry.activeOptions.reasoningBudget)
-    {
-        spdlog::info("Model '{}': reasoning_budget is now {}", model,
-            resolved.reasoningBudget.has_value()?std::to_string(resolved.reasoningBudget.value()):"unset");
-    }
-    entry.activeOptions.reasoningBudget=resolved.reasoningBudget;
-    entry.requestedOptions.reasoningBudget=optionsOverride.reasoningBudget;
+    RuntimeOptions updated=entry.activeOptions;
+    updated.takeLiveOptions(resolved);
+    if(runtimeOptionsToJson(updated)!=runtimeOptionsToJson(entry.activeOptions))
+        spdlog::info("Model '{}': runtime_options are now {}", model, runtimeOptionsToJson(updated).dump());
+    entry.activeOptions=updated;
+    entry.requestedOptions.takeLiveOptions(optionsOverride);
 }
 
-/// Map a string KV cache type name to the corresponding ggml_type enum value.
-/// Returns GGML_TYPE_COUNT if the string is not recognized.
-static ggml_type parseGgmlType(const std::string &name)
+/// llama.cpp names each tensor a buffer override moved at debug level
+/// ("tensor blk.0.ffn_up_exps.weight (2 MiB q8_0) buffer type overridden to
+/// CPU_REPACK"); the server log gets them at info, in one line.
+static void logOverriddenTensors(const std::string &model, const std::string &logOutput)
 {
-    if(name=="f32")  return GGML_TYPE_F32;
-    if(name=="f16")  return GGML_TYPE_F16;
-    if(name=="bf16") return GGML_TYPE_BF16;
-    if(name=="q8_0") return GGML_TYPE_Q8_0;
-    if(name=="q4_0") return GGML_TYPE_Q4_0;
-    if(name=="q4_1") return GGML_TYPE_Q4_1;
-    if(name=="q5_0") return GGML_TYPE_Q5_0;
-    if(name=="q5_1") return GGML_TYPE_Q5_1;
-
-    spdlog::warn("Unknown ggml type '{}', ignoring", name);
-    return GGML_TYPE_COUNT;
+    static const std::regex overriddenRe(R"(tensor (\S+) \(([^)]*)\) buffer type overridden to (\S+))");
+    std::string moved;
+    int count=0;
+    for(std::sregex_iterator it(logOutput.begin(), logOutput.end(), overriddenRe), end; it!=end; ++it)
+    {
+        moved+=(moved.empty()?"":", ")+(*it)[1].str()+" ("+(*it)[2].str()+") -> "+(*it)[3].str();
+        ++count;
+    }
+    if(count>0)
+        spdlog::info("Model '{}': {} tensors on overridden buffer types: {}", model, count, moved);
 }
 
 ModelRuntime &ModelRuntime::instance()
@@ -209,6 +211,8 @@ const char *loadFailureReasonToString(LoadFailureReason reason)
         case LoadFailureReason::UnsupportedArch:   return "unsupported_arch";
         case LoadFailureReason::BackendError:      return "backend_error";
         case LoadFailureReason::VulkanDeviceLost:  return "vulkan_device_lost";
+        case LoadFailureReason::UnsupportedOption: return "unsupported_option";
+        case LoadFailureReason::DraftVocabMismatch: return "draft_vocab_mismatch";
         default:                                   return "unknown";
     }
 }
@@ -244,7 +248,8 @@ LoadErrorDetail ModelRuntime::classifyLoadFailure(
         logLower.find("unexpected end")!=std::string::npos||
         logLower.find("truncated")!=std::string::npos||
         logLower.find("invalid header")!=std::string::npos||
-        logLower.find("bad magic")!=std::string::npos)
+        logLower.find("bad magic")!=std::string::npos||
+        logLower.find("corrupted or incomplete")!=std::string::npos)
     {
         detail.reason=LoadFailureReason::FileCorrupt;
         detail.summary="Model file appears corrupt or truncated: "+filePath;
@@ -268,6 +273,20 @@ LoadErrorDetail ModelRuntime::classifyLoadFailure(
             "If this persists, restart the server. Possible causes: GPU overheating, "
             "driver bug, or another process crashing the GPU.";
         detail.action="reinit_backend";
+        detail.recoverable=true;
+        return detail;
+    }
+
+    // A context beyond the model's training context that then fails to
+    // allocate: llama.cpp only warns "n_ctx_seq (N) > n_ctx_train (M)".
+    if(logLower.find("> n_ctx_train")!=std::string::npos&&
+        logLower.find("failed to allocate")!=std::string::npos)
+    {
+        detail.reason=LoadFailureReason::ContextTooLarge;
+        detail.summary="Requested context size "+std::to_string(contextSize)+" exceeds model or hardware limits";
+        detail.suggestion="Use a smaller context size. The model may support a maximum context window smaller "
+            "than what was requested.";
+        detail.action="reduce_context";
         detail.recoverable=true;
         return detail;
     }
@@ -299,19 +318,6 @@ LoadErrorDetail ModelRuntime::classifyLoadFailure(
         detail.reason=LoadFailureReason::InsufficientRam;
         detail.summary="Insufficient system RAM to load model";
         detail.suggestion="Close other applications, unload other models, or use a smaller quantization variant.";
-        detail.action="reduce_context";
-        detail.recoverable=true;
-        return detail;
-    }
-
-    // Check for context size issues
-    if(logLower.find("n_ctx")!=std::string::npos&&
-        (logLower.find("too large")!=std::string::npos||logLower.find("exceeds")!=std::string::npos))
-    {
-        detail.reason=LoadFailureReason::ContextTooLarge;
-        detail.summary="Requested context size "+std::to_string(contextSize)+" exceeds model or hardware limits";
-        detail.suggestion="Use a smaller context size. The model may support a maximum context window smaller "
-            "than what was requested.";
         detail.action="reduce_context";
         detail.recoverable=true;
         return detail;
@@ -411,13 +417,13 @@ bool ModelRuntime::loadRequestDiffers(const LoadedModel &entry, const std::strin
     if(contextSize>0&&contextSize!=entry.requestedContextSize&&contextSize!=entry.contextSize)
         return true;
     // An empty override asks for the config's options only from an explicit
-    // load; before an inference it just means "as loaded". reasoning_budget is
-    // applied live (refreshInferenceOptions), so it never needs a reload.
-    if(applyToLoaded||optionsOverride!=RuntimeOptions{})
+    // load; before an inference it just means "as loaded". Live options are
+    // applied by refreshInferenceOptions, so they never need a reload.
+    if(applyToLoaded||!runtimeOptionsToJson(optionsOverride).empty())
     {
         RuntimeOptions requested=optionsOverride;
-        requested.reasoningBudget=entry.requestedOptions.reasoningBudget;
-        if(requested!=entry.requestedOptions)
+        requested.takeLiveOptions(entry.requestedOptions);
+        if(runtimeOptionsToJson(requested)!=runtimeOptionsToJson(entry.requestedOptions))
             return true;
     }
     if(!targetDevices.empty())
@@ -492,7 +498,6 @@ ErrorCode ModelRuntime::loadModel(
     entry.vramUsageMb=0;
     entry.ramUsageMb=0;
     entry.perGpuVramMb.clear();
-    entry.kvCacheTokens.clear();
     if(onGpu)
         HardwareDetector::instance().refreshUntilVramSettles(std::chrono::seconds(15), expectFreeMb);
 
@@ -548,19 +553,26 @@ ErrorCode ModelRuntime::loadModelLocked(
         {
             // Promote from Ready to Loaded
             // If llama model is in RAM but context was freed, recreate context
-            if(it->second.llamaModel&&!it->second.llamaCtx)
+            if(it->second.llamaModel&&!it->second.engine)
             {
-                llama_context_params cparams=llama_context_default_params();
-                cparams.n_ctx=it->second.contextSize;
-                cparams.n_threads=std::thread::hardware_concurrency();
-                cparams.n_threads_batch=std::thread::hardware_concurrency();
+                // the options the model loaded with, as a fresh load builds them
+                llama_context_params cparams=buildContextParams(it->second.activeOptions,
+                    static_cast<uint32_t>(it->second.contextSize));
+                spdlog::info("Recreating the llama context of model '{}' ({})", model,
+                    describeContextParams(cparams));
 
-                it->second.llamaCtx=llama_init_from_model(it->second.llamaModel, cparams);
-                if(!it->second.llamaCtx)
+                llama_context *llamaCtx=llama_init_from_model(it->second.llamaModel, cparams);
+                if(!llamaCtx)
                 {
                     spdlog::error("Failed to recreate llama context for model: {}", model);
                     return ErrorCode::ModelLoadError;
                 }
+                // the options loaded once, so they build again
+                std::string speculativeError;
+                std::unique_ptr<LlamaSpeculative> speculative=LlamaSpeculative::create(it->second.activeOptions,
+                    it->second.llamaModel, llamaCtx, it->second.draftModel, speculativeError);
+                it->second.engine=std::make_shared<SlotEngine>(it->second.llamaModel, llamaCtx, m_inferenceMutex,
+                    std::move(speculative));
             }
             it->second.state=ModelState::Loaded;
             it->second.lastUsed=std::chrono::steady_clock::now();
@@ -592,12 +604,12 @@ ErrorCode ModelRuntime::loadModelLocked(
     // loading model weights.  For cloud models, fall back to the config value.
     int resolvedContext=contextSize;
 
-    // A config-declared default_context stands in for an unspecified request,
-    // so a load doesn't silently allocate the largest KV cache that fits.
+    // A config's default_context stands in for a load that gives none, so the
+    // load does not take the largest KV cache that fits
     if(resolvedContext<=0&&modelInfo->defaultContext>0)
     {
         resolvedContext=modelInfo->defaultContext;
-        spdlog::info("Using configured default context {} for model '{}'", resolvedContext, model);
+        spdlog::info("Using the configured default context {} for model '{}'", resolvedContext, model);
     }
 
     bool useNativeContext=(resolvedContext<=0&&modelInfo->provider=="llama");
@@ -628,7 +640,70 @@ ErrorCode ModelRuntime::loadModelLocked(
 
         if(selectedVar)
         {
-            ModelFit fit=ModelFitCalculator::calculateModelFit(modelInfo.value(), *selectedVar, hw);
+            // options that keep weights off the GPU change what fits: once
+            // the files are on disk their tensor tables say by how much
+            RuntimeOptions fitOptions=modelInfo->runtimeOptions;
+            fitOptions.mergeFrom(optionsOverride);
+            std::optional<WeightPlacement> placement;
+            if(fitOptions.movesWeightsOffGpu()||fitOptions.nGpuLayers.has_value())
+            {
+                std::vector<std::string> paths;
+                for(const VariantDownload &file:selectedVar->getAllFiles())
+                    paths.push_back(m_modelsDir+file.filename);
+                const bool onDisk=!paths.empty()&&std::all_of(paths.begin(), paths.end(),
+                    [](const std::string &path) { return std::filesystem::exists(path); });
+                WeightPlacement read;
+                std::string error;
+                if(onDisk&&readWeightPlacement(paths, fitOptions, read, error))
+                    placement=read;
+                else if(onDisk)
+                    spdlog::warn("Model '{}': {}; the fit check counts every weight on the GPU", model, error);
+            }
+
+            std::optional<DraftModel> draft;
+            if(modelInfo->provider=="llama")
+            {
+                ErrorCode resolved=resolveDraftModel(model, fitOptions, draft);
+                if(resolved!=ErrorCode::Success)
+                    return resolved;
+            }
+
+            // the draft model loads beside the model: its VRAM counts too
+            int draftVramMb=0;
+            int draftVramPer1k=0;
+            if(draft.has_value())
+            {
+                RuntimeOptions draftFitOptions;
+                draftFitOptions.nParallel=fitOptions.nParallel;
+                ModelFit draftFit=ModelFitCalculator::calculateModelFit(draft->info, draft->variant, hw, draftFitOptions);
+                if(fitOptions.specDraftNGpuLayers.value_or(-1)!=0)
+                {
+                    draftVramMb=draftFit.minVramMb;
+                    if(draft->info.contextScaling.has_value())
+                    {
+                        const ContextScaling &draftScaling=draft->info.contextScaling.value();
+                        draftVramPer1k=draftScaling.vramPer1kContextMb;
+                        const int targetBase=modelInfo->contextScaling.has_value()
+                            ?modelInfo->contextScaling->baseContext:modelInfo->contextWindow;
+                        const int slots=std::max(1, fitOptions.nParallel.value_or(1));
+                        draftVramMb=std::max(0, draftVramMb+
+                            ((targetBase-draftScaling.baseContext)/1024)*draftVramPer1k*slots);
+                    }
+                }
+                spdlog::info("Fit check of '{}' variant '{}' counts its draft model '{}' variant '{}': {} MiB of VRAM"
+                    " at the target's base context, plus {} MiB per 1K context tokens per slot",
+                    model, selectedVariant, draft->info.model, draft->variant.quantization, draftVramMb, draftVramPer1k);
+            }
+
+            ModelFit fit=ModelFitCalculator::calculateModelFit(modelInfo.value(), *selectedVar, hw, fitOptions, placement,
+                draftVramMb, draftVramPer1k);
+            if(fitOptions.movesWeightsOffGpu()||(placement.has_value()&&placement->layersOffGpu))
+            {
+                spdlog::info("Fit check of '{}' variant '{}' with weights off the GPU ({}): needs {} MiB of VRAM and {} MiB of RAM for the moved weights: {}",
+                    model, selectedVariant,
+                    placement.has_value()?"from the GGUF tensor table":"before the download: free VRAM and RAM against min_vram_mb",
+                    fit.minVramMb, fit.cpuWeightsMb, fit.canRun?"fits":"does not fit ("+fit.limitingFactor+")");
+            }
 
             // If caller specified target devices, override the auto-selected GPU indices
             if(!targetDevices.empty())
@@ -668,31 +743,26 @@ ErrorCode ModelRuntime::loadModelLocked(
             // Evict if needed to make room on each assigned GPU
             for(int gpuIdx:fit.gpuIndices)
             {
-                int perGpuVram=selectedVar->minVramMb/static_cast<int>(fit.gpuIndices.size());
+                int perGpuVram=fit.minVramMb/static_cast<int>(fit.gpuIndices.size());
                 evictIfNeeded(perGpuVram, gpuIdx);
             }
 
-            // Check if all model files exist, initiate async download for any missing ones
-            std::vector<VariantDownload> allFiles=selectedVar->getAllFiles();
+            // Check if all model files exist (the draft model's too), initiate
+            // async download for any missing ones
+            std::vector<VariantDownload> allFiles=modelInfo->downloadFiles(*selectedVar);
             std::string primaryFilename=selectedVar->getPrimaryFilename();
 
             if(!allFiles.empty())
             {
-                bool anyMissing=false;
-                for(const VariantDownload &file:allFiles)
-                {
-                    std::string filePath=m_modelsDir+file.filename;
-                    if(!std::filesystem::exists(filePath)&&!file.url.empty())
-                    {
-                        anyMissing=true;
-                        break;
-                    }
-                }
+                const bool draftMissing=draft.has_value()&&missingFiles(draft->info, draft->variant);
+                bool anyMissing=missingFiles(*modelInfo, *selectedVar)||draftMissing;
 
                 if(anyMissing)
                 {
                     // Check storage quota for total missing file size
-                    int64_t totalDownloadBytes=static_cast<int64_t>(selectedVar->totalFileSizeMb())*1024*1024;
+                    int64_t totalDownloadBytes=modelInfo->expectedDownloadBytes(*selectedVar);
+                    if(draftMissing)
+                        totalDownloadBytes+=draft->info.expectedDownloadBytes(draft->variant);
                     if(!StorageManager::instance().canDownload(totalDownloadBytes))
                     {
                         // m_mutex is held here, so pass the busy set directly:
@@ -702,7 +772,7 @@ ErrorCode ModelRuntime::loadModelLocked(
                         if(!StorageManager::instance().canDownload(totalDownloadBytes))
                         {
                             spdlog::error("Insufficient storage to download '{}' variant '{}' ({} MB)",
-                                model, selectedVariant, selectedVar->totalFileSizeMb());
+                                model, selectedVariant, totalDownloadBytes/(1024*1024));
                             return ErrorCode::InsufficientStorage;
                         }
                     }
@@ -713,7 +783,8 @@ ErrorCode ModelRuntime::loadModelLocked(
 
                     spdlog::info("Model '{}' variant '{}' needs download — launching async download",
                         model, selectedVariant);
-                    launchDownloadLocked(model, selectedVariant, modelInfo.value());
+                    // the entry's options name the draft model the download fetches too
+                    launchDownloadLocked(model, selectedVariant, modelInfo.value(), fitOptions, draft);
                     return ErrorCode::ModelDownloading;
                 }
             }
@@ -764,11 +835,7 @@ ErrorCode ModelRuntime::loadModelLocked(
                 std::vector<std::string> effectiveBackendPriority=resolveBackendPriority(*modelInfo);
 
                 std::string filePath=m_modelsDir+primaryFilename;
-                std::string mmprojPath;
-                if(selectedVar->hasMmproj())
-                {
-                    mmprojPath=m_modelsDir+selectedVar->getMmprojFilename();
-                }
+                std::string mmprojPath=selectedVar->hasMmproj()?m_modelsDir+selectedVar->mmproj->filename:"";
                 // Load without holding m_mutex: this takes minutes for a big
                 // model. Loading keeps the entry from being unloaded, evicted
                 // or turned into a download placeholder meanwhile.
@@ -778,9 +845,9 @@ ErrorCode ModelRuntime::loadModelLocked(
 
                 lock.unlock();
                 ErrorCode loadResult=loadLlamaModel(model, filePath, loadContext, loadGpus,
-                    fit.maxContextSize, resolvedOptions, effectiveBackendPriority, mmprojPath);
+                    fit.maxContextSize, resolvedOptions, effectiveBackendPriority, mmprojPath,
+                    modelInfo->loraAdapters, draft.has_value()?&draft.value():nullptr);
                 lock.lock();
-
                 if(loadResult!=ErrorCode::Success)
                 {
                     // Another variant still downloading keeps the model's placeholder.
@@ -801,14 +868,8 @@ ErrorCode ModelRuntime::loadModelLocked(
                     return loadResult;
                 }
 
-                entry.thinkTokens=detectThinkTokens(entry.llamaModel);
-                if(resolvedOptions.reasoningBudget.has_value())
-                {
-                    if(modelInfo->apiFormat=="harmony")
-                        spdlog::info("reasoning_budget is ignored for model '{}': it has no effect with api_format harmony", model);
-                    else if(!entry.thinkTokens.valid())
-                        spdlog::info("reasoning_budget is ignored for model '{}': its vocabulary has no single-token <think>/</think>", model);
-                }
+                if(resolvedOptions.reasoningBudget.has_value()&&modelInfo->apiFormat=="harmony")
+                    spdlog::info("reasoning_budget is ignored for model '{}': it has no effect with api_format harmony", model);
             }
 
             entry.state=ModelState::Loaded;
@@ -937,26 +998,22 @@ ErrorCode ModelRuntime::downloadModelLocked(
         return ErrorCode::ModelNotFound;
     }
 
-    // Check if all files are already present
-    std::vector<VariantDownload> allFiles=selectedVar->getAllFiles();
-    bool anyMissing=false;
-    for(const VariantDownload &file:allFiles)
-    {
-        std::string filePath=m_modelsDir+file.filename;
-        if(!std::filesystem::exists(filePath)&&!file.url.empty())
-        {
-            anyMissing=true;
-            break;
-        }
-    }
+    // the config's draft model downloads with it
+    std::optional<DraftModel> draft;
+    if(modelInfo->provider=="llama"&&resolveDraftModel(model, modelInfo->runtimeOptions, draft)!=ErrorCode::Success)
+        draft.reset();
 
-    if(!anyMissing)
+    // Check if all files are already present
+    const bool draftMissing=draft.has_value()&&missingFiles(draft->info, draft->variant);
+    if(!missingFiles(*modelInfo, *selectedVar)&&!draftMissing)
     {
         return ErrorCode::Success;
     }
 
     // Check storage quota
-    int64_t totalDownloadBytes=static_cast<int64_t>(selectedVar->totalFileSizeMb())*1024*1024;
+    int64_t totalDownloadBytes=modelInfo->expectedDownloadBytes(*selectedVar);
+    if(draftMissing)
+        totalDownloadBytes+=draft->info.expectedDownloadBytes(draft->variant);
     if(!StorageManager::instance().canDownload(totalDownloadBytes))
     {
         // m_mutex is held here — see the note in loadModel().
@@ -964,18 +1021,19 @@ ErrorCode ModelRuntime::downloadModelLocked(
         if(!StorageManager::instance().canDownload(totalDownloadBytes))
         {
             spdlog::error("Insufficient storage to download '{}' variant '{}' ({} MB)",
-                model, selectedVariant, selectedVar->totalFileSizeMb());
+                model, selectedVariant, totalDownloadBytes/(1024*1024));
             return ErrorCode::InsufficientStorage;
         }
     }
 
     spdlog::info("downloadModel: launching async download for '{}' variant '{}'",
         model, selectedVariant);
-    launchDownloadLocked(model, selectedVariant, modelInfo.value());
+    launchDownloadLocked(model, selectedVariant, modelInfo.value(), modelInfo->runtimeOptions, draft);
     return ErrorCode::ModelDownloading;
 }
 
-void ModelRuntime::launchDownloadLocked(const std::string &model, const std::string &variant, const ModelInfo &info)
+void ModelRuntime::launchDownloadLocked(const std::string &model, const std::string &variant, const ModelInfo &info,
+    const RuntimeOptions &options, std::optional<DraftModel> draft)
 {
     m_activeVariantDownloads[model]=variant;
 
@@ -986,15 +1044,157 @@ void ModelRuntime::launchDownloadLocked(const std::string &model, const std::str
         entry.variant=variant;
         entry.state=ModelState::Downloading;
         entry.lastUsed=std::chrono::steady_clock::now();
+        // names the draft model the download fetches too
+        entry.activeOptions=options;
     }
 
-    m_downloadThreads.emplace_back(&ModelRuntime::runBackgroundDownload, this, model, variant, info);
+    m_downloadThreads.emplace_back(&ModelRuntime::runBackgroundDownload, this, model, variant, info, draft);
+}
+
+ErrorCode ModelRuntime::resolveDraftModel(const std::string &model, const RuntimeOptions &options,
+    std::optional<DraftModel> &draft)
+{
+    draft.reset();
+    if(!speculationUsesDraftModel(options))
+        return ErrorCode::Success;
+
+    auto refuse=[&](const std::string &summary)
+    {
+        m_lastLoadError=LoadErrorDetail{};
+        m_lastLoadError.reason=LoadFailureReason::UnsupportedOption;
+        m_lastLoadError.summary=summary;
+        m_lastLoadError.suggestion="Set runtime_options.speculative.draft_model (and draft_variant) to the config of a "
+            "smaller llama model with the same vocabulary, or remove draft from speculative.types.";
+        m_lastLoadError.action="change_runtime_options";
+        spdlog::error("Model '{}': {}", model, summary);
+        return ErrorCode::ModelLoadError;
+    };
+
+    if(!options.specDraftModel.has_value()||options.specDraftModel->empty())
+        return refuse("speculative.types has draft, but speculative.draft_model names no model");
+    const std::string &name=options.specDraftModel.value();
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(name);
+    if(!info.has_value())
+        return refuse("speculative.draft_model '"+name+"' is not a model config");
+    if(info->provider!="llama")
+        return refuse("speculative.draft_model '"+name+"' is a "+info->provider+" model, not a local llama model");
+
+    const std::string variant=options.specDraftVariant.value_or(selectBestVariant(info.value()));
+    for(const ModelVariant &candidate:info->variants)
+    {
+        if(candidate.quantization==variant)
+        {
+            draft=DraftModel{info.value(), candidate};
+            return ErrorCode::Success;
+        }
+    }
+    return refuse("speculative.draft_variant '"+variant+"' is not a variant of '"+name+"'");
+}
+
+bool ModelRuntime::missingFiles(const ModelInfo &info, const ModelVariant &variant) const
+{
+    for(const VariantDownload &file:info.downloadFiles(variant))
+    {
+        if(!std::filesystem::exists(m_modelsDir+file.filename)&&!file.url.empty())
+            return true;
+    }
+    return false;
+}
+
+bool ModelRuntime::downloadMissingFiles(const ModelInfo &info, const ModelVariant &variant)
+{
+    const std::string &model=info.model;
+    std::vector<VariantDownload> allFiles=info.downloadFiles(variant);
+
+    // Collect files that need downloading
+    std::vector<const VariantDownload *> missing;
+    for(const VariantDownload &file:allFiles)
+    {
+        std::string filePath=m_modelsDir+file.filename;
+        if(!std::filesystem::exists(filePath)&&!file.url.empty())
+        {
+            missing.push_back(&file);
+        }
+    }
+
+    if(missing.size()>1||allFiles.size()>1)
+    {
+        spdlog::info("Downloading model '{}' variant '{}' ({} files, {} missing)",
+            model, variant.quantization, allFiles.size(), missing.size());
+    }
+    else
+    {
+        spdlog::info("Downloading model '{}' variant '{}'", model, variant.quantization);
+    }
+
+    // Download each missing file (no mutex held); the progress is the
+    // variant's, the projector included
+    DownloadSpan span;
+    for(const VariantDownload *file:missing)
+    {
+        span.bytesAfter+=info.expectedBytes(variant, *file);
+    }
+
+    for(const VariantDownload *file:missing)
+    {
+        std::string filePath=m_modelsDir+file->filename;
+        span.bytesAfter-=info.expectedBytes(variant, *file);
+        span.bytesAfter=std::max<int64_t>(span.bytesAfter, 0);
+        bool downloadOk=downloadModelFile(
+            file->url,
+            filePath,
+            file->sha256,
+            model,
+            variant.quantization,
+            span);
+
+        std::error_code sizeEc;
+        uintmax_t fileSize=std::filesystem::file_size(filePath, sizeEc);
+        if(!sizeEc)
+        {
+            span.bytesBefore+=static_cast<int64_t>(fileSize);
+        }
+
+        if(!downloadOk)
+        {
+            spdlog::error("Failed to download shard '{}' for model '{}' variant '{}'",
+                file->filename, model, variant.quantization);
+            return false;
+        }
+    }
+    return true;
+}
+
+void ModelRuntime::registerVariantFiles(const ModelInfo &info, const ModelVariant &variant)
+{
+    const std::string &model=info.model;
+    std::vector<VariantDownload> allFiles=info.downloadFiles(variant);
+    int64_t totalActualSize=0;
+    std::vector<std::string> extraFiles;
+    for(size_t i=0; i<allFiles.size(); ++i)
+    {
+        std::string filePath=m_modelsDir+allFiles[i].filename;
+        int64_t actualSize=0;
+        std::error_code ec;
+        if(std::filesystem::exists(filePath, ec))
+        {
+            actualSize=static_cast<int64_t>(std::filesystem::file_size(filePath, ec));
+        }
+        totalActualSize+=actualSize;
+        if(i>0)
+        {
+            extraFiles.push_back(allFiles[i].filename);
+        }
+    }
+    StorageManager::instance().registerDownload(
+        model, variant.quantization, variant.getPrimaryFilename(), totalActualSize, extraFiles);
 }
 
 void ModelRuntime::runBackgroundDownload(
     const std::string &model,
     const std::string &variant,
-    const ModelInfo &info)
+    const ModelInfo &info,
+    std::optional<DraftModel> draft)
 {
     // Wait for a download slot (respects concurrent download limit)
     {
@@ -1038,50 +1238,10 @@ void ModelRuntime::runBackgroundDownload(
         return;
     }
 
-    std::vector<VariantDownload> allFiles=selectedVar->getAllFiles();
-    std::string primaryFilename=selectedVar->getPrimaryFilename();
-
-    // Collect files that need downloading
-    std::vector<const VariantDownload *> missingFiles;
-    for(const VariantDownload &file:allFiles)
-    {
-        std::string filePath=m_modelsDir+file.filename;
-        if(!std::filesystem::exists(filePath)&&!file.url.empty())
-        {
-            missingFiles.push_back(&file);
-        }
-    }
-
-    if(missingFiles.size()>1||allFiles.size()>1)
-    {
-        spdlog::info("Downloading model '{}' variant '{}' ({} files, {} missing)",
-            model, variant, allFiles.size(), missingFiles.size());
-    }
-    else
-    {
-        spdlog::info("Downloading model '{}' variant '{}'", model, variant);
-    }
-
-    // Download each missing file (no mutex held)
-    bool allDownloadsOk=true;
-    for(const VariantDownload *file:missingFiles)
-    {
-        std::string filePath=m_modelsDir+file->filename;
-        bool downloadOk=downloadModelFile(
-            file->url,
-            filePath,
-            file->sha256,
-            model,
-            variant);
-
-        if(!downloadOk)
-        {
-            allDownloadsOk=false;
-            spdlog::error("Failed to download shard '{}' for model '{}' variant '{}'",
-                file->filename, model, variant);
-            break;
-        }
-    }
+    // the draft model downloads with the model it drafts for
+    bool allDownloadsOk=downloadMissingFiles(info, *selectedVar);
+    if(allDownloadsOk&&draft.has_value())
+        allDownloadsOk=downloadMissingFiles(draft->info, draft->variant);
 
     // Release the download slot
     {
@@ -1106,25 +1266,9 @@ void ModelRuntime::runBackgroundDownload(
     }
 
     // Register all files with StorageManager
-    int64_t totalActualSize=0;
-    std::vector<std::string> extraFiles;
-    for(size_t i=0; i<allFiles.size(); ++i)
-    {
-        std::string filePath=m_modelsDir+allFiles[i].filename;
-        int64_t actualSize=0;
-        std::error_code ec;
-        if(std::filesystem::exists(filePath, ec))
-        {
-            actualSize=static_cast<int64_t>(std::filesystem::file_size(filePath, ec));
-        }
-        totalActualSize+=actualSize;
-        if(i>0)
-        {
-            extraFiles.push_back(allFiles[i].filename);
-        }
-    }
-    StorageManager::instance().registerDownload(
-        model, variant, primaryFilename, totalActualSize, extraFiles);
+    registerVariantFiles(info, *selectedVar);
+    if(draft.has_value())
+        registerVariantFiles(draft->info, draft->variant);
 
     // Transition to Unloaded (downloaded, not yet loaded into VRAM)
     auto it=m_models.find(model);
@@ -1174,11 +1318,9 @@ ErrorCode ModelRuntime::unloadModel(const std::string &model)
     {
         // Move pinned model to Ready (keep in RAM)
         // Free context but keep model weights
-        if(entry.llamaCtx)
-        {
-            llama_free(entry.llamaCtx);
-            entry.llamaCtx=nullptr;
-        }
+        if(entry.engine)
+            entry.engine->stop();
+        entry.engine.reset();
         entry.state=ModelState::Ready;
         entry.ramUsageMb=entry.estimatedVramUsageMb; // approximate
         entry.vramUsageMb=0;
@@ -1302,6 +1444,9 @@ std::vector<LoadedModel> ModelRuntime::getModelStates() const
     for(const auto &pair:m_models)
     {
         result.push_back(pair.second);
+        if(result.back().engine)
+            result.back().slots=result.back().engine->slotStatus();
+        result.back().engine.reset();
     }
     return result;
 }
@@ -1313,7 +1458,11 @@ std::optional<LoadedModel> ModelRuntime::getModelState(const std::string &model)
     auto it=m_models.find(model);
     if(it!=m_models.end())
     {
-        return it->second;
+        LoadedModel state=it->second;
+        if(state.engine)
+            state.slots=state.engine->slotStatus();
+        state.engine.reset();
+        return state;
     }
     return std::nullopt;
 }
@@ -1347,17 +1496,37 @@ RuntimeStateMap ModelRuntime::snapshotRuntimeStateLocked() const
         states[pair.first]=rs;
     }
 
+    // a draft model is in use while the model it drafts for is
+    for(const auto &pair:m_models)
+    {
+        if(states[pair.first].busy&&speculationUsesDraftModel(pair.second.activeOptions))
+            states[pair.second.activeOptions.specDraftModel.value_or("")].busy=true;
+    }
+
     return states;
 }
 
-ReasoningBudget ModelRuntime::getReasoningBudget(const std::string &model) const
+bool ModelRuntime::isDraftModelInUse(const std::string &model) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for(const auto &[name, entry]:m_models)
+    {
+        if(entry.state!=ModelState::Loaded&&entry.state!=ModelState::Ready&&entry.state!=ModelState::Downloading)
+            continue;
+        if(speculationUsesDraftModel(entry.activeOptions)&&entry.activeOptions.specDraftModel.value_or("")==model)
+            return true;
+    }
+    return false;
+}
+
+RuntimeOptions ModelRuntime::getActiveOptions(const std::string &model) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
 
     auto it=m_models.find(model);
     if(it==m_models.end())
-        return ReasoningBudget();
-    return ReasoningBudget(it->second.activeOptions.reasoningBudget, it->second.thinkTokens);
+        return RuntimeOptions();
+    return it->second.activeOptions;
 }
 
 std::vector<ModelFit> ModelRuntime::getLocalModelCapabilities() const
@@ -1673,7 +1842,7 @@ void ModelRuntime::beginInference(const std::string &model)
 {
     {
         std::lock_guard<std::mutex> lock(m_activeInferenceMutex);
-        m_activeInference.insert(model);
+        ++m_activeInference[model];
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -1700,7 +1869,9 @@ void ModelRuntime::endInference(const std::string &model)
     bool shouldDrain=false;
     {
         std::lock_guard<std::mutex> lock(m_activeInferenceMutex);
-        m_activeInference.erase(model);
+        std::map<std::string, int>::iterator it=m_activeInference.find(model);
+        if(it!=m_activeInference.end()&&--it->second<=0)
+            m_activeInference.erase(it);
         shouldDrain=m_activeInference.empty();
     }
 
@@ -1935,6 +2106,21 @@ void ModelRuntime::reinitLlamaBackend()
 {
     spdlog::warn("Reinitializing llama.cpp backend (Vulkan device recovery)");
 
+    // every engine ends its jobs first; the loaded models' buffers were on
+    // the lost device, so they are freed and reload on their next request
+    for(std::pair<const std::string, LoadedModel> &pair:m_models)
+    {
+        LoadedModel &entry=pair.second;
+        if(!entry.engine&&!entry.llamaModel)
+            continue;
+        spdlog::warn("Unloading model '{}' for the backend reinitialization", pair.first);
+        freeLlamaModel(entry);
+        entry.state=ModelState::Unloaded;
+        entry.vramUsageMb=0;
+        entry.ramUsageMb=0;
+    }
+    std::lock_guard<std::timed_mutex> gpu(m_inferenceMutex);
+
     if(m_llamaInitialized)
     {
         llama_backend_free();
@@ -1958,7 +2144,9 @@ ErrorCode ModelRuntime::loadLlamaModel(
     int maxHardwareContext,
     const RuntimeOptions &options,
     const std::vector<std::string> &backendPriority,
-    const std::string &mmprojPath)
+    const std::string &mmprojPath,
+    const std::vector<LoraAdapterConfig> &loraAdapters,
+    const DraftModel *draft)
 {
     // Apply Vulkan environment variable overrides before backend init.
     // These are read by ggml-vulkan.cpp via getenv() during device initialization.
@@ -2076,12 +2264,18 @@ ErrorCode ModelRuntime::loadLlamaModel(
         // Start capturing llama.cpp log output for diagnostics
         beginLlamaLogCapture();
 
-        llama_model_params mparams=llama_model_default_params();
-        mparams.n_gpu_layers=options.nGpuLayers.value_or(99);
-
-        if(options.noMmap.has_value()&&options.noMmap.value())
+        LlamaModelStorage modelStorage;
+        llama_model_params mparams=buildModelParams(options, modelStorage);
+        if(!modelStorage.error.empty())
         {
-            mparams.use_mmap=false;
+            endLlamaLogCapture();
+            m_lastLoadError=LoadErrorDetail{};
+            m_lastLoadError.reason=LoadFailureReason::UnsupportedOption;
+            m_lastLoadError.summary=modelStorage.error;
+            m_lastLoadError.suggestion="Fix override_tensor: <tensor name pattern>=<buffer type>, with a buffer type this host has.";
+            m_lastLoadError.action="change_runtime_options";
+            spdlog::error("Not loading model '{}': {}", model, m_lastLoadError.summary);
+            return ErrorCode::ModelLoadError;
         }
 
         // On UMA/iGPU systems (e.g. AMD APUs), mmap causes model tensors to be
@@ -2089,8 +2283,8 @@ ErrorCode ModelRuntime::loadLlamaModel(
         // instead of being allocated as device-local memory. This bypasses the Vulkan
         // backend's normal allocation path and results in dramatically slower GPU access.
         // Auto-disable mmap when any active GPU is a unified-memory device, unless
-        // the user explicitly set no_mmap=false.
-        if(!options.noMmap.has_value()&&mparams.use_mmap)
+        // the user explicitly set load_mode (or its no_mmap alias).
+        if(!options.resolvedLoadMode().has_value())
         {
             std::vector<GpuInfo> gpus=HardwareDetector::instance().getGpus();
 
@@ -2101,7 +2295,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
                     spdlog::info("UMA device detected ({}), disabling mmap for model '{}' "
                         "to ensure device-local memory allocation",
                         gpu.name, model);
-                    mparams.use_mmap=false;
+                    mparams.load_mode=LLAMA_LOAD_MODE_NONE;
                     break;
                 }
             }
@@ -2324,6 +2518,42 @@ ErrorCode ModelRuntime::loadLlamaModel(
             }
         }
 
+        // llama.cpp aborts the process on a KV cache its devices cannot write
+        // (f8_e4m3 on Vulkan): refuse such a load instead
+        if(!options.noKvOffload.value_or(false)&&mparams.n_gpu_layers!=0)
+        {
+            for(const std::optional<std::string> &type:{options.kvCacheTypeK, options.kvCacheTypeV})
+            {
+                if(!type.has_value()||kvCacheType(type.value())==GGML_TYPE_COUNT)
+                    continue;
+                std::string device=deviceWithoutKvCacheType(kvCacheType(type.value()), mparams.devices);
+                if(device.empty())
+                    continue;
+                endLlamaLogCapture();
+                m_lastLoadError=LoadErrorDetail{};
+                m_lastLoadError.reason=LoadFailureReason::UnsupportedOption;
+                m_lastLoadError.summary="KV cache type '"+type.value()+"' is not supported by "+device;
+                m_lastLoadError.suggestion="Choose another kv_cache_type_k/kv_cache_type_v, or set no_kv_offload to keep the KV cache on the CPU.";
+                m_lastLoadError.action="change_runtime_options";
+                spdlog::error("Not loading model '{}': {}", model, m_lastLoadError.summary);
+                return ErrorCode::ModelLoadError;
+            }
+        }
+
+        // mtp drafts with the model's own MTP layers: a GGUF without them cannot
+        if(speculationUsesMtp(options)&&!ggufHasMtpLayers(filePath))
+        {
+            endLlamaLogCapture();
+            m_lastLoadError=LoadErrorDetail{};
+            m_lastLoadError.reason=LoadFailureReason::UnsupportedOption;
+            m_lastLoadError.summary="Model '"+model+"' has no MTP (multi-token prediction) layers: speculative type mtp needs a GGUF with them";
+            m_lastLoadError.suggestion="Use a model whose GGUF has MTP layers (e.g. Qwen3.5), or another speculative type "
+                "(an n-gram type, or draft with a draft_model).";
+            m_lastLoadError.action="change_runtime_options";
+            spdlog::error("Not loading model '{}': {}", model, m_lastLoadError.summary);
+            return ErrorCode::ModelLoadError;
+        }
+
         llama_model *llamaModel=llama_model_load_from_file(filePath.c_str(), mparams);
         if(!llamaModel)
         {
@@ -2376,41 +2606,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
             actualContext=maxHardwareContext;
         }
 
-        llama_context_params cparams=llama_context_default_params();
-        cparams.n_ctx=static_cast<uint32_t>(actualContext);
-        cparams.n_threads=std::thread::hardware_concurrency();
-        cparams.n_threads_batch=std::thread::hardware_concurrency();
-
-        // Apply runtime options to context params
-        if(options.flashAttn.has_value())
-        {
-            cparams.flash_attn_type=options.flashAttn.value()
-                ?LLAMA_FLASH_ATTN_TYPE_ENABLED
-                :LLAMA_FLASH_ATTN_TYPE_DISABLED;
-        }
-
-        if(options.kvCacheTypeK.has_value())
-        {
-            ggml_type kType=parseGgmlType(options.kvCacheTypeK.value());
-            if(kType!=GGML_TYPE_COUNT)
-            {
-                cparams.type_k=kType;
-            }
-        }
-
-        if(options.kvCacheTypeV.has_value())
-        {
-            ggml_type vType=parseGgmlType(options.kvCacheTypeV.value());
-            if(vType!=GGML_TYPE_COUNT)
-            {
-                cparams.type_v=vType;
-            }
-        }
-
-        if(options.swaFull.has_value())
-        {
-            cparams.swa_full=options.swaFull.value();
-        }
+        llama_context_params cparams=buildContextParams(options, static_cast<uint32_t>(actualContext));
 
         llama_context *llamaCtx=llama_init_from_model(llamaModel, cparams);
         if(!llamaCtx)
@@ -2450,99 +2646,215 @@ ErrorCode ModelRuntime::loadLlamaModel(
         }
 
         std::string capturedLog=m_llamaLogCapture.str();
+
+        // the draft model of speculative type draft loads beside the model, on its devices
+        llama_model *draftModel=nullptr;
+        if(draft)
+        {
+            const std::string draftPath=m_modelsDir+draft->variant.getPrimaryFilename();
+            llama_model_params draftParams=mparams;
+            draftParams.n_gpu_layers=options.specDraftNGpuLayers.value_or(mparams.n_gpu_layers);
+            draftParams.tensor_buft_overrides=nullptr;
+            draftParams.load_mtp=false;
+            draftModel=llama_model_load_from_file(draftPath.c_str(), draftParams);
+
+            m_lastLoadError=LoadErrorDetail{};
+            if(!draftModel)
+            {
+                m_lastLoadError.reason=LoadFailureReason::BackendError;
+                m_lastLoadError.summary="Failed to load the draft model '"+draft->info.model+"' from "+draftPath;
+                m_lastLoadError.suggestion="Check that the draft model's file downloaded fully, or remove draft from runtime_options.speculative.types.";
+                m_lastLoadError.action="redownload";
+            }
+            else if(!draftVocabCompatible(llamaModel, draftModel))
+            {
+                m_lastLoadError.reason=LoadFailureReason::DraftVocabMismatch;
+                m_lastLoadError.summary="The draft model '"+draft->info.model+"' does not share the vocabulary of '"+model
+                    +"': speculative decoding needs the same tokenizer in both";
+                m_lastLoadError.suggestion="Set runtime_options.speculative.draft_model to a smaller model of the same family "
+                    "(e.g. Qwen3-0.6B for a Qwen3), or remove draft from speculative.types.";
+                m_lastLoadError.action="change_runtime_options";
+            }
+            if(m_lastLoadError.reason!=LoadFailureReason::Unknown)
+            {
+                endLlamaLogCapture();
+                spdlog::error("Not loading model '{}': {}", model, m_lastLoadError.summary);
+                if(draftModel)
+                    llama_model_free(draftModel);
+                llama_free(llamaCtx);
+                llama_model_free(llamaModel);
+                return ErrorCode::ModelLoadError;
+            }
+            spdlog::info("Model '{}' draft model loaded: '{}' variant '{}' (n_gpu_layers={})", model, draft->info.model,
+                draft->variant.quantization, draftParams.n_gpu_layers);
+        }
+
         endLlamaLogCapture();
 
-        // Load the multimodal projector (vision/audio encoder) when the variant
-        // ships one.  A missing or broken projector is fatal for the model: the
-        // config declares image input, so loading it text-only would silently
-        // answer image requests from the text alone.
+        std::string templateError;
+        std::shared_ptr<ChatFormat> chatFormat=ChatFormat::create(llamaModel, options.chatTemplate.value_or(""), templateError);
+        if(!chatFormat&&options.chatTemplate.has_value())
+        {
+            m_lastLoadError=LoadErrorDetail{};
+            m_lastLoadError.reason=LoadFailureReason::UnsupportedOption;
+            m_lastLoadError.summary="chat_template: "+templateError;
+            m_lastLoadError.suggestion="Fix the jinja of runtime_options.chat_template, or remove it to use the GGUF's template.";
+            m_lastLoadError.action="change_runtime_options";
+            spdlog::error("Not loading model '{}': {}", model, m_lastLoadError.summary);
+            if(draftModel)
+                llama_model_free(draftModel);
+            llama_free(llamaCtx);
+            llama_model_free(llamaModel);
+            return ErrorCode::ModelLoadError;
+        }
+        if(!chatFormat)
+        {
+            spdlog::warn("Model '{}': {}; using ChatML", model, templateError);
+            chatFormat=ChatFormat::create(llamaModel, "chatml", templateError);
+        }
+        spdlog::info("Model '{}' chat template: {}", model,
+            options.chatTemplate.has_value()?"chat_template":chatFormat&&chatFormat->explicitTemplate()?"the GGUF's":"ChatML");
+
+        std::string speculativeError;
+        std::unique_ptr<LlamaSpeculative> speculative=LlamaSpeculative::create(options, llamaModel, llamaCtx, draftModel,
+            speculativeError);
+        if(!speculativeError.empty())
+        {
+            m_lastLoadError=LoadErrorDetail{};
+            m_lastLoadError.reason=LoadFailureReason::UnsupportedOption;
+            m_lastLoadError.summary=speculativeError;
+            m_lastLoadError.suggestion="Fix runtime_options.speculative, or set its types to [\"none\"] to load without speculative decoding.";
+            m_lastLoadError.action="change_runtime_options";
+            spdlog::error("Not loading model '{}': {}", model, m_lastLoadError.summary);
+            if(draftModel)
+                llama_model_free(draftModel);
+            llama_free(llamaCtx);
+            llama_model_free(llamaModel);
+            return ErrorCode::ModelLoadError;
+        }
+
+        // The projector of a vision model: without it the model would answer
+        // an image request from the text alone, so a failure fails the load
         mtmd_context *mtmdCtx=nullptr;
         if(!mmprojPath.empty())
         {
-            mtmd_context_params mparamsMtmd=mtmd_context_params_default();
-            mparamsMtmd.use_gpu=options.mmprojUseGpu.value_or(true);
-            mparamsMtmd.n_threads=static_cast<int>(std::thread::hardware_concurrency());
-            mparamsMtmd.print_timings=false;
-
-            // Token budget per image.  Left at the GGUF-provided defaults unless
-            // the config overrides them: Qwen-VL, for instance, needs a floor of
-            // 1024 for reliable grounding/OCR, at proportionally higher cost.
+            mtmd_context_params mtmdParams=mtmd_context_params_default();
+            mtmdParams.use_gpu=options.mmprojUseGpu.value_or(true);
+            mtmdParams.print_timings=false;
+            if(options.nThreads.has_value())
+                mtmdParams.n_threads=options.nThreads.value();
             if(options.imageMinTokens.has_value())
-            {
-                mparamsMtmd.image_min_tokens=options.imageMinTokens.value();
-            }
+                mtmdParams.image_min_tokens=options.imageMinTokens.value();
             if(options.imageMaxTokens.has_value())
-            {
-                mparamsMtmd.image_max_tokens=options.imageMaxTokens.value();
-            }
+                mtmdParams.image_max_tokens=options.imageMaxTokens.value();
 
             // libmtmd puts the projector on the first GPU it finds unless told
-            // otherwise; keep it with the model (it reads this at init).
+            // otherwise; keep it with the model (it reads this at init)
             const char *previousDevice=std::getenv("MTMD_BACKEND_DEVICE");
             std::string savedDevice=previousDevice?previousDevice:"";
-            if(mparamsMtmd.use_gpu&&!primaryDeviceName.empty())
+            if(mtmdParams.use_gpu&&!primaryDeviceName.empty())
                 setenv("MTMD_BACKEND_DEVICE", primaryDeviceName.c_str(), 1);
 
-            mtmdCtx=mtmd_init_from_file(mmprojPath.c_str(), llamaModel, mparamsMtmd);
+            mtmdCtx=mtmd_init_from_file(mmprojPath.c_str(), llamaModel, mtmdParams);
 
             if(previousDevice)
                 setenv("MTMD_BACKEND_DEVICE", savedDevice.c_str(), 1);
             else
                 unsetenv("MTMD_BACKEND_DEVICE");
-            if(!mtmdCtx)
+            if(!mtmdCtx||!mtmd_support_vision(mtmdCtx))
             {
                 m_lastLoadError=LoadErrorDetail{};
                 m_lastLoadError.reason=LoadFailureReason::BackendError;
-                m_lastLoadError.summary="Failed to load multimodal projector: "+mmprojPath;
-                m_lastLoadError.suggestion="Verify the mmproj file downloaded correctly and matches this "
-                    "model. If the GPU backend is unstable for the vision encoder, set "
-                    "runtime_options.mmproj_use_gpu=false to run it on CPU.";
+                m_lastLoadError.summary=mtmdCtx
+                    ?"The projector "+mmprojPath+" has no vision encoder"
+                    :"Failed to load the projector (mmproj) "+mmprojPath;
+                m_lastLoadError.suggestion="Check that the variant's mmproj downloaded fully and belongs to this model. "
+                    "If the GPU backend fails on the image encoder, set runtime_options.mmproj_use_gpu to false.";
                 m_lastLoadError.action="redownload";
                 m_lastLoadError.recoverable=true;
-
-                spdlog::error("Failed to load multimodal projector for model '{}': {}", model, mmprojPath);
+                spdlog::error("Not loading model '{}': {}", model, m_lastLoadError.summary);
+                if(mtmdCtx)
+                    mtmd_free(mtmdCtx);
+                speculative.reset();
+                if(draftModel)
+                    llama_model_free(draftModel);
                 llama_free(llamaCtx);
                 llama_model_free(llamaModel);
                 return ErrorCode::ModelLoadError;
             }
-
-            spdlog::info("Loaded multimodal projector for '{}' ({}, gpu={}, vision={}, audio={})",
-                model, mmprojPath, mparamsMtmd.use_gpu?(primaryDeviceName.empty()?"default":primaryDeviceName):"off",
-                mtmd_support_vision(mtmdCtx)?"yes":"no",
-                mtmd_support_audio(mtmdCtx)?"yes":"no");
+            spdlog::info("Model '{}' projector loaded: {} (on {}, image tokens {}..{}, M-RoPE {})", model, mmprojPath,
+                mtmdParams.use_gpu?(primaryDeviceName.empty()?"the GPU":primaryDeviceName):"the CPU",
+                mtmdParams.image_min_tokens>0?std::to_string(mtmdParams.image_min_tokens):"the mmproj's",
+                mtmdParams.image_max_tokens>0?std::to_string(mtmdParams.image_max_tokens):"the mmproj's",
+                mtmd_decode_use_mrope(mtmdCtx)?"yes":"no");
         }
 
-        // Derive the response format from the model's own chat template.  A
-        // model without a usable template simply gets none, and the caller
-        // falls back to the built-in prompt path.
-        std::shared_ptr<ChatFormat> chatFormat=ChatFormat::create(llamaModel);
-        if(chatFormat)
+        // An adapter the config names is part of the model it serves, so one
+        // that does not load fails the load
+        std::vector<LoadedLora> loras;
+        for(const LoraAdapterConfig &config:loraAdapters)
         {
-            spdlog::info("Chat format for '{}' derived from its template (source: {})",
-                model, chatFormat->source().substr(0, 60));
+            LoadedLora lora;
+            lora.name=config.name;
+            lora.filename=config.download.filename;
+            lora.path=m_modelsDir+config.download.filename;
+            lora.scale=static_cast<float>(config.scale);
+            lora.adapter=llama_adapter_lora_init(llamaModel, lora.path.c_str());
+            if(!lora.adapter)
+            {
+                bool missing=!std::filesystem::exists(lora.path);
+                m_lastLoadError=LoadErrorDetail{};
+                m_lastLoadError.reason=missing?LoadFailureReason::FileNotFound:LoadFailureReason::FileCorrupt;
+                m_lastLoadError.summary=(missing?"The LoRA adapter file is missing: '":"Failed to load the LoRA adapter '")
+                    +lora.name+"' ("+lora.path+")";
+                m_lastLoadError.suggestion="Check that the adapter downloaded fully and was trained for this base model "
+                    "(its architecture and tensor shapes must match), or remove it from lora_adapters.";
+                m_lastLoadError.action="redownload";
+                m_lastLoadError.recoverable=true;
+                spdlog::error("Not loading model '{}': {}", model, m_lastLoadError.summary);
+                if(mtmdCtx)
+                    mtmd_free(mtmdCtx);
+                speculative.reset();
+                if(draftModel)
+                    llama_model_free(draftModel);
+                llama_free(llamaCtx);
+                llama_model_free(llamaModel);
+                return ErrorCode::ModelLoadError;
+            }
+            loras.push_back(lora);
         }
-        else
+        if(!loras.empty())
         {
-            spdlog::info("Model '{}' has no usable chat template; using the built-in prompt path", model);
+            std::string list;
+            for(const LoadedLora &lora:loras)
+            {
+                if(!list.empty())
+                    list+=", ";
+                list+=fmt::format("'{}' ({}, scale {})", lora.name, lora.path, lora.scale);
+            }
+            spdlog::info("Model '{}' LoRA adapters loaded: {}", model, list);
         }
 
+        // the caller released m_mutex for the load
         std::lock_guard<std::mutex> resultLock(m_mutex);
         LoadedModel &entry=m_models[model];
         entry.llamaModel=llamaModel;
-        entry.llamaCtx=llamaCtx;
+        entry.loraAdapters=std::move(loras);
+        entry.engine=std::make_shared<SlotEngine>(llamaModel, llamaCtx, m_inferenceMutex, std::move(speculative));
         entry.mtmdCtx=mtmdCtx;
+        entry.draftModel=draftModel;
         entry.chatFormat=std::move(chatFormat);
         entry.maxContextSize=nativeContext;
-        entry.contextSize=static_cast<int>(llama_n_ctx(llamaCtx));
+        // one request's: with kv_unified, n_ctx_seq is the whole cache
+        entry.contextSize=static_cast<int>(llama_n_ctx(llamaCtx)/std::max<uint32_t>(1, llama_n_seq_max(llamaCtx)));
 
         // Parse per-device buffer allocations from llama.cpp log output
         parseDeviceAllocations(entry, capturedLog);
+        logOverriddenTensors(model, capturedLog);
 
-        spdlog::info("llama.cpp model loaded: {} (context={}, maxContext={}, ngl={}, flash_attn={}, mmap={}, backend_filter={})",
+        spdlog::info("llama.cpp model loaded: {} (context={}, maxContext={}, {}, backend_filter={}) runtime_options={}",
             model, entry.contextSize, entry.maxContextSize,
-            options.nGpuLayers.value_or(99),
-            options.flashAttn.has_value()?(options.flashAttn.value()?"enabled":"disabled"):"auto",
-            mparams.use_mmap?"on":"off",
+            describeModelParams(mparams)+", "+describeContextParams(cparams),
             backendPriority.empty()?"all":[&]()
             {
                 std::string s;
@@ -2552,7 +2864,8 @@ ErrorCode ModelRuntime::loadLlamaModel(
                     s+=p;
                 }
                 return s;
-            }());
+            }(),
+            runtimeOptionsToJson(options).dump());
         return ErrorCode::Success;
     }
 
@@ -2562,19 +2875,25 @@ ErrorCode ModelRuntime::loadLlamaModel(
 
 void ModelRuntime::freeLlamaModel(LoadedModel &entry)
 {
-    // Drop before the model: the templates were built from it.
+    // first the engine, whose step may be evaluating an image with the
+    // projector; a request may still hold it, but its context is freed here
+    if(entry.engine)
+        entry.engine->stop();
+    entry.engine.reset();
+    // the templates hold the model's vocab, the projector the model
     entry.chatFormat.reset();
-
     if(entry.mtmdCtx)
     {
         mtmd_free(entry.mtmdCtx);
         entry.mtmdCtx=nullptr;
     }
-    if(entry.llamaCtx)
+    if(entry.draftModel)
     {
-        llama_free(entry.llamaCtx);
-        entry.llamaCtx=nullptr;
+        llama_model_free(entry.draftModel);
+        entry.draftModel=nullptr;
     }
+    // the model frees its adapters
+    entry.loraAdapters.clear();
     if(entry.llamaModel)
     {
         llama_model_free(entry.llamaModel);
@@ -2595,8 +2914,9 @@ void ModelRuntime::parseDeviceAllocations(LoadedModel &entry, const std::string 
     std::regex kvBufRe(R"(llama_kv_cache:\s+(\S+)\s+KV buffer size\s*=\s*([\d.]+)\s*MiB)");
     // Parse: "sched_reserve:    Vulkan1 compute buffer size =   801.28 MiB"
     std::regex computeBufRe(R"(sched_reserve:\s+(\S+)\s+compute buffer size\s*=\s*([\d.]+)\s*MiB)");
-    // Parse: "sched_reserve: graph splits = 2"
-    std::regex graphSplitsRe(R"(sched_reserve:\s+graph splits\s*=\s*(\d+))");
+    // Parse: "sched_reserve: graph: nodes = 989, splits = 2, input objects = 4, input tensors = 9"
+    // and "sched_reserve: graph (pp bs=512, tg bs=1): nodes = 989 / 985, splits = 2 / 2, ..."
+    std::regex graphSplitsRe(R"(sched_reserve:\s+graph\b.*\bsplits\s*=\s*(\d+))");
 
     std::istringstream stream(logOutput);
     std::string line;
@@ -2665,14 +2985,83 @@ llama_model *ModelRuntime::getLlamaModel(const std::string &model) const
     return nullptr;
 }
 
-llama_context *ModelRuntime::getLlamaContext(const std::string &model) const
+std::optional<std::vector<LoadedLora>> ModelRuntime::getLoraAdapters(const std::string &model) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it==m_models.end()||!it->second.llamaModel)
+        return std::nullopt;
+    return it->second.loraAdapters;
+}
+
+ErrorCode ModelRuntime::setLoraScales(const std::string &model, const std::vector<LoraRequest> &scales, std::string &error)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it==m_models.end()||!it->second.llamaModel)
+    {
+        error="model '"+model+"' is not loaded";
+        return ErrorCode::ModelNotLoaded;
+    }
+    std::vector<LoadedLora> &loras=it->second.loraAdapters;
+    std::vector<float> updated(loras.size(), 0.0f);
+    if(!resolveLoraScales(loras, scales, updated, error))
+        return ErrorCode::InvalidRequest;
+    for(size_t i=0; i<loras.size(); ++i)
+        loras[i].scale=updated[i];
+
+    std::string list;
+    for(const LoadedLora &lora:loras)
+    {
+        if(!list.empty())
+            list+=", ";
+        list+=fmt::format("'{}' {}", lora.name, lora.scale);
+    }
+    spdlog::info("Model '{}' LoRA scales are now: {}", model, list.empty()?"(no adapters)":list);
+    return ErrorCode::Success;
+}
+
+bool resolveLoraScales(const std::vector<LoadedLora> &loras, const std::vector<LoraRequest> &requested,
+    std::vector<float> &scales, std::string &error)
+{
+    scales.assign(loras.size(), 0.0f);
+    for(const LoraRequest &entry:requested)
+    {
+        if(entry.id<0||entry.id>=static_cast<int>(loras.size()))
+        {
+            error="lora id "+std::to_string(entry.id)+" is not an adapter of the model ("
+                +(loras.empty()?std::string("it has none"):"ids 0 to "+std::to_string(loras.size()-1))+")";
+            return false;
+        }
+        scales[entry.id]=static_cast<float>(entry.scale);
+    }
+    return true;
+}
+
+LoraSet loraSet(const std::vector<LoadedLora> &loras, const std::vector<float> &scales)
+{
+    LoraSet set;
+    for(size_t i=0; i<loras.size()&&i<scales.size(); ++i)
+    {
+        // an adapter at scale 0 is left out, as llama-server does
+        if(scales[i]==0.0f)
+            continue;
+        set.adapters.push_back(loras[i].adapter);
+        set.scales.push_back(scales[i]);
+    }
+    return set;
+}
+
+std::shared_ptr<SlotEngine> ModelRuntime::getSlotEngine(const std::string &model) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
 
     auto it=m_models.find(model);
     if(it!=m_models.end()&&it->second.state==ModelState::Loaded)
     {
-        return it->second.llamaCtx;
+        return it->second.engine;
     }
     return nullptr;
 }
@@ -2760,22 +3149,20 @@ std::shared_ptr<ChatFormat> ModelRuntime::getChatFormat(const std::string &model
 
     auto it=m_models.find(model);
     if(it!=m_models.end()&&it->second.state==ModelState::Loaded)
-    {
         return it->second.chatFormat;
-    }
     return nullptr;
 }
 
-std::vector<int32_t> *ModelRuntime::kvCacheTokens(const std::string &model)
+std::optional<std::vector<int32_t>> ModelRuntime::kvCacheTokens(const std::string &model) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
 
     auto it=m_models.find(model);
-    if(it!=m_models.end()&&it->second.state==ModelState::Loaded)
+    if(it!=m_models.end()&&it->second.state==ModelState::Loaded&&it->second.engine)
     {
-        return &it->second.kvCacheTokens;
+        return it->second.engine->kvRecord(0);
     }
-    return nullptr;
+    return std::nullopt;
 }
 
 std::optional<ModelInfo> ModelRuntime::getLoadedModelInfo(const std::string &model) const
@@ -2795,7 +3182,8 @@ bool ModelRuntime::downloadModelFile(
     const std::string &filePath,
     const std::string &sha256,
     const std::string &modelName,
-    const std::string &variant)
+    const std::string &variant,
+    const DownloadSpan &span)
 {
     std::optional<std::string> hash=std::nullopt;
     if(!sha256.empty())
@@ -2826,7 +3214,8 @@ bool ModelRuntime::downloadModelFile(
             }
         },
         modelName,
-        variant);
+        variant,
+        span);
 
     bool success=result.get();
 

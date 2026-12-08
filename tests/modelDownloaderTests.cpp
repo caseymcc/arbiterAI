@@ -184,4 +184,20 @@ TEST(FileVerifierTest, HashesFilesLargerThanOneChunk)
     std::remove(path.c_str());
 }
 
+TEST(DownloadSpanTest, ReportsAFileAsPartOfTheWholeDownload)
+{
+    DownloadSpan alone;
+    EXPECT_EQ(alone.totalBytes(200), 200);
+    EXPECT_FLOAT_EQ(alone.percent(50, 200), 25.0f);
+    EXPECT_FLOAT_EQ(alone.percent(0, 0), 0.0f);
+
+    // the model's 600 bytes are done, the projector's 200 are next, 200 more are to come
+    DownloadSpan projector{600, 200};
+    EXPECT_EQ(projector.totalBytes(200), 1000);
+    EXPECT_FLOAT_EQ(projector.percent(100, 200), 70.0f);
+    // before the projector's size is known, the expected rest still counts
+    EXPECT_EQ(projector.totalBytes(0), 800);
+    EXPECT_FLOAT_EQ(projector.percent(0, 0), 75.0f);
+}
+
 } // namespace arbiterAI

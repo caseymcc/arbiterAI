@@ -1,16 +1,16 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://arbiterAI/schemas/model-config/v1.1.0",
+  "$id": "https://arbiterAI/schemas/model-config/v1.2.0",
   "title": "ArbiterAI Model Configuration",
   "description": "Schema for model configuration files",
   "type": "object",
-  "required": ["schema_version", "models"],
+  "required": ["models"],
   "properties": {
     "schema_version": {
       "type": "string",
-      "description": "Version of this configuration schema",
+      "description": "Version of this configuration schema (absent: the reader's current version)",
       "pattern": "^\\d+\\.\\d+\\.\\d+$",
-      "examples": ["1.0.0", "1.1.0"]
+      "examples": ["1.0.0", "1.1.0", "1.2.0"]
     },
     "models": {
       "type": "array",
@@ -47,13 +47,60 @@
           },
           "input_modalities": {
             "type": "array",
-            "description": "Content types this model accepts as input. Chat models default to text only; vision-language models add \"image\". Advertised on /v1/models and used to reject unsupported content.",
+            "description": "Content types this model accepts as input. Unset: text only. Vision-language models add \"image\" (and need a variant mmproj); a request with an image to a model without it is refused with a 400. Listed on /v1/models.",
             "items": {
               "type": "string",
-              "enum": ["text", "image", "audio"]
+              "enum": ["text", "image"]
             },
             "uniqueItems": true,
             "default": ["text"]
+          },
+          "lora_adapters": {
+            "type": "array",
+            "description": "LoRA adapters of the base model (llama provider). They download with whichever variant loads and load with it (llama_adapter_lora_init); each request applies them at its scales (the request's lora field, else these).",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "The adapter's name, shown by GET /api/models/{m}/lora. Unset: the filename."
+                },
+                "download": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string",
+                      "anyOf": [{"const": ""}, {"format": "uri"}],
+                      "description": "Download URL (empty: the file is provided locally)"
+                    },
+                    "sha256": {
+                      "type": "string",
+                      "pattern": "^([a-f0-9]{64})?$",
+                      "description": "SHA256 checksum"
+                    },
+                    "filename": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Local filename of the adapter GGUF"
+                    }
+                  },
+                  "required": ["url", "filename"],
+                  "additionalProperties": false
+                },
+                "file_size_mb": {
+                  "type": "integer",
+                  "description": "Adapter file size in MB (storage check and download progress)",
+                  "minimum": 0
+                },
+                "scale": {
+                  "type": "number",
+                  "description": "The scale a request applies the adapter at unless its lora field gives one (--lora-scaled). 0 leaves it out.",
+                  "default": 1.0
+                }
+              },
+              "required": ["download"],
+              "additionalProperties": false
+            }
           },
           "api_base": {
             "type": "string",
@@ -78,13 +125,13 @@
             "properties": {
               "url": {
                 "type": "string",
-                "format": "uri",
-                "description": "Download URL"
+                "anyOf": [{"const": ""}, {"format": "uri"}],
+                "description": "Download URL (empty: the file is provided locally)"
               },
               "sha256": {
                 "type": "string",
-                "pattern": "^[a-f0-9]{64}$",
-                "description": "SHA256 checksum"
+                "pattern": "^([a-f0-9]{64})?$",
+                "description": "SHA256 checksum (empty: not verified)"
               },
               "cachePath": {
                 "type": "string",
@@ -121,7 +168,7 @@
           },
           "default_context": {
             "type": "integer",
-            "description": "Context size to allocate when a load request doesn't specify one. Without it, a load defaults to the largest context that fits available VRAM (capped by context_scaling.max_context), which can pin far more KV cache than a workload needs. An explicit context_size on the load request still overrides this, up to the hardware/model limit.",
+            "description": "Context size to allocate when a load request doesn't give one (0 or absent: the largest that fits the free VRAM, capped by context_scaling.max_context and the model's training context). A context the load gives still wins, up to the hardware/model limit.",
             "minimum": 0
           },
           "max_tokens": {
@@ -236,13 +283,13 @@
                   "properties": {
                     "url": {
                       "type": "string",
-                      "format": "uri",
-                      "description": "Download URL"
+                      "anyOf": [{"const": ""}, {"format": "uri"}],
+                      "description": "Download URL (empty: the file is provided locally)"
                     },
                     "sha256": {
                       "type": "string",
-                      "pattern": "^[a-f0-9]{64}$",
-                      "description": "SHA256 checksum"
+                      "pattern": "^([a-f0-9]{64})?$",
+                      "description": "SHA256 checksum (empty: not verified)"
                     },
                     "filename": {
                       "type": "string",
@@ -259,12 +306,12 @@
                     "properties": {
                       "url": {
                         "type": "string",
-                        "format": "uri",
-                        "description": "Download URL for this shard"
+                        "anyOf": [{"const": ""}, {"format": "uri"}],
+                        "description": "Download URL for this shard (empty: the file is provided locally)"
                       },
                       "sha256": {
                         "type": "string",
-                        "pattern": "^[a-f0-9]{64}$",
+                        "pattern": "^([a-f0-9]{64})?$",
                         "description": "SHA256 checksum for this shard"
                       },
                       "filename": {
@@ -278,16 +325,16 @@
                 },
                 "mmproj": {
                   "type": "object",
-                  "description": "Multimodal projector (vision/audio encoder) GGUF paired with this variant. Downloaded alongside the model and loaded by libmtmd; required for models that declare \"image\" in input_modalities. When the projector is GPU-offloaded (runtime_options.mmproj_use_gpu, default true) its size should be included in min_vram_mb.",
+                  "description": "The multimodal projector (vision encoder) GGUF of a model with \"image\" in input_modalities. It downloads with the variant and loads beside it (libmtmd); it is never the load path. On the GPU (runtime_options.mmproj_use_gpu, default true) the fit check adds file_size_mb to min_vram_mb, so min_vram_mb counts the model alone.",
                   "properties": {
                     "url": {
                       "type": "string",
-                      "format": "uri",
-                      "description": "Download URL"
+                      "anyOf": [{"const": ""}, {"format": "uri"}],
+                      "description": "Download URL (empty: the file is provided locally)"
                     },
                     "sha256": {
                       "type": "string",
-                      "pattern": "^[a-f0-9]{64}$",
+                      "pattern": "^([a-f0-9]{64})?$",
                       "description": "SHA256 checksum"
                     },
                     "filename": {
@@ -306,61 +353,427 @@
             }
           },
           "runtime_options": {
-            "type": "object",
-            "description": "Runtime options for llama.cpp model loading and inference. Applied as defaults; can be overridden at load time via the API.",
+            "additionalProperties": false,
+            "description": "Runtime options for llama.cpp model loading and inference. Applied as defaults; can be overridden at load time via the API. Generated from the option registry (src/arbiterAI/runtimeOptions.cpp).",
             "properties": {
+              "chat_template": {
+                "description": "A jinja chat template that replaces the GGUF's (--chat-template), for a model whose own is missing or wrong. Unset: the GGUF's tokenizer.chat_template, else ChatML. The template renders the prompt and decides how reasoning and tool calls are parsed from the reply.",
+                "type": "string"
+              },
+              "cpu_moe": {
+                "default": false,
+                "description": "Keep the Mixture of Experts weights of every layer in the CPU (--cpu-moe). Applied after override_tensor.",
+                "type": "boolean"
+              },
               "flash_attn": {
-                "type": "boolean",
-                "description": "Enable or disable flash attention (-fa)"
-              },
-              "kv_cache_type_k": {
-                "type": "string",
-                "description": "KV cache data type for keys (-ctk)",
-                "enum": ["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"]
-              },
-              "kv_cache_type_v": {
-                "type": "string",
-                "description": "KV cache data type for values (-ctv)",
-                "enum": ["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"]
-              },
-              "no_mmap": {
-                "type": "boolean",
-                "description": "Disable memory-mapped file I/O (--no-mmap)"
-              },
-              "reasoning_budget": {
-                "type": "integer",
-                "description": "Reasoning token budget (--reasoning-budget). 0 disables reasoning tokens.",
-                "minimum": 0
-              },
-              "swa_full": {
-                "type": "boolean",
-                "description": "Use full-size sliding window attention cache (--swa-full)"
-              },
-              "n_gpu_layers": {
-                "type": "integer",
-                "description": "Number of layers to offload to GPU (-ngl). 99 offloads all.",
-                "minimum": 0
-              },
-              "override_tensor": {
-                "type": "string",
-                "description": "Tensor override pattern (-ot) for routing tensors to CPU/GPU"
-              },
-              "mmproj_use_gpu": {
-                "type": "boolean",
-                "description": "Offload the multimodal projector to the GPU (inverse of --no-mmproj-offload). Set false to run the vision encoder on CPU when the GPU backend is unstable for it."
-              },
-              "image_min_tokens": {
-                "type": "integer",
-                "description": "Minimum tokens an image expands to (--image-min-tokens). Vision models with dynamic resolution read a default from GGUF metadata; Qwen-VL needs at least 1024 for reliable grounding/OCR. Higher = more accurate and more expensive.",
-                "minimum": 1
+                "description": "Enable or disable flash attention (-fa). Some models crash with it enabled.",
+                "type": "boolean"
               },
               "image_max_tokens": {
-                "type": "integer",
-                "description": "Maximum tokens an image expands to (--image-max-tokens). Caps prompt cost for large images.",
-                "minimum": 1
+                "description": "Vision models with dynamic resolution: the most tokens an image is encoded to (--image-max-tokens); caps the prompt cost of large images. Unset: the mmproj's own.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "image_min_tokens": {
+                "description": "Vision models with dynamic resolution: the fewest tokens an image is encoded to (--image-min-tokens). More is more accurate (Qwen-VL wants 1024 for grounding and OCR) and costs more prompt. Unset: the mmproj's own.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "kv_cache_type_k": {
+                "default": "f16",
+                "description": "KV cache data type for keys (-ctk). Lower precision uses less VRAM.",
+                "enum": [
+                  "f32",
+                  "f16",
+                  "bf16",
+                  "f8_e4m3",
+                  "q8_0",
+                  "q4_0",
+                  "q4_1",
+                  "iq4_nl",
+                  "q5_0",
+                  "q5_1"
+                ],
+                "type": "string"
+              },
+              "kv_cache_type_v": {
+                "default": "f16",
+                "description": "KV cache data type for values (-ctv). Lower precision uses less VRAM.",
+                "enum": [
+                  "f32",
+                  "f16",
+                  "bf16",
+                  "f8_e4m3",
+                  "q8_0",
+                  "q4_0",
+                  "q4_1",
+                  "iq4_nl",
+                  "q5_0",
+                  "q5_1"
+                ],
+                "type": "string"
+              },
+              "kv_unified": {
+                "description": "With n_parallel > 1: one KV buffer that the slots share (-kvu), instead of a fixed part per slot. Each request still gets at most its context, and shared prompt prefixes attend faster; without it, sequences that share little run faster. Unset: llama.cpp's default, off.",
+                "type": "boolean"
+              },
+              "load_mode": {
+                "description": "How the model file is loaded (--load-mode): auto (mmap unless a device lacks it), none, mmap, mlock (keep in RAM), mmap_mlock, direct_io. Unset: auto, except that a unified-memory GPU uses none.",
+                "enum": [
+                  "auto",
+                  "none",
+                  "mmap",
+                  "mlock",
+                  "mmap_mlock",
+                  "direct_io"
+                ],
+                "type": "string"
+              },
+              "main_gpu": {
+                "default": 0,
+                "description": "The GPU, among those the model loads on, for the whole model with split_mode none, or for intermediate results and KV with row (-mg).",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mmproj_use_gpu": {
+                "default": true,
+                "description": "Vision models: run the multimodal projector (the variant's mmproj) on the GPU (inverse of --no-mmproj-offload). False runs the image encoder on the CPU, e.g. when the GPU backend is unstable for it or VRAM is short.",
+                "type": "boolean"
+              },
+              "n_batch": {
+                "default": 2048,
+                "description": "Logical maximum batch size (-b): the most prompt tokens submitted in one decode call.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "n_cpu_moe": {
+                "default": 0,
+                "description": "Keep the Mixture of Experts weights of the first N layers in the CPU (--n-cpu-moe). cpu_moe covers them all.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "n_gpu_layers": {
+                "default": 99,
+                "description": "Number of layers to offload to GPU (-ngl). 99 offloads all layers.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "n_parallel": {
+                "default": 1,
+                "description": "How many requests the model serves at once (-np), each on a slot of its own; more wait for a free slot. The context size stays the context of one request: the KV cache is the context size times n_parallel, and the fit check counts it.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "n_threads": {
+                "description": "CPU threads for generation (-t). Unset: all CPU cores.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "n_threads_batch": {
+                "description": "CPU threads for prompt and batch processing (-tb). Unset: all CPU cores.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "n_ubatch": {
+                "default": 512,
+                "description": "Physical maximum batch size (-ub): the most tokens computed at once. Larger uses more compute buffer memory.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "no_kv_offload": {
+                "default": false,
+                "description": "Keep the KV cache and the KQV ops on the CPU (-nkvo).",
+                "type": "boolean"
+              },
+              "no_mmap": {
+                "description": "Alias of load_mode (--no-mmap): true is load_mode none, false is mmap. load_mode wins when both are set.",
+                "type": "boolean"
+              },
+              "override_tensor": {
+                "description": "Tensor buffer overrides (-ot): <tensor name pattern>=<buffer type>, comma-separated, e.g. \"ffn_.*_exps=CPU\". The buffer types are the devices' (CPU, Vulkan0, CUDA0, ...).",
+                "type": "string"
+              },
+              "reasoning_budget": {
+                "description": "Token budget for the reasoning block of local models whose chat template has one, e.g. <think> (a no-op for other models and for api_format harmony). Unset or -1: unlimited; 0: thinking off, the block is closed as soon as it opens; N: the block is closed after N tokens. Applies live on a load call to a loaded model.",
+                "minimum": -1,
+                "type": "integer"
+              },
+              "sampling": {
+                "additionalProperties": false,
+                "description": "Per-model defaults of the sampling fields of a request, by the request's names. A request's field wins, then these, then the GGUF's general.sampling.* values, then llama.cpp's defaults. Apply live on a load call to a loaded model.",
+                "properties": {
+                  "dry_allowed_length": {
+                    "default": 2,
+                    "description": "DRY: repeats up to this length are not penalized.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "dry_base": {
+                    "default": 1.75,
+                    "description": "DRY: the penalty grows as multiplier * base ^ (repeat length - allowed length).",
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "dry_multiplier": {
+                    "default": 0.0,
+                    "description": "DRY (don't repeat yourself) penalty on tokens that extend a repeated sequence; 0 is off.",
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "dry_penalty_last_n": {
+                    "default": 64,
+                    "description": "DRY: how many of the last tokens are scanned for repeats; 0 is off, -1 the model's training context.",
+                    "minimum": -1,
+                    "type": "integer"
+                  },
+                  "dry_sequence_breakers": {
+                    "default": [
+                      "\n",
+                      ":",
+                      "\"",
+                      "*"
+                    ],
+                    "description": "DRY: strings that end a repeated sequence.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "dynatemp_exponent": {
+                    "default": 1.0,
+                    "description": "Dynamic temperature: how the entropy maps to the temperature.",
+                    "type": "number"
+                  },
+                  "dynatemp_range": {
+                    "default": 0.0,
+                    "description": "Dynamic temperature: the temperature varies by up to this much with the entropy; 0 is off.",
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "frequency_penalty": {
+                    "default": 0.0,
+                    "description": "Penalty on tokens of the last repeat_last_n, per occurrence; 0 is off.",
+                    "maximum": 2,
+                    "minimum": -2,
+                    "type": "number"
+                  },
+                  "min_keep": {
+                    "default": 0,
+                    "description": "The fewest tokens each sampler keeps; 0 is off.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "min_p": {
+                    "default": 0.05,
+                    "description": "Drop tokens less likely than P times the most likely one; 0 is off. Unset: the GGUF's general.sampling value, else the default.",
+                    "maximum": 1,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "mirostat": {
+                    "default": 0,
+                    "description": "Mirostat sampling: 0 off, 1 Mirostat, 2 Mirostat 2.0. It replaces top_k, top_p, min_p, typical_p and XTC. Unset: the GGUF's general.sampling value, else the default.",
+                    "maximum": 2,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "mirostat_eta": {
+                    "default": 0.1,
+                    "description": "Mirostat: the learning rate. Unset: the GGUF's general.sampling value, else the default.",
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "mirostat_tau": {
+                    "default": 5.0,
+                    "description": "Mirostat: the target entropy. Unset: the GGUF's general.sampling value, else the default.",
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "presence_penalty": {
+                    "default": 0.0,
+                    "description": "Penalty on tokens of the last repeat_last_n, once each; 0 is off.",
+                    "maximum": 2,
+                    "minimum": -2,
+                    "type": "number"
+                  },
+                  "repeat_last_n": {
+                    "default": 64,
+                    "description": "How many of the last tokens the repetition penalties look at; 0 is off, -1 the model's training context. Unset: the GGUF's general.sampling value, else the default.",
+                    "minimum": -1,
+                    "type": "integer"
+                  },
+                  "repeat_penalty": {
+                    "default": 1.0,
+                    "description": "Penalty on tokens of the last repeat_last_n; 1 is off. Unset: the GGUF's general.sampling value, else the default.",
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "samplers": {
+                    "default": [
+                      "penalties",
+                      "dry",
+                      "top_n_sigma",
+                      "top_k",
+                      "typ_p",
+                      "top_p",
+                      "min_p",
+                      "xtc",
+                      "temperature"
+                    ],
+                    "description": "The samplers of the chain, in order; a sampler left out does not run. A seeded random pick always ends the chain. Unset: the GGUF's general.sampling value, else the default.",
+                    "items": {
+                      "enum": [
+                        "penalties",
+                        "dry",
+                        "top_n_sigma",
+                        "top_k",
+                        "typ_p",
+                        "top_p",
+                        "min_p",
+                        "xtc",
+                        "temperature"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "temperature": {
+                    "default": 0.8,
+                    "description": "Sampling temperature; 0 samples greedily. Applies when a request sends none. Unset: the GGUF's general.sampling value, else the default.",
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "top_k": {
+                    "default": 40,
+                    "description": "Keep the K most likely tokens; 0 keeps them all. Unset: the GGUF's general.sampling value, else the default.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "top_n_sigma": {
+                    "default": -1.0,
+                    "description": "Keep the tokens within n standard deviations of the top logit; -1 is off.",
+                    "type": "number"
+                  },
+                  "top_p": {
+                    "default": 0.95,
+                    "description": "Keep the most likely tokens whose probabilities add up to P; 1 is off. Unset: the GGUF's general.sampling value, else the default.",
+                    "maximum": 1,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "typical_p": {
+                    "default": 1.0,
+                    "description": "Locally typical sampling; 1 is off.",
+                    "maximum": 1,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "xtc_probability": {
+                    "default": 0.0,
+                    "description": "XTC (exclude top choices): the chance of removing the most likely tokens; 0 is off. Unset: the GGUF's general.sampling value, else the default.",
+                    "maximum": 1,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "xtc_threshold": {
+                    "default": 0.1,
+                    "description": "XTC: tokens above this probability are removed, all but the least likely of them; above 0.5 is off. Unset: the GGUF's general.sampling value, else the default.",
+                    "maximum": 1,
+                    "minimum": 0,
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              },
+              "speculative": {
+                "additionalProperties": false,
+                "description": "Speculative decoding: a proposer guesses the next tokens and the model checks them in one batch, so the output is the same, sooner. Load-time options.",
+                "properties": {
+                  "draft_model": {
+                    "description": "draft: the model config whose model drafts (-md); it must share the model's vocabulary. It downloads and loads with the model.",
+                    "type": "string"
+                  },
+                  "draft_n_gpu_layers": {
+                    "description": "draft: the layers of the draft model offloaded to the GPU (-ngld). Unset: the model's n_gpu_layers.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "draft_variant": {
+                    "description": "draft: the variant of draft_model. Unset: its default variant.",
+                    "type": "string"
+                  },
+                  "n_max": {
+                    "default": 3,
+                    "description": "The most tokens drafted in one step (--spec-draft-n-max). draft and mtp only: the n-gram types draft as much as their match holds.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "n_min": {
+                    "default": 0,
+                    "description": "A shorter draft is not checked (--spec-draft-n-min). draft and mtp only: the n-gram types draft as much as their match holds.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "p_min": {
+                    "default": 0.0,
+                    "description": "Drafting stops at a token the drafter is less sure of (--spec-draft-p-min). draft and mtp only: the n-gram types draft as much as their match holds.",
+                    "maximum": 1,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "types": {
+                    "default": [
+                      "none"
+                    ],
+                    "description": "The proposers of speculative decoding (--spec-type). Each step the first that has a guess proposes the next tokens, n-gram types before draft and mtp, and the model checks them in one batch: the output is what the model alone samples, faster when the guesses hold. ngram_simple, ngram_map_k, ngram_map_k4v, ngram_mod and ngram_cache look the guess up in the request's own tokens (repetitive text, code edits); draft runs draft_model; mtp the model's own multi-token-prediction layers. none, or unset: off. Requests with images are not speculated.",
+                    "items": {
+                      "enum": [
+                        "none",
+                        "draft",
+                        "mtp",
+                        "ngram_simple",
+                        "ngram_map_k",
+                        "ngram_map_k4v",
+                        "ngram_mod",
+                        "ngram_cache"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              },
+              "split_mode": {
+                "default": "layer",
+                "description": "How the model is split across several GPUs (-sm): none (main_gpu only), layer, row, tensor (experimental).",
+                "enum": [
+                  "none",
+                  "layer",
+                  "row",
+                  "tensor"
+                ],
+                "type": "string"
+              },
+              "swa_full": {
+                "description": "Use full-size sliding window attention cache (--swa-full).",
+                "type": "boolean"
+              },
+              "tensor_split": {
+                "description": "Proportion of the model offloaded to each GPU (-ts), e.g. [3, 1].",
+                "items": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              "vulkan_no_host_visible_vram": {
+                "default": false,
+                "description": "Vulkan only: skip the host-visible (BAR-mapped) VRAM heap and allocate device-local memory only (GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM).",
+                "type": "boolean"
               }
             },
-            "additionalProperties": false
+            "type": "object"
           },
           "backend_priority": {
             "type": "array",
@@ -373,7 +786,7 @@
           },
           "api_format": {
             "type": "string",
-            "description": "Output format produced by the model. When set, the server converts the model's native output to standard OpenAI API format so clients don't need to understand it. 'harmony' = gpt-oss channel format; 'think_tags' = reasoning wrapped in <think>...</think> (Qwen3 Thinking, DeepSeek-R1 distills), split out into reasoning_content.",
+            "description": "An override of how a local model's reply is read, for a model whose chat template is missing or wrong. Unset: the chat template renders the prompt and parses the reply (reasoning_content, tool_calls). 'harmony': our harmony prompt and parser (gpt-oss). 'think_tags': the template renders the prompt, and the reply is split on <think> tags into reasoning_content; no tools or structured output.",
             "enum": ["", "harmony", "think_tags"],
             "default": ""
           },

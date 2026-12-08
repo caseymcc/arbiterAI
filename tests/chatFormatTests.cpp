@@ -1,13 +1,10 @@
-#include <gtest/gtest.h>
-
-#include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/chatFormat.h"
-#include "arbiterAI/providers/reasoningBudget.h"
-#include "arbiterAI/modelManager.h"
-#include "arbiterAI/modelRuntime.h"
 
-#include <filesystem>
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+
 #include <fstream>
+#include <sstream>
 
 namespace arbiterAI
 {
@@ -15,299 +12,850 @@ namespace arbiterAI
 namespace
 {
 
-/// Load a GGUF as a throwaway model and hand back its llama_model, or nullptr
-/// when the file isn't staged in model_cache/.
-llama_model *loadProbeModel(const std::string &name, const std::string &file)
+/// The chat templates under tests/data/chatTemplates are llama.cpp's copies
+/// (models/templates at b12977) of the models' own templates, so these tests
+/// run the same template code a loaded GGUF does, without the model.
+std::string readTemplate(const std::string &name)
 {
-    if(!std::filesystem::exists("/models/"+file))
-    {
-        return nullptr;
-    }
+    std::ifstream file(std::string(ARBITERAI_TEST_DATA_DIR)+"/chatTemplates/"+name);
+    std::stringstream text;
+    text<<file.rdbuf();
+    EXPECT_FALSE(text.str().empty())<<"missing chat template "<<name;
+    return text.str();
+}
 
-    nlohmann::json config={
-        {"model", name},
-        {"provider", "llama"},
-        {"context_window", 4096},
-        {"variants", nlohmann::json::array({{
-            {"quantization", "Q4_K_M"},
-            {"download", {{"url", ""}, {"sha256", ""}, {"filename", file}}}
-        }})}
-    };
-
+std::unique_ptr<ChatFormat> qwen3Format()
+{
     std::string error;
-    if(!ModelManager::instance().addModelFromJson(config, error))
+    std::unique_ptr<ChatFormat> format=ChatFormat::fromTemplate(readTemplate("Qwen-Qwen3-0.6B.jinja"), error,
+        "", "<|im_end|>");
+    EXPECT_NE(format, nullptr)<<error;
+    return format;
+}
+
+std::unique_ptr<ChatFormat> gptOssFormat()
+{
+    std::string error;
+    std::unique_ptr<ChatFormat> format=ChatFormat::fromTemplate(readTemplate("openai-gpt-oss-120b.jinja"), error,
+        "<|startoftext|>", "<|return|>");
+    EXPECT_NE(format, nullptr)<<error;
+    return format;
+}
+
+Message userMessage(const std::string &content)
+{
+    Message message;
+    message.role="user";
+    message.content=content;
+    return message;
+}
+
+ToolDefinition weatherTool()
+{
+    ToolDefinition tool;
+    tool.name="get_weather";
+    tool.description="Current weather of a city";
+    tool.parametersSchema={
+        {"type", "object"},
+        {"properties", {{"city", {{"type", "string"}}}}},
+        {"required", {"city"}}
+    };
+    return tool;
+}
+
+ChatInputs askWith(const std::string &content, const std::vector<ToolDefinition> &tools={})
+{
+    ChatInputs inputs;
+    inputs.messages={userMessage(content)};
+    inputs.tools=tools;
+    return inputs;
+}
+
+std::unique_ptr<ChatSession> startSession(const ChatFormat &format, const ChatInputs &inputs)
+{
+    std::string error;
+    std::unique_ptr<ChatSession> session=format.start(inputs, error);
+    EXPECT_NE(session, nullptr)<<error;
+    return session;
+}
+
+/// The deltas of a stream, joined back together.
+struct Streamed {
+    std::string content;
+    std::string reasoning;
+    std::vector<ChatDelta> toolCallDeltas;
+};
+
+void collect(Streamed &streamed, const std::vector<ChatDelta> &deltas)
+{
+    for(const ChatDelta &delta:deltas)
     {
-        return nullptr;
+        streamed.content+=delta.content;
+        streamed.reasoning+=delta.reasoningContent;
+        if(delta.toolCallIndex.has_value())
+            streamed.toolCallDeltas.push_back(delta);
     }
-    if(ModelRuntime::instance().loadModel(name, "Q4_K_M", 4096)!=ErrorCode::Success)
+}
+
+/// Feeds \p output one character at a time, the worst case for markers split
+/// across pieces, then finishes.
+Streamed streamByCharacter(ChatSession &session, const std::string &output)
+{
+    Streamed streamed;
+    for(char c:output)
+        collect(streamed, session.feed(std::string(1, c)));
+    collect(streamed, session.finish());
+    return streamed;
+}
+
+ChatParseResult parseWhole(ChatSession &session, const std::string &output)
+{
+    session.feed(output);
+    session.finish();
+    return session.result();
+}
+
+// Qwen3-0.6B's replies, in the form the model writes them.
+const std::string qwen3Reply="<think>\nThe user asks for 2+2. That is 4.\n</think>\n\nThe answer is 4.";
+const std::string qwen3ToolCall="<think>\nI should look up the weather.\n</think>\n\n"
+    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+
+// gpt-oss replies after the template's <|start|>assistant; <|call|> and
+// <|return|> end the generation, so they are not part of the text.
+const std::string gptOssReply="<|channel|>analysis<|message|>The user asks for 2+2. That is 4.<|end|>"
+    "<|start|>assistant<|channel|>final<|message|>The answer is 4.";
+const std::string gptOssToolCall="<|channel|>analysis<|message|>I should look up the weather.<|end|>"
+    "<|start|>assistant<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>"
+    "{\"city\": \"Paris\"}";
+
+} // namespace
+
+// ─── Rendering ───────────────────────────────────────────────
+
+TEST(ChatFormatTest, RendersThePromptWithTheTemplatesTurnMarkup)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("What is 2+2?"));
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_NE(session->prompt().find("<|im_start|>user\nWhat is 2+2?<|im_end|>"), std::string::npos)
+        <<session->prompt();
+    EXPECT_EQ(session->generationPrompt(), "<|im_start|>assistant\n");
+    EXPECT_EQ(session->prompt().substr(session->prompt().size()-session->generationPrompt().size()),
+        session->generationPrompt());
+}
+
+TEST(ChatFormatTest, ThinkingTagsComeFromTheTemplate)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("hi"));
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_TRUE(session->supportsThinking());
+    EXPECT_EQ(session->thinkingStartTag(), "<think>");
+    ASSERT_FALSE(session->thinkingEndTags().empty());
+    EXPECT_NE(session->thinkingEndTags().front().find("</think>"), std::string::npos);
+}
+
+TEST(ChatFormatTest, ThinkingOffClosesTheBlockInTheGenerationPrompt)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ChatInputs inputs=askWith("hi");
+    inputs.enableThinking=false;
+    std::unique_ptr<ChatSession> session=startSession(*format, inputs);
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_NE(session->generationPrompt().find("</think>"), std::string::npos)<<session->generationPrompt();
+}
+
+TEST(ChatFormatTest, ToolsReachThePrompt)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("Weather in Paris?", {weatherTool()}));
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_NE(session->prompt().find("<tools>"), std::string::npos)<<session->prompt();
+    EXPECT_NE(session->prompt().find("\"get_weather\""), std::string::npos);
+    EXPECT_NE(session->prompt().find("Current weather of a city"), std::string::npos);
+}
+
+TEST(ChatFormatTest, ToolParametersAreBuiltFromTheParameterList)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ToolDefinition tool;
+    tool.name="get_time";
+    tool.description="Current time";
+    tool.parameters={ToolParameter{"zone", "string", "IANA time zone", true}};
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("Time?", {tool}));
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_NE(session->prompt().find("IANA time zone"), std::string::npos)<<session->prompt();
+}
+
+TEST(ChatFormatTest, AnEarlierToolCallAndItsResultAreRendered)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+
+    Message assistant;
+    assistant.role="assistant";
+    assistant.toolCalls=std::vector<ToolCall>{ToolCall{"call_1", "get_weather", {{"city", "Paris"}}}};
+    Message result;
+    result.role="tool";
+    result.toolCallId="call_1";
+    result.content="sunny, 21C";
+
+    ChatInputs inputs=askWith("Weather in Paris?", {weatherTool()});
+    inputs.messages.push_back(assistant);
+    inputs.messages.push_back(result);
+    std::unique_ptr<ChatSession> session=startSession(*format, inputs);
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_NE(session->prompt().find("\"city\": \"Paris\""), std::string::npos)<<session->prompt();
+    EXPECT_NE(session->prompt().find("<tool_response>\nsunny, 21C\n</tool_response>"), std::string::npos)
+        <<session->prompt();
+}
+
+TEST(ChatFormatTest, ChatmlIsTheFallbackTemplate)
+{
+    std::string error;
+    std::unique_ptr<ChatFormat> format=ChatFormat::fromTemplate("chatml", error);
+    ASSERT_NE(format, nullptr)<<error;
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("hi"));
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_NE(session->prompt().find("<|im_start|>user\nhi<|im_end|>"), std::string::npos)<<session->prompt();
+    EXPECT_FALSE(session->supportsThinking());
+}
+
+TEST(ChatFormatTest, AConfigTemplateIsRenderedAsWritten)
+{
+    std::string error;
+    std::unique_ptr<ChatFormat> format=ChatFormat::fromTemplate(
+        "{% for message in messages %}[{{ message.role }}] {{ message.content }}\n{% endfor %}"
+        "{% if add_generation_prompt %}[assistant] {% endif %}", error);
+    ASSERT_NE(format, nullptr)<<error;
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("hi"));
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_EQ(session->prompt(), "[user] hi\n[assistant] ");
+}
+
+TEST(ChatFormatTest, ATemplateThatDoesNotCompileIsRefused)
+{
+    std::string error;
+    EXPECT_EQ(ChatFormat::fromTemplate("{% for message in messages %}", error), nullptr);
+    EXPECT_FALSE(error.empty());
+}
+
+TEST(ChatFormatTest, CreateRefusesNoModel)
+{
+    std::string error;
+    EXPECT_EQ(ChatFormat::create(nullptr, "", error), nullptr);
+    EXPECT_FALSE(error.empty());
+}
+
+// ─── Parsing Qwen3 ───────────────────────────────────────────
+
+TEST(ChatFormatTest, Qwen3ReasoningIsSplitFromTheAnswer)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("What is 2+2?"));
+    ASSERT_NE(session, nullptr);
+
+    ChatParseResult parsed=parseWhole(*session, qwen3Reply);
+    EXPECT_EQ(parsed.reasoningContent, "The user asks for 2+2. That is 4.\n");
+    EXPECT_EQ(parsed.content, "The answer is 4.");
+    EXPECT_TRUE(parsed.toolCalls.empty());
+}
+
+TEST(ChatFormatTest, Qwen3StreamedReasoningArrivesAsReasoningDeltas)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("What is 2+2?"));
+    ASSERT_NE(session, nullptr);
+
+    Streamed streamed=streamByCharacter(*session, qwen3Reply);
+    EXPECT_EQ(streamed.reasoning, "The user asks for 2+2. That is 4.\n");
+    EXPECT_EQ(streamed.content, "The answer is 4.");
+    EXPECT_EQ(streamed.content.find("<think>"), std::string::npos);
+}
+
+TEST(ChatFormatTest, Qwen3UnfinishedThoughtDoesNotLeakIntoContent)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("What is 2+2?"));
+    ASSERT_NE(session, nullptr);
+
+    Streamed streamed;
+    collect(streamed, session->feed("<think>\nstill thinking"));
+    EXPECT_TRUE(streamed.content.empty())<<streamed.content;
+    EXPECT_EQ(streamed.reasoning, "still thinking");
+}
+
+TEST(ChatFormatTest, Qwen3ToolCallHasParsedArgumentsAndAMintedId)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("Weather in Paris?", {weatherTool()}));
+    ASSERT_NE(session, nullptr);
+
+    ChatParseResult parsed=parseWhole(*session, qwen3ToolCall);
+    EXPECT_EQ(parsed.reasoningContent, "I should look up the weather.\n");
+    EXPECT_TRUE(parsed.content.empty())<<parsed.content;
+    ASSERT_EQ(parsed.toolCalls.size(), 1u);
+    EXPECT_EQ(parsed.toolCalls[0].name, "get_weather");
+    EXPECT_EQ(parsed.toolCalls[0].arguments, nlohmann::json({{"city", "Paris"}}));
+    EXPECT_EQ(parsed.toolCalls[0].id.rfind("call_", 0), 0u)<<parsed.toolCalls[0].id;
+    EXPECT_EQ(session->result().toolCalls[0].id, parsed.toolCalls[0].id)<<"the id must not change between reads";
+}
+
+TEST(ChatFormatTest, Qwen3StreamedToolCallIsAnnouncedOnceThenItsArguments)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("Weather in Paris?", {weatherTool()}));
+    ASSERT_NE(session, nullptr);
+
+    Streamed streamed=streamByCharacter(*session, qwen3ToolCall);
+    ASSERT_FALSE(streamed.toolCallDeltas.empty());
+
+    const ChatDelta &first=streamed.toolCallDeltas.front();
+    EXPECT_EQ(first.toolCallIndex, 0u);
+    EXPECT_EQ(first.toolCallName, "get_weather");
+    EXPECT_EQ(first.toolCallId, session->result().toolCalls[0].id);
+
+    std::string arguments;
+    for(size_t i=0; i<streamed.toolCallDeltas.size(); ++i)
     {
-        return nullptr;
+        const ChatDelta &delta=streamed.toolCallDeltas[i];
+        EXPECT_EQ(delta.toolCallIndex, 0u);
+        if(i>0)
+        {
+            EXPECT_TRUE(delta.toolCallName.empty())<<"delta "<<i<<" names the call again";
+            EXPECT_TRUE(delta.toolCallId.empty())<<"delta "<<i<<" repeats the id";
+        }
+        arguments+=delta.toolCallArguments;
     }
-    return ModelRuntime::instance().getLlamaModel(name);
+    EXPECT_EQ(nlohmann::json::parse(arguments), nlohmann::json({{"city", "Paris"}}))<<arguments;
+    EXPECT_EQ(streamed.content, "");
+    EXPECT_EQ(streamed.reasoning, "I should look up the weather.\n");
+}
+
+namespace
+{
+
+/// A reply Qwen3-0.6B-Q8_0 gave (LlamaChatTemplateTest's prompt, temperature 0).
+std::string capturedReply(const std::string &name)
+{
+    std::ifstream file(std::string(ARBITERAI_TEST_DATA_DIR)+"/chatOutputs/"+name, std::ios::binary);
+    std::stringstream text;
+    text<<file.rdbuf();
+    EXPECT_FALSE(text.str().empty())<<"missing captured reply "<<name;
+    return text.str();
 }
 
 } // namespace
 
-/// These exercise common_chat against real GGUF chat templates — the point
-/// being that neither model needs an api_format entry in its config for the
-/// format to be identified correctly.
-class ChatFormatTest : public ::testing::Test {
-protected:
-    void SetUp() override
-    {
-        ModelRuntime::reset();
-        ArbiterAI::instance().initialize({"tests/config"});
-    }
-
-    void TearDown() override
-    {
-        ModelRuntime::instance().unloadModel(m_loaded);
-        ModelRuntime::reset();
-    }
-
-    std::string m_loaded;
-};
-
-TEST_F(ChatFormatTest, RendersPromptWithTheModelsOwnTurnMarkup)
+TEST(ChatFormatTest, Qwen3CapturedReplyIsSplitWholeAndStreamed)
 {
-    m_loaded="chatformat-instruct";
-    llama_model *model=loadProbeModel(m_loaded, "Qwen3VL-2B-Instruct-Q4_K_M.gguf");
-    if(!model) GTEST_SKIP() << "Qwen3VL-2B-Instruct-Q4_K_M.gguf not staged in model_cache/";
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    const std::string reply=capturedReply("qwen3-0.6b-17x23.txt");
+    const size_t close=reply.find("</think>");
+    ASSERT_NE(close, std::string::npos);
+    const std::string thought=reply.substr(std::string("<think>\n").size(), close-std::string("<think>\n").size());
+    const std::string answer=reply.substr(close+std::string("</think>\n\n").size());
 
-    std::unique_ptr<ChatFormat> format=ChatFormat::create(model);
-    ASSERT_NE(format, nullptr) << "no chat template detected";
+    std::unique_ptr<ChatSession> whole=startSession(*format, askWith("What is 17 times 23? Reply with just the number."));
+    ASSERT_NE(whole, nullptr);
+    ChatParseResult parsed=parseWhole(*whole, reply);
+    EXPECT_EQ(parsed.reasoningContent, thought);
+    EXPECT_EQ(parsed.content, answer);
 
-    Message user;
-    user.role="user";
-    user.content="What is 2+2?";
-
-    std::shared_ptr<ChatPrompt> prompt=format->apply({user}, {});
-    ASSERT_NE(prompt, nullptr);
-
-    EXPECT_NE(prompt->text().find("<|im_start|>"), std::string::npos)
-        <<"prompt should carry the model's real turn markup";
-    EXPECT_NE(prompt->text().find("What is 2+2?"), std::string::npos);
-    EXPECT_EQ(prompt->formatName(), "peg-native");
+    std::unique_ptr<ChatSession> streamed=startSession(*format, askWith("What is 17 times 23? Reply with just the number."));
+    ASSERT_NE(streamed, nullptr);
+    Streamed deltas=streamByCharacter(*streamed, reply);
+    EXPECT_EQ(deltas.reasoning, thought);
+    EXPECT_EQ(deltas.content, answer);
 }
 
-TEST_F(ChatFormatTest, InstructModelReportsNoThinkingAndLeavesContentIntact)
+TEST(ChatFormatTest, Qwen3CapturedReplyCutMidThoughtIsAllReasoning)
 {
-    m_loaded="chatformat-instruct";
-    llama_model *model=loadProbeModel(m_loaded, "Qwen3VL-2B-Instruct-Q4_K_M.gguf");
-    if(!model) GTEST_SKIP() << "Qwen3VL-2B-Instruct-Q4_K_M.gguf not staged in model_cache/";
-
-    std::unique_ptr<ChatFormat> format=ChatFormat::create(model);
+    std::unique_ptr<ChatFormat> format=qwen3Format();
     ASSERT_NE(format, nullptr);
-    Message user;
-    user.role="user";
-    user.content="hi";
-    std::shared_ptr<ChatPrompt> prompt=format->apply({user}, {});
-    ASSERT_NE(prompt, nullptr);
+    const std::string reply=capturedReply("qwen3-0.6b-17x23.txt");
+    const std::string cut=reply.substr(0, reply.find("</think>")/2);
 
-    // The Instruct variant does not reason, so the template says so and a
-    // <think> block is just text — splitting it would be wrong.
-    EXPECT_FALSE(prompt->supportsThinking());
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("What is 17 times 23? Reply with just the number."));
+    ASSERT_NE(session, nullptr);
+    Streamed deltas=streamByCharacter(*session, cut);
+    EXPECT_TRUE(deltas.content.empty())<<deltas.content;
+    EXPECT_EQ(deltas.reasoning, cut.substr(std::string("<think>\n").size()));
+}
 
-    ChatParseResult parsed=prompt->parse("The answer is 4.", false);
+TEST(ChatFormatTest, Qwen3CapturedToolCallIsParsedWholeAndStreamed)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    const std::string reply=capturedReply("qwen3-0.6b-weather-toolcall.txt");
+
+    std::unique_ptr<ChatSession> whole=startSession(*format, askWith("What is the weather in Paris right now?", {weatherTool()}));
+    ASSERT_NE(whole, nullptr);
+    ChatParseResult parsed=parseWhole(*whole, reply);
+    ASSERT_EQ(parsed.toolCalls.size(), 1u);
+    EXPECT_EQ(parsed.toolCalls[0].name, "get_weather");
+    EXPECT_EQ(parsed.toolCalls[0].arguments, nlohmann::json({{"city", "Paris"}}));
+    EXPECT_NE(parsed.reasoningContent.find("I should call get_weather"), std::string::npos)<<parsed.reasoningContent;
+    EXPECT_TRUE(parsed.content.empty())<<parsed.content;
+
+    std::unique_ptr<ChatSession> streamed=startSession(*format, askWith("What is the weather in Paris right now?", {weatherTool()}));
+    ASSERT_NE(streamed, nullptr);
+    Streamed deltas=streamByCharacter(*streamed, reply);
+    EXPECT_EQ(deltas.reasoning, parsed.reasoningContent);
+    ASSERT_FALSE(deltas.toolCallDeltas.empty());
+    EXPECT_EQ(deltas.toolCallDeltas.front().toolCallName, "get_weather");
+    std::string arguments;
+    for(const ChatDelta &delta:deltas.toolCallDeltas)
+        arguments+=delta.toolCallArguments;
+    EXPECT_EQ(nlohmann::json::parse(arguments, nullptr, false), parsed.toolCalls[0].arguments)<<arguments;
+}
+
+TEST(ChatFormatTest, Qwen3CapturedToolCallCutInItsArgumentsIsAPartialCall)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    const std::string reply=capturedReply("qwen3-0.6b-weather-toolcall.txt");
+    const std::string cut=reply.substr(0, reply.find("Paris\"}}"));
+
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("What is the weather in Paris right now?", {weatherTool()}));
+    ASSERT_NE(session, nullptr);
+    Streamed deltas;
+    for(char c:cut)
+        collect(deltas, session->feed(std::string(1, c)));
+    ASSERT_FALSE(deltas.toolCallDeltas.empty());
+    EXPECT_EQ(deltas.toolCallDeltas.front().toolCallName, "get_weather");
+    EXPECT_TRUE(deltas.content.empty())<<deltas.content;
+}
+
+// ─── Parsing gpt-oss ─────────────────────────────────────────
+
+TEST(ChatFormatTest, GptOssRendersHarmonyTurns)
+{
+    std::unique_ptr<ChatFormat> format=gptOssFormat();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("What is 2+2?"));
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_NE(session->prompt().find("<|start|>user<|message|>What is 2+2?<|end|>"), std::string::npos)
+        <<session->prompt();
+    EXPECT_EQ(session->generationPrompt(), "<|start|>assistant");
+}
+
+TEST(ChatFormatTest, GptOssAnalysisChannelIsReasoning)
+{
+    std::unique_ptr<ChatFormat> format=gptOssFormat();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("What is 2+2?"));
+    ASSERT_NE(session, nullptr);
+
+    ChatParseResult parsed=parseWhole(*session, gptOssReply);
+    EXPECT_EQ(parsed.reasoningContent, "The user asks for 2+2. That is 4.");
     EXPECT_EQ(parsed.content, "The answer is 4.");
-    EXPECT_TRUE(parsed.reasoningContent.empty());
 }
 
-TEST_F(ChatFormatTest, ThinkingModelSplitsReasoningWithNoPerModelConfig)
+TEST(ChatFormatTest, GptOssStreamedChannelsArriveAsTheirDeltas)
 {
-    m_loaded="chatformat-thinking";
-    llama_model *model=loadProbeModel(m_loaded, "Qwen3VL-2B-Thinking-Q4_K_M.gguf");
-    if(!model) GTEST_SKIP() << "Qwen3VL-2B-Thinking-Q4_K_M.gguf not staged in model_cache/";
-
-    std::unique_ptr<ChatFormat> format=ChatFormat::create(model);
+    std::unique_ptr<ChatFormat> format=gptOssFormat();
     ASSERT_NE(format, nullptr);
-    Message user;
-    user.role="user";
-    user.content="hi";
-    std::shared_ptr<ChatPrompt> prompt=format->apply({user}, {});
-    ASSERT_NE(prompt, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("What is 2+2?"));
+    ASSERT_NE(session, nullptr);
 
-    // Detected purely from the chat template — no api_format anywhere.
-    EXPECT_TRUE(prompt->supportsThinking());
-
-    ChatParseResult parsed=prompt->parse("<think>weighing it up</think>The answer is 4.", false);
-    EXPECT_NE(parsed.reasoningContent.find("weighing it up"), std::string::npos)
-        <<"reasoning: '"<<parsed.reasoningContent<<"' content: '"<<parsed.content<<"'";
-    EXPECT_NE(parsed.content.find("The answer is 4."), std::string::npos);
-    EXPECT_EQ(parsed.content.find("<think>"), std::string::npos)
-        <<"the thinking block must not remain in content";
+    Streamed streamed=streamByCharacter(*session, gptOssReply);
+    EXPECT_EQ(streamed.reasoning, "The user asks for 2+2. That is 4.");
+    EXPECT_EQ(streamed.content, "The answer is 4.");
 }
 
-TEST_F(ChatFormatTest, PartialParseToleratesAnUnterminatedBlock)
+TEST(ChatFormatTest, GptOssCommentaryToAFunctionIsAToolCall)
 {
-    m_loaded="chatformat-thinking";
-    llama_model *model=loadProbeModel(m_loaded, "Qwen3VL-2B-Thinking-Q4_K_M.gguf");
-    if(!model) GTEST_SKIP() << "Qwen3VL-2B-Thinking-Q4_K_M.gguf not staged in model_cache/";
-
-    std::unique_ptr<ChatFormat> format=ChatFormat::create(model);
+    std::unique_ptr<ChatFormat> format=gptOssFormat();
     ASSERT_NE(format, nullptr);
-    Message user;
-    user.role="user";
-    user.content="hi";
-    std::shared_ptr<ChatPrompt> prompt=format->apply({user}, {});
-    ASSERT_NE(prompt, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("Weather in Paris?", {weatherTool()}));
+    ASSERT_NE(session, nullptr);
 
-    // Mid-stream the block hasn't closed yet; that must parse rather than throw,
-    // and the partial thought must not surface as the answer.
-    ChatParseResult parsed=prompt->parse("<think>still thinking", true);
-    EXPECT_TRUE(parsed.content.empty())
-        <<"partial content leaked: '"<<parsed.content<<"'";
+    ChatParseResult parsed=parseWhole(*session, gptOssToolCall);
+    EXPECT_EQ(parsed.reasoningContent, "I should look up the weather.");
+    ASSERT_EQ(parsed.toolCalls.size(), 1u);
+    EXPECT_EQ(parsed.toolCalls[0].name, "get_weather");
+    EXPECT_EQ(parsed.toolCalls[0].arguments, nlohmann::json({{"city", "Paris"}}));
+    EXPECT_FALSE(parsed.toolCalls[0].id.empty())<<"harmony has no ids, so one must be minted";
 }
 
-TEST_F(ChatFormatTest, ParsesSeveralToolCallsInOneTurn)
+TEST(ChatFormatTest, GptOssStreamedToolCallMatchesTheWholeParse)
 {
-    m_loaded="chatformat-thinking";
-    llama_model *model=loadProbeModel(m_loaded, "Qwen3VL-2B-Thinking-Q4_K_M.gguf");
-    if(!model) GTEST_SKIP() << "Qwen3VL-2B-Thinking-Q4_K_M.gguf not staged in model_cache/";
-
-    std::unique_ptr<ChatFormat> format=ChatFormat::create(model);
+    std::unique_ptr<ChatFormat> format=gptOssFormat();
     ASSERT_NE(format, nullptr);
-    Message user;
-    user.role="user";
-    user.content="look around";
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("Weather in Paris?", {weatherTool()}));
+    ASSERT_NE(session, nullptr);
 
-    ToolDefinition shell;
-    shell.name="shell";
-    shell.description="Run a shell command";
-    shell.parametersSchema={{"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}}, {"required", {"command"}}};
-    ToolDefinition grep;
-    grep.name="grep";
-    grep.description="Search files";
-    grep.parametersSchema={{"type", "object"}, {"properties", {{"pattern", {{"type", "string"}}}}}, {"required", {"pattern"}}};
+    Streamed streamed=streamByCharacter(*session, gptOssToolCall);
+    ASSERT_FALSE(streamed.toolCallDeltas.empty());
+    EXPECT_EQ(streamed.toolCallDeltas.front().toolCallName, "get_weather");
 
-    std::shared_ptr<ChatPrompt> prompt=format->apply({user}, {shell, grep});
-    ASSERT_NE(prompt, nullptr);
-
-    // Clients default to parallel tool calls; a second call must not make the
-    // whole turn unparseable and leak the raw markup back as text.
-    ChatParseResult parsed=prompt->parse(
-        "<think>explore first</think>\n"
-        "<tool_call>\n{\"name\": \"shell\", \"arguments\": {\"command\": \"ls\"}}\n</tool_call>\n"
-        "<tool_call>\n{\"name\": \"grep\", \"arguments\": {\"pattern\": \"tripo\"}}\n</tool_call>", false);
-
-    ASSERT_EQ(parsed.toolCalls.size(), 2u)<<"content: '"<<parsed.content<<"'";
-    EXPECT_EQ(parsed.toolCalls[0].name, "shell");
-    EXPECT_EQ(parsed.toolCalls[1].name, "grep");
-    EXPECT_EQ(parsed.toolCalls[1].arguments.value("pattern", ""), "tripo");
-    EXPECT_NE(parsed.reasoningContent.find("explore first"), std::string::npos);
-    EXPECT_EQ(parsed.content.find("<tool_call>"), std::string::npos);
+    std::string arguments;
+    for(const ChatDelta &delta:streamed.toolCallDeltas)
+        arguments+=delta.toolCallArguments;
+    EXPECT_EQ(nlohmann::json::parse(arguments), nlohmann::json({{"city", "Paris"}}))<<arguments;
 }
 
-TEST(ChatFormatTemplate, ParsesSeveralXmlToolCallsAfterThinking)
+// ─── A generation prompt that opens the reasoning block (#917) ─
+
+namespace
 {
-    std::ifstream file("tests/data/chatTemplates/qwen3XmlTools.jinja");
-    ASSERT_TRUE(file.is_open());
-    std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
 
-    std::unique_ptr<ChatFormat> format=ChatFormat::fromTemplate(source);
-    ASSERT_NE(format, nullptr);
+/// Qwen3's template with its generation prompt opening <think>, as llama.cpp's
+/// bailing-think does.
+std::unique_ptr<ChatFormat> openBlockFormat()
+{
+    std::string jinja=readTemplate("Qwen-Qwen3-0.6B.jinja");
+    const std::string assistant="{{- '<|im_start|>assistant\\n' }}";
+    size_t at=jinja.find(assistant);
+    EXPECT_NE(at, std::string::npos);
+    jinja.replace(at, assistant.size(), "{{- '<|im_start|>assistant\\n<think>\\n' }}");
 
-    Message user;
-    user.role="user";
-    user.content="what exists for tripo?";
-
-    ToolDefinition shell;
-    shell.name="shell";
-    shell.description="Run a shell command";
-    shell.parametersSchema={{"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}}, {"required", {"command"}}};
-    ToolDefinition grep;
-    grep.name="grep";
-    grep.description="Search files";
-    grep.parametersSchema={{"type", "object"}, {"properties", {
-        {"pattern", {{"type", "string"}}}, {"path", {{"type", "string"}}}, {"limit", {{"type", "integer"}}}}},
-        {"required", {"pattern"}}};
-
-    std::shared_ptr<ChatPrompt> prompt=format->apply({user}, {shell, grep});
-    ASSERT_NE(prompt, nullptr);
-
-    // Output as the model produced it: the prompt already opened <think>, then
-    // two calls in one turn (clients ask for parallel calls by default), the
-    // second with its optional argument ahead of the required one.
-    std::string output=
-        "Let me explore the project structure to understand what exists.\n"
-        "</think>\n\n"
-        "<tool_call>\n<function=shell>\n<parameter=command>\nls -la /mnt/data/projects/vanGogh\n</parameter>\n</function>\n</tool_call>\n"
-        "<tool_call>\n<function=grep>\n<parameter=path>\n/mnt/data/projects/vanGogh\n</parameter>\n"
-        "<parameter=pattern>\ntripo|Tripo|TRIPO\n</parameter>\n<parameter=limit>\n30\n</parameter>\n</function>\n</tool_call>";
-
-    ChatParseResult parsed=prompt->parse(output, false);
-
-    ASSERT_EQ(parsed.toolCalls.size(), 2u)<<"content: '"<<parsed.content<<"'";
-    EXPECT_EQ(parsed.toolCalls[0].name, "shell");
-    EXPECT_EQ(parsed.toolCalls[1].name, "grep");
-    EXPECT_EQ(parsed.toolCalls[1].arguments.value("pattern", ""), "tripo|Tripo|TRIPO");
-    EXPECT_NE(parsed.reasoningContent.find("Let me explore"), std::string::npos);
-    EXPECT_EQ(parsed.reasoningContent.find("<tool_call>"), std::string::npos);
-    EXPECT_EQ(parsed.content.find("<tool_call>"), std::string::npos);
+    std::string error;
+    std::unique_ptr<ChatFormat> format=ChatFormat::fromTemplate(jinja, error, "", "<|im_end|>");
+    EXPECT_NE(format, nullptr)<<error;
+    return format;
 }
 
-TEST(ChatFormatTemplate, ThinkingOffRepliesParseAsPlainContent)
+} // namespace
+
+TEST(ChatFormatTest, AGenerationPromptThatOpensTheBlockIsSeen)
 {
-    std::ifstream file("tests/data/chatTemplates/qwen3XmlTools.jinja");
-    ASSERT_TRUE(file.is_open());
-    std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-
-    std::unique_ptr<ChatFormat> format=ChatFormat::fromTemplate(source);
+    std::unique_ptr<ChatFormat> format=openBlockFormat();
     ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("hi"));
+    ASSERT_NE(session, nullptr);
 
-    Message user;
-    user.role="user";
-    user.content="hi";
+    EXPECT_EQ(session->generationPrompt(), "<|im_start|>assistant\n<think>\n");
+    EXPECT_TRUE(session->generationPromptOpensReasoning());
 
-    // Both ways a budget of 0 closes the block: the template's own
-    // enable_thinking=false, and the prefill for one that ignores it.
-    for(bool enableThinking:{false, true})
+    // thinking off nests the template's empty block in the open one
+    ChatInputs off=askWith("hi");
+    off.enableThinking=false;
+    std::unique_ptr<ChatSession> nested=startSession(*format, off);
+    ASSERT_NE(nested, nullptr);
+    EXPECT_TRUE(nested->generationPromptOpensReasoning())<<nested->generationPrompt();
+}
+
+TEST(ChatFormatTest, ABalancedGenerationPromptDoesNotOpenTheBlock)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> on=startSession(*format, askWith("hi"));
+    ASSERT_NE(on, nullptr);
+    EXPECT_FALSE(on->generationPromptOpensReasoning())<<on->generationPrompt();
+
+    ChatInputs inputs=askWith("hi");
+    inputs.enableThinking=false;
+    std::unique_ptr<ChatSession> off=startSession(*format, inputs);
+    ASSERT_NE(off, nullptr);
+    EXPECT_FALSE(off->generationPromptOpensReasoning())<<off->generationPrompt();
+}
+
+TEST(ChatFormatTest, AReplyToAnOpenedBlockStartsAsReasoning)
+{
+    std::unique_ptr<ChatFormat> format=openBlockFormat();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("What is 2+2?"));
+    ASSERT_NE(session, nullptr);
+
+    Streamed streamed=streamByCharacter(*session, "The user asks for 2+2.\n</think>\n\nThe answer is 4.");
+    EXPECT_EQ(streamed.reasoning, "The user asks for 2+2.\n");
+    EXPECT_EQ(streamed.content, "The answer is 4.");
+}
+
+// ─── Stop strings and held-back text ─────────────────────────
+
+TEST(ChatFormatTest, AStopStringEndsTheReplyAndIsLeftOut)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ChatInputs inputs=askWith("Count");
+    inputs.stop={"END"};
+    std::unique_ptr<ChatSession> session=startSession(*format, inputs);
+    ASSERT_NE(session, nullptr);
+
+    Streamed streamed=streamByCharacter(*session, "one two END three");
+    EXPECT_TRUE(session->stopped());
+    EXPECT_EQ(streamed.content, "one two ");
+    EXPECT_EQ(session->result().content, "one two ");
+}
+
+TEST(ChatFormatTest, TheStartOfAStopStringIsHeldBackUntilItIsKnown)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ChatInputs inputs=askWith("Count");
+    inputs.stop={"END"};
+    std::unique_ptr<ChatSession> session=startSession(*format, inputs);
+    ASSERT_NE(session, nullptr);
+
+    Streamed streamed;
+    collect(streamed, session->feed("one EN"));
+    EXPECT_EQ(streamed.content, "one ")<<"\"EN\" may be the start of the stop string";
+    collect(streamed, session->feed("ough"));
+    EXPECT_EQ(streamed.content, "one ENough");
+    EXPECT_FALSE(session->stopped());
+}
+
+TEST(ChatFormatTest, HeldBackTextIsSentWhenTheReplyEnds)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ChatInputs inputs=askWith("Count");
+    inputs.stop={"END"};
+    std::unique_ptr<ChatSession> session=startSession(*format, inputs);
+    ASSERT_NE(session, nullptr);
+
+    Streamed streamed;
+    collect(streamed, session->feed("one E"));
+    collect(streamed, session->finish());
+    EXPECT_EQ(streamed.content, "one E");
+}
+
+TEST(ChatFormatTest, ACharacterSplitAcrossPiecesIsSentWhole)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("Say caf\xC3\xA9"));
+    ASSERT_NE(session, nullptr);
+
+    Streamed streamed;
+    collect(streamed, session->feed("caf\xC3"));
+    EXPECT_EQ(streamed.content, "caf");
+    collect(streamed, session->feed("\xA9!"));
+    EXPECT_EQ(streamed.content, "caf\xC3\xA9!");
+}
+
+// gpt-oss-20b-Q4_K_M's replies (LlamaGptOssTemplateTest's prompts, temperature 0),
+// with the special tokens rendered as their text.
+
+TEST(ChatFormatTest, GptOssCapturedReplyIsSplitWholeAndStreamed)
+{
+    std::unique_ptr<ChatFormat> format=gptOssFormat();
+    ASSERT_NE(format, nullptr);
+    const std::string reply=capturedReply("gpt-oss-20b-17x23.txt");
+
+    std::unique_ptr<ChatSession> whole=startSession(*format, askWith("What is 17 times 23? Reply with just the number."));
+    ASSERT_NE(whole, nullptr);
+    ChatParseResult parsed=parseWhole(*whole, reply);
+    EXPECT_EQ(parsed.content, "391");
+    EXPECT_NE(parsed.reasoningContent.find("sum=391"), std::string::npos)<<parsed.reasoningContent;
+    EXPECT_EQ(parsed.reasoningContent.find("<|"), std::string::npos)<<parsed.reasoningContent;
+
+    std::unique_ptr<ChatSession> streamed=startSession(*format, askWith("What is 17 times 23? Reply with just the number."));
+    ASSERT_NE(streamed, nullptr);
+    Streamed deltas=streamByCharacter(*streamed, reply);
+    EXPECT_EQ(deltas.reasoning, parsed.reasoningContent);
+    EXPECT_EQ(deltas.content, "391");
+}
+
+TEST(ChatFormatTest, GptOssCapturedReplyCutInTheAnalysisIsAllReasoning)
+{
+    std::unique_ptr<ChatFormat> format=gptOssFormat();
+    ASSERT_NE(format, nullptr);
+    const std::string reply=capturedReply("gpt-oss-20b-17x23.txt");
+    const std::string cut=reply.substr(0, reply.find("<|end|>")/2);
+
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("What is 17 times 23? Reply with just the number."));
+    ASSERT_NE(session, nullptr);
+    Streamed deltas;
+    for(char c:cut)
+        collect(deltas, session->feed(std::string(1, c)));
+    EXPECT_TRUE(deltas.content.empty())<<deltas.content;
+    EXPECT_EQ(deltas.reasoning, cut.substr(std::string("<|channel|>analysis<|message|>").size()));
+}
+
+TEST(ChatFormatTest, GptOssCapturedToolCallIsParsedWholeAndStreamed)
+{
+    std::unique_ptr<ChatFormat> format=gptOssFormat();
+    ASSERT_NE(format, nullptr);
+    const std::string reply=capturedReply("gpt-oss-20b-weather-toolcall.txt");
+
+    std::unique_ptr<ChatSession> whole=startSession(*format, askWith("What is the weather in Paris right now?", {weatherTool()}));
+    ASSERT_NE(whole, nullptr);
+    ChatParseResult parsed=parseWhole(*whole, reply);
+    ASSERT_EQ(parsed.toolCalls.size(), 1u);
+    EXPECT_EQ(parsed.toolCalls[0].name, "get_weather");
+    EXPECT_EQ(parsed.toolCalls[0].arguments, nlohmann::json({{"city", "Paris"}}));
+    EXPECT_FALSE(parsed.toolCalls[0].id.empty());
+    EXPECT_NE(parsed.reasoningContent.find("get_weather"), std::string::npos)<<parsed.reasoningContent;
+
+    std::unique_ptr<ChatSession> streamed=startSession(*format, askWith("What is the weather in Paris right now?", {weatherTool()}));
+    ASSERT_NE(streamed, nullptr);
+    Streamed deltas=streamByCharacter(*streamed, reply);
+    ASSERT_FALSE(deltas.toolCallDeltas.empty());
+    EXPECT_EQ(deltas.toolCallDeltas.front().toolCallName, "get_weather");
+    std::string arguments;
+    for(const ChatDelta &delta:deltas.toolCallDeltas)
+        arguments+=delta.toolCallArguments;
+    EXPECT_EQ(nlohmann::json::parse(arguments, nullptr, false), parsed.toolCalls[0].arguments)<<arguments;
+}
+
+// ─── Constraints ─────────────────────────────────────────────
+
+TEST(ChatFormatTest, NoToolsNoSchemaLeavesTheReplyFree)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    std::unique_ptr<ChatSession> session=startSession(*format, askWith("hi"));
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_TRUE(session->grammar().empty())<<session->grammar();
+}
+
+TEST(ChatFormatTest, ToolsGiveAGrammarForTheirCalls)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    for(const std::string choice:{"auto", "required", "get_weather"})
     {
-        std::shared_ptr<ChatPrompt> prompt=format->apply({user}, {}, enableThinking);
-        ASSERT_NE(prompt, nullptr);
-
-        std::string prefill=ReasoningBudget::prefillFor(prompt->text());
-        EXPECT_EQ(prefill.empty(), !enableThinking);
-        prompt->appendGenerationPrefix(prefill);
-
-        std::string full=prompt->text()+prefill;
-        const std::string expected="<|im_start|>assistant\n<think>\n\n</think>\n\n";
-        ASSERT_GE(full.size(), expected.size());
-        EXPECT_EQ(full.substr(full.size()-expected.size()), expected);
-
-        for(bool partial:{true, false})
-        {
-            ChatParseResult parsed=prompt->parse("Hello there.", partial);
-            EXPECT_EQ(parsed.content, "Hello there.")<<enableThinking;
-            EXPECT_TRUE(parsed.reasoningContent.empty())<<parsed.reasoningContent;
-        }
+        ChatInputs inputs=askWith("Weather in Paris?", {weatherTool()});
+        inputs.toolChoice=choice;
+        std::unique_ptr<ChatSession> session=startSession(*format, inputs);
+        ASSERT_NE(session, nullptr)<<choice;
+        EXPECT_NE(session->grammar().find("get_weather"), std::string::npos)<<choice<<": "<<session->grammar();
     }
 }
 
-TEST(ChatFormatTemplate, InjectedCloseSplitsReasoningFromTheAnswer)
+TEST(ChatFormatTest, ToolChoiceNoneGivesNoToolGrammar)
 {
-    std::ifstream file("tests/data/chatTemplates/qwen3XmlTools.jinja");
-    ASSERT_TRUE(file.is_open());
-    std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-
-    std::unique_ptr<ChatFormat> format=ChatFormat::fromTemplate(source);
+    std::unique_ptr<ChatFormat> format=qwen3Format();
     ASSERT_NE(format, nullptr);
+    ChatInputs inputs=askWith("Weather in Paris?", {weatherTool()});
+    inputs.toolChoice="none";
+    std::unique_ptr<ChatSession> session=startSession(*format, inputs);
+    ASSERT_NE(session, nullptr);
 
-    Message user;
-    user.role="user";
-    user.content="hi";
-    std::shared_ptr<ChatPrompt> prompt=format->apply({user}, {});
-    ASSERT_NE(prompt, nullptr);
-
-    ChatParseResult parsed=prompt->parse("Cut off mid"+ReasoningBudget::closeText()+"Answer.", false);
-    EXPECT_EQ(parsed.content, "Answer.");
-    // the parser keeps the newline before the tag, as for a block the model closes
-    EXPECT_EQ(parsed.reasoningContent, "Cut off mid\n");
+    EXPECT_EQ(session->grammar().find("get_weather"), std::string::npos)<<session->grammar();
 }
 
-TEST_F(ChatFormatTest, CreateReturnsNullForNoModel)
+TEST(ChatFormatTest, ToolChoiceNoneLeavesTheToolsOutOfThePrompt)
 {
-    EXPECT_EQ(ChatFormat::create(nullptr), nullptr);
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ChatInputs inputs=askWith("Weather in Paris?", {weatherTool()});
+    inputs.toolChoice="none";
+    std::unique_ptr<ChatSession> session=startSession(*format, inputs);
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_EQ(session->prompt().find("get_weather"), std::string::npos)<<session->prompt();
+}
+
+TEST(ChatFormatTest, ANamedToolChoiceLimitsTheGrammarToThatTool)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ToolDefinition other=weatherTool();
+    other.name="get_traffic";
+    ChatInputs inputs=askWith("Weather in Paris?", {weatherTool(), other});
+    inputs.toolChoice="get_traffic";
+    std::unique_ptr<ChatSession> session=startSession(*format, inputs);
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_NE(session->grammar().find("get_traffic"), std::string::npos)<<session->grammar();
+    EXPECT_EQ(session->grammar().find("get_weather"), std::string::npos)<<session->grammar();
+}
+
+TEST(ChatFormatTest, AToolChoiceNamingNoToolIsRefused)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ChatInputs inputs=askWith("Weather in Paris?", {weatherTool()});
+    inputs.toolChoice="get_traffic";
+    std::string error;
+    EXPECT_EQ(format->start(inputs, error), nullptr);
+    EXPECT_FALSE(error.empty());
+}
+
+TEST(ChatFormatTest, AJsonSchemaBecomesAGrammar)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ChatInputs inputs=askWith("Name a colour");
+    inputs.jsonSchema=R"({"type": "object", "properties": {"colour_name": {"type": "string"}}, "required": ["colour_name"]})";
+    std::unique_ptr<ChatSession> session=startSession(*format, inputs);
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_NE(session->grammar().find("colour_name"), std::string::npos)<<session->grammar();
+}
+
+TEST(ChatFormatTest, AnEmptyJsonSchemaIsAnyObject)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ChatInputs inputs=askWith("Name a colour");
+    inputs.jsonSchema="{}";
+    std::unique_ptr<ChatSession> session=startSession(*format, inputs);
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_NE(session->grammar().find("\"{\""), std::string::npos)<<session->grammar();
+}
+
+TEST(ChatFormatTest, ARawGrammarIsKept)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ChatInputs inputs=askWith("Yes or no?");
+    inputs.grammar="root ::= \"yes\" | \"no\"";
+    std::unique_ptr<ChatSession> session=startSession(*format, inputs);
+    ASSERT_NE(session, nullptr);
+
+    EXPECT_NE(session->grammar().find("\"yes\" | \"no\""), std::string::npos)<<session->grammar();
+}
+
+TEST(ChatFormatTest, ASchemaThatIsNotJsonIsRefused)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ChatInputs inputs=askWith("hi");
+    inputs.jsonSchema="{type: object";
+    std::string error;
+    EXPECT_EQ(format->start(inputs, error), nullptr);
+    EXPECT_NE(error.find("JSON schema"), std::string::npos)<<error;
+}
+
+TEST(ChatFormatTest, ASchemaAndAGrammarTogetherAreRefused)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ChatInputs inputs=askWith("hi");
+    inputs.jsonSchema="{}";
+    inputs.grammar="root ::= \"yes\"";
+    std::string error;
+    EXPECT_EQ(format->start(inputs, error), nullptr);
+    EXPECT_FALSE(error.empty());
+}
+
+TEST(ChatFormatTest, ToolsWithASchemaAreRefused)
+{
+    std::unique_ptr<ChatFormat> format=qwen3Format();
+    ASSERT_NE(format, nullptr);
+    ChatInputs inputs=askWith("Weather in Paris?", {weatherTool()});
+    inputs.jsonSchema="{}";
+    std::string error;
+    EXPECT_EQ(format->start(inputs, error), nullptr);
+    EXPECT_FALSE(error.empty());
 }
 
 } // namespace arbiterAI

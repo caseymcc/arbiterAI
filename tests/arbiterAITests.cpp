@@ -16,6 +16,72 @@ protected:
     }
 };
 
+TEST(CompletionRequestJson, SeedRoundTrips)
+{
+    CompletionRequest request;
+    request.model="m";
+    request.seed=-7;
+    nlohmann::json requestJson=request;
+    EXPECT_EQ(requestJson.at("seed"), -7);
+    EXPECT_EQ(requestJson.get<CompletionRequest>().seed, std::optional<int64_t>(-7));
+
+    request.seed.reset();
+    requestJson=request;
+    EXPECT_FALSE(requestJson.contains("seed"));
+    EXPECT_FALSE(requestJson.get<CompletionRequest>().seed.has_value());
+}
+
+TEST(CompletionRequestJson, SamplingFieldsRoundTrip)
+{
+    CompletionRequest request;
+    request.model="m";
+    request.logit_bias=std::map<std::string, double>{{"15", -100.0}, {"7", 2.5}};
+    request.top_k=1;
+    request.min_p=0.1;
+    request.typical_p=0.9;
+    request.top_n_sigma=1.5;
+    request.min_keep=3;
+    request.repeat_penalty=1.3;
+    request.repeat_last_n=-1;
+    request.ignore_eos=true;
+    request.dry_multiplier=0.8;
+    request.dry_base=1.5;
+    request.dry_allowed_length=4;
+    request.dry_penalty_last_n=128;
+    request.dry_sequence_breakers=std::vector<std::string>{"\n", "."};
+    request.xtc_probability=0.5;
+    request.xtc_threshold=0.2;
+    request.mirostat=2;
+    request.mirostat_tau=4.0;
+    request.mirostat_eta=0.2;
+    request.dynatemp_range=0.5;
+    request.dynatemp_exponent=1.5;
+    request.samplers=std::vector<std::string>{"top_k", "temperature"};
+
+    nlohmann::json requestJson=request;
+    nlohmann::json expected={
+        {"logit_bias", {{"15", -100.0}, {"7", 2.5}}},
+        {"top_k", 1}, {"min_p", 0.1}, {"typical_p", 0.9}, {"top_n_sigma", 1.5}, {"min_keep", 3},
+        {"repeat_penalty", 1.3}, {"repeat_last_n", -1}, {"ignore_eos", true},
+        {"dry_multiplier", 0.8}, {"dry_base", 1.5}, {"dry_allowed_length", 4}, {"dry_penalty_last_n", 128},
+        {"dry_sequence_breakers", {"\n", "."}},
+        {"xtc_probability", 0.5}, {"xtc_threshold", 0.2},
+        {"mirostat", 2}, {"mirostat_tau", 4.0}, {"mirostat_eta", 0.2},
+        {"dynatemp_range", 0.5}, {"dynatemp_exponent", 1.5},
+        {"samplers", {"top_k", "temperature"}}
+    };
+    for(const auto &[key, value]:expected.items())
+        EXPECT_EQ(requestJson.value(key, nlohmann::json()), value)<<key;
+
+    CompletionRequest back=requestJson.get<CompletionRequest>();
+    nlohmann::json backJson=back;
+    EXPECT_EQ(backJson, requestJson);
+
+    nlohmann::json unsetJson=CompletionRequest{"m", {}};
+    for(const auto &[key, value]:expected.items())
+        EXPECT_FALSE(unsetJson.contains(key))<<key;
+}
+
 //TEST_F(ArbiterAITest, GetDownloadStatus)
 //{
 //    arbiterAI ai;

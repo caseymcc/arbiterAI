@@ -2,8 +2,8 @@
 #define _ARBITERAI_INFERENCESCHEDULER_H_
 
 #include "arbiterAI/arbiterAI.h"
+#include "arbiterAI/chatFormat.h"
 #include "arbiterAI/providers/llama.h"
-#include "arbiterAI/providers/reasoningBudget.h"
 
 #include <string>
 #include <vector>
@@ -16,6 +16,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <chrono>
 #include <cstdint>
 
@@ -33,18 +34,20 @@ enum class InferenceStage
     Cancelled           // Cancelled by client disconnect
 };
 
-/// Thread-safe channel for streaming tokens from accelerator to HTTP thread.
+/// Thread-safe channel for streaming the reply from accelerator to HTTP thread:
+/// the deltas of the request's ChatSession, or raw content with api_format harmony.
 class TokenChannel {
 public:
-    /// Push a token/chunk. Called by accelerator thread.
-    void push(const std::string &token);
+    /// Push a delta. Called by accelerator thread.
+    void push(const ChatDelta &delta);
 
     /// Signal that generation is complete.
     void finish(ErrorCode result);
 
-    /// Block until a token is available or finished.
-    /// Returns false when the channel is finished (no more tokens).
-    bool pop(std::string &token, std::chrono::milliseconds timeout=std::chrono::milliseconds(500));
+    /// Block until a delta is available or finished; on a timeout \p delta is
+    /// left as it was and true is returned.
+    /// Returns false when the channel is finished (no more deltas).
+    bool pop(ChatDelta &delta, std::chrono::milliseconds timeout=std::chrono::milliseconds(500));
 
     /// Check if the channel is done (finished or error).
     bool isDone() const;
@@ -60,7 +63,7 @@ public:
 private:
     mutable std::mutex m_mutex;
     std::condition_variable m_cv;
-    std::queue<std::string> m_tokens;
+    std::queue<ChatDelta> m_tokens;
     std::atomic<bool> m_done{false};
     std::atomic<bool> m_cancelled{false};
     ErrorCode m_result=ErrorCode::Success;
@@ -91,33 +94,38 @@ struct InferenceJob {
     std::chrono::steady_clock::time_point tokenizeStartTime;
     std::chrono::steady_clock::time_point inferenceStartTime;
 
-    /// Pre-tokenized prompt tokens (filled by tokenizer thread).  For a
-    /// multimodal prompt these are the text-chunk tokens only.
+    /// Pre-tokenized prompt tokens (filled by tokenizer thread); with images,
+    /// the text tokens of multimodal.
     std::vector<int32_t> tokens;
     std::string formattedPrompt;
 
-    /// Tokenized multimodal prompt (image chunks), when the request carries
-    /// images.  Empty/invalid for text-only requests.
+    /// The prompt's text and image chunks when the request carries images.
     MultimodalPrompt multimodal;
 
-    /// Template-derived response parser for this request.  Null when the model
-    /// has an api_format override or ships no usable chat template.
-    std::shared_ptr<ChatPrompt> chatPrompt;
-
     /// reasoning_budget read when the job was tokenized; kept for its whole run.
-    ReasoningBudget reasoningBudget;
+    std::optional<int> reasoningBudget;
 
-    /// Result for non-streaming requests.
+    /// The rendered prompt's parser of the reply; null with api_format harmony.
+    std::shared_ptr<ChatSession> chatSession;
+
+    /// Result for non-streaming requests: the raw generated text, and the
+    /// reply parsed from it (content is the raw text with api_format harmony).
     std::string resultText;
+    ChatParseResult reply;
     int promptTokens=0;
     double promptTimeMs=0.0;
     double generationTimeMs=0.0;
+    /// Speculative decoding: the tokens drafted, and those of them the model kept.
+    int draftTokens=0;
+    int draftAcceptedTokens=0;
     ErrorCode result=ErrorCode::Success;
 
     /// Human-readable detail for why the job failed (set alongside a non-Success
     /// result), surfaced in the API error response so clients see the reason,
     /// not just the error code. Empty on success.
     std::string errorDetail;
+    /// "length" when generation reached max_tokens, "stop" otherwise (set on success)
+    std::string finishReason;
 
     /// Completion token count. Atomic because the dashboard snapshots it
     /// while the accelerator thread is still generating.
@@ -147,18 +155,27 @@ struct JobSnapshot {
     double elapsedMs=0.0;
 };
 
-/// Per-accelerator worker that processes inference jobs from its queue.
+/// A job the accelerator thread handed to its model's SlotEngine.
+struct HandedJob {
+    std::shared_ptr<InferenceJob> job;
+    std::shared_ptr<LlamaGeneration> generation;
+    ModelInfo modelInfo;
+};
+
+/// Per-accelerator worker: it hands the tokenized jobs of its queue to their
+/// models' engines and finishes them when the engines report back.
 struct AcceleratorQueue {
     int gpuIndex=-1;
     std::string deviceName;
 
     mutable std::mutex mutex;
     std::condition_variable cv;
-    std::deque<std::shared_ptr<InferenceJob>> jobs;
-    std::shared_ptr<InferenceJob> activeJob; // currently inferring
+    std::deque<std::shared_ptr<InferenceJob>> jobs; // tokenized, not handed yet
+    std::vector<HandedJob> handed; // with an engine: waiting for a slot or inferring
+    std::vector<std::pair<uint64_t, ErrorCode>> ended; // handed jobs their engines ended (job id, result)
 
     std::thread workerThread;
-    std::atomic<bool> running{false};
+    bool running=false; // under mutex
 };
 
 /// Central inference pipeline scheduler.
@@ -221,6 +238,12 @@ private:
 
     /// Accelerator worker thread function.
     void acceleratorLoop(AcceleratorQueue &queue);
+
+    /// Hands \p job to its model's engine, or finishes it when it cannot run.
+    void handOff(AcceleratorQueue &queue, const std::shared_ptr<InferenceJob> &job);
+
+    /// Finishes the handed job \p jobId that its engine ended with \p result.
+    void completeHanded(AcceleratorQueue &queue, uint64_t jobId, ErrorCode result);
 
     /// Pick the best accelerator queue for a job.
     AcceleratorQueue &selectAccelerator(const InferenceJob &job);

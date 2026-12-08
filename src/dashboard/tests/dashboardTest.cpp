@@ -45,6 +45,7 @@ void DashboardTest::SetUp()
     m_data.setJson("/api/server/config", loadFixture("serverConfig.json"));
     m_data.setJson("/api/server/startup-options?accelerator=vulkan", loadFixture("startupOptionsVulkan.json"));
     m_data.setJson("/api/server/startup-options?accelerator=cuda", loadFixture("startupOptionsCuda.json"));
+    m_data.setJson("/api/runtime-options", loadFixture("runtimeOptions.json"));
 }
 
 void DashboardTest::TearDown()

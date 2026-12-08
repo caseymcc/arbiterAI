@@ -46,8 +46,8 @@ public:
 private:
     std::string resolveModelPath(const ModelInfo &model);
 
-    /// Get (loading on first use) an sd context for the given model file.
-    /// Returns nullptr on load failure. Thread-safe.
+    /// Get (creating on first use) an sd context for the given model file; sd reads
+    /// the model on the first generation. Returns nullptr if creation fails. Thread-safe.
     /// @param modelName  Config model name, used to report the load (the cache
     ///                    is keyed by path, since configs can share a file).
     sd_ctx_t *acquireContext(const std::string &modelPath, const std::string &modelName);

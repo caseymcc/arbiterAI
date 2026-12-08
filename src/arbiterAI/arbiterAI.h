@@ -255,19 +255,9 @@ inline void from_json(const nlohmann::json &j, ToolCall &t)
     if (j.contains("arguments")) t.arguments = j.at("arguments");
 }
 
-/**
- * @struct Message
- * @brief Represents a single message in a conversation
- *
- * Supports all OpenAI message roles:
- * - "system"/"user": standard messages with content
- * - "assistant": may include tool_calls when the model invokes tools
- * - "tool": includes tool_call_id linking the result back to a specific tool call
- */
-
 /// A single element of an OpenAI multi-part `content` array.
 /// Text parts carry `text`; image parts carry the decoded image file bytes
-/// (PNG/JPEG/… as delivered, not a raw bitmap) plus the declared mime type.
+/// (PNG/JPEG as delivered, not a raw bitmap) and the declared mime type.
 struct ContentPart
 {
     std::string type;               ///< "text" or "image"
@@ -318,18 +308,16 @@ constexpr size_t kMaxImagePartBytes=20*1024*1024;
 /// Handles both content-part spellings for images:
 ///   {"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}
 ///   {"type":"input_image","image_url":"data:image/png;base64,..."}
-/// Only `data:` URIs are decoded — remote URLs are reported as an error rather
-/// than fetched, since fetching them server-side is an SSRF surface.
-/// Returns false and sets `error` on malformed or oversized image data.
+/// Only `data:` URIs are decoded: remote URLs are refused rather than
+/// fetched, since fetching them server-side is an SSRF surface.
+/// Returns false and sets `error` on remote, malformed or oversized images.
 inline bool contentToParts(const nlohmann::json &contentJson,
     std::vector<ContentPart> &parts, std::string &error)
 {
     parts.clear();
 
     if(!contentJson.is_array())
-    {
         return true;
-    }
 
     for(const nlohmann::json &part:contentJson)
     {
@@ -341,14 +329,12 @@ inline bool contentToParts(const nlohmann::json &contentJson,
             parts.push_back(std::move(textPart));
             continue;
         }
-        if(!part.is_object()||!part.contains("type"))
-        {
+        if(!part.is_object() || !part.contains("type") || !part.at("type").is_string())
             continue;
-        }
 
         std::string type=part.at("type").get<std::string>();
 
-        if(type=="text"&&part.contains("text"))
+        if(type == "text" && part.contains("text") && part.at("text").is_string())
         {
             ContentPart textPart;
             textPart.type="text";
@@ -357,10 +343,8 @@ inline bool contentToParts(const nlohmann::json &contentJson,
             continue;
         }
 
-        if(type!="image_url"&&type!="input_image")
-        {
+        if(type != "image_url" && type != "input_image")
             continue;
-        }
 
         // image_url is an object for chat completions, a bare string for the
         // Responses-API spelling.
@@ -369,13 +353,9 @@ inline bool contentToParts(const nlohmann::json &contentJson,
         {
             const nlohmann::json &imageUrl=part.at("image_url");
             if(imageUrl.is_string())
-            {
                 url=imageUrl.get<std::string>();
-            }
-            else if(imageUrl.is_object()&&imageUrl.contains("url"))
-            {
+            else if(imageUrl.is_object() && imageUrl.contains("url") && imageUrl.at("url").is_string())
                 url=imageUrl.at("url").get<std::string>();
-            }
         }
 
         if(url.empty())
@@ -384,21 +364,21 @@ inline bool contentToParts(const nlohmann::json &contentJson,
             return false;
         }
 
-        if(url.compare(0, 5, "data:")!=0)
+        if(url.compare(0, 5, "data:") != 0)
         {
             error="only data: image URLs are supported (remote image URLs are not fetched)";
             return false;
         }
 
         size_t comma=url.find(',');
-        if(comma==std::string::npos)
+        if(comma == std::string::npos)
         {
             error="malformed data: URL in image content part";
             return false;
         }
 
         std::string header=url.substr(5, comma-5);
-        if(header.find("base64")==std::string::npos)
+        if(header.find(";base64") == std::string::npos)
         {
             error="data: image URLs must be base64-encoded";
             return false;
@@ -407,6 +387,12 @@ inline bool contentToParts(const nlohmann::json &contentJson,
         ContentPart imagePart;
         imagePart.type="image";
         imagePart.mimeType=header.substr(0, header.find(';'));
+
+        if(imagePart.mimeType.compare(0, 6, "image/") != 0)
+        {
+            error="data: URL in image content part is not an image (got '"+imagePart.mimeType+"')";
+            return false;
+        }
 
         if(!base64Decode(url.substr(comma+1), imagePart.imageData))
         {
@@ -418,7 +404,7 @@ inline bool contentToParts(const nlohmann::json &contentJson,
             error="image content part decoded to zero bytes";
             return false;
         }
-        if(imagePart.imageData.size()>kMaxImagePartBytes)
+        if(imagePart.imageData.size() > kMaxImagePartBytes)
         {
             error="image exceeds the maximum accepted size of "
                 +std::to_string(kMaxImagePartBytes/(1024*1024))+" MB";
@@ -431,21 +417,33 @@ inline bool contentToParts(const nlohmann::json &contentJson,
     return true;
 }
 
+/**
+ * @struct Message
+ * @brief Represents a single message in a conversation
+ *
+ * Supports all OpenAI message roles:
+ * - "system"/"user": standard messages with content
+ * - "assistant": may include tool_calls when the model invokes tools
+ * - "tool": includes tool_call_id linking the result back to a specific tool call
+ *
+ * `content` is always the flattened text. `parts` is filled only when the
+ * message carries an image, and then holds every part in order.
+ */
 struct Message
 {
     std::string role;
-    std::string content;                ///< Flattened text of all text parts
-    std::vector<ContentPart> parts;     ///< Populated only when the message carries non-text content
+    std::string content;
     std::optional<std::string> toolCallId;
     std::optional<std::vector<ToolCall>> toolCalls;
     std::optional<std::string> name;
+    std::vector<ContentPart> parts;
 
-    /// True when this message carries at least one image part.
     bool hasImageParts() const
     {
         for(const ContentPart &part:parts)
         {
-            if(part.type=="image") return true;
+            if(part.type == "image")
+                return true;
         }
         return false;
     }
@@ -456,7 +454,8 @@ inline bool hasImageContent(const std::vector<Message> &messages)
 {
     for(const Message &m:messages)
     {
-        if(m.hasImageParts()) return true;
+        if(m.hasImageParts())
+            return true;
     }
     return false;
 }
@@ -464,16 +463,37 @@ inline bool hasImageContent(const std::vector<Message> &messages)
 inline void to_json(nlohmann::json &j, const Message &m)
 {
     j=nlohmann::json{{"role", m.role}, {"content", m.content}};
+    if(m.hasImageParts())
+    {
+        nlohmann::json content=nlohmann::json::array();
+        for(const ContentPart &part:m.parts)
+        {
+            if(part.type == "image")
+                content.push_back({{"type", "image_url"}, {"image_url",
+                    {{"url", "data:"+part.mimeType+";base64,"+base64Encode(part.imageData)}}}});
+            else
+                content.push_back({{"type", "text"}, {"text", part.text}});
+        }
+        j["content"]=content;
+    }
     if(m.toolCallId.has_value()) j["tool_call_id"]=m.toolCallId.value();
     if(m.toolCalls.has_value()) j["tool_calls"]=m.toolCalls.value();
     if(m.name.has_value()) j["name"]=m.name.value();
 }
 
+/// Image parts that fail to parse are left out here (content keeps the
+/// text); a caller that must refuse them uses contentToParts directly.
 inline void from_json(const nlohmann::json &j, Message &m)
 {
     j.at("role").get_to(m.role);
     if(j.contains("content") && !j.at("content").is_null())
+    {
         m.content=contentToString(j.at("content"));
+
+        std::string error;
+        if(!contentToParts(j.at("content"), m.parts, error) || !m.hasImageParts())
+            m.parts.clear();
+    }
     if(j.contains("tool_call_id"))
         m.toolCallId=j.at("tool_call_id").get<std::string>();
     if(j.contains("tool_calls"))
@@ -515,6 +535,25 @@ inline void from_json(const nlohmann::json &j, ProviderConfig &p)
     if (j.contains("models")) j.at("models").get_to(p.models);
 }
 
+/// One entry of a request's lora field: the adapter's index in the model's
+/// lora_adapters and its scale (llama-server's names).
+struct LoraRequest
+{
+    int id=0;
+    double scale=0.0;
+};
+
+inline void to_json(nlohmann::json &j, const LoraRequest &l)
+{
+    j = nlohmann::json{{"id", l.id}, {"scale", l.scale}};
+}
+
+inline void from_json(const nlohmann::json &j, LoraRequest &l)
+{
+    j.at("id").get_to(l.id);
+    j.at("scale").get_to(l.scale);
+}
+
 /**
  * @struct CompletionRequest
 * @brief Parameters for text completion requests
@@ -528,16 +567,119 @@ struct CompletionRequest
     std::optional<std::string> api_key;
     std::optional<std::string> provider;
     std::optional<double> top_p;
+    std::optional<int64_t> seed;                                ///< Sampling seed (local models; used when temperature > 0)
     std::optional<double> presence_penalty;
     std::optional<double> frequency_penalty;
     std::optional<std::vector<std::string>> stop;
     std::optional<std::vector<ToolDefinition>> tools;  ///< Available tools for the model
     std::optional<std::string> tool_choice;            ///< Tool selection mode: "auto", "none", or specific tool name
-    std::optional<std::map<std::string, double>> logit_bias;  ///< Token ID to bias value
+    /// Structured output (local models; cloud providers ignore them): OpenAI's
+    /// response_format ({"type": "json_object"} or {"type": "json_schema",
+    /// "json_schema": {"schema": ...}}), llama-server's json_schema (a JSON
+    /// schema) and grammar (GBNF)
+    std::optional<nlohmann::json> response_format;
+    std::optional<nlohmann::json> json_schema;
+    std::optional<std::string> grammar;
+    std::optional<std::map<std::string, double>> logit_bias;  ///< Token ID to bias value (local models; OpenAI's map form)
+
+    // llama-server's sampling fields: local (llama) models only, cloud providers ignore them
+    std::optional<int> top_k;
+    std::optional<double> min_p;
+    std::optional<double> typical_p;
+    std::optional<double> top_n_sigma;
+    std::optional<int> min_keep;
+    std::optional<double> repeat_penalty;
+    std::optional<int> repeat_last_n;
+    std::optional<bool> ignore_eos;
+    std::optional<double> dry_multiplier;
+    std::optional<double> dry_base;
+    std::optional<int> dry_allowed_length;
+    std::optional<int> dry_penalty_last_n;
+    std::optional<std::vector<std::string>> dry_sequence_breakers;
+    std::optional<double> xtc_probability;
+    std::optional<double> xtc_threshold;
+    std::optional<int> mirostat;                                ///< 0 off, 1 mirostat, 2 mirostat 2.0
+    std::optional<double> mirostat_tau;
+    std::optional<double> mirostat_eta;
+    std::optional<double> dynatemp_range;
+    std::optional<double> dynatemp_exponent;
+    std::optional<std::vector<std::string>> samplers;           ///< Order of the sampler chain, by llama-server's names
     std::optional<int> timeout_ms;                              ///< Per-request HTTP timeout in milliseconds (0 or absent = 300s default)
     std::optional<int> low_speed_time_s;                        ///< Low-speed abort threshold in seconds (0 = disabled, absent = 60s default)
     std::optional<bool> cache_prompt;                           ///< llama.cpp server extension: reuse the KV cache for the common prompt prefix. Only sent when set — OpenAI itself rejects unknown arguments.
+    std::optional<std::vector<LoraRequest>> lora;               ///< Local models: the LoRA adapters' scales for this request; adapters it leaves out get 0. Unset: the model's current scales.
+    std::optional<int> speculative_n_max;                       ///< "speculative.n_max": the most tokens a draft holds (local models that speculate; at most the load-time n_max)
+    std::optional<int> speculative_n_min;                       ///< "speculative.n_min": a shorter draft is not checked
 };
+
+/// Writes the speculative fields of \p r that are set, under llama-server's
+/// names ("speculative.n_max", "speculative.n_min").
+inline void speculativeFieldsToJson(nlohmann::json &j, const CompletionRequest &r)
+{
+    if (r.speculative_n_max.has_value()) j["speculative.n_max"] = r.speculative_n_max.value();
+    if (r.speculative_n_min.has_value()) j["speculative.n_min"] = r.speculative_n_min.value();
+}
+
+/// Reads llama-server's speculative fields that \p j holds into \p r.
+inline void speculativeFieldsFromJson(const nlohmann::json &j, CompletionRequest &r)
+{
+    if (j.contains("speculative.n_max")) r.speculative_n_max = j.at("speculative.n_max").get<int>();
+    if (j.contains("speculative.n_min")) r.speculative_n_min = j.at("speculative.n_min").get<int>();
+}
+
+/// Writes the sampling fields of \p r that are set, under llama-server's names.
+inline void samplingFieldsToJson(nlohmann::json &j, const CompletionRequest &r)
+{
+    if (r.logit_bias.has_value()) j["logit_bias"] = r.logit_bias.value();
+    if (r.top_k.has_value()) j["top_k"] = r.top_k.value();
+    if (r.min_p.has_value()) j["min_p"] = r.min_p.value();
+    if (r.typical_p.has_value()) j["typical_p"] = r.typical_p.value();
+    if (r.top_n_sigma.has_value()) j["top_n_sigma"] = r.top_n_sigma.value();
+    if (r.min_keep.has_value()) j["min_keep"] = r.min_keep.value();
+    if (r.repeat_penalty.has_value()) j["repeat_penalty"] = r.repeat_penalty.value();
+    if (r.repeat_last_n.has_value()) j["repeat_last_n"] = r.repeat_last_n.value();
+    if (r.ignore_eos.has_value()) j["ignore_eos"] = r.ignore_eos.value();
+    if (r.dry_multiplier.has_value()) j["dry_multiplier"] = r.dry_multiplier.value();
+    if (r.dry_base.has_value()) j["dry_base"] = r.dry_base.value();
+    if (r.dry_allowed_length.has_value()) j["dry_allowed_length"] = r.dry_allowed_length.value();
+    if (r.dry_penalty_last_n.has_value()) j["dry_penalty_last_n"] = r.dry_penalty_last_n.value();
+    if (r.dry_sequence_breakers.has_value()) j["dry_sequence_breakers"] = r.dry_sequence_breakers.value();
+    if (r.xtc_probability.has_value()) j["xtc_probability"] = r.xtc_probability.value();
+    if (r.xtc_threshold.has_value()) j["xtc_threshold"] = r.xtc_threshold.value();
+    if (r.mirostat.has_value()) j["mirostat"] = r.mirostat.value();
+    if (r.mirostat_tau.has_value()) j["mirostat_tau"] = r.mirostat_tau.value();
+    if (r.mirostat_eta.has_value()) j["mirostat_eta"] = r.mirostat_eta.value();
+    if (r.dynatemp_range.has_value()) j["dynatemp_range"] = r.dynatemp_range.value();
+    if (r.dynatemp_exponent.has_value()) j["dynatemp_exponent"] = r.dynatemp_exponent.value();
+    if (r.samplers.has_value()) j["samplers"] = r.samplers.value();
+}
+
+/// Reads llama-server's sampling fields that \p j holds into \p r.
+inline void samplingFieldsFromJson(const nlohmann::json &j, CompletionRequest &r)
+{
+    if (j.contains("logit_bias")) r.logit_bias = j.at("logit_bias").get<std::map<std::string, double>>();
+    if (j.contains("top_k")) r.top_k = j.at("top_k").get<int>();
+    if (j.contains("min_p")) r.min_p = j.at("min_p").get<double>();
+    if (j.contains("typical_p")) r.typical_p = j.at("typical_p").get<double>();
+    if (j.contains("top_n_sigma")) r.top_n_sigma = j.at("top_n_sigma").get<double>();
+    if (j.contains("min_keep")) r.min_keep = j.at("min_keep").get<int>();
+    if (j.contains("repeat_penalty")) r.repeat_penalty = j.at("repeat_penalty").get<double>();
+    if (j.contains("repeat_last_n")) r.repeat_last_n = j.at("repeat_last_n").get<int>();
+    if (j.contains("ignore_eos")) r.ignore_eos = j.at("ignore_eos").get<bool>();
+    if (j.contains("dry_multiplier")) r.dry_multiplier = j.at("dry_multiplier").get<double>();
+    if (j.contains("dry_base")) r.dry_base = j.at("dry_base").get<double>();
+    if (j.contains("dry_allowed_length")) r.dry_allowed_length = j.at("dry_allowed_length").get<int>();
+    if (j.contains("dry_penalty_last_n")) r.dry_penalty_last_n = j.at("dry_penalty_last_n").get<int>();
+    if (j.contains("dry_sequence_breakers")) r.dry_sequence_breakers = j.at("dry_sequence_breakers").get<std::vector<std::string>>();
+    if (j.contains("xtc_probability")) r.xtc_probability = j.at("xtc_probability").get<double>();
+    if (j.contains("xtc_threshold")) r.xtc_threshold = j.at("xtc_threshold").get<double>();
+    if (j.contains("mirostat")) r.mirostat = j.at("mirostat").get<int>();
+    if (j.contains("mirostat_tau")) r.mirostat_tau = j.at("mirostat_tau").get<double>();
+    if (j.contains("mirostat_eta")) r.mirostat_eta = j.at("mirostat_eta").get<double>();
+    if (j.contains("dynatemp_range")) r.dynatemp_range = j.at("dynatemp_range").get<double>();
+    if (j.contains("dynatemp_exponent")) r.dynatemp_exponent = j.at("dynatemp_exponent").get<double>();
+    if (j.contains("samplers")) r.samplers = j.at("samplers").get<std::vector<std::string>>();
+}
 
 inline void to_json(nlohmann::json &j, const CompletionRequest &r)
 {
@@ -550,12 +692,19 @@ inline void to_json(nlohmann::json &j, const CompletionRequest &r)
     if (r.api_key.has_value()) j["api_key"] = r.api_key.value();
     if (r.provider.has_value()) j["provider"] = r.provider.value();
     if (r.top_p.has_value()) j["top_p"] = r.top_p.value();
+    if (r.seed.has_value()) j["seed"] = r.seed.value();
     if (r.presence_penalty.has_value()) j["presence_penalty"] = r.presence_penalty.value();
     if (r.frequency_penalty.has_value()) j["frequency_penalty"] = r.frequency_penalty.value();
     if (r.stop.has_value()) j["stop"] = r.stop.value();
     if (r.tools.has_value()) j["tools"] = r.tools.value();
     if (r.tool_choice.has_value()) j["tool_choice"] = r.tool_choice.value();
+    if (r.response_format.has_value()) j["response_format"] = r.response_format.value();
+    if (r.json_schema.has_value()) j["json_schema"] = r.json_schema.value();
+    if (r.grammar.has_value()) j["grammar"] = r.grammar.value();
     if (r.cache_prompt.has_value()) j["cache_prompt"] = r.cache_prompt.value();
+    if (r.lora.has_value()) j["lora"] = r.lora.value();
+    samplingFieldsToJson(j, r);
+    speculativeFieldsToJson(j, r);
 }
 
 inline void from_json(const nlohmann::json &j, CompletionRequest &r)
@@ -567,12 +716,19 @@ inline void from_json(const nlohmann::json &j, CompletionRequest &r)
     if (j.contains("api_key")) r.api_key = j.at("api_key").get<std::string>();
     if (j.contains("provider")) r.provider = j.at("provider").get<std::string>();
     if (j.contains("top_p")) r.top_p = j.at("top_p").get<double>();
+    if (j.contains("seed")) r.seed = j.at("seed").get<int64_t>();
     if (j.contains("presence_penalty")) r.presence_penalty = j.at("presence_penalty").get<double>();
     if (j.contains("frequency_penalty")) r.frequency_penalty = j.at("frequency_penalty").get<double>();
     if (j.contains("stop")) r.stop = j.at("stop").get<std::vector<std::string>>();
     if (j.contains("tools")) r.tools = j.at("tools").get<std::vector<ToolDefinition>>();
     if (j.contains("tool_choice")) r.tool_choice = j.at("tool_choice").get<std::string>();
+    if (j.contains("response_format")) r.response_format = j.at("response_format");
+    if (j.contains("json_schema")) r.json_schema = j.at("json_schema");
+    if (j.contains("grammar")) r.grammar = j.at("grammar").get<std::string>();
     if (j.contains("cache_prompt")) r.cache_prompt = j.at("cache_prompt").get<bool>();
+    if (j.contains("lora")) r.lora = j.at("lora").get<std::vector<LoraRequest>>();
+    samplingFieldsFromJson(j, r);
+    speculativeFieldsFromJson(j, r);
 }
 
 /**
@@ -584,6 +740,8 @@ struct Usage
     int prompt_tokens;
     int completion_tokens;
     int total_tokens;
+    int draft_tokens=0;             ///< speculative decoding (local models): the tokens drafted
+    int draft_accepted_tokens=0;    ///< and those of them the model kept
 };
 
 inline void to_json(nlohmann::json &j, const Usage &u)
@@ -593,6 +751,11 @@ inline void to_json(nlohmann::json &j, const Usage &u)
         {"completion_tokens", u.completion_tokens},
         {"total_tokens", u.total_tokens}
     };
+    if (u.draft_tokens > 0)
+    {
+        j["draft_tokens"] = u.draft_tokens;
+        j["draft_accepted_tokens"] = u.draft_accepted_tokens;
+    }
 }
 
 inline void from_json(const nlohmann::json &j, Usage &u)
@@ -600,6 +763,8 @@ inline void from_json(const nlohmann::json &j, Usage &u)
     j.at("prompt_tokens").get_to(u.prompt_tokens);
     j.at("completion_tokens").get_to(u.completion_tokens);
     j.at("total_tokens").get_to(u.total_tokens);
+    if (j.contains("draft_tokens")) j.at("draft_tokens").get_to(u.draft_tokens);
+    if (j.contains("draft_accepted_tokens")) j.at("draft_accepted_tokens").get_to(u.draft_accepted_tokens);
 }
 
 /**

@@ -24,7 +24,26 @@
       "required_ram_mb": 65536,
       "required_vram_mb": 65536,
       "sort_rank": 0,
-      "variant": "Q4_K_M"
+      "variant": "Q4_K_M",
+      "lora_adapters": [
+        {
+          "name": "shakespeare",
+          "download": {
+            "url": "https://huggingface.co/ggml-org/stories15M_MOE/resolve/main/moe_shakespeare15M.gguf",
+            "filename": "moe_shakespeare15M.gguf"
+          },
+          "file_size_mb": 16,
+          "scale": 1.0
+        },
+        {
+          "name": "sql-assistant",
+          "download": {
+            "url": "",
+            "filename": "sql-lora.gguf"
+          },
+          "scale": 0.5
+        }
+      ]
     },
     {
       "api_format": "harmony",
@@ -45,7 +64,26 @@
       "required_ram_mb": 65536,
       "required_vram_mb": 65536,
       "sort_rank": 0,
-      "variant": "Q6_K"
+      "variant": "Q6_K",
+      "lora_adapters": [
+        {
+          "name": "shakespeare",
+          "download": {
+            "url": "https://huggingface.co/ggml-org/stories15M_MOE/resolve/main/moe_shakespeare15M.gguf",
+            "filename": "moe_shakespeare15M.gguf"
+          },
+          "file_size_mb": 16,
+          "scale": 1.0
+        },
+        {
+          "name": "sql-assistant",
+          "download": {
+            "url": "",
+            "filename": "sql-lora.gguf"
+          },
+          "scale": 0.5
+        }
+      ]
     },
     {
       "api_format": "",

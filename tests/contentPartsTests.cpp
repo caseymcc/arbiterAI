@@ -134,6 +134,50 @@ TEST(ContentPartsTest, RejectsRemoteAndMalformedImages)
     EXPECT_FALSE(contentToParts(badPayload, parts, error));
 }
 
+TEST(Base64Test, EncodeRoundTrips)
+{
+    EXPECT_EQ(base64Encode({}), "");
+    EXPECT_EQ(base64Encode({'f'}), "Zg==");
+    EXPECT_EQ(base64Encode({'f', 'o'}), "Zm8=");
+    EXPECT_EQ(base64Encode({'f', 'o', 'o', 'b', 'a', 'r'}), "Zm9vYmFy");
+
+    std::vector<uint8_t> png;
+    ASSERT_TRUE(base64Decode(kTinyPngBase64, png));
+    EXPECT_EQ(base64Encode(png), kTinyPngBase64);
+}
+
+TEST(ContentPartsTest, RejectsNonImageDataUri)
+{
+    nlohmann::json content=nlohmann::json::array({
+        {{"type", "image_url"}, {"image_url", {{"url", dataUri("text/plain", "Zm9v")}}}}
+    });
+
+    std::vector<ContentPart> parts;
+    std::string error;
+    EXPECT_FALSE(contentToParts(content, parts, error));
+    EXPECT_NE(error.find("not an image"), std::string::npos)<<error;
+}
+
+TEST(ContentPartsTest, MessageJsonKeepsImageParts)
+{
+    nlohmann::json content=nlohmann::json::array({
+        {{"type", "text"}, {"text", "describe"}},
+        {{"type", "image_url"}, {"image_url", {{"url", dataUri("image/png", kTinyPngBase64)}}}}
+    });
+
+    Message message=nlohmann::json{{"role", "user"}, {"content", content}}.get<Message>();
+    EXPECT_EQ(message.content, "describe");
+    ASSERT_TRUE(message.hasImageParts());
+
+    nlohmann::json j=message;
+    ASSERT_TRUE(j.at("content").is_array());
+    EXPECT_EQ(j.at("content"), content);
+
+    Message textOnly=nlohmann::json{{"role", "user"}, {"content", "hi"}}.get<Message>();
+    EXPECT_TRUE(textOnly.parts.empty());
+    EXPECT_EQ(nlohmann::json(textOnly).at("content"), "hi");
+}
+
 TEST(ContentPartsTest, MessageImageDetection)
 {
     Message textOnly;

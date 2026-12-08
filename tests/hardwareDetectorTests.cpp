@@ -1,7 +1,9 @@
 #include "arbiterAI/hardwareDetector.h"
 #include "arbiterAI/modelFitCalculator.h"
 #include "arbiterAI/modelManager.h"
+#include "arbiterAI/runtimeOptions.h"
 #include <gtest/gtest.h>
+#include <fstream>
 
 namespace arbiterAI
 {
@@ -216,6 +218,28 @@ TEST_F(ModelFitCalculatorTest, VariantFailsInsufficientVram)
     EXPECT_EQ(fit.limitingFactor, "vram");
 }
 
+TEST_F(ModelFitCalculatorTest, ProjectorOnTheGpuCountsInItsVram)
+{
+    GpuInfo gpu=makeGpu(0, 12000, 10000);
+    SystemInfo hw=makeSystemInfo(32000, 24000, {gpu});
+
+    ModelInfo model=makeLocalModel("vl-8b", 0, "8B", 4096, 32768, 64);
+    ModelVariant variant=makeVariant("Q4_K_M", 9000, 9500, 10000);
+    variant.mmproj=VariantDownload{"https://example.com/mmproj.gguf", "", "mmproj.gguf"};
+    variant.mmprojFileSizeMb=1000;
+
+    ModelFit onGpu=ModelFitCalculator::calculateModelFit(model, variant, hw);
+    EXPECT_EQ(onGpu.minVramMb, 10500);
+    EXPECT_FALSE(onGpu.canRun);
+    EXPECT_EQ(onGpu.limitingFactor, "vram");
+
+    RuntimeOptions onCpu;
+    onCpu.mmprojUseGpu=false;
+    ModelFit offGpu=ModelFitCalculator::calculateModelFit(model, variant, hw, onCpu);
+    EXPECT_EQ(offGpu.minVramMb, 9500);
+    EXPECT_TRUE(offGpu.canRun);
+}
+
 TEST_F(ModelFitCalculatorTest, VariantFailsInsufficientRam)
 {
     GpuInfo gpu=makeGpu(0, 12000, 10000);
@@ -261,6 +285,94 @@ TEST_F(ModelFitCalculatorTest, ContextScalingCalculation)
     // 15904/64 = 248 extra 1K blocks = 248*1024 = 254976 extra tokens
     // 4096 + 254976 > 131072, so should be clamped to 131072
     EXPECT_EQ(fit.maxContextSize, 131072);
+}
+
+// n_parallel: min_vram_mb holds one request's KV at the base context, and
+// each slot holds the whole context of a request
+TEST_F(ModelFitCalculatorTest, EachParallelSlotHoldsTheContextOfARequest)
+{
+    GpuInfo gpu=makeGpu(0, 12000, 10000);
+    SystemInfo hw=makeSystemInfo(32000, 24000, {gpu});
+    ModelInfo model=makeLocalModel("llama-7b", 8192, "7B", 4096, 131072, 64);
+    ModelVariant variant=makeVariant("Q4_K_M", 4370, 4096, 8192);
+
+    ModelFit one=ModelFitCalculator::calculateModelFit(model, variant, hw);
+    // (10000-4096)/64 = 92 extra 1K blocks
+    EXPECT_EQ(one.maxContextSize, 4096+92*1024);
+    EXPECT_EQ(one.minVramMb, 4096);
+
+    RuntimeOptions options;
+    options.nParallel=4;
+    ModelFit four=ModelFitCalculator::calculateModelFit(model, variant, hw, options);
+    EXPECT_TRUE(four.canRun);
+    // three more slots at the base context: 3*4*64 MB
+    EXPECT_EQ(four.minVramMb, 4096+3*4*64);
+    // (10000-4864)/(64*4) = 20 extra 1K blocks per request
+    EXPECT_EQ(four.maxContextSize, 4096+20*1024);
+    EXPECT_EQ(four.estimatedVramUsageMb, 4864+20*64*4);
+}
+
+TEST_F(ModelFitCalculatorTest, ParallelSlotsNeedTheirBaseKvToFit)
+{
+    GpuInfo gpu=makeGpu(0, 6000, 4500);
+    SystemInfo hw=makeSystemInfo(32000, 2000, {gpu});
+    ModelInfo model=makeLocalModel("llama-7b", 8192, "7B", 4096, 131072, 64);
+    ModelVariant variant=makeVariant("Q4_K_M", 4370, 4096, 8192);
+
+    EXPECT_TRUE(ModelFitCalculator::calculateModelFit(model, variant, hw).canRun);
+
+    RuntimeOptions options;
+    options.nParallel=4;
+    ModelFit four=ModelFitCalculator::calculateModelFit(model, variant, hw, options);
+    EXPECT_FALSE(four.canRun);
+    EXPECT_EQ(four.limitingFactor, "vram");
+}
+
+// speculative decoding's draft model loads beside the model: its VRAM adds
+// to the model's, and leaves less for the context
+TEST_F(ModelFitCalculatorTest, ADraftModelsVramCountsWithTheModels)
+{
+    GpuInfo gpu=makeGpu(0, 12000, 10000);
+    SystemInfo hw=makeSystemInfo(32000, 2000, {gpu});
+    ModelInfo model=makeLocalModel("llama-7b", 8192, "7B", 4096, 131072, 64);
+    ModelVariant variant=makeVariant("Q4_K_M", 4370, 4096, 8192);
+
+    ModelFit withDraft=ModelFitCalculator::calculateModelFit(model, variant, hw, RuntimeOptions(), std::nullopt, 1000);
+    EXPECT_TRUE(withDraft.canRun);
+    EXPECT_EQ(withDraft.minVramMb, 4096+1000);
+    // (10000-5096)/64 = 76 extra 1K blocks
+    EXPECT_EQ(withDraft.maxContextSize, 4096+76*1024);
+
+    ModelFit withDraftKv=ModelFitCalculator::calculateModelFit(model, variant, hw,
+        RuntimeOptions(), std::nullopt, 1000, 112);
+    EXPECT_TRUE(withDraftKv.canRun);
+    EXPECT_EQ(withDraftKv.minVramMb, 5096);
+    // Both KV caches grow: (10000-5096)/(64+112) = 27 extra 1K blocks.
+    EXPECT_EQ(withDraftKv.maxContextSize, 4096+27*1024);
+    EXPECT_EQ(withDraftKv.estimatedVramUsageMb, 5096+27*(64+112));
+    EXPECT_LT(withDraftKv.maxContextSize, withDraft.maxContextSize);
+
+    RuntimeOptions parallel;
+    parallel.nParallel=4;
+    const int draftBaseVram=1000+3*4*112;
+    ModelFit four=ModelFitCalculator::calculateModelFit(model, variant, hw,
+        parallel, std::nullopt, draftBaseVram, 112);
+    EXPECT_TRUE(four.canRun);
+    EXPECT_EQ(four.minVramMb, 4096+3*4*64+draftBaseVram);
+    EXPECT_EQ(four.maxContextSize, 4096+3*1024);
+    EXPECT_EQ(four.estimatedVramUsageMb, four.minVramMb+3*(64+112)*4);
+
+    // draft_n_gpu_layers=0 supplies neither weights nor KV to the VRAM fit.
+    ModelFit cpuDraft=ModelFitCalculator::calculateModelFit(model, variant, hw,
+        RuntimeOptions(), std::nullopt, 0, 0);
+    EXPECT_TRUE(cpuDraft.canRun);
+    EXPECT_EQ(cpuDraft.minVramMb, 4096);
+    EXPECT_EQ(cpuDraft.maxContextSize, 4096+92*1024);
+    EXPECT_EQ(cpuDraft.estimatedVramUsageMb, 4096+92*64);
+
+    ModelFit tooBig=ModelFitCalculator::calculateModelFit(model, variant, hw, RuntimeOptions(), std::nullopt, 6000);
+    EXPECT_FALSE(tooBig.canRun);
+    EXPECT_EQ(tooBig.limitingFactor, "vram");
 }
 
 TEST_F(ModelFitCalculatorTest, NoGpusCpuFallback)
@@ -361,6 +473,173 @@ TEST_F(ModelFitCalculatorTest, UnifiedMemoryUsesAccessibleRam)
     // With unified memory, 110000MB free accessible RAM easily fits + allows more context
     EXPECT_TRUE(fit.canRun);
     EXPECT_GT(fit.maxContextSize, 4096);
+}
+
+// gpt-oss-20b-like: 11000 MiB of weights, 12000 MiB at base context; with
+// every expert on the CPU 1000 MiB of weights stay on the GPU.
+namespace
+{
+constexpr int64_t MiB=1024*1024;
+const WeightPlacement ExpertsOnCpu{1000*MiB, 10000*MiB};
+RuntimeOptions cpuMoe()
+{
+    RuntimeOptions options;
+    options.cpuMoe=true;
+    return options;
+}
+}
+
+TEST_F(ModelFitCalculatorTest, MovedWeightsLetAModelFitASmallGpu)
+{
+    SystemInfo hw=makeSystemInfo(64000, 60000, {makeGpu(0, 8192, 8000)});
+    ModelInfo model=makeLocalModel("moe", 0, "20B", 4096, 131072, 64);
+    ModelVariant variant=makeVariant("Q4_K_M", 11000, 12000, 14000);
+
+    EXPECT_FALSE(ModelFitCalculator::calculateModelFit(model, variant, hw).canRun);
+
+    ModelFit fit=ModelFitCalculator::calculateModelFit(model, variant, hw, cpuMoe(), ExpertsOnCpu);
+    EXPECT_TRUE(fit.canRun)<<fit.limitingFactor;
+    // the GPU's weights plus today's overhead (min_vram_mb less the weights)
+    EXPECT_EQ(fit.minVramMb, 1000+(12000-11000));
+    EXPECT_EQ(fit.cpuWeightsMb, 10000);
+    EXPECT_EQ(fit.gpuIndices, std::vector<int>({0}));
+    EXPECT_LE(fit.estimatedVramUsageMb, 8000);
+    EXPECT_GT(fit.maxContextSize, 4096);
+}
+
+TEST_F(ModelFitCalculatorTest, MovedWeightsMustFitInRam)
+{
+    SystemInfo hw=makeSystemInfo(16000, 4000, {makeGpu(0, 8192, 8000)});
+    ModelInfo model=makeLocalModel("moe", 0, "20B", 4096, 131072, 64);
+    ModelVariant variant=makeVariant("Q4_K_M", 11000, 12000, 14000);
+
+    ModelFit fit=ModelFitCalculator::calculateModelFit(model, variant, hw, cpuMoe(), ExpertsOnCpu);
+    EXPECT_FALSE(fit.canRun);
+    EXPECT_EQ(fit.limitingFactor, "ram");
+}
+
+TEST_F(ModelFitCalculatorTest, BeforeTheDownloadVramAndRamTogetherAreCompared)
+{
+    ModelInfo model=makeLocalModel("moe", 0, "20B", 4096, 131072, 64);
+    ModelVariant variant=makeVariant("Q4_K_M", 11000, 12000, 14000);
+
+    SystemInfo enough=makeSystemInfo(64000, 60000, {makeGpu(0, 8192, 8000)});
+    ModelFit fit=ModelFitCalculator::calculateModelFit(model, variant, enough, cpuMoe());
+    EXPECT_TRUE(fit.canRun)<<fit.limitingFactor;
+    EXPECT_EQ(fit.gpuIndices, std::vector<int>({0}));
+
+    // 8000 + 2000 < 12000
+    SystemInfo short_=makeSystemInfo(16000, 2000, {makeGpu(0, 8192, 8000)});
+    fit=ModelFitCalculator::calculateModelFit(model, variant, short_, cpuMoe());
+    EXPECT_FALSE(fit.canRun);
+    EXPECT_EQ(fit.limitingFactor, "vram");
+}
+
+TEST_F(ModelFitCalculatorTest, WithoutOptionsThatMoveWeightsTheEstimateIsUnchanged)
+{
+    SystemInfo hw=makeSystemInfo(64000, 60000, {makeGpu(0, 24576, 24000)});
+    ModelInfo model=makeLocalModel("moe", 0, "20B", 4096, 131072, 64);
+    ModelVariant variant=makeVariant("Q4_K_M", 11000, 12000, 14000);
+
+    ModelFit plain=ModelFitCalculator::calculateModelFit(model, variant, hw);
+    RuntimeOptions flash;
+    flash.flashAttn=true;
+    ModelFit withPlacement=ModelFitCalculator::calculateModelFit(model, variant, hw, flash, ExpertsOnCpu);
+    EXPECT_EQ(withPlacement.minVramMb, 12000);
+    EXPECT_EQ(withPlacement.cpuWeightsMb, 0);
+    EXPECT_EQ(withPlacement.maxContextSize, plain.maxContextSize);
+    EXPECT_EQ(withPlacement.estimatedVramUsageMb, plain.estimatedVramUsageMb);
+
+    SystemInfo small=makeSystemInfo(64000, 60000, {makeGpu(0, 8192, 8000)});
+    EXPECT_FALSE(ModelFitCalculator::calculateModelFit(model, variant, small, flash, ExpertsOnCpu).canRun);
+}
+
+TEST_F(ModelFitCalculatorTest, OnUnifiedMemoryMovedWeightsStillTakeTheSharedMemory)
+{
+    // the GPU reaches 8000 MiB of the same RAM the moved weights would go to
+    SystemInfo hw=makeSystemInfo(16000, 8000, {makeUnifiedGpu(0, 512, 500, 8000, 8000)});
+    ModelInfo model=makeLocalModel("moe", 0, "20B", 4096, 131072, 64);
+    ModelVariant variant=makeVariant("Q4_K_M", 11000, 12000, 14000);
+
+    EXPECT_FALSE(ModelFitCalculator::calculateModelFit(model, variant, hw, cpuMoe(), ExpertsOnCpu).canRun);
+    EXPECT_FALSE(ModelFitCalculator::calculateModelFit(model, variant, hw, cpuMoe()).canRun);
+}
+
+TEST(RuntimeOptionsTest, WhichOptionsMoveWeightsOffTheGpu)
+{
+    RuntimeOptions options;
+    EXPECT_FALSE(options.movesWeightsOffGpu());
+    options.nCpuMoe=0;
+    EXPECT_FALSE(options.movesWeightsOffGpu());
+    options.overrideTensor="blk\\.0\\..*=Vulkan0";
+    EXPECT_FALSE(options.movesWeightsOffGpu());
+
+    options.overrideTensor="blk\\.0\\..*=Vulkan0,ffn_.*_exps=CPU";
+    EXPECT_TRUE(options.movesWeightsOffGpu());
+    options.overrideTensor.reset();
+    options.nCpuMoe=4;
+    EXPECT_TRUE(options.movesWeightsOffGpu());
+    options.nCpuMoe.reset();
+    options.cpuMoe=true;
+    EXPECT_TRUE(options.movesWeightsOffGpu());
+    options.cpuMoe=false;
+    EXPECT_FALSE(options.movesWeightsOffGpu());
+    // whether n_gpu_layers leaves layers off the GPU takes the file's layer
+    // count: the placement read from it says (WeightPlacement::layersOffGpu)
+    options.nGpuLayers=10;
+    EXPECT_FALSE(options.movesWeightsOffGpu());
+}
+
+// The default config's gpt-oss-20b (runtime_options flash_attn, n_gpu_layers 99)
+// on an 8 GB GPU: every layer is on the GPU, so it does not fit, before the
+// download or after it.
+TEST_F(ModelFitCalculatorTest, AllLayersOnTheGpuLeaveTheEstimateUnchanged)
+{
+    std::ifstream file(std::string(ARBITERAI_SOURCE_DIR)+"/arbiterAI_config/configs/defaults/models/llama.json");
+    ASSERT_TRUE(file.is_open());
+    const nlohmann::json configs=nlohmann::json::parse(file);
+    nlohmann::json gptOss;
+    for(const nlohmann::json &entry:configs.at("models"))
+    {
+        if(entry.at("model")=="gpt-oss-20b")
+            gptOss=entry;
+    }
+    ASSERT_TRUE(gptOss.contains("runtime_options"));
+    RuntimeOptions options;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(parseRuntimeOptions(gptOss.at("runtime_options"), options, errors));
+    ASSERT_EQ(options.nGpuLayers, 99);
+
+    SystemInfo hw=makeSystemInfo(64000, 60000, {makeGpu(0, 8192, 8000)});
+    ModelInfo model=makeLocalModel("gpt-oss-20b", 0, "20B", 4096, 131072, 64);
+    ModelVariant variant=makeVariant("Q3_K_M", 11776, 12288, 16384);
+    const ModelFit plain=ModelFitCalculator::calculateModelFit(model, variant, hw);
+
+    const ModelFit before=ModelFitCalculator::calculateModelFit(model, variant, hw, options);
+    EXPECT_FALSE(before.canRun);
+    EXPECT_EQ(before.minVramMb, plain.minVramMb);
+    EXPECT_EQ(before.limitingFactor, plain.limitingFactor);
+
+    const WeightPlacement allOnGpu{11500*MiB, 276*MiB, false};
+    const ModelFit after=ModelFitCalculator::calculateModelFit(model, variant, hw, options, allOnGpu);
+    EXPECT_FALSE(after.canRun);
+    EXPECT_EQ(after.minVramMb, plain.minVramMb);
+    EXPECT_EQ(after.cpuWeightsMb, 0);
+}
+
+TEST_F(ModelFitCalculatorTest, LayersLeftOffTheGpuCountOnceTheFileIsRead)
+{
+    SystemInfo hw=makeSystemInfo(64000, 60000, {makeGpu(0, 8192, 8000)});
+    ModelInfo model=makeLocalModel("dense", 0, "20B", 4096, 131072, 64);
+    ModelVariant variant=makeVariant("Q4_K_M", 11000, 12000, 14000);
+    RuntimeOptions options;
+    options.nGpuLayers=10;
+
+    const WeightPlacement tenLayers{5000*MiB, 6000*MiB, true};
+    const ModelFit fit=ModelFitCalculator::calculateModelFit(model, variant, hw, options, tenLayers);
+    EXPECT_TRUE(fit.canRun)<<fit.limitingFactor;
+    EXPECT_EQ(fit.minVramMb, 5000+(12000-11000));
+    EXPECT_EQ(fit.cpuWeightsMb, 6000);
 }
 
 TEST_F(ModelFitCalculatorTest, UnifiedMemoryLargerContextThanVramAlone)

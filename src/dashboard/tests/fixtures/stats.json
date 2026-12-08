@@ -92,7 +92,45 @@
         }
       },
       "cpu_mapped_buffer_mb": 512,
-      "graph_splits": 2
+      "graph_splits": 2,
+      "slots": [
+        {
+          "id": 0,
+          "state": "generating",
+          "job_id": 113,
+          "tokens_used": 15646
+        },
+        {
+          "id": 1,
+          "state": "prefill",
+          "job_id": 115,
+          "tokens_used": 2048
+        },
+        {
+          "id": 2,
+          "state": "idle",
+          "job_id": null,
+          "tokens_used": 1621
+        },
+        {
+          "id": 3,
+          "state": "idle",
+          "job_id": null,
+          "tokens_used": 0
+        }
+      ],
+      "lora_adapters": [
+        {
+          "id": 0,
+          "name": "shakespeare",
+          "scale": 0.75
+        },
+        {
+          "id": 1,
+          "name": "sql-assistant",
+          "scale": 0.0
+        }
+      ]
     },
     {
       "model": "qwen3-8b",
@@ -119,7 +157,15 @@
         "1": 6100
       },
       "ram_usage_mb": 512,
-      "pinned": false
+      "pinned": false,
+      "slots": [
+        {
+          "id": 0,
+          "state": "idle",
+          "job_id": null,
+          "tokens_used": 0
+        }
+      ]
     }
   ]
 }

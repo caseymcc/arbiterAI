@@ -9,22 +9,82 @@
 #include "arbiterAI/telemetryCollector.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/inferenceScheduler.h"
+#include "arbiterAI/llamaParams.h"
+#include "arbiterAI/llamaSampler.h"
+#include "arbiterAI/slotEngine.h"
 
 #include <llama.h>
+#include <ggml-backend.h>
+#include <spdlog/spdlog.h>
+#include <spdlog/sinks/ringbuffer_sink.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <thread>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <iostream>
+#include <regex>
+#include <set>
 #include <string>
 
 namespace arbiterAI
 {
 
-static const std::string MODEL_NAME="Qwen2.5-7B-Instruct";
-static const std::string SMALL_MODEL_NAME="Qwen2.5-1.5B-Instruct";
-static const std::string MODEL_FILE="Qwen2.5-7B-Instruct-Q4_K_M.gguf";
-static const std::string SMALL_MODEL_FILE="Qwen2.5-1.5B-Instruct-Q4_K_M.gguf";
+// The real-model tests take their GGUFs from environment variables and skip
+// when one is unset or its file is missing (mm ref qwen-gguf-reasoning-test):
+// NOTHINK_MODEL_PATH: Qwen2.5-1.5B-Instruct-Q4_K_M; THINK_MODEL_PATH: a model
+// with single-token <think>/</think> (Qwen3-0.6B-Q8_0).
+static const std::string MODEL_NAME="provider-test";
+static const std::string SMALL_MODEL_NAME="provider-test-small";
+
+/// Registers the GGUF at \p path as llama model \p name with one variant
+/// \p quantization, and points the runtime's models dir at its directory.
+static bool registerModelFile(const std::filesystem::path &file, const std::string &name,
+    const std::string &quantization, const nlohmann::json &extra=nlohmann::json::object())
+{
+    nlohmann::json modelJson={
+        {"model", name},
+        {"provider", "llama"},
+        {"ranking", 1},
+        {"version", "1.1.0"},
+        {"context_window", 4096},
+        {"max_tokens", 2048},
+        {"max_output_tokens", 1024},
+        {"hardware_requirements", {{"min_system_ram_mb", 1024}, {"parameter_count", "1B"}}},
+        {"context_scaling", {{"base_context", 4096}, {"max_context", 32768}, {"vram_per_1k_context_mb", 32}}},
+        {"variants", nlohmann::json::array({{
+            {"quantization", quantization},
+            {"file_size_mb", static_cast<int>(std::filesystem::file_size(file)/(1024*1024))},
+            {"min_vram_mb", 1024},
+            {"recommended_vram_mb", 2048},
+            {"download", {{"url", ""}, {"sha256", ""}, {"filename", file.filename().string()}}}
+        }})}
+    };
+    modelJson.update(extra);
+    std::string error;
+    if(!ModelManager::instance().addModelFromJson(modelJson, error))
+    {
+        ADD_FAILURE()<<"addModelFromJson failed: "<<error;
+        return false;
+    }
+    ModelRuntime::instance().setModelsDir(file.parent_path().string());
+    return true;
+}
+
+/// The file named by environment variable \p variable; empty when it is unset
+/// or the file is missing.
+static std::filesystem::path modelFileFromEnv(const char *variable)
+{
+    const char *path=std::getenv(variable);
+    if(!path||!std::filesystem::exists(path))
+        return {};
+    return std::filesystem::path(path);
+}
 
 class LlamaProviderTest : public ::testing::Test {
 protected:
@@ -36,25 +96,10 @@ protected:
         ArbiterAI &ai=ArbiterAI::instance();
         ai.initialize({"tests/config"});
 
-        // Verify the llama model is known to ModelManager
-        std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(MODEL_NAME);
-        if(!info||info->provider!="llama")
-        {
-            GTEST_SKIP() << "Model '" << MODEL_NAME << "' not found in config or not a llama model";
-        }
-
-        // Check that the model has downloadable variants
-        if(info->variants.empty())
-        {
-            GTEST_SKIP() << "Model '" << MODEL_NAME << "' has no variants configured";
-        }
-
-        // Check that the GGUF file actually exists on disk
-        std::string filePath="/models/"+MODEL_FILE;
-        if(!std::filesystem::exists(filePath))
-        {
-            GTEST_SKIP() << "Model file not found at " << filePath;
-        }
+        std::filesystem::path file=modelFileFromEnv("NOTHINK_MODEL_PATH");
+        if(file.empty())
+            GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+        ASSERT_TRUE(registerModelFile(file, MODEL_NAME, "Q4_K_M"));
     }
 
     void TearDown() override
@@ -154,7 +199,7 @@ TEST_F(LlamaProviderTest, ModelRuntimeTracksState)
     EXPECT_EQ(state->state, ModelState::Loaded);
     EXPECT_EQ(state->variant, "Q4_K_M");
     EXPECT_NE(state->llamaModel, nullptr);
-    EXPECT_NE(state->llamaCtx, nullptr);
+    EXPECT_NE(ModelRuntime::instance().getSlotEngine(MODEL_NAME), nullptr);
 
     // Unload
     ErrorCode unloadResult=ModelRuntime::instance().unloadModel(MODEL_NAME);
@@ -164,7 +209,7 @@ TEST_F(LlamaProviderTest, ModelRuntimeTracksState)
     ASSERT_TRUE(state.has_value());
     EXPECT_EQ(state->state, ModelState::Unloaded);
     EXPECT_EQ(state->llamaModel, nullptr);
-    EXPECT_EQ(state->llamaCtx, nullptr);
+    EXPECT_EQ(ModelRuntime::instance().getSlotEngine(MODEL_NAME), nullptr);
 }
 
 TEST_F(LlamaProviderTest, TelemetryRecorded)
@@ -221,21 +266,11 @@ TEST_F(LlamaProviderTest, SystemPromptApplied)
 
 TEST_F(LlamaProviderTest, ModelSwitching)
 {
-    // Verify the small model is also configured
-    std::optional<ModelInfo> smallInfo=ModelManager::instance().getModelInfo(SMALL_MODEL_NAME);
-    if(!smallInfo||smallInfo->provider!="llama"||smallInfo->variants.empty())
-    {
-        GTEST_SKIP() << "Model '" << SMALL_MODEL_NAME << "' not found in config or has no variants";
-    }
+    std::filesystem::path smallFile=modelFileFromEnv("THINK_MODEL_PATH");
+    if(smallFile.empty())
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
 
-    // Verify the small model file exists
-    std::string smallFilePath="/models/"+SMALL_MODEL_FILE;
-    if(!std::filesystem::exists(smallFilePath))
-    {
-        GTEST_SKIP() << "Small model file not found at " << smallFilePath;
-    }
-
-    // Create a client with the 7B model
+    // Create a client with the first model
     ChatConfig config;
     config.model=MODEL_NAME;
     config.maxTokens=32;
@@ -244,7 +279,7 @@ TEST_F(LlamaProviderTest, ModelSwitching)
     ASSERT_NE(client, nullptr);
     EXPECT_EQ(client->getModel(), MODEL_NAME);
 
-    // Run a prompt on the 7B model
+    // Run a prompt on the first model
     CompletionRequest request1;
     request1.model=MODEL_NAME;
     request1.max_tokens=32;
@@ -258,12 +293,14 @@ TEST_F(LlamaProviderTest, ModelSwitching)
     EXPECT_EQ(response1.provider, "llama");
     EXPECT_EQ(response1.model, MODEL_NAME);
 
-    // Switch to the 1.5B model
+    // Switch to the second model; registered only now because it points the
+    // models dir at its own directory.
+    ASSERT_TRUE(registerModelFile(smallFile, SMALL_MODEL_NAME, "Q8_0"));
     ErrorCode switchResult=client->switchModel(SMALL_MODEL_NAME);
     EXPECT_EQ(switchResult, ErrorCode::Success);
     EXPECT_EQ(client->getModel(), SMALL_MODEL_NAME);
 
-    // Run a prompt on the 1.5B model
+    // Run a prompt on the second model
     CompletionRequest request2;
     request2.model=SMALL_MODEL_NAME;
     request2.max_tokens=32;
@@ -272,8 +309,9 @@ TEST_F(LlamaProviderTest, ModelSwitching)
     CompletionResponse response2;
     ErrorCode result2=client->completion(request2, response2);
 
+    // Qwen3 may still be thinking at 32 tokens: its reply is then all reasoning
     EXPECT_EQ(result2, ErrorCode::Success);
-    EXPECT_FALSE(response2.text.empty());
+    EXPECT_FALSE(response2.text.empty()&&response2.reasoningContent.empty());
     EXPECT_EQ(response2.provider, "llama");
     EXPECT_EQ(response2.model, SMALL_MODEL_NAME);
 
@@ -285,6 +323,627 @@ TEST_F(LlamaProviderTest, ModelSwitching)
 
 static const std::string INJECTED_MODEL_NAME="injected-qwen-test";
 
+/// The server log lines (ours and llama.cpp's, which are forwarded as
+/// "[llama] ...") while it lives.
+class LogCapture {
+public:
+    LogCapture():m_sink(std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(20000))
+    {
+        m_sink->set_pattern("%v");
+        spdlog::default_logger()->sinks().push_back(m_sink);
+    }
+    ~LogCapture()
+    {
+        std::vector<spdlog::sink_ptr> &sinks=spdlog::default_logger()->sinks();
+        sinks.erase(std::remove(sinks.begin(), sinks.end(), m_sink), sinks.end());
+    }
+    std::string text() const
+    {
+        std::string all;
+        for(const std::string &line:m_sink->last_formatted())
+            all+=line;
+        return all;
+    }
+    /// how many times \p needle occurs
+    size_t count(const std::string &needle) const
+    {
+        const std::string all=text();
+        size_t found=0;
+        for(size_t at=all.find(needle); at!=std::string::npos; at=all.find(needle, at+1))
+            ++found;
+        return found;
+    }
+
+private:
+    std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> m_sink;
+};
+
+class LlamaLoadOptionsTest : public LlamaProviderTest {};
+
+TEST_F(LlamaLoadOptionsTest, EveryLoadOptionShowsInRuntimeOptionsAndTheLoadLog)
+{
+    RuntimeOptions options;
+    options.nBatch=1024;
+    options.nUbatch=256;
+    options.nThreads=3;
+    options.nThreadsBatch=5;
+    options.loadMode="mmap";
+    options.noKvOffload=true;
+    options.splitMode="none";
+    options.mainGpu=0;
+    options.tensorSplit=std::vector<double>{1.0};
+    options.flashAttn=true;
+    options.kvCacheTypeK="q8_0";
+    options.kvCacheTypeV="q8_0";
+
+    LogCapture log;
+    ASSERT_EQ(ModelRuntime::instance().loadModel(MODEL_NAME, "Q4_K_M", 4096, options), ErrorCode::Success);
+    std::cout<<log.text()<<std::endl;
+
+    std::optional<LoadedModel> state=ModelRuntime::instance().getModelState(MODEL_NAME);
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(runtimeOptionsToJson(state->activeOptions), runtimeOptionsToJson(options));
+
+    // our load line
+    EXPECT_EQ(log.count("ngl=99, load_mode=mmap, split_mode=none, main_gpu=0, tensor_split=[1], tensor_overrides=[], n_ctx=4096, n_batch=1024, "
+        "n_ubatch=256, n_threads=3, n_threads_batch=5, flash_attn=enabled, type_k=q8_0, type_v=q8_0, swa_full=true, kv_offload=false"), 1u);
+    EXPECT_EQ(log.count("runtime_options="+runtimeOptionsToJson(options).dump()), 1u);
+    // llama.cpp's own
+    EXPECT_EQ(log.count("(load_mode = mmap)"), 1u);
+    EXPECT_EQ(log.count("n_batch               = 1024"), 1u);
+    EXPECT_EQ(log.count("n_ubatch              = 256"), 1u);
+    EXPECT_EQ(log.count("flash_attn            = enabled"), 1u);
+    EXPECT_EQ(log.count("K (q8_0)"), 1u);
+    EXPECT_EQ(log.count("V (q8_0)"), 1u);
+    EXPECT_EQ(log.count("llama_kv_cache:        CPU KV buffer size"), 1u);
+}
+
+TEST_F(LlamaLoadOptionsTest, PinnedUnloadAndLoadKeepFlashAttnAndKvTypes)
+{
+    RuntimeOptions options;
+    options.flashAttn=true;
+    options.kvCacheTypeK="q8_0";
+    options.kvCacheTypeV="q8_0";
+    options.nUbatch=256;
+
+    LogCapture log;
+    ASSERT_EQ(ModelRuntime::instance().loadModel(MODEL_NAME, "Q4_K_M", 4096, options), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().pinModel(MODEL_NAME), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().unloadModel(MODEL_NAME), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().getModelState(MODEL_NAME)->state, ModelState::Ready);
+
+    ASSERT_EQ(ModelRuntime::instance().loadModel(MODEL_NAME, "Q4_K_M", 4096), ErrorCode::Success);
+    std::cout<<log.text()<<std::endl;
+    std::optional<LoadedModel> state=ModelRuntime::instance().getModelState(MODEL_NAME);
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->state, ModelState::Loaded);
+    EXPECT_EQ(runtimeOptionsToJson(state->activeOptions), runtimeOptionsToJson(options));
+
+    // the first context and the recreated one alike
+    EXPECT_EQ(log.count("Recreating the llama context of model '"+MODEL_NAME+"'"), 1u);
+    EXPECT_EQ(log.count("flash_attn            = enabled"), 2u);
+    EXPECT_EQ(log.count("n_ubatch              = 256"), 2u);
+    EXPECT_EQ(log.count("K (q8_0)"), 2u);
+    EXPECT_EQ(log.count("V (q8_0)"), 2u);
+    EXPECT_EQ(log.count("flash_attn=enabled, type_k=q8_0, type_v=q8_0"), 2u);
+    ModelRuntime::instance().unpinModel(MODEL_NAME);
+}
+
+// Each listed type loads, or, where the GPU cannot write it (f8_e4m3 on Vulkan,
+// which llama.cpp would abort the process on), is refused; with the KV cache on
+// the CPU it loads.
+TEST_F(LlamaLoadOptionsTest, EveryKvCacheTypeLoadsOrIsRefused)
+{
+    const RuntimeOptionSpec *spec=findRuntimeOption("kv_cache_type_k");
+    ASSERT_NE(spec, nullptr);
+    int refused=0;
+    for(const std::string &type:spec->validValues)
+    {
+        RuntimeOptions options;
+        options.flashAttn=true;
+        options.kvCacheTypeK=type;
+        options.kvCacheTypeV=type;
+        const bool gpuWrites=deviceWithoutKvCacheType(kvCacheType(type), nullptr).empty();
+
+        LogCapture log;
+        ErrorCode result=ModelRuntime::instance().loadModel(MODEL_NAME, "Q4_K_M", 2048, options);
+        if(gpuWrites)
+        {
+            EXPECT_EQ(result, ErrorCode::Success)<<type;
+            EXPECT_EQ(log.count("K ("+type+")"), 1u)<<type;
+        }
+        else
+        {
+            ++refused;
+            EXPECT_EQ(result, ErrorCode::ModelLoadError)<<type;
+            EXPECT_EQ(ModelRuntime::instance().getLastLoadError().reason, LoadFailureReason::UnsupportedOption)<<type;
+            std::cout<<type<<": "<<ModelRuntime::instance().getLastLoadError().summary<<std::endl;
+
+            options.noKvOffload=true;
+            EXPECT_EQ(ModelRuntime::instance().loadModel(MODEL_NAME, "Q4_K_M", 2048, options), ErrorCode::Success)<<type;
+            EXPECT_EQ(log.count("K ("+type+")"), 1u)<<type;
+        }
+        ModelRuntime::instance().unloadModel(MODEL_NAME);
+    }
+    std::cout<<refused<<" of "<<spec->validValues.size()<<" types refused on the GPU"<<std::endl;
+}
+
+/// The MiB of model weights llama.cpp put in GPU memory, from its
+/// "<buffer> model buffer size = N MiB" lines: every buffer but the CPU's and
+/// the host-pinned ones (e.g. Vulkan_Host), which are system RAM.
+static double gpuModelMib(const std::string &log)
+{
+    static const std::regex bufferRe(R"(load_tensors:\s+(\S+) model buffer size\s*=\s*([\d.]+) MiB)");
+    double total=0.0;
+    for(std::sregex_iterator it(log.begin(), log.end(), bufferRe), end; it!=end; ++it)
+    {
+        const std::string buffer=(*it)[1].str();
+        if(buffer.find("CPU")==std::string::npos&&buffer.find("_Host")==std::string::npos)
+            total+=std::stod((*it)[2].str());
+    }
+    return total;
+}
+
+// stories15M_MOE (MOE_MODEL_PATH; ggml-org/stories15M_MOE, mm ref stories15m-moe):
+// 6 layers of 4 experts, each with ffn_gate_exps, ffn_up_exps and ffn_down_exps.
+class LlamaMoeOverrideTest : public ::testing::Test {
+protected:
+    static constexpr const char *Model="moe-test";
+
+    void SetUp() override
+    {
+        ModelRuntime::reset();
+        ArbiterAI::instance().initialize({"tests/config"});
+        std::filesystem::path file=modelFileFromEnv("MOE_MODEL_PATH");
+        if(file.empty())
+            GTEST_SKIP()<<"MOE_MODEL_PATH not set or file missing";
+        ASSERT_TRUE(registerModelFile(file, Model, "Q8_0"));
+    }
+
+    void TearDown() override
+    {
+        ModelRuntime::reset();
+    }
+
+    /// loads with \p options, \return the load's log; unloads after
+    std::string load(const RuntimeOptions &options)
+    {
+        LogCapture log;
+        EXPECT_EQ(ModelRuntime::instance().loadModel(Model, "Q8_0", 256, options), ErrorCode::Success);
+        std::optional<LoadedModel> state=ModelRuntime::instance().getModelState(Model);
+        if(state.has_value())
+            EXPECT_EQ(runtimeOptionsToJson(state->activeOptions), runtimeOptionsToJson(options));
+        ModelRuntime::instance().unloadModel(Model);
+        return log.text();
+    }
+};
+
+TEST_F(LlamaMoeOverrideTest, CpuMoeMovesEveryExpertTensorOffTheGpu)
+{
+    const std::string baseline=load(RuntimeOptions());
+    RuntimeOptions options;
+    options.cpuMoe=true;
+    const std::string moved=load(options);
+    std::cout<<moved<<std::endl;
+
+    EXPECT_EQ(baseline.find("tensors on overridden buffer types"), std::string::npos);
+    EXPECT_NE(moved.find("Model 'moe-test': 18 tensors on overridden buffer types: "), std::string::npos);
+    for(const char *tensor:{"blk.0.ffn_gate_exps.weight", "blk.5.ffn_up_exps.weight", "blk.5.ffn_down_exps.weight"})
+        EXPECT_NE(moved.find(std::string(tensor)+" ("), std::string::npos)<<tensor;
+    EXPECT_NE(moved.find("tensor_overrides=[\\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU]"), std::string::npos);
+    // the fit check read where the weights go from the file
+    EXPECT_NE(moved.find("Fit check of 'moe-test' variant 'Q8_0' with weights off the GPU (from the GGUF tensor table): needs "), std::string::npos);
+    EXPECT_EQ(baseline.find("Fit check of 'moe-test'"), std::string::npos);
+
+    std::cout<<"GPU model buffers: "<<gpuModelMib(baseline)<<" MiB without, "<<gpuModelMib(moved)<<" MiB with cpu_moe"<<std::endl;
+    EXPECT_LT(gpuModelMib(moved), gpuModelMib(baseline)*0.6);
+}
+
+TEST_F(LlamaMoeOverrideTest, NCpuMoeMovesTheFirstLayersExperts)
+{
+    const std::string baseline=load(RuntimeOptions());
+    RuntimeOptions options;
+    options.nCpuMoe=2;
+    const std::string moved=load(options);
+
+    EXPECT_NE(moved.find("Model 'moe-test': 6 tensors on overridden buffer types: "), std::string::npos);
+    EXPECT_NE(moved.find("blk.1.ffn_down_exps.weight ("), std::string::npos);
+    EXPECT_EQ(moved.find("blk.2.ffn_down_exps.weight ("), std::string::npos);
+    EXPECT_LT(gpuModelMib(moved), gpuModelMib(baseline));
+
+    RuntimeOptions all;
+    all.cpuMoe=true;
+    EXPECT_GT(gpuModelMib(moved), gpuModelMib(load(all)));
+}
+
+TEST_F(LlamaMoeOverrideTest, OverrideTensorMovesTheMatchingTensors)
+{
+    RuntimeOptions options;
+    options.overrideTensor="blk\\.0\\.attn_.*=CPU";
+    const std::string moved=load(options);
+
+    EXPECT_NE(moved.find("blk.0.attn_q.weight ("), std::string::npos);
+    EXPECT_NE(moved.find("blk.0.attn_output.weight ("), std::string::npos);
+    EXPECT_EQ(moved.find("blk.1.attn_q.weight ("), std::string::npos);
+    EXPECT_EQ(moved.find("ffn_up_exps.weight ("), std::string::npos);
+}
+
+TEST_F(LlamaMoeOverrideTest, AnUnknownBufferTypeIsRefused)
+{
+    RuntimeOptions options;
+    options.overrideTensor="blk\\.0\\..*=NoSuchBuffer0";
+    EXPECT_EQ(ModelRuntime::instance().loadModel(Model, "Q8_0", 256, options), ErrorCode::ModelLoadError);
+    LoadErrorDetail error=ModelRuntime::instance().getLastLoadError();
+    EXPECT_EQ(error.reason, LoadFailureReason::UnsupportedOption);
+    EXPECT_NE(error.summary.find("unknown buffer type 'NoSuchBuffer0'"), std::string::npos)<<error.summary;
+}
+
+// stories15M_MOE with its LoRA adapter moe_shakespeare15M.gguf (MOE_MODEL_PATH
+// and MOE_LORA_PATH; mm ref stories15m-moe and stories15m-moe-shakespeare-lora).
+// Both files are linked into one models dir, as a download puts them.
+class LlamaLoraTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        ModelRuntime::reset();
+        ArbiterAI::instance().initialize({"tests/config"});
+        m_modelFile=modelFileFromEnv("MOE_MODEL_PATH");
+        m_loraFile=modelFileFromEnv("MOE_LORA_PATH");
+        if(m_modelFile.empty()||m_loraFile.empty())
+            GTEST_SKIP()<<"MOE_MODEL_PATH or MOE_LORA_PATH not set or file missing";
+        m_dir=std::filesystem::temp_directory_path()/"arbiterai_lora_test";
+        std::filesystem::remove_all(m_dir);
+        std::filesystem::create_directories(m_dir);
+        std::filesystem::create_symlink(std::filesystem::absolute(m_modelFile), m_dir/m_modelFile.filename());
+        std::filesystem::create_symlink(std::filesystem::absolute(m_loraFile), m_dir/m_loraFile.filename());
+    }
+
+    void TearDown() override
+    {
+        ModelRuntime::reset();
+        if(!m_dir.empty())
+            std::filesystem::remove_all(m_dir);
+    }
+
+    /// Registers the model as \p name, with the adapter at \p scale unless it is unset.
+    void registerModel(const std::string &name, std::optional<double> scale)
+    {
+        nlohmann::json extra=nlohmann::json::object();
+        if(scale.has_value())
+            extra["lora_adapters"]={{{"name", "shakespeare"}, {"scale", scale.value()},
+                {"download", {{"url", ""}, {"filename", m_loraFile.filename().string()}}}}};
+        ASSERT_TRUE(registerModelFile(m_dir/m_modelFile.filename(), name, "Q8_0", extra));
+    }
+
+    /// A greedy continuation of a story's start on \p model, at \p lora's scales when it is set.
+    static CompletionRequest story(const std::string &model, std::optional<std::vector<LoraRequest>> lora=std::nullopt)
+    {
+        CompletionRequest request;
+        request.model=model;
+        request.max_tokens=48;
+        request.temperature=0.0;
+        request.messages={{"user", "Once upon a time"}};
+        request.lora=std::move(lora);
+        return request;
+    }
+
+    static std::string generate(const CompletionRequest &request)
+    {
+        CompletionResponse response;
+        EXPECT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+        std::cout<<request.model<<(request.lora.has_value()?" (request lora "+nlohmann::json(request.lora.value()).dump()+")":"")
+            <<": "<<response.text<<std::endl;
+        return response.text;
+    }
+
+    /// \p model's story; unloads after.
+    std::string complete(const std::string &model)
+    {
+        EXPECT_EQ(ModelRuntime::instance().loadModel(model, "Q8_0", 256), ErrorCode::Success);
+        std::string text=generate(story(model));
+        ModelRuntime::instance().unloadModel(model);
+        return text;
+    }
+
+    /// The stories without the adapter and with it at scale 1, from a model of their own.
+    void references(std::string &base, std::string &styled)
+    {
+        registerModel("lora-reference-0", 0.0);
+        registerModel("lora-reference-1", 1.0);
+        base=complete("lora-reference-0");
+        styled=complete("lora-reference-1");
+        ASSERT_FALSE(base.empty());
+        ASSERT_NE(base, styled);
+    }
+
+    std::filesystem::path m_modelFile;
+    std::filesystem::path m_loraFile;
+    std::filesystem::path m_dir;
+};
+
+TEST_F(LlamaLoraTest, TheConfigScaleAppliesTheAdapter)
+{
+    registerModel("lora-none", std::nullopt);
+    registerModel("lora-scale-0", 0.0);
+    registerModel("lora-scale-1", 1.0);
+    const std::string base=complete("lora-none");
+    ASSERT_FALSE(base.empty());
+
+    EXPECT_EQ(complete("lora-scale-0"), base);
+
+    LogCapture log;
+    const std::string styled=complete("lora-scale-1");
+    EXPECT_FALSE(styled.empty());
+    EXPECT_NE(styled, base);
+    EXPECT_NE(log.text().find("Model 'lora-scale-1' LoRA adapters loaded: 'shakespeare' ("+(m_dir/m_loraFile.filename()).string()+", scale 1)"),
+        std::string::npos)<<log.text();
+}
+
+TEST_F(LlamaLoraTest, TheRequestLoraFieldAppliesToThatRequestOnly)
+{
+    std::string base, styled;
+    references(base, styled);
+
+    registerModel("lora-request", 0.0);
+    ASSERT_EQ(ModelRuntime::instance().loadModel("lora-request", "Q8_0", 256), ErrorCode::Success);
+    EXPECT_EQ(generate(story("lora-request", std::vector<LoraRequest>{{0, 1.0}})), styled);
+    // the next request without the field has the model's scale again
+    EXPECT_EQ(generate(story("lora-request")), base);
+    EXPECT_EQ(generate(story("lora-request", std::vector<LoraRequest>{{0, 0.0}})), base);
+    ModelRuntime::instance().unloadModel("lora-request");
+
+    // an adapter the field leaves out gets 0, as llama-server's
+    registerModel("lora-request-1", 1.0);
+    ASSERT_EQ(ModelRuntime::instance().loadModel("lora-request-1", "Q8_0", 256), ErrorCode::Success);
+    EXPECT_EQ(generate(story("lora-request-1", std::vector<LoraRequest>{})), base);
+    EXPECT_EQ(generate(story("lora-request-1")), styled);
+
+    CompletionResponse response;
+    EXPECT_EQ(ArbiterAI::instance().completion(story("lora-request-1", std::vector<LoraRequest>{{1, 1.0}}), response),
+        ErrorCode::InvalidRequest);
+}
+
+TEST_F(LlamaLoraTest, LiveScalesChangeWithoutAReload)
+{
+    std::string base, styled;
+    references(base, styled);
+
+    registerModel("lora-live", 0.0);
+    std::string error;
+    EXPECT_EQ(ModelRuntime::instance().setLoraScales("lora-live", {{0, 1.0}}, error), ErrorCode::ModelNotLoaded);
+    ASSERT_EQ(ModelRuntime::instance().loadModel("lora-live", "Q8_0", 256), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine("lora-live");
+    EXPECT_EQ(generate(story("lora-live")), base);
+
+    ASSERT_EQ(ModelRuntime::instance().setLoraScales("lora-live", {{0, 1.0}}, error), ErrorCode::Success)<<error;
+    EXPECT_FLOAT_EQ(ModelRuntime::instance().getLoraAdapters("lora-live").value().at(0).scale, 1.0f);
+    EXPECT_EQ(generate(story("lora-live")), styled);
+    // a request's field still wins
+    EXPECT_EQ(generate(story("lora-live", std::vector<LoraRequest>{{0, 0.0}})), base);
+
+    ASSERT_EQ(ModelRuntime::instance().setLoraScales("lora-live", {}, error), ErrorCode::Success)<<error;
+    EXPECT_EQ(generate(story("lora-live")), base);
+    EXPECT_EQ(ModelRuntime::instance().getSlotEngine("lora-live"), engine);
+
+    EXPECT_EQ(ModelRuntime::instance().setLoraScales("lora-live", {{3, 1.0}}, error), ErrorCode::InvalidRequest);
+    EXPECT_NE(error.find("lora id 3"), std::string::npos)<<error;
+}
+
+TEST_F(LlamaLoraTest, CachePromptDoesNotReuseCellsAnotherAdapterSetMade)
+{
+    std::string base, styled;
+    references(base, styled);
+
+    registerModel("lora-cache", 0.0);
+    ASSERT_EQ(ModelRuntime::instance().loadModel("lora-cache", "Q8_0", 256), ErrorCode::Success);
+    CompletionRequest plain=story("lora-cache");
+    plain.cache_prompt=true;
+    CompletionRequest adapted=story("lora-cache", std::vector<LoraRequest>{{0, 1.0}});
+    adapted.cache_prompt=true;
+    EXPECT_EQ(generate(plain), base);
+    LogCapture log;
+    EXPECT_EQ(generate(adapted), styled);
+    EXPECT_EQ(log.text().find("cache_prompt: reusing"), std::string::npos)<<log.text();
+    // the same set again does reuse them (its text is not compared: with the
+    // adapter, the last prompt token decoded alone instead of in the prompt's
+    // batch moves the greedy text some tokens in, on the CPU too)
+    generate(adapted);
+    EXPECT_NE(log.text().find("cache_prompt: reusing 31 of 32 prompt tokens"), std::string::npos)<<log.text();
+}
+
+TEST_F(LlamaLoraTest, TwoConcurrentRequestsWithDifferentSetsEachGetTheirOwn)
+{
+    registerModel("lora-parallel", 0.0);
+    RuntimeOptions options;
+    options.nParallel=2;
+    ASSERT_EQ(ModelRuntime::instance().loadModel("lora-parallel", "Q8_0", 256, options), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().getSlotEngine("lora-parallel")->slotCount(), 2);
+
+    // long enough to overlap: neither ends at its end-of-story token
+    CompletionRequest plain=story("lora-parallel", std::vector<LoraRequest>{{0, 0.0}});
+    CompletionRequest adapted=story("lora-parallel", std::vector<LoraRequest>{{0, 1.0}});
+    plain.ignore_eos=true;
+    adapted.ignore_eos=true;
+    const std::string base=generate(plain);
+    const std::string styled=generate(adapted);
+    ASSERT_NE(base, styled);
+
+    std::atomic<int> busy{0};
+    std::atomic<int> mostBusy{0};
+    std::string texts[2];
+    std::vector<std::thread> threads;
+    for(int i=0; i<2; ++i)
+    {
+        threads.emplace_back([&, i]()
+        {
+            bool counted=false;
+            ArbiterAI::instance().streamingCompletion(i==0?plain:adapted, [&](const std::string &chunk)
+            {
+                if(!counted)
+                {
+                    counted=true;
+                    mostBusy=std::max(mostBusy.load(), ++busy);
+                }
+                texts[i]+=chunk;
+            });
+            --busy;
+        });
+    }
+    for(std::thread &thread:threads)
+        thread.join();
+
+    EXPECT_EQ(mostBusy.load(), 2)<<"the two requests did not run at once";
+    EXPECT_EQ(texts[0], base);
+    EXPECT_EQ(texts[1], styled);
+}
+
+TEST_F(LlamaLoraTest, AnAdapterThatIsMissingFailsTheLoad)
+{
+    registerModel("lora-missing", 1.0);
+    std::filesystem::remove(m_dir/m_loraFile.filename());
+    EXPECT_EQ(ModelRuntime::instance().loadModel("lora-missing", "Q8_0", 256), ErrorCode::ModelLoadError);
+    LoadErrorDetail error=ModelRuntime::instance().getLastLoadError();
+    EXPECT_EQ(error.reason, LoadFailureReason::FileNotFound);
+    EXPECT_NE(error.summary.find("'shakespeare'"), std::string::npos)<<error.summary;
+}
+
+TEST_F(LlamaLoraTest, SpeculationKeepsConcurrentLoraSetsSeparate)
+{
+    registerModel("lora-spec-draft", std::nullopt);
+    registerModel("lora-spec-parallel", 0.0);
+    RuntimeOptions options;
+    options.nParallel=2;
+    options.nGpuLayers=0;
+    options.nThreads=1;
+    options.specTypes=std::vector<std::string>{"draft"};
+    options.specDraftModel="lora-spec-draft";
+    options.specNMax=4;
+    ASSERT_EQ(ModelRuntime::instance().loadModel("lora-spec-parallel", "Q8_0", 256, options), ErrorCode::Success);
+
+    CompletionRequest requests[2]={
+        story("lora-spec-parallel", std::vector<LoraRequest>{{0, 0.0}}),
+        story("lora-spec-parallel", std::vector<LoraRequest>{{0, 1.0}})
+    };
+    std::string expected[2];
+    for(int i=0; i<2; ++i)
+    {
+        requests[i].ignore_eos=true;
+        CompletionResponse response;
+        ASSERT_EQ(ArbiterAI::instance().completion(requests[i], response), ErrorCode::Success);
+        ASSERT_GT(response.usage.draft_tokens, 0);
+        expected[i]=response.text;
+    }
+    ASSERT_NE(expected[0], expected[1]);
+
+    std::string texts[2];
+    ErrorCode results[2]={ErrorCode::GenerationError, ErrorCode::GenerationError};
+    std::atomic<int> busy{0};
+    std::atomic<bool> overlapped{false};
+    std::vector<std::thread> threads;
+    for(int i=0; i<2; ++i)
+    {
+        threads.emplace_back([&, i]()
+        {
+            bool counted=false;
+            results[i]=ArbiterAI::instance().streamingCompletion(requests[i], [&](const std::string &chunk)
+            {
+                if(!counted)
+                {
+                    counted=true;
+                    if(++busy==2)
+                        overlapped=true;
+                }
+                texts[i]+=chunk;
+            });
+            if(counted)
+                --busy;
+        });
+    }
+    for(std::thread &thread:threads)
+        thread.join();
+    EXPECT_TRUE(overlapped.load());
+    for(int i=0; i<2; ++i)
+    {
+        EXPECT_EQ(results[i], ErrorCode::Success);
+        EXPECT_EQ(texts[i], expected[i])<<"adapter set "<<i;
+    }
+}
+
+/// free memory of every GPU ggml sees, in MiB
+static double gpuFreeMib()
+{
+    double total=0.0;
+    for(size_t i=0; i<ggml_backend_dev_count(); ++i)
+    {
+        ggml_backend_dev_t device=ggml_backend_dev_get(i);
+        if(ggml_backend_dev_type(device)!=GGML_BACKEND_DEVICE_TYPE_GPU&&ggml_backend_dev_type(device)!=GGML_BACKEND_DEVICE_TYPE_IGPU)
+            continue;
+        size_t free=0, all=0;
+        ggml_backend_dev_memory(device, &free, &all);
+        total+=static_cast<double>(free)/(1024.0*1024.0);
+    }
+    return total;
+}
+
+// A real MoE from the default configs (GPTOSS_MODEL_PATH: unsloth gpt-oss-20b
+// Q4_K_M, mm ref gpt-oss-20b-q4km): the VRAM its weights take with every
+// expert on the GPU, with those of the first 12 of 24 layers on the CPU, and
+// with all of them there.
+TEST(LlamaGptOssMoeTest, ExpertsOnTheCpuCutTheVram)
+{
+    ModelRuntime::reset();
+    ArbiterAI::instance().initialize({"tests/config"});
+    std::filesystem::path file=modelFileFromEnv("GPTOSS_MODEL_PATH");
+    if(file.empty())
+        GTEST_SKIP()<<"GPTOSS_MODEL_PATH not set or file missing";
+    ASSERT_TRUE(registerModelFile(file, "gpt-oss-moe-test", "Q4_K_M"));
+
+    RuntimeOptions half;
+    half.nCpuMoe=12;
+    RuntimeOptions all;
+    all.cpuMoe=true;
+    std::vector<double> buffers;
+    std::vector<double> used;
+    for(const RuntimeOptions &options:{RuntimeOptions(), half, all})
+    {
+        const double freeBefore=gpuFreeMib();
+        LogCapture log;
+        ASSERT_EQ(ModelRuntime::instance().loadModel("gpt-oss-moe-test", "Q4_K_M", 4096, options), ErrorCode::Success);
+        used.push_back(freeBefore-gpuFreeMib());
+        buffers.push_back(gpuModelMib(log.text()));
+        const std::string text=log.text();
+        const size_t moved=text.find("tensors on overridden buffer types");
+        std::cout<<"MOE "<<runtimeOptionsToJson(options).dump()<<": GPU model buffers "<<buffers.back()
+            <<" MiB, GPU memory used by the load "<<used.back()<<" MiB; "
+            <<(moved==std::string::npos?std::string("no overrides"):text.substr(text.rfind("Model '", moved), 160))<<std::endl;
+        ModelRuntime::instance().unloadModel("gpt-oss-moe-test");
+    }
+    EXPECT_LT(buffers[1], buffers[0]);
+    EXPECT_LT(buffers[2], buffers[1]);
+    EXPECT_LT(buffers[2], buffers[0]*0.3);
+    // the device's free memory is printed but not checked: on a unified-memory
+    // GPU the host-pinned buffers the experts move to come out of it as well
+    ModelRuntime::reset();
+}
+
+TEST_F(LlamaLoadOptionsTest, ADefaultContextIsUsedWhenTheLoadGivesNone)
+{
+    const std::string name="default-context-test";
+    std::filesystem::path file=modelFileFromEnv("NOTHINK_MODEL_PATH");
+    ASSERT_TRUE(registerModelFile(file, name, "Q4_K_M", {{"default_context", 3072}}));
+
+    LogCapture log;
+    ASSERT_EQ(ModelRuntime::instance().loadModel(name, "Q4_K_M"), ErrorCode::Success);
+    EXPECT_EQ(ModelRuntime::instance().getModelState(name)->contextSize, 3072);
+    EXPECT_EQ(log.count("n_ctx                 = 3072"), 1u);
+    ModelRuntime::instance().unloadModel(name);
+
+    // a context the load gives wins
+    ASSERT_EQ(ModelRuntime::instance().loadModel(name, "Q4_K_M", 2048), ErrorCode::Success);
+    EXPECT_EQ(ModelRuntime::instance().getModelState(name)->contextSize, 2048);
+    ModelRuntime::instance().unloadModel(name);
+}
+
 class LlamaConfigInjectionTest : public ::testing::Test {
 protected:
     void SetUp() override
@@ -295,12 +954,10 @@ protected:
         ArbiterAI &ai=ArbiterAI::instance();
         ai.initialize({"tests/config"});
 
-        // Use the small model file for injection tests (faster to load)
-        std::string filePath="/models/"+SMALL_MODEL_FILE;
-        if(!std::filesystem::exists(filePath))
-        {
-            GTEST_SKIP() << "Small model file not found at " << filePath;
-        }
+        modelFile=modelFileFromEnv("NOTHINK_MODEL_PATH");
+        if(modelFile.empty())
+            GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+        ModelRuntime::instance().setModelsDir(modelFile.parent_path().string());
     }
 
     void TearDown() override
@@ -338,12 +995,14 @@ protected:
                     {"download", {
                         {"url", ""},
                         {"sha256", ""},
-                        {"filename", SMALL_MODEL_FILE}
+                        {"filename", modelFile.filename().string()}
                     }}
                 }
             })}
         };
     }
+
+    std::filesystem::path modelFile;
 };
 
 TEST_F(LlamaConfigInjectionTest, InjectAndLoad)
@@ -360,7 +1019,7 @@ TEST_F(LlamaConfigInjectionTest, InjectAndLoad)
     EXPECT_EQ(info->provider, "llama");
     EXPECT_EQ(info->variants.size(), 1u);
     EXPECT_EQ(info->variants[0].quantization, "Q4_K_M");
-    EXPECT_EQ(info->variants[0].download.filename, SMALL_MODEL_FILE);
+    EXPECT_EQ(info->variants[0].download.filename, modelFile.filename().string());
 
     // Load the injected model via ModelRuntime
     ErrorCode loadResult=ModelRuntime::instance().loadModel(INJECTED_MODEL_NAME, "Q4_K_M", 4096);
@@ -372,7 +1031,7 @@ TEST_F(LlamaConfigInjectionTest, InjectAndLoad)
     EXPECT_EQ(state->state, ModelState::Loaded);
     EXPECT_EQ(state->variant, "Q4_K_M");
     EXPECT_NE(state->llamaModel, nullptr);
-    EXPECT_NE(state->llamaCtx, nullptr);
+    EXPECT_NE(ModelRuntime::instance().getSlotEngine(INJECTED_MODEL_NAME), nullptr);
 }
 
 TEST_F(LlamaConfigInjectionTest, InjectAndRunCompletion)
@@ -481,7 +1140,7 @@ TEST(KvPrefixReuse, CompletelyDifferentPromptReusesNothing)
 TEST(KvPrefixReuse, KvCacheTokensRequiresLoadedModel)
 {
     ModelRuntime::reset();
-    EXPECT_EQ(ModelRuntime::instance().kvCacheTokens("not-loaded"), nullptr);
+    EXPECT_EQ(ModelRuntime::instance().kvCacheTokens("not-loaded"), std::nullopt);
 }
 
 // ─── Control-token stripping ─────────────────────────────────────────────
@@ -527,7 +1186,7 @@ static const std::string VISION_MODEL_NAME="injected-qwen3vl-test";
 static const std::string VISION_MODEL_FILE="Qwen3VL-2B-Instruct-Q4_K_M.gguf";
 static const std::string VISION_MMPROJ_FILE="mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf";
 
-class LlamaVisionTest : public ::testing::Test {
+class VisionModelLoadTest : public ::testing::Test {
 protected:
     void SetUp() override
     {
@@ -544,6 +1203,9 @@ protected:
         {
             GTEST_SKIP() << "Projector file not found at /models/" << VISION_MMPROJ_FILE;
         }
+
+        // other suites leave their own models dir set
+        ModelRuntime::instance().setModelsDir("/models/");
 
         std::string error;
         ASSERT_TRUE(ModelManager::instance().addModelFromJson(buildVisionModelJson(), error))<<error;
@@ -634,7 +1296,7 @@ protected:
     }
 };
 
-TEST_F(LlamaVisionTest, StatusStaysResponsiveWhileLoading)
+TEST_F(VisionModelLoadTest, StatusStaysResponsiveWhileLoading)
 {
     ModelRuntime &rt=ModelRuntime::instance();
     std::atomic<bool> done{false};
@@ -673,11 +1335,11 @@ TEST_F(LlamaVisionTest, StatusStaysResponsiveWhileLoading)
     std::optional<LoadedModel> state=rt.getModelState(VISION_MODEL_NAME);
     ASSERT_TRUE(state.has_value());
     EXPECT_EQ(state->state, ModelState::Loaded);
-    EXPECT_NE(state->llamaCtx, nullptr);
+    EXPECT_NE(rt.getSlotEngine(VISION_MODEL_NAME), nullptr);
     EXPECT_NE(state->mtmdCtx, nullptr);
 }
 
-TEST_F(LlamaVisionTest, ProjectorLoadsWithModel)
+TEST_F(VisionModelLoadTest, ProjectorLoadsWithModel)
 {
     ErrorCode loadResult=ModelRuntime::instance().loadModel(VISION_MODEL_NAME, "Q4_K_M", 8192);
     ASSERT_EQ(loadResult, ErrorCode::Success);
@@ -686,12 +1348,12 @@ TEST_F(LlamaVisionTest, ProjectorLoadsWithModel)
     ASSERT_TRUE(state.has_value());
     EXPECT_EQ(state->state, ModelState::Loaded);
     EXPECT_NE(state->llamaModel, nullptr);
-    EXPECT_NE(state->llamaCtx, nullptr);
+    EXPECT_NE(ModelRuntime::instance().getSlotEngine(VISION_MODEL_NAME), nullptr);
     EXPECT_NE(state->mtmdCtx, nullptr)<<"multimodal projector was not loaded";
     EXPECT_NE(ModelRuntime::instance().getMtmdContext(VISION_MODEL_NAME), nullptr);
 }
 
-TEST_F(LlamaVisionTest, DescribesAnImage)
+TEST_F(VisionModelLoadTest, DescribesAnImage)
 {
     ASSERT_EQ(ModelRuntime::instance().loadModel(VISION_MODEL_NAME, "Q4_K_M", 8192), ErrorCode::Success);
 
@@ -737,7 +1399,7 @@ TEST_F(LlamaVisionTest, DescribesAnImage)
     EXPECT_NE(lower.find("blue"), std::string::npos)<<"response: "<<response.text;
 }
 
-TEST_F(LlamaVisionTest, TextOnlyRequestStillWorks)
+TEST_F(VisionModelLoadTest, TextOnlyRequestStillWorks)
 {
     ASSERT_EQ(ModelRuntime::instance().loadModel(VISION_MODEL_NAME, "Q4_K_M", 8192), ErrorCode::Success);
 
@@ -786,37 +1448,8 @@ protected:
     /// the variable is unset or the file is missing.
     bool useModel(const char *variable, const std::string &name)
     {
-        const char *path=std::getenv(variable);
-        if(!path||!std::filesystem::exists(path))
-            return false;
-
-        std::filesystem::path file(path);
-        nlohmann::json modelJson={
-            {"model", name},
-            {"provider", "llama"},
-            {"ranking", 1},
-            {"version", "1.1.0"},
-            {"context_window", 4096},
-            {"max_tokens", 2048},
-            {"max_output_tokens", 1024},
-            {"hardware_requirements", {{"min_system_ram_mb", 1024}, {"parameter_count", "1B"}}},
-            {"context_scaling", {{"base_context", 4096}, {"max_context", 32768}, {"vram_per_1k_context_mb", 32}}},
-            {"variants", nlohmann::json::array({{
-                {"quantization", "test"},
-                {"file_size_mb", static_cast<int>(std::filesystem::file_size(file)/(1024*1024))},
-                {"min_vram_mb", 1024},
-                {"recommended_vram_mb", 2048},
-                {"download", {{"url", ""}, {"sha256", ""}, {"filename", file.filename().string()}}}
-            }})}
-        };
-        std::string error;
-        if(!ModelManager::instance().addModelFromJson(modelJson, error))
-        {
-            ADD_FAILURE()<<"addModelFromJson failed: "<<error;
-            return false;
-        }
-        ModelRuntime::instance().setModelsDir(file.parent_path().string());
-        return true;
+        std::filesystem::path file=modelFileFromEnv(variable);
+        return !file.empty()&&registerModelFile(file, name, "test");
     }
 
     /// An explicit load, as POST /api/models/{name}/load makes it: on a loaded
@@ -833,6 +1466,7 @@ protected:
         CompletionRequest request;
         request.model=name;
         request.max_tokens=400;
+        request.temperature=0.0;
         request.messages={{"user", BUDGET_PROMPT}};
         return request;
     }
@@ -856,13 +1490,32 @@ protected:
     /// accelerator stages).
     std::shared_ptr<InferenceJob> schedule(const std::string &name)
     {
+        return schedule(request(name));
+    }
+
+    std::shared_ptr<InferenceJob> schedule(const CompletionRequest &request)
+    {
         InferenceScheduler &scheduler=InferenceScheduler::instance();
         if(!scheduler.isRunning())
             scheduler.initialize({});
-        std::shared_ptr<InferenceJob> job=scheduler.submit(request(name), false);
+        std::shared_ptr<InferenceJob> job=scheduler.submit(request, false);
         std::unique_lock<std::mutex> lock(job->completionMutex);
         EXPECT_TRUE(job->completionCv.wait_for(lock, std::chrono::minutes(5), [&job]() { return job->complete.load(); }));
         return job;
+    }
+
+    /// The session the request on \p name starts, as the scheduler's tokenizer starts it.
+    std::shared_ptr<ChatSession> startSession(const std::string &name)
+    {
+        std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(name);
+        EXPECT_TRUE(info.has_value());
+        Llama llama;
+        std::vector<int32_t> tokens;
+        std::string formatted;
+        std::shared_ptr<ChatSession> session;
+        EXPECT_EQ(llama.tokenizePrompt(ModelRuntime::instance().getLlamaModel(name), request(name), *info,
+            ModelRuntime::instance().getActiveOptions(name).reasoningBudget, tokens, formatted, &session), ErrorCode::Success);
+        return session;
     }
 
     int tokenCount(const std::string &name, const std::string &text)
@@ -872,16 +1525,16 @@ protected:
     }
 };
 
-TEST_F(LlamaReasoningBudgetTest, ThinkModelIsDetectedAtLoad)
+TEST_F(LlamaReasoningBudgetTest, TheBlocksTagsComeFromTheTemplate)
 {
     if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
         GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
     ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
 
-    std::optional<LoadedModel> state=ModelRuntime::instance().getModelState(THINK_MODEL_NAME);
-    ASSERT_TRUE(state.has_value());
-    EXPECT_TRUE(state->thinkTokens.valid());
-    EXPECT_NE(state->thinkTokens.open, state->thinkTokens.close);
+    std::shared_ptr<ChatSession> session=startSession(THINK_MODEL_NAME);
+    ASSERT_NE(session, nullptr);
+    EXPECT_TRUE(session->supportsThinking());
+    EXPECT_EQ(session->thinkingStartTag(), "<think>");
 }
 
 TEST_F(LlamaReasoningBudgetTest, ZeroTurnsThinkingOffOnALoadedModel)
@@ -891,13 +1544,11 @@ TEST_F(LlamaReasoningBudgetTest, ZeroTurnsThinkingOffOnALoadedModel)
     ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
     CompletionResponse thinking=complete(THINK_MODEL_NAME);
     EXPECT_FALSE(thinking.reasoningContent.empty())<<thinking.text;
-    EXPECT_EQ(thinking.text.find("<think>"), std::string::npos)<<thinking.text;
 
     // applied live: no reload between the two requests
     ASSERT_EQ(load(THINK_MODEL_NAME, 0), ErrorCode::Success);
     CompletionResponse off=complete(THINK_MODEL_NAME);
     EXPECT_TRUE(off.reasoningContent.empty())<<off.reasoningContent;
-    EXPECT_EQ(off.text.find("<think>"), std::string::npos)<<off.text;
     EXPECT_EQ(off.text.find("</think>"), std::string::npos)<<off.text;
     EXPECT_NE(off.text.find("391"), std::string::npos)<<off.text;
     EXPECT_LT(off.usage.completion_tokens*4, thinking.usage.completion_tokens)
@@ -914,8 +1565,9 @@ TEST_F(LlamaReasoningBudgetTest, ZeroTurnsThinkingOffOnTheSchedulerPath)
 
     std::shared_ptr<InferenceJob> job=schedule(THINK_MODEL_NAME);
     EXPECT_EQ(job->result, ErrorCode::Success);
-    EXPECT_EQ(job->resultText.find("</think>"), std::string::npos)<<job->resultText;
-    EXPECT_NE(job->resultText.find("391"), std::string::npos)<<job->resultText;
+    EXPECT_TRUE(job->reply.reasoningContent.empty())<<job->resultText;
+    EXPECT_EQ(job->reply.content.find("</think>"), std::string::npos)<<job->resultText;
+    EXPECT_NE(job->reply.content.find("391"), std::string::npos)<<job->resultText;
     EXPECT_LT(job->completionTokens.load(), 40);
 }
 
@@ -926,27 +1578,24 @@ TEST_F(LlamaReasoningBudgetTest, CapClosesTheBlockThenAnswers)
     const int cap=32;
     ASSERT_EQ(load(THINK_MODEL_NAME, cap), ErrorCode::Success);
 
+    // the template's parser splits the capped block from the answer
     CompletionResponse capped=complete(THINK_MODEL_NAME);
     EXPECT_NEAR(tokenCount(THINK_MODEL_NAME, capped.reasoningContent), cap, 4)<<capped.reasoningContent;
-    EXPECT_FALSE(capped.text.empty());
-    EXPECT_EQ(capped.text.find("think>"), std::string::npos)<<capped.text;
+    EXPECT_FALSE(capped.text.empty())<<capped.reasoningContent;
+    EXPECT_EQ(capped.text.find("</think>"), std::string::npos)<<capped.text;
 
-    // the injected close is counted: completion tokens are what the KV cache
+    // the forced end tag is counted: completion tokens are what the KV cache
     // holds beyond the prompt
-    std::vector<int32_t> *kv=ModelRuntime::instance().kvCacheTokens(THINK_MODEL_NAME);
-    ASSERT_NE(kv, nullptr);
+    std::optional<std::vector<int32_t>> kv=ModelRuntime::instance().kvCacheTokens(THINK_MODEL_NAME);
+    ASSERT_TRUE(kv.has_value());
     EXPECT_EQ(capped.usage.completion_tokens, static_cast<int>(kv->size())-capped.usage.prompt_tokens);
 
-    // the stream is the raw turn: the injected close is in it once
-    const std::string raw=stream(THINK_MODEL_NAME);
-    const size_t close=raw.find(ReasoningBudget::closeText());
-    ASSERT_NE(close, std::string::npos)<<raw;
-    EXPECT_EQ(raw.find("</think>", close+ReasoningBudget::closeText().size()), std::string::npos)<<raw;
-    EXPECT_EQ(raw.substr(close+ReasoningBudget::closeText().size()), capped.text);
+    EXPECT_EQ(stream(THINK_MODEL_NAME), capped.text);
 
     // the scheduler runs the other generation loop (runInferenceWithTokens)
     std::shared_ptr<InferenceJob> job=schedule(THINK_MODEL_NAME);
-    EXPECT_EQ(job->resultText, raw);
+    EXPECT_EQ(job->reply.content, capped.text);
+    EXPECT_EQ(job->reply.reasoningContent, capped.reasoningContent);
 }
 
 TEST_F(LlamaReasoningBudgetTest, TemplateMarkersAreTokenizedAsControlTokens)
@@ -961,12 +1610,11 @@ TEST_F(LlamaReasoningBudgetTest, TemplateMarkersAreTokenizedAsControlTokens)
     ASSERT_EQ(llama_tokenize(vocab, "<|im_start|>", 12, &imStart, 1, false, true), 1);
 
     Llama llama;
-    ReasoningBudget budget;
     std::vector<int32_t> tokens;
     std::string formatted;
     std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(NOTHINK_MODEL_NAME);
     ASSERT_TRUE(info.has_value());
-    ASSERT_EQ(llama.tokenizePrompt(model, request(NOTHINK_MODEL_NAME), *info, budget, tokens, formatted), ErrorCode::Success);
+    ASSERT_EQ(llama.tokenizePrompt(model, request(NOTHINK_MODEL_NAME), *info, std::nullopt, tokens, formatted), ErrorCode::Success);
     EXPECT_NE(std::find(tokens.begin(), tokens.end(), imStart), tokens.end())<<formatted;
 
     CompletionResponse response=complete(NOTHINK_MODEL_NAME);
@@ -974,12 +1622,14 @@ TEST_F(LlamaReasoningBudgetTest, TemplateMarkersAreTokenizedAsControlTokens)
     EXPECT_NE(response.text.find("391"), std::string::npos)<<response.text;
 }
 
-TEST_F(LlamaReasoningBudgetTest, ModelWithoutThinkTokensIgnoresTheBudget)
+TEST_F(LlamaReasoningBudgetTest, ATemplateWithoutAReasoningBlockIgnoresTheBudget)
 {
     if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
         GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
     ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
-    EXPECT_FALSE(ModelRuntime::instance().getModelState(NOTHINK_MODEL_NAME)->thinkTokens.valid());
+    std::shared_ptr<ChatSession> session=startSession(NOTHINK_MODEL_NAME);
+    ASSERT_NE(session, nullptr);
+    EXPECT_FALSE(session->supportsThinking());
     CompletionResponse unset=complete(NOTHINK_MODEL_NAME);
 
     for(int budget:{0, 8})
@@ -990,6 +1640,2116 @@ TEST_F(LlamaReasoningBudgetTest, ModelWithoutThinkTokensIgnoresTheBudget)
         EXPECT_EQ(response.usage.prompt_tokens, unset.usage.prompt_tokens)<<"budget "<<budget;
         EXPECT_EQ(response.usage.completion_tokens, unset.usage.completion_tokens)<<"budget "<<budget;
     }
+}
+
+// #917: a template whose generation prompt already opens the block (as
+// llama.cpp's bailing-think does). Qwen3's own template with "<think>\n" at the
+// end of its generation prompt: the budget sampler starts counting at the
+// first generated token, and budget 0 closes that block instead of nesting another.
+
+class LlamaOpenBlockBudgetTest : public LlamaReasoningBudgetTest {
+protected:
+    ErrorCode loadOpenBlock(std::optional<int> budget)
+    {
+        std::ifstream file(std::string(ARBITERAI_TEST_DATA_DIR)+"/chatTemplates/Qwen-Qwen3-0.6B.jinja");
+        std::stringstream text;
+        text<<file.rdbuf();
+        std::string jinja=text.str();
+        const std::string assistant="{{- '<|im_start|>assistant\\n' }}";
+        size_t at=jinja.find(assistant);
+        EXPECT_NE(at, std::string::npos);
+        jinja.replace(at, assistant.size(), "{{- '<|im_start|>assistant\\n<think>\\n' }}");
+
+        RuntimeOptions options;
+        options.chatTemplate=jinja;
+        options.reasoningBudget=budget;
+        return ArbiterAI::instance().loadModel(THINK_MODEL_NAME, "test", 4096, &options);
+    }
+};
+
+TEST_F(LlamaOpenBlockBudgetTest, TheGenerationPromptOpensTheBlock)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadOpenBlock(std::nullopt), ErrorCode::Success);
+
+    std::shared_ptr<ChatSession> session=startSession(THINK_MODEL_NAME);
+    ASSERT_NE(session, nullptr);
+    EXPECT_EQ(session->generationPrompt(), "<|im_start|>assistant\n<think>\n");
+    EXPECT_TRUE(session->supportsThinking());
+
+    // unlimited: the model thinks inside the block the prompt opened
+    CompletionResponse response=complete(THINK_MODEL_NAME);
+    EXPECT_GT(tokenCount(THINK_MODEL_NAME, response.reasoningContent), 40)<<response.reasoningContent;
+    EXPECT_EQ(response.text.find("think>"), std::string::npos)<<response.text;
+}
+
+TEST_F(LlamaOpenBlockBudgetTest, ZeroClosesTheBlockThePromptOpened)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadOpenBlock(0), ErrorCode::Success);
+
+    // the block the generation prompt opened is not nested in another
+    std::shared_ptr<ChatSession> session=startSession(THINK_MODEL_NAME);
+    ASSERT_NE(session, nullptr);
+    EXPECT_EQ(session->generationPrompt(), "<|im_start|>assistant\n<think>\n");
+
+    CompletionResponse off=complete(THINK_MODEL_NAME);
+    EXPECT_TRUE(off.reasoningContent.find_first_not_of(" \n")==std::string::npos)<<off.reasoningContent;
+    EXPECT_EQ(off.text.find("think>"), std::string::npos)<<off.text;
+    EXPECT_NE(off.text.find("391"), std::string::npos)<<off.text;
+    EXPECT_LT(off.usage.completion_tokens, 40);
+}
+
+TEST_F(LlamaOpenBlockBudgetTest, TheCapCountsFromTheFirstGeneratedToken)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    const int cap=32;
+    ASSERT_EQ(loadOpenBlock(cap), ErrorCode::Success);
+
+    CompletionResponse capped=complete(THINK_MODEL_NAME);
+    EXPECT_NEAR(tokenCount(THINK_MODEL_NAME, capped.reasoningContent), cap, 4)<<capped.reasoningContent;
+    EXPECT_FALSE(capped.text.empty())<<capped.reasoningContent;
+    EXPECT_EQ(capped.text.find("think>"), std::string::npos)<<capped.text;
+}
+
+// ─── chat templates on a real model ─────────────────────────────────────
+// THINK_MODEL_PATH (Qwen3-0.6B): the GGUF's jinja template renders the prompt
+// and its parser splits the <think> block into reasoning_content.
+
+class LlamaChatTemplateTest : public LlamaReasoningBudgetTest {
+protected:
+    /// BUDGET_PROMPT with room for Qwen3's whole thought and the answer.
+    CompletionRequest thinkRequest() const
+    {
+        CompletionRequest request=LlamaReasoningBudgetTest::request(THINK_MODEL_NAME);
+        request.max_tokens=2048;
+        return request;
+    }
+
+    CompletionResponse completeThinking()
+    {
+        CompletionResponse response;
+        EXPECT_EQ(ArbiterAI::instance().completion(thinkRequest(), response), ErrorCode::Success);
+        return response;
+    }
+
+    /// The deltas of a streaming job, as the server's SSE path reads them.
+    std::vector<ChatDelta> streamJob(const CompletionRequest &request)
+    {
+        InferenceScheduler &scheduler=InferenceScheduler::instance();
+        if(!scheduler.isRunning())
+            scheduler.initialize({});
+        std::shared_ptr<InferenceJob> job=scheduler.submit(request, true);
+        std::vector<ChatDelta> deltas;
+        ChatDelta delta;
+        while(job->channel->pop(delta, std::chrono::milliseconds(500)))
+        {
+            if(!delta.empty())
+                deltas.push_back(delta);
+            delta=ChatDelta();
+        }
+        EXPECT_EQ(job->channel->getResult(), ErrorCode::Success);
+        return deltas;
+    }
+};
+
+TEST_F(LlamaChatTemplateTest, ThinkingArrivesAsReasoningContent)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    CompletionResponse response=completeThinking();
+    EXPECT_FALSE(response.reasoningContent.empty());
+    EXPECT_EQ(response.reasoningContent.find("<think>"), std::string::npos)<<response.reasoningContent;
+    EXPECT_EQ(response.text.find("think>"), std::string::npos)<<response.text;
+    EXPECT_NE(response.text.find("391"), std::string::npos)<<response.text;
+
+    std::shared_ptr<InferenceJob> job=schedule(thinkRequest());
+    EXPECT_NE(job->resultText.find("</think>"), std::string::npos)<<"the raw reply: "<<job->resultText;
+    EXPECT_EQ(job->reply.reasoningContent, response.reasoningContent);
+    EXPECT_EQ(job->reply.content, response.text);
+}
+
+TEST_F(LlamaChatTemplateTest, StreamedThinkingArrivesAsReasoningDeltas)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    CompletionResponse whole=completeThinking();
+
+    std::vector<ChatDelta> deltas=streamJob(thinkRequest());
+    std::string reasoning, content;
+    int reasoningDeltas=0;
+    size_t firstContent=deltas.size();
+    for(size_t i=0; i<deltas.size(); ++i)
+    {
+        reasoning+=deltas[i].reasoningContent;
+        content+=deltas[i].content;
+        if(!deltas[i].reasoningContent.empty())
+            ++reasoningDeltas;
+        if(!deltas[i].content.empty()&&firstContent==deltas.size())
+            firstContent=i;
+    }
+    EXPECT_GT(reasoningDeltas, 10)<<"the reasoning is streamed as it is generated";
+    EXPECT_EQ(reasoning, whole.reasoningContent);
+    EXPECT_EQ(content, whole.text);
+    ASSERT_LT(firstContent, deltas.size());
+    EXPECT_TRUE(deltas[firstContent].reasoningContent.empty()&&firstContent>0&&!deltas[0].reasoningContent.empty())
+        <<"the reasoning comes first";
+}
+
+namespace
+{
+
+ToolDefinition cityTool(const std::string &name, const std::string &description)
+{
+    ToolDefinition tool;
+    tool.name=name;
+    tool.description=description;
+    tool.parametersSchema={
+        {"type", "object"},
+        {"properties", {{"city", {{"type", "string"}, {"description", "The city's name"}}}}},
+        {"required", {"city"}}
+    };
+    return tool;
+}
+
+const std::string WEATHER_PROMPT="What is the weather in Paris right now?";
+
+} // namespace
+
+class LlamaToolCallTest : public LlamaChatTemplateTest {
+protected:
+    void SetUp() override
+    {
+        LlamaChatTemplateTest::SetUp();
+        if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+            GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+        ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    }
+
+    CompletionRequest toolRequest(const std::string &prompt, std::optional<std::string> toolChoice=std::nullopt) const
+    {
+        CompletionRequest request=thinkRequest();
+        request.messages={{"user", prompt}};
+        request.tools=std::vector<ToolDefinition>{cityTool("get_weather", "Get the current weather of a city"),
+            cityTool("get_traffic", "Get the current road traffic of a city")};
+        request.tool_choice=toolChoice;
+        return request;
+    }
+
+    CompletionResponse completeRequest(const CompletionRequest &request)
+    {
+        CompletionResponse response;
+        EXPECT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+        return response;
+    }
+
+    static bool asksForParis(const ToolCall &call)
+    {
+        return call.arguments.is_object()&&call.arguments.contains("city")&&call.arguments["city"].is_string()
+            &&call.arguments["city"].get<std::string>().find("Paris")!=std::string::npos;
+    }
+};
+
+TEST_F(LlamaToolCallTest, ToolsGiveToolCallsWithParsedArguments)
+{
+    CompletionResponse response=completeRequest(toolRequest(WEATHER_PROMPT));
+    ASSERT_EQ(response.toolCalls.size(), 1u)<<response.text;
+    EXPECT_EQ(response.toolCalls[0].name, "get_weather");
+    EXPECT_TRUE(asksForParis(response.toolCalls[0]))<<response.toolCalls[0].arguments.dump();
+    EXPECT_EQ(response.toolCalls[0].id.rfind("call_", 0), 0u)<<response.toolCalls[0].id;
+    EXPECT_EQ(response.finishReason, "tool_calls");
+    EXPECT_EQ(response.text.find("<tool_call>"), std::string::npos)<<response.text;
+
+    std::shared_ptr<InferenceJob> job=schedule(toolRequest(WEATHER_PROMPT));
+    ASSERT_EQ(job->reply.toolCalls.size(), 1u)<<job->resultText;
+    EXPECT_EQ(job->reply.toolCalls[0].name, "get_weather");
+    EXPECT_EQ(job->reply.toolCalls[0].arguments, response.toolCalls[0].arguments);
+    EXPECT_EQ(job->finishReason, "tool_calls");
+}
+
+TEST_F(LlamaToolCallTest, AStreamedToolCallIsNamedOnceThenItsArguments)
+{
+    CompletionResponse whole=completeRequest(toolRequest(WEATHER_PROMPT));
+    ASSERT_EQ(whole.toolCalls.size(), 1u)<<whole.text;
+
+    std::vector<ChatDelta> deltas=streamJob(toolRequest(WEATHER_PROMPT));
+    std::vector<ChatDelta> calls;
+    for(const ChatDelta &delta:deltas)
+    {
+        if(delta.toolCallIndex.has_value())
+            calls.push_back(delta);
+    }
+    ASSERT_FALSE(calls.empty());
+    EXPECT_EQ(calls.front().toolCallName, "get_weather");
+    EXPECT_EQ(calls.front().toolCallId.rfind("call_", 0), 0u)<<calls.front().toolCallId;
+
+    std::string arguments;
+    for(size_t i=0; i<calls.size(); ++i)
+    {
+        EXPECT_EQ(calls[i].toolCallIndex, 0u);
+        if(i>0)
+            EXPECT_TRUE(calls[i].toolCallName.empty()&&calls[i].toolCallId.empty())<<"delta "<<i<<" names the call again";
+        arguments+=calls[i].toolCallArguments;
+    }
+    EXPECT_EQ(nlohmann::json::parse(arguments, nullptr, false), whole.toolCalls[0].arguments)<<arguments;
+}
+
+TEST_F(LlamaToolCallTest, ToolChoiceNoneAnswersWithoutACall)
+{
+    CompletionResponse response=completeRequest(toolRequest(WEATHER_PROMPT, "none"));
+    EXPECT_TRUE(response.toolCalls.empty())<<response.toolCalls.size()<<" calls";
+    EXPECT_FALSE(response.text.empty());
+    EXPECT_EQ(response.text.find("<tool_call>"), std::string::npos)<<response.text;
+    EXPECT_NE(response.finishReason, "tool_calls");
+}
+
+// required, as llama-server's (and OpenAI's) allows some content before the
+// calls, but the reply cannot end without one: Qwen3-0.6B, which answers this
+// itself with auto, then never stops talking and runs to max_tokens.
+TEST_F(LlamaToolCallTest, ToolChoiceRequiredKeepsTheReplyFromEndingWithoutACall)
+{
+    const std::string question="Is Paris a nice city?";
+    CompletionRequest request=toolRequest(question, "auto");
+    request.max_tokens=600;
+    CompletionResponse automatic=completeRequest(request);
+    EXPECT_TRUE(automatic.toolCalls.empty())<<"the model calls a tool unasked: "<<automatic.toolCalls[0].name;
+    EXPECT_EQ(automatic.finishReason, "stop");
+
+    request.tool_choice="required";
+    CompletionResponse required=completeRequest(request);
+    if(required.toolCalls.empty())
+        EXPECT_EQ(required.finishReason, "length")<<"the reply ended without a tool call: "<<required.text;
+    else
+        EXPECT_EQ(required.finishReason, "tool_calls");
+    EXPECT_NE(required.finishReason, "stop");
+}
+
+TEST_F(LlamaToolCallTest, ANamedToolChoiceCallsThatTool)
+{
+    CompletionResponse automatic=completeRequest(toolRequest(WEATHER_PROMPT));
+    ASSERT_EQ(automatic.toolCalls.size(), 1u);
+    ASSERT_EQ(automatic.toolCalls[0].name, "get_weather")<<"unconstrained, the model asks for the weather";
+
+    CompletionResponse named=completeRequest(toolRequest(WEATHER_PROMPT, "get_traffic"));
+    ASSERT_EQ(named.toolCalls.size(), 1u)<<named.text;
+    EXPECT_EQ(named.toolCalls[0].name, "get_traffic");
+    EXPECT_TRUE(asksForParis(named.toolCalls[0]))<<named.toolCalls[0].arguments.dump();
+
+    // the server keeps OpenAI's object form as its JSON text
+    CompletionResponse object=completeRequest(toolRequest(WEATHER_PROMPT,
+        nlohmann::json({{"type", "function"}, {"function", {{"name", "get_traffic"}}}}).dump()));
+    ASSERT_EQ(object.toolCalls.size(), 1u)<<object.text;
+    EXPECT_EQ(object.toolCalls[0].name, "get_traffic");
+}
+
+TEST_F(LlamaToolCallTest, AToolChoiceNamingNoToolIsRefused)
+{
+    CompletionResponse response;
+    EXPECT_EQ(ArbiterAI::instance().completion(toolRequest(WEATHER_PROMPT, "get_time"), response), ErrorCode::InvalidRequest);
+}
+
+TEST_F(LlamaToolCallTest, AToolChoiceNameThatIsNotAStringIsRefused)
+{
+    CompletionRequest request=toolRequest(WEATHER_PROMPT, R"({"type":"function","function":{"name":123}})");
+    CompletionResponse response;
+    EXPECT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::InvalidRequest);
+
+    std::shared_ptr<InferenceJob> job=schedule(request);
+    EXPECT_EQ(job->result, ErrorCode::InvalidRequest);
+}
+
+TEST_F(LlamaToolCallTest, ToolsWithoutABudgetKeepTheGrammarOffInsideTheReasoningBlock)
+{
+    CompletionRequest request=toolRequest(WEATHER_PROMPT);
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(THINK_MODEL_NAME);
+    ASSERT_TRUE(info.has_value());
+    llama_model *model=ModelRuntime::instance().getLlamaModel(THINK_MODEL_NAME);
+    RuntimeOptions options=ModelRuntime::instance().getActiveOptions(THINK_MODEL_NAME);
+    ASSERT_FALSE(options.reasoningBudget.has_value());
+
+    Llama llama;
+    std::vector<int32_t> tokens;
+    std::string formatted;
+    std::shared_ptr<ChatSession> session;
+    ASSERT_EQ(llama.tokenizePrompt(model, request, *info, options.reasoningBudget, tokens, formatted, &session), ErrorCode::Success);
+    ASSERT_NE(session, nullptr);
+
+    // the reasoning-budget sampler tracks the block that suppresses the lazy
+    // tool-call grammar: inside <think> it can be forced, so it exists
+    LlamaSampler sampler(model, request, options, session.get(), options.reasoningBudget);
+    ASSERT_TRUE(sampler.valid())<<sampler.error();
+    const llama_vocab *vocab=llama_model_get_vocab(model);
+    llama_token think;
+    ASSERT_EQ(llama_tokenize(vocab, "<think>", 7, &think, 1, false, true), 1);
+    sampler.accept(think, true);
+    EXPECT_TRUE(sampler.forceReasoningEnd());
+}
+
+// ─── structured output on a real model ──────────────────────────────────
+// THINK_MODEL_PATH (Qwen3-0.6B): response_format, json_schema and grammar
+// become the sampler's grammar.
+
+namespace
+{
+
+/// A schema unrelated to the question, so the model cannot follow it unconstrained.
+nlohmann::json codeSchema()
+{
+    return {
+        {"type", "object"},
+        {"properties", {
+            {"zx_code", {{"type", "string"}, {"enum", {"ALPHA-7", "OMEGA-3"}}}},
+            {"count", {{"type", "integer"}, {"minimum", 100}, {"maximum", 200}}}
+        }},
+        {"required", {"zx_code", "count"}},
+        {"additionalProperties", false}
+    };
+}
+
+/// Whether \p text is a JSON object codeSchema() accepts.
+bool followsCodeSchema(const std::string &text)
+{
+    nlohmann::json value=nlohmann::json::parse(text, nullptr, false);
+    if(!value.is_object()||value.size()!=2||!value.contains("zx_code")||!value.contains("count"))
+        return false;
+    const nlohmann::json &code=value["zx_code"];
+    const nlohmann::json &count=value["count"];
+    return code.is_string()&&(code=="ALPHA-7"||code=="OMEGA-3")
+        &&count.is_number_integer()&&count.get<int>()>=100&&count.get<int>()<=200;
+}
+
+} // namespace
+
+class LlamaStructuredOutputTest : public LlamaChatTemplateTest {
+protected:
+    void SetUp() override
+    {
+        LlamaChatTemplateTest::SetUp();
+        if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+            GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+        ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    }
+
+    CompletionRequest ask(const std::string &prompt) const
+    {
+        CompletionRequest request=thinkRequest();
+        request.messages={{"user", prompt}};
+        return request;
+    }
+
+    CompletionResponse completeRequest(const CompletionRequest &request)
+    {
+        CompletionResponse response;
+        EXPECT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+        return response;
+    }
+};
+
+TEST_F(LlamaStructuredOutputTest, JsonObjectOutputAlwaysParses)
+{
+    for(const std::string prompt:{"Describe a cat.", "List three fruits.", "What is 17 times 23?"})
+    {
+        CompletionRequest request=ask(prompt);
+        request.response_format=nlohmann::json{{"type", "json_object"}};
+        CompletionResponse response=completeRequest(request);
+        nlohmann::json value=nlohmann::json::parse(response.text, nullptr, false);
+        EXPECT_TRUE(value.is_object())<<prompt<<": "<<response.text;
+    }
+}
+
+TEST_F(LlamaStructuredOutputTest, JsonSchemaOutputFollowsASchemaTheModelWouldNot)
+{
+    const std::string prompt="Name a fruit.";
+    CompletionResponse free=completeRequest(ask(prompt));
+    ASSERT_FALSE(followsCodeSchema(free.text))<<"the model follows the schema unconstrained: "<<free.text;
+
+    CompletionRequest request=ask(prompt);
+    request.response_format=nlohmann::json{{"type", "json_schema"},
+        {"json_schema", {{"name", "code"}, {"schema", codeSchema()}}}};
+    CompletionResponse constrained=completeRequest(request);
+    EXPECT_TRUE(followsCodeSchema(constrained.text))<<constrained.text;
+
+    // llama-server's top-level json_schema, through the scheduler
+    CompletionRequest direct=ask(prompt);
+    direct.json_schema=codeSchema();
+    std::shared_ptr<InferenceJob> job=schedule(direct);
+    EXPECT_TRUE(followsCodeSchema(job->reply.content))<<job->resultText;
+}
+
+TEST_F(LlamaStructuredOutputTest, StreamedSchemaOutputJoinsToTheSameObject)
+{
+    CompletionRequest request=ask("Name a fruit.");
+    request.json_schema=codeSchema();
+    CompletionResponse whole=completeRequest(request);
+    ASSERT_TRUE(followsCodeSchema(whole.text))<<whole.text;
+
+    std::string content;
+    for(const ChatDelta &delta:streamJob(request))
+        content+=delta.content;
+    EXPECT_EQ(content, whole.text);
+}
+
+TEST_F(LlamaStructuredOutputTest, ARawGrammarConstrainsTheReply)
+{
+    const std::string prompt="Is the sky green? Explain your answer at length.";
+    CompletionResponse free=completeRequest(ask(prompt));
+    ASSERT_NE(free.text, "yes");
+    ASSERT_NE(free.text, "no");
+
+    CompletionRequest request=ask(prompt);
+    request.grammar="root ::= \"yes\" | \"no\"";
+    CompletionResponse constrained=completeRequest(request);
+    EXPECT_TRUE(constrained.text=="yes"||constrained.text=="no")<<constrained.text;
+}
+
+TEST_F(LlamaStructuredOutputTest, ConflictingConstraintsAreRefused)
+{
+    CompletionResponse response;
+
+    CompletionRequest unknownType=ask("hi");
+    unknownType.response_format=nlohmann::json{{"type", "xml"}};
+    EXPECT_EQ(ArbiterAI::instance().completion(unknownType, response), ErrorCode::InvalidRequest);
+
+    CompletionRequest both=ask("hi");
+    both.json_schema=codeSchema();
+    both.grammar="root ::= \"yes\"";
+    EXPECT_EQ(ArbiterAI::instance().completion(both, response), ErrorCode::InvalidRequest);
+
+    CompletionRequest withTools=ask("hi");
+    withTools.response_format=nlohmann::json{{"type", "json_object"}};
+    withTools.tools=std::vector<ToolDefinition>{cityTool("get_weather", "Get the current weather of a city")};
+    EXPECT_EQ(ArbiterAI::instance().completion(withTools, response), ErrorCode::InvalidRequest);
+}
+
+TEST_F(LlamaStructuredOutputTest, AGrammarThatDoesNotParseIsRefused)
+{
+    CompletionRequest request=ask("hi");
+    request.grammar="root ::= (";
+    CompletionResponse response;
+    EXPECT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::InvalidRequest);
+
+    std::shared_ptr<InferenceJob> job=schedule(request);
+    EXPECT_EQ(job->result, ErrorCode::InvalidRequest);
+}
+
+TEST_F(LlamaStructuredOutputTest, AResponseFormatTypeThatIsNotAStringIsRefused)
+{
+    CompletionRequest request=ask("hi");
+    request.response_format=nlohmann::json{{"type", 1}};
+    CompletionResponse response;
+    EXPECT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::InvalidRequest);
+
+    std::shared_ptr<InferenceJob> job=schedule(request);
+    EXPECT_EQ(job->result, ErrorCode::InvalidRequest);
+}
+
+// ─── gpt-oss: the chat template against api_format harmony ──────────────
+// GPTOSS_MODEL_PATH: unsloth gpt-oss-20b-Q4_K_M.gguf (the default config's
+// Q4_K_M variant; huggingface.co/unsloth/gpt-oss-20b-GGUF, sha256
+// c27536640e410032865dc68781d80a08b98f8db5e93575919af8ccc0568aeb4f; at 11.6 GB
+// it is over mm ref's size limit). The same prompts, once through the GGUF's
+// template and once through api_format harmony, must give the same answer and
+// the same tool call.
+
+class LlamaGptOssTemplateTest : public LlamaChatTemplateTest {
+protected:
+    static constexpr const char *TEMPLATE_NAME="gpt-oss-template-test";
+    static constexpr const char *HARMONY_NAME="gpt-oss-harmony-test";
+
+    void SetUp() override
+    {
+        LlamaChatTemplateTest::SetUp();
+        std::filesystem::path file=modelFileFromEnv("GPTOSS_MODEL_PATH");
+        if(file.empty())
+            GTEST_SKIP()<<"GPTOSS_MODEL_PATH not set or file missing";
+        ASSERT_TRUE(registerModelFile(file, TEMPLATE_NAME, "Q4_K_M", {{"max_output_tokens", 8192}}));
+        ASSERT_TRUE(registerModelFile(file, HARMONY_NAME, "Q4_K_M", {{"max_output_tokens", 8192}, {"api_format", "harmony"}}));
+    }
+
+    /// Runs \p request on \p name alone (the other model is unloaded first).
+    std::shared_ptr<InferenceJob> run(const std::string &name, CompletionRequest request)
+    {
+        ModelRuntime::instance().unloadModel(name==TEMPLATE_NAME?HARMONY_NAME:TEMPLATE_NAME);
+        EXPECT_EQ(ArbiterAI::instance().loadModel(name, "Q4_K_M", 8192), ErrorCode::Success);
+        request.model=name;
+        request.max_tokens=2048;
+        std::shared_ptr<InferenceJob> job=schedule(request);
+        EXPECT_EQ(job->result, ErrorCode::Success)<<job->errorDetail;
+        std::cout<<"GPTOSS "<<name<<" raw: "<<job->resultText<<std::endl;
+        return job;
+    }
+
+    static CompletionRequest weatherRequest()
+    {
+        CompletionRequest request;
+        request.temperature=0.0;
+        request.messages={{"user", WEATHER_PROMPT}};
+        request.tools=std::vector<ToolDefinition>{cityTool("get_weather", "Get the current weather of a city")};
+        return request;
+    }
+};
+
+TEST_F(LlamaGptOssTemplateTest, ReasoningAndAnswerMatchHarmony)
+{
+    CompletionRequest request;
+    request.temperature=0.0;
+    request.messages={{"user", BUDGET_PROMPT}};
+
+    std::shared_ptr<InferenceJob> templated=run(TEMPLATE_NAME, request);
+    EXPECT_FALSE(templated->reply.reasoningContent.empty())<<templated->resultText;
+    EXPECT_NE(templated->reply.content.find("391"), std::string::npos)<<templated->resultText;
+    EXPECT_EQ(templated->reply.content.find("<|"), std::string::npos)<<templated->reply.content;
+    EXPECT_EQ(templated->reply.reasoningContent.find("<|"), std::string::npos)<<templated->reply.reasoningContent;
+
+    // harmony keeps the raw channels for routes.cpp's parser: the same
+    // analysis (reasoning) and final answer
+    std::shared_ptr<InferenceJob> harmony=run(HARMONY_NAME, request);
+    const std::string &raw=harmony->resultText;
+    size_t finalAt=raw.find("<|channel|>final<|message|>");
+    ASSERT_NE(raw.find("<|channel|>analysis<|message|>"), std::string::npos)<<raw;
+    ASSERT_NE(finalAt, std::string::npos)<<raw;
+    EXPECT_NE(raw.find("391", finalAt), std::string::npos)<<raw;
+}
+
+TEST_F(LlamaGptOssTemplateTest, ToolCallMatchesHarmony)
+{
+    std::shared_ptr<InferenceJob> templated=run(TEMPLATE_NAME, weatherRequest());
+    ASSERT_EQ(templated->reply.toolCalls.size(), 1u)<<templated->resultText;
+    EXPECT_EQ(templated->reply.toolCalls[0].name, "get_weather");
+    EXPECT_EQ(templated->reply.toolCalls[0].arguments.value("city", std::string()).find("Paris"), 0u)
+        <<templated->reply.toolCalls[0].arguments.dump();
+    EXPECT_EQ(templated->reply.toolCalls[0].id.rfind("call_", 0), 0u);
+    EXPECT_FALSE(templated->reply.reasoningContent.empty());
+    EXPECT_EQ(templated->finishReason, "tool_calls");
+
+    std::shared_ptr<InferenceJob> harmony=run(HARMONY_NAME, weatherRequest());
+    const std::string &raw=harmony->resultText;
+    size_t call=raw.find("to=functions.get_weather");
+    ASSERT_NE(call, std::string::npos)<<raw;
+    size_t message=raw.find("<|message|>", call);
+    ASSERT_NE(message, std::string::npos)<<raw;
+    std::string arguments=raw.substr(message+11, raw.find("<|call|>", message)-message-11);
+    EXPECT_EQ(nlohmann::json::parse(arguments, nullptr, false), templated->reply.toolCalls[0].arguments)<<arguments;
+}
+
+TEST_F(LlamaGptOssTemplateTest, StreamedDeltasJoinToTheWholeReply)
+{
+    std::shared_ptr<InferenceJob> whole=run(TEMPLATE_NAME, weatherRequest());
+    ASSERT_EQ(whole->reply.toolCalls.size(), 1u)<<whole->resultText;
+
+    CompletionRequest request=weatherRequest();
+    request.model=TEMPLATE_NAME;
+    request.max_tokens=2048;
+    std::string reasoning, arguments, name;
+    for(const ChatDelta &delta:streamJob(request))
+    {
+        reasoning+=delta.reasoningContent;
+        arguments+=delta.toolCallArguments;
+        name+=delta.toolCallName;
+    }
+    EXPECT_EQ(reasoning, whole->reply.reasoningContent);
+    EXPECT_EQ(name, "get_weather");
+    EXPECT_EQ(nlohmann::json::parse(arguments, nullptr, false), whole->reply.toolCalls[0].arguments)<<arguments;
+}
+
+// api_format think_tags: the template renders the prompt, and the reply is
+// split on <think> tags instead of by the template's parser.
+TEST_F(LlamaChatTemplateTest, TheThinkTagsOverrideSplitsTheReplyOnItsTags)
+{
+    std::filesystem::path file=modelFileFromEnv("THINK_MODEL_PATH");
+    if(file.empty())
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    const std::string name="think-tags-test";
+    ASSERT_TRUE(registerModelFile(file, name, "test", {{"api_format", "think_tags"}}));
+    ASSERT_EQ(ArbiterAI::instance().loadModel(name, "test", 4096), ErrorCode::Success);
+    EXPECT_EQ(startSession(name), nullptr)<<"the override parses without the template's session";
+
+    CompletionRequest request=thinkRequest();
+    request.model=name;
+    CompletionResponse response;
+    ASSERT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+    EXPECT_GT(tokenCount(name, response.reasoningContent), 40)<<response.text;
+    EXPECT_EQ(response.text.find("think>"), std::string::npos)<<response.text;
+    EXPECT_NE(response.text.find("391"), std::string::npos)<<response.text;
+
+    std::string reasoning, content;
+    int reasoningDeltas=0;
+    for(const ChatDelta &delta:streamJob(request))
+    {
+        reasoning+=delta.reasoningContent;
+        content+=delta.content;
+        reasoningDeltas+=delta.reasoningContent.empty()?0:1;
+    }
+    EXPECT_GT(reasoningDeltas, 10);
+    EXPECT_EQ(reasoning.find("think>"), std::string::npos)<<reasoning;
+    EXPECT_NE(content.find("391"), std::string::npos)<<content;
+}
+
+TEST_F(LlamaChatTemplateTest, AConfigChatTemplateRendersThePrompt)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    RuntimeOptions options;
+    options.chatTemplate="{% for message in messages %}<|im_start|>{{ message.role }}\nQ: {{ message.content }}<|im_end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n<think>\n\n</think>\n\n{% endif %}";
+    ASSERT_EQ(ArbiterAI::instance().loadModel(THINK_MODEL_NAME, "test", 4096, &options), ErrorCode::Success);
+
+    llama_model *model=ModelRuntime::instance().getLlamaModel(THINK_MODEL_NAME);
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(THINK_MODEL_NAME);
+    ASSERT_TRUE(info.has_value());
+    Llama llama;
+    std::vector<int32_t> tokens;
+    std::string formatted;
+    ASSERT_EQ(llama.tokenizePrompt(model, request(THINK_MODEL_NAME), *info, std::nullopt, tokens, formatted), ErrorCode::Success);
+    EXPECT_EQ(formatted, "<|im_start|>user\nQ: "+BUDGET_PROMPT+"<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+
+    // the config's template closes the block, so the model answers without thinking
+    CompletionResponse response=complete(THINK_MODEL_NAME);
+    EXPECT_TRUE(response.reasoningContent.empty())<<response.reasoningContent;
+    EXPECT_NE(response.text.find("391"), std::string::npos)<<response.text;
+}
+
+TEST_F(LlamaChatTemplateTest, AChatTemplateThatDoesNotCompileRefusesTheLoad)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    RuntimeOptions options;
+    options.chatTemplate="{% for message in messages %}";
+    EXPECT_EQ(ArbiterAI::instance().loadModel(THINK_MODEL_NAME, "test", 4096, &options), ErrorCode::ModelLoadError);
+
+    LoadErrorDetail detail=ModelRuntime::instance().getLastLoadError();
+    EXPECT_EQ(detail.reason, LoadFailureReason::UnsupportedOption);
+    EXPECT_NE(detail.summary.find("chat_template"), std::string::npos)<<detail.summary;
+    EXPECT_EQ(ModelRuntime::instance().getLlamaModel(THINK_MODEL_NAME), nullptr);
+}
+
+// ─── sampling on a real model ────────────────────────────────────────────
+// NOTHINK_MODEL_PATH (Qwen2.5-1.5B-Instruct): temperature and seed must reach
+// the sampler on both generation loops.
+
+static const std::string SAMPLING_PROMPT="Write one sentence about a cat.";
+
+class LlamaSamplingTest : public LlamaReasoningBudgetTest {
+protected:
+    CompletionRequest samplingRequest(double temperature, int64_t seed) const
+    {
+        CompletionRequest request;
+        request.model=NOTHINK_MODEL_NAME;
+        request.max_tokens=24;
+        request.temperature=temperature;
+        request.seed=seed;
+        request.messages={{"user", SAMPLING_PROMPT}};
+        return request;
+    }
+
+    std::string complete(double temperature, int64_t seed)
+    {
+        CompletionResponse response;
+        EXPECT_EQ(ArbiterAI::instance().completion(samplingRequest(temperature, seed), response), ErrorCode::Success);
+        return response.text;
+    }
+
+    /// A fresh ChatClient per call: it copies the request's seed into the
+    /// request it builds.
+    std::string chat(double temperature, int64_t seed)
+    {
+        ChatConfig config;
+        config.model=NOTHINK_MODEL_NAME;
+        std::shared_ptr<ChatClient> client=ArbiterAI::instance().createChatClient(config);
+        CompletionRequest request=samplingRequest(temperature, seed);
+        CompletionResponse response;
+        EXPECT_EQ(client->completion(request, response), ErrorCode::Success);
+        return response.text;
+    }
+
+    std::string scheduled(double temperature, int64_t seed)
+    {
+        std::shared_ptr<InferenceJob> job=schedule(samplingRequest(temperature, seed));
+        EXPECT_EQ(job->result, ErrorCode::Success);
+        return job->resultText;
+    }
+};
+
+TEST_F(LlamaSamplingTest, SeedsGiveDifferentCompletionsAtTemperatureOne)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    std::set<std::string> direct;
+    std::set<std::string> viaChatClient;
+    std::set<std::string> viaScheduler;
+    for(int64_t seed:{1, 2, 3, 4, 5})
+    {
+        direct.insert(complete(1.0, seed));
+        viaChatClient.insert(chat(1.0, seed));
+        viaScheduler.insert(scheduled(1.0, seed));
+    }
+    EXPECT_GE(direct.size(), 2u)<<*direct.begin();
+    EXPECT_GE(viaChatClient.size(), 2u)<<*viaChatClient.begin();
+    EXPECT_GE(viaScheduler.size(), 2u)<<*viaScheduler.begin();
+}
+
+TEST_F(LlamaSamplingTest, SameSeedGivesSameCompletion)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    EXPECT_EQ(complete(1.0, 42), complete(1.0, 42));
+    EXPECT_EQ(chat(1.0, 42), complete(1.0, 42));
+    EXPECT_EQ(scheduled(1.0, 42), scheduled(1.0, 42));
+}
+
+TEST_F(LlamaSamplingTest, TemperatureZeroIgnoresTheSeed)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    const std::string greedy=complete(0.0, 1);
+    for(int64_t seed:{2, 3, 4})
+    {
+        EXPECT_EQ(complete(0.0, seed), greedy)<<"seed "<<seed;
+        EXPECT_EQ(scheduled(0.0, seed), greedy)<<"seed "<<seed;
+    }
+}
+
+// ─── llama-server's sampling fields ──────────────────────────────────────
+// NOTHINK_MODEL_PATH (Qwen2.5-1.5B-Instruct): each field changes what the
+// sampler picks, on both generation loops.
+
+static const std::string REPETITION_PROMPT="Write the sentence \"the cat sat on the mat\" thirty times on one line, separated by commas.";
+static const std::string REPEATED_PHRASE="the cat sat on the mat";
+
+class LlamaSamplingFieldsTest : public LlamaSamplingTest {
+protected:
+    void SetUp() override
+    {
+        LlamaSamplingTest::SetUp();
+        if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+            GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+        ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    }
+
+    CompletionResponse completeRequest(const CompletionRequest &request)
+    {
+        CompletionResponse response;
+        EXPECT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+        return response;
+    }
+
+    std::string chatRequest(const CompletionRequest &request)
+    {
+        ChatConfig config;
+        config.model=NOTHINK_MODEL_NAME;
+        std::shared_ptr<ChatClient> client=ArbiterAI::instance().createChatClient(config);
+        CompletionRequest copy=request;
+        CompletionResponse response;
+        EXPECT_EQ(client->completion(copy, response), ErrorCode::Success);
+        return response.text;
+    }
+
+    std::string scheduledRequest(const CompletionRequest &request)
+    {
+        std::shared_ptr<InferenceJob> job=schedule(request);
+        EXPECT_EQ(job->result, ErrorCode::Success);
+        return job->resultText;
+    }
+
+    CompletionRequest repetitionRequest() const
+    {
+        CompletionRequest request=samplingRequest(0.0, 1);
+        request.max_tokens=200;
+        request.messages={{"user", REPETITION_PROMPT}};
+        return request;
+    }
+
+    static int occurrences(const std::string &text, const std::string &phrase)
+    {
+        std::string lower=text;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
+        int count=0;
+        for(size_t at=lower.find(phrase); at!=std::string::npos; at=lower.find(phrase, at+phrase.size()))
+            ++count;
+        return count;
+    }
+};
+
+TEST_F(LlamaSamplingFieldsTest, TopKOneMatchesTemperatureZero)
+{
+    const std::string greedy=complete(0.0, 1);
+    for(int64_t seed:{1, 2, 3})
+    {
+        CompletionRequest request=samplingRequest(1.5, seed);
+        request.top_k=1;
+        EXPECT_EQ(completeRequest(request).text, greedy)<<"seed "<<seed;
+        EXPECT_EQ(chatRequest(request), greedy)<<"seed "<<seed;
+        EXPECT_EQ(scheduledRequest(request), greedy)<<"seed "<<seed;
+    }
+}
+
+TEST_F(LlamaSamplingFieldsTest, LogitBiasOnTheGreedyFirstTokenChangesIt)
+{
+    CompletionRequest request=samplingRequest(0.0, 1);
+    request.max_tokens=1;
+    const std::string first=completeRequest(request).text;
+    llama_token token=0;
+    const llama_vocab *vocab=llama_model_get_vocab(ModelRuntime::instance().getLlamaModel(NOTHINK_MODEL_NAME));
+    ASSERT_EQ(llama_tokenize(vocab, first.c_str(), first.size(), &token, 1, false, false), 1)<<first;
+
+    request.logit_bias=std::map<std::string, double>{{std::to_string(token), -100.0}};
+    std::string biased=completeRequest(request).text;
+    EXPECT_NE(biased, first);
+    EXPECT_EQ(scheduledRequest(request), biased);
+    EXPECT_EQ(chatRequest(request), biased);
+}
+
+/// llama.cpp aborts on a mirostat other than 0, 1 or 2: the request is refused first.
+TEST_F(LlamaSamplingFieldsTest, MirostatOutsideItsRangeIsRefused)
+{
+    CompletionRequest request=samplingRequest(0.0, 1);
+    request.mirostat=3;
+    CompletionResponse response;
+    EXPECT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::InvalidRequest);
+    EXPECT_EQ(schedule(request)->result, ErrorCode::InvalidRequest);
+}
+
+/// completion_tokens leaves out control tokens, which print nothing: the KV
+/// cache past the prompt holds every token generated.
+TEST_F(LlamaSamplingFieldsTest, IgnoreEosRunsToMaxTokens)
+{
+    CompletionRequest request=samplingRequest(0.0, 1);
+    request.max_tokens=40;
+    request.messages={{"user", "Reply with just the word yes."}};
+    ASSERT_TRUE(ModelRuntime::instance().kvCacheTokens(NOTHINK_MODEL_NAME).has_value());
+    auto kvSize=[]() { return static_cast<int>(ModelRuntime::instance().kvCacheTokens(NOTHINK_MODEL_NAME).value_or(std::vector<int32_t>()).size()); };
+
+    CompletionResponse stopped=completeRequest(request);
+    ASSERT_LT(kvSize()-stopped.usage.prompt_tokens, 40)<<stopped.text;
+
+    request.ignore_eos=true;
+    CompletionResponse full=completeRequest(request);
+    EXPECT_EQ(kvSize()-full.usage.prompt_tokens, 40)<<full.text;
+    EXPECT_EQ(scheduledRequest(request), full.text);
+    EXPECT_EQ(kvSize()-full.usage.prompt_tokens, 40);
+}
+
+/// llama.cpp's chain always ends in a seeded dist sampler: an order without
+/// temperature samples at temperature 1, whatever the request's temperature.
+TEST_F(LlamaSamplingFieldsTest, SamplersWithoutTemperatureIgnoreTheTemperature)
+{
+    std::set<std::string> outputs;
+    for(int64_t seed:{1, 2, 3, 4, 5})
+    {
+        CompletionRequest cold=samplingRequest(0.3, seed);
+        cold.samplers=std::vector<std::string>{"top_k", "top_p", "min_p"};
+        CompletionRequest hot=cold;
+        hot.temperature=2.0;
+        std::string text=completeRequest(cold).text;
+        EXPECT_EQ(completeRequest(hot).text, text)<<"seed "<<seed;
+        EXPECT_EQ(scheduledRequest(hot), text)<<"seed "<<seed;
+        outputs.insert(text);
+    }
+    EXPECT_GE(outputs.size(), 2u)<<*outputs.begin();
+}
+
+TEST_F(LlamaSamplingFieldsTest, RepeatPenaltyReducesRepetition)
+{
+    CompletionRequest request=repetitionRequest();
+    int plain=occurrences(completeRequest(request).text, REPEATED_PHRASE);
+
+    request.repeat_penalty=1.5;
+    std::string penalized=completeRequest(request).text;
+    EXPECT_LT(occurrences(penalized, REPEATED_PHRASE), plain)<<penalized;
+    EXPECT_EQ(scheduledRequest(request), penalized);
+}
+
+TEST_F(LlamaSamplingFieldsTest, DryReducesRepetition)
+{
+    CompletionRequest request=repetitionRequest();
+    int plain=occurrences(completeRequest(request).text, REPEATED_PHRASE);
+
+    request.dry_multiplier=0.8;
+    std::string penalized=completeRequest(request).text;
+    EXPECT_LT(occurrences(penalized, REPEATED_PHRASE), plain)<<penalized;
+    EXPECT_EQ(scheduledRequest(request), penalized);
+}
+
+TEST_F(LlamaSamplingFieldsTest, FinishReasonIsLengthAtTheCapAndStopOtherwise)
+{
+    CompletionRequest request=samplingRequest(0.0, 1);
+    request.messages={{"user", "Reply with just the word yes."}};
+    request.max_tokens=40;
+    ASSERT_EQ(completeRequest(request).finishReason, "stop");
+
+    std::shared_ptr<InferenceJob> stopped=schedule(request);
+    EXPECT_EQ(stopped->finishReason, "stop");
+
+    request.max_tokens=1;
+    EXPECT_EQ(completeRequest(request).finishReason, "length");
+    std::shared_ptr<InferenceJob> capped=schedule(request);
+    EXPECT_EQ(capped->finishReason, "length");
+
+    // the streaming job, as the server's SSE path runs it
+    std::shared_ptr<InferenceJob> streamed=InferenceScheduler::instance().submit(request, true);
+    ChatDelta token;
+    while(streamed->channel->pop(token, std::chrono::milliseconds(500)))
+        ;
+    EXPECT_EQ(streamed->channel->getResult(), ErrorCode::Success);
+    EXPECT_EQ(streamed->finishReason, "length");
+
+    request.max_tokens=40;
+    request.ignore_eos=true;
+    EXPECT_EQ(completeRequest(request).finishReason, "length");
+}
+
+// ─── per-model sampling defaults ─────────────────────────────────────────
+// NOTHINK_MODEL_PATH: runtime_options.sampling of a load call applies to the
+// requests that leave a field unset; the request's field wins.
+
+class LlamaSamplingDefaultsModelTest : public LlamaSamplingFieldsTest {
+protected:
+    ErrorCode loadSampling(const nlohmann::json &sampling)
+    {
+        RuntimeOptions options;
+        std::vector<std::string> errors;
+        EXPECT_TRUE(parseRuntimeOptions({{"sampling", sampling}}, options, errors));
+        return ArbiterAI::instance().loadModel(NOTHINK_MODEL_NAME, "test", 4096, &options);
+    }
+};
+
+TEST_F(LlamaSamplingDefaultsModelTest, ConfigTopKAppliesUntilTheRequestSetsIt)
+{
+    const std::string greedy=complete(0.0, 1);
+    ASSERT_EQ(loadSampling({{"top_k", 1}}), ErrorCode::Success);
+
+    std::set<std::string> ownTopK;
+    for(int64_t seed:{1, 2, 3, 4, 5})
+    {
+        CompletionRequest request=samplingRequest(1.5, seed);
+        EXPECT_EQ(completeRequest(request).text, greedy)<<"seed "<<seed;
+        EXPECT_EQ(scheduledRequest(request), greedy)<<"seed "<<seed;
+
+        request.top_k=40;
+        ownTopK.insert(completeRequest(request).text);
+    }
+    EXPECT_GE(ownTopK.size(), 2u)<<*ownTopK.begin();
+}
+
+TEST_F(LlamaSamplingDefaultsModelTest, UnsetTemperatureSamplesUnlessTheConfigSetsOne)
+{
+    std::set<std::string> unset;
+    for(int64_t seed:{1, 2, 3, 4, 5})
+    {
+        CompletionRequest request=samplingRequest(0.0, seed);
+        request.temperature.reset();
+        unset.insert(completeRequest(request).text);
+    }
+    EXPECT_GE(unset.size(), 2u)<<*unset.begin();
+
+    const std::string greedy=complete(0.0, 1);
+    ASSERT_EQ(loadSampling({{"temperature", 0.0}}), ErrorCode::Success);
+    for(int64_t seed:{1, 2, 3})
+    {
+        CompletionRequest request=samplingRequest(0.0, seed);
+        request.temperature.reset();
+        EXPECT_EQ(completeRequest(request).text, greedy)<<"seed "<<seed;
+        EXPECT_EQ(scheduledRequest(request), greedy)<<"seed "<<seed;
+    }
+}
+
+// ─── an architecture newer than b9204 ────────────────────────────────────
+// LFM3_MODEL_PATH: LFM3-1.7B-Q4_K_M (mm ref lfm3-1.7b-gguf), architecture
+// lfm3, which llama.cpp b9204 rejects as unsupported_arch.
+
+static const std::string NEW_ARCH_MODEL_NAME="new-arch-test";
+
+class LlamaNewArchitectureTest : public LlamaReasoningBudgetTest {};
+
+TEST_F(LlamaNewArchitectureTest, Lfm3LoadsAndAnswers)
+{
+    if(!useModel("LFM3_MODEL_PATH", NEW_ARCH_MODEL_NAME))
+        GTEST_SKIP()<<"LFM3_MODEL_PATH not set or file missing";
+    ErrorCode loaded=load(NEW_ARCH_MODEL_NAME, std::nullopt);
+    LoadErrorDetail error=ModelRuntime::instance().getLastLoadError();
+    ASSERT_EQ(loaded, ErrorCode::Success)<<loadFailureReasonToString(error.reason)<<": "<<error.summary;
+
+    CompletionRequest request;
+    request.model=NEW_ARCH_MODEL_NAME;
+    request.max_tokens=64;
+    request.temperature=0.0;
+    request.messages={{"user", "What is 2+2? Answer with just the number."}};
+    CompletionResponse response;
+    ASSERT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+    size_t thinkEnd=response.text.rfind("</think>");
+    std::string answer=thinkEnd==std::string::npos?response.text:response.text.substr(thinkEnd+8);
+    EXPECT_NE(answer.find('4'), std::string::npos)<<response.text;
+    std::cout<<"lfm3 answered: "<<response.text<<std::endl;
+}
+
+// ─── the slot engine ────────────────────────────────────────────────────
+// THINK_MODEL_PATH: each loaded model's SlotEngine runs its requests on its
+// own thread; the tests below need a generation long enough to act on.
+
+class LlamaSlotEngineTest : public LlamaReasoningBudgetTest {
+protected:
+    /// A request that generates \p tokens tokens whatever the model says.
+    CompletionRequest longRequest(int tokens) const
+    {
+        CompletionRequest request=LlamaReasoningBudgetTest::request(THINK_MODEL_NAME);
+        request.max_tokens=tokens;
+        request.ignore_eos=true;
+        return request;
+    }
+
+    /// Submits \p request to the scheduler as a streaming job and waits for
+    /// its first delta.
+    std::shared_ptr<InferenceJob> streamUntilFirstDelta(const CompletionRequest &request)
+    {
+        InferenceScheduler &scheduler=InferenceScheduler::instance();
+        if(!scheduler.isRunning())
+            scheduler.initialize({});
+        std::shared_ptr<InferenceJob> job=scheduler.submit(request, true);
+        ChatDelta delta;
+        std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::now()+std::chrono::minutes(2);
+        while(job->completionTokens.load()==0&&!job->channel->isDone()&&std::chrono::steady_clock::now()<deadline)
+            job->channel->pop(delta, std::chrono::milliseconds(50));
+        return job;
+    }
+
+    static bool waitForJob(const std::shared_ptr<InferenceJob> &job, std::chrono::milliseconds timeout)
+    {
+        std::unique_lock<std::mutex> lock(job->completionMutex);
+        return job->completionCv.wait_for(lock, timeout, [&job]() { return job->complete.load(); });
+    }
+};
+
+TEST_F(LlamaSlotEngineTest, UnloadingTheModelEndsItsRunningRequest)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    const int maxTokens=4000;
+    std::atomic<int> chunks{0};
+    std::thread unloader([&chunks]()
+    {
+        while(chunks.load()<5)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        ModelRuntime::instance().unloadModel(THINK_MODEL_NAME);
+    });
+    ErrorCode code=ArbiterAI::instance().streamingCompletion(longRequest(maxTokens),
+        [&chunks](const std::string &) { chunks.fetch_add(1); });
+    unloader.join();
+
+    EXPECT_EQ(code, ErrorCode::ModelNotLoaded);
+    EXPECT_LT(chunks.load(), maxTokens/2);
+    EXPECT_EQ(ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME), nullptr);
+}
+
+TEST_F(LlamaSlotEngineTest, ACancelledQueuedJobLeavesWhileTheSlotIsBusy)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    std::shared_ptr<InferenceJob> running=streamUntilFirstDelta(longRequest(4000));
+    ASSERT_GT(running->completionTokens.load(), 0);
+
+    // one slot: the second job waits in the engine's queue
+    std::shared_ptr<InferenceJob> queued=InferenceScheduler::instance().submit(request(THINK_MODEL_NAME), false);
+    std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+    while(queued->stage.load()!=InferenceStage::WaitingAccelerator&&std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_EQ(queued->stage.load(), InferenceStage::WaitingAccelerator);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    InferenceScheduler::instance().cancel(queued->id);
+    ASSERT_TRUE(waitForJob(queued, std::chrono::seconds(3)));
+    EXPECT_EQ(queued->result, ErrorCode::Cancelled);
+    EXPECT_FALSE(running->complete.load());
+
+    InferenceScheduler::instance().cancel(running->id);
+    EXPECT_TRUE(waitForJob(running, std::chrono::seconds(30)));
+}
+
+TEST_F(LlamaSlotEngineTest, ShutdownEndsTheRunningJob)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    const int maxTokens=4000;
+    std::shared_ptr<InferenceJob> running=streamUntilFirstDelta(longRequest(maxTokens));
+    ASSERT_GT(running->completionTokens.load(), 0);
+
+    InferenceScheduler::instance().shutdown();
+    ASSERT_TRUE(running->complete.load());
+    EXPECT_EQ(running->result, ErrorCode::Cancelled);
+    EXPECT_LT(running->completionTokens.load(), maxTokens/2);
+}
+
+TEST_F(LlamaSlotEngineTest, AJobWithoutASlotInTimeIsOverloaded)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    std::shared_ptr<InferenceJob> running=streamUntilFirstDelta(longRequest(4000));
+    ASSERT_GT(running->completionTokens.load(), 0);
+
+    // the library path waits for the same engine's one slot
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME);
+    ASSERT_NE(engine, nullptr);
+    std::optional<ModelInfo> info=ModelRuntime::instance().getLoadedModelInfo(THINK_MODEL_NAME);
+    ASSERT_TRUE(info.has_value());
+    CompletionRequest waiting=request(THINK_MODEL_NAME);
+    Llama llama;
+    std::vector<int32_t> tokens;
+    std::string formatted;
+    ASSERT_EQ(llama.tokenizePrompt(engine->model(), waiting, *info, std::nullopt, tokens, formatted), ErrorCode::Success);
+
+    std::string result;
+    int promptTokens=0;
+    int completionTokens=0;
+    double promptMs=0.0;
+    double generationMs=0.0;
+    int waitCalls=0;
+    std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+    ErrorCode code=llama.runInferenceWithTokens(*engine, waiting, *info, tokens, std::nullopt, nullptr,
+        result, promptTokens, completionTokens, promptMs, generationMs, nullptr, nullptr, nullptr,
+        [&waitCalls]() { ++waitCalls; }, std::chrono::milliseconds(1200));
+    double waitedMs=std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count();
+
+    EXPECT_EQ(code, ErrorCode::ServerOverloaded);
+    EXPECT_GE(waitCalls, 1);
+    EXPECT_LT(waitedMs, 5000.0);
+    EXPECT_TRUE(result.empty())<<result;
+    EXPECT_FALSE(running->complete.load());
+
+    InferenceScheduler::instance().cancel(running->id);
+    EXPECT_TRUE(waitForJob(running, std::chrono::seconds(30)));
+}
+
+// ─── parallel slots ─────────────────────────────────────────────────────
+// NOTHINK_MODEL_PATH, loaded with n_parallel 4: one engine serves four
+// requests at once, from the library path and the scheduler alike.
+
+class LlamaParallelSlotsTest : public LlamaSlotEngineTest {
+protected:
+    using Clock=std::chrono::steady_clock;
+
+    /// One streamed request: its text, when its first piece came and when it ended.
+    struct Streamed {
+        std::string text;
+        Clock::time_point first;
+        Clock::time_point end;
+        ErrorCode result=ErrorCode::Success;
+        int pieces=0;
+    };
+
+    ErrorCode loadParallel(int slots, int context=4096, std::optional<bool> kvUnified=std::nullopt)
+    {
+        RuntimeOptions options;
+        options.nParallel=slots;
+        options.kvUnified=kvUnified;
+        return ArbiterAI::instance().loadModel(NOTHINK_MODEL_NAME, "test", context, &options);
+    }
+
+    CompletionRequest repeatRequest(const std::string &number) const
+    {
+        CompletionRequest request=LlamaReasoningBudgetTest::request(NOTHINK_MODEL_NAME);
+        request.max_tokens=16;
+        request.messages={{"user", "Repeat this number exactly and say nothing else: "+number}};
+        return request;
+    }
+
+    CompletionRequest longRequest(int tokens) const
+    {
+        CompletionRequest request=LlamaReasoningBudgetTest::request(NOTHINK_MODEL_NAME);
+        request.max_tokens=tokens;
+        request.ignore_eos=true;
+        request.messages={{"user", "Tell me a long story about a lighthouse."}};
+        return request;
+    }
+
+    /// Streams \p request through the library path (ArbiterAI::streamingCompletion).
+    static void streamLibrary(const CompletionRequest &request, Streamed &out)
+    {
+        out.result=ArbiterAI::instance().streamingCompletion(request, [&out](const std::string &chunk)
+        {
+            if(out.pieces++==0)
+                out.first=Clock::now();
+            out.text+=chunk;
+        });
+        out.end=Clock::now();
+    }
+
+    /// Reads \p job's stream to its end, as the server's SSE path does.
+    static void readStream(const std::shared_ptr<InferenceJob> &job, Streamed &out)
+    {
+        ChatDelta delta;
+        while(job->channel->pop(delta, std::chrono::milliseconds(50)))
+        {
+            if(delta.content.empty())
+                continue;
+            if(out.pieces++==0)
+                out.first=Clock::now();
+            out.text+=delta.content;
+            delta.content.clear();
+        }
+        out.end=Clock::now();
+        out.result=job->channel->getResult();
+    }
+
+    std::shared_ptr<InferenceJob> submitStreaming(const CompletionRequest &request)
+    {
+        InferenceScheduler &scheduler=InferenceScheduler::instance();
+        if(!scheduler.isRunning())
+            scheduler.initialize({});
+        return scheduler.submit(request, true);
+    }
+
+    static bool waitFor(const std::function<bool()> &condition, std::chrono::milliseconds timeout)
+    {
+        Clock::time_point deadline=Clock::now()+timeout;
+        while(!condition())
+        {
+            if(Clock::now()>deadline)
+                return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return true;
+    }
+};
+
+TEST_F(LlamaParallelSlotsTest, FourConcurrentRequestsEachGetTheirOwnNumber)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadParallel(4), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().getSlotEngine(NOTHINK_MODEL_NAME)->slotCount(), 4);
+
+    const std::vector<std::string> numbers={"4817", "9236", "5150", "7703"};
+    std::vector<Streamed> runs(numbers.size());
+    // two on the server path (the scheduler) and two on the library path, at once
+    std::vector<std::shared_ptr<InferenceJob>> jobs={submitStreaming(repeatRequest(numbers[0])),
+        submitStreaming(repeatRequest(numbers[1]))};
+    std::vector<std::thread> threads;
+    threads.emplace_back(readStream, jobs[0], std::ref(runs[0]));
+    threads.emplace_back(readStream, jobs[1], std::ref(runs[1]));
+    threads.emplace_back(streamLibrary, repeatRequest(numbers[2]), std::ref(runs[2]));
+    threads.emplace_back(streamLibrary, repeatRequest(numbers[3]), std::ref(runs[3]));
+    for(std::thread &thread:threads)
+        thread.join();
+
+    Clock::time_point lastFirst=Clock::time_point::min();
+    Clock::time_point firstEnd=Clock::time_point::max();
+    for(size_t i=0; i<numbers.size(); ++i)
+    {
+        EXPECT_EQ(runs[i].result, ErrorCode::Success)<<numbers[i];
+        EXPECT_NE(runs[i].text.find(numbers[i]), std::string::npos)<<numbers[i]<<": "<<runs[i].text;
+        for(size_t other=0; other<numbers.size(); ++other)
+        {
+            if(other!=i)
+                EXPECT_EQ(runs[i].text.find(numbers[other]), std::string::npos)<<numbers[i]<<": "<<runs[i].text;
+        }
+        lastFirst=std::max(lastFirst, runs[i].first);
+        firstEnd=std::min(firstEnd, runs[i].end);
+    }
+    // they ran at once: every request had its first piece before any ended
+    EXPECT_LT(lastFirst, firstEnd);
+}
+
+TEST_F(LlamaParallelSlotsTest, FourStreamsEachGetTheirFirstTokenBeforeAnyFinishes)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadParallel(4), ErrorCode::Success);
+
+    const int tokens=96;
+    std::vector<std::shared_ptr<InferenceJob>> jobs;
+    for(int i=0; i<4; ++i)
+        jobs.push_back(submitStreaming(longRequest(tokens)));
+    std::vector<Streamed> runs(jobs.size());
+    std::vector<std::thread> readers;
+    for(size_t i=0; i<jobs.size(); ++i)
+        readers.emplace_back(readStream, jobs[i], std::ref(runs[i]));
+    for(std::thread &reader:readers)
+        reader.join();
+
+    Clock::time_point lastFirst=Clock::time_point::min();
+    Clock::time_point firstEnd=Clock::time_point::max();
+    for(size_t i=0; i<jobs.size(); ++i)
+    {
+        EXPECT_EQ(runs[i].result, ErrorCode::Success)<<i;
+        EXPECT_EQ(jobs[i]->completionTokens.load(), tokens)<<i;
+        lastFirst=std::max(lastFirst, runs[i].first);
+        firstEnd=std::min(firstEnd, runs[i].end);
+    }
+    EXPECT_LT(lastFirst, firstEnd)<<"the last first token came "
+        <<std::chrono::duration<double, std::milli>(lastFirst-firstEnd).count()<<" ms after a stream ended";
+}
+
+TEST_F(LlamaParallelSlotsTest, ADisconnectFreesItsSlotForAQueuedRequest)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadParallel(4), ErrorCode::Success);
+
+    std::vector<std::shared_ptr<InferenceJob>> running;
+    for(int i=0; i<4; ++i)
+        running.push_back(submitStreaming(longRequest(4000)));
+    ASSERT_TRUE(waitFor([&running]()
+    {
+        return std::all_of(running.begin(), running.end(),
+            [](const std::shared_ptr<InferenceJob> &job) { return job->completionTokens.load()>0; });
+    }, std::chrono::seconds(60)));
+
+    // every slot is busy: the fifth waits
+    std::shared_ptr<InferenceJob> fifth=submitStreaming(longRequest(8));
+    ASSERT_TRUE(waitFor([&fifth]() { return fifth->stage.load()==InferenceStage::WaitingAccelerator; },
+        std::chrono::seconds(30)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    EXPECT_EQ(fifth->completionTokens.load(), 0);
+
+    // the client of the first goes away, as the server cancels on a disconnect
+    InferenceScheduler::instance().cancel(running[0]->id);
+    EXPECT_TRUE(waitFor([&fifth]() { return fifth->complete.load(); }, std::chrono::seconds(10)));
+    EXPECT_EQ(fifth->result, ErrorCode::Success);
+    EXPECT_EQ(fifth->completionTokens.load(), 8);
+    EXPECT_EQ(running[0]->result, ErrorCode::Cancelled);
+    for(size_t i=1; i<running.size(); ++i)
+        EXPECT_FALSE(running[i]->complete.load())<<i;
+
+    for(const std::shared_ptr<InferenceJob> &job:running)
+        InferenceScheduler::instance().cancel(job->id);
+    for(const std::shared_ptr<InferenceJob> &job:running)
+        EXPECT_TRUE(waitForJob(job, std::chrono::seconds(30)));
+}
+
+// cache_prompt per slot: each slot keeps the record of its own cells, and a
+// request goes to the slot whose record it continues
+TEST_F(LlamaParallelSlotsTest, AFollowUpTurnReusesItsSlotsPrefix)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadParallel(4), ErrorCode::Success);
+
+    auto turn=[](const std::string &question)
+    {
+        CompletionRequest request;
+        request.model=NOTHINK_MODEL_NAME;
+        request.max_tokens=24;
+        request.temperature=0.0;
+        request.cache_prompt=true;
+        request.messages={{"user", question}};
+        return request;
+    };
+    CompletionRequest colours=turn("Name three colours.");
+    CompletionRequest animals=turn("Name three animals.");
+    CompletionResponse coloursReply;
+    CompletionResponse animalsReply;
+    ASSERT_EQ(ArbiterAI::instance().completion(colours, coloursReply), ErrorCode::Success);
+    ASSERT_EQ(ArbiterAI::instance().completion(animals, animalsReply), ErrorCode::Success);
+
+    const std::regex reuse(R"(reusing (\d+) of (\d+) prompt tokens)");
+    for(std::pair<CompletionRequest *, CompletionResponse *> conversation:{std::make_pair(&colours, &coloursReply),
+        std::make_pair(&animals, &animalsReply)})
+    {
+        CompletionRequest followUp=*conversation.first;
+        followUp.messages.push_back({"assistant", conversation.second->text});
+        followUp.messages.push_back({"user", "Now name one more."});
+        LogCapture log;
+        CompletionResponse reply;
+        ASSERT_EQ(ArbiterAI::instance().completion(followUp, reply), ErrorCode::Success);
+        std::string text=log.text();
+        std::smatch match;
+        ASSERT_TRUE(std::regex_search(text, match, reuse))<<conversation.first->messages[0].content<<":\n"<<text;
+        std::cout<<conversation.first->messages[0].content<<" follow-up: "<<match[0]<<std::endl;
+        // the whole first prompt is still in its slot's cells
+        EXPECT_GE(std::stoi(match[1]), conversation.second->usage.prompt_tokens)<<match[0];
+    }
+}
+
+// #916: a model unloaded to Ready and loaded again gets a new context, and
+// its slots start without a record of the old one's cells
+TEST_F(LlamaParallelSlotsTest, AReloadedModelStartsFromEmptySlots)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().pinModel(NOTHINK_MODEL_NAME), ErrorCode::Success);
+
+    CompletionRequest request=repeatRequest("4817");
+    request.cache_prompt=true;
+    CompletionResponse first;
+    ASSERT_EQ(ArbiterAI::instance().completion(request, first), ErrorCode::Success);
+
+    ASSERT_EQ(ModelRuntime::instance().unloadModel(NOTHINK_MODEL_NAME), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().getModelState(NOTHINK_MODEL_NAME)->state, ModelState::Ready);
+    ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    LogCapture log;
+    CompletionResponse again;
+    ASSERT_EQ(ArbiterAI::instance().completion(request, again), ErrorCode::Success);
+    EXPECT_EQ(log.text().find("reusing"), std::string::npos)<<log.text();
+    EXPECT_NE(again.text.find("4817"), std::string::npos)<<again.text;
+}
+
+// GET /api/models/loaded and /api/stats show LoadedModel::slots
+TEST_F(LlamaParallelSlotsTest, TheLoadedModelShowsItsSlots)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadParallel(4), ErrorCode::Success);
+    auto slots=[]() { return ModelRuntime::instance().getModelState(NOTHINK_MODEL_NAME)->slots; };
+
+    std::vector<SlotStatus> idle=slots();
+    ASSERT_EQ(idle.size(), 4u);
+    for(const SlotStatus &slot:idle)
+    {
+        EXPECT_EQ(slot.state, "idle");
+        EXPECT_EQ(slot.jobId, 0u);
+        EXPECT_EQ(slot.tokens, 0);
+    }
+
+    std::vector<std::shared_ptr<InferenceJob>> running={submitStreaming(longRequest(4000)), submitStreaming(longRequest(4000))};
+    ASSERT_TRUE(waitFor([&running]()
+    {
+        return running[0]->completionTokens.load()>8&&running[1]->completionTokens.load()>8;
+    }, std::chrono::seconds(60)));
+
+    std::vector<SlotStatus> busy=slots();
+    std::set<uint64_t> jobs;
+    int generating=0;
+    for(const SlotStatus &slot:busy)
+    {
+        if(slot.state=="generating")
+        {
+            ++generating;
+            jobs.insert(slot.jobId);
+            EXPECT_GT(slot.tokens, 8)<<slot.id;
+        }
+        else
+        {
+            EXPECT_EQ(slot.state, "idle")<<slot.id;
+            EXPECT_EQ(slot.tokens, 0)<<slot.id;
+        }
+    }
+    EXPECT_EQ(generating, 2);
+    EXPECT_EQ(jobs, std::set<uint64_t>({running[0]->id, running[1]->id}));
+
+    for(const std::shared_ptr<InferenceJob> &job:running)
+        InferenceScheduler::instance().cancel(job->id);
+    for(const std::shared_ptr<InferenceJob> &job:running)
+        ASSERT_TRUE(waitForJob(job, std::chrono::seconds(30)));
+
+    // an idle slot keeps its last request's cells
+    CompletionResponse reply;
+    ASSERT_EQ(ArbiterAI::instance().completion(repeatRequest("4817"), reply), ErrorCode::Success);
+    int kept=0;
+    for(const SlotStatus &slot:slots())
+    {
+        EXPECT_EQ(slot.state, "idle")<<slot.id;
+        kept=std::max(kept, slot.tokens);
+    }
+    EXPECT_EQ(kept, reply.usage.prompt_tokens+reply.usage.completion_tokens);
+}
+
+// a slot that fills its context ends alone: its neighbour, generating in the
+// same steps, goes on to its end
+TEST_F(LlamaParallelSlotsTest, ASlotThatFillsItsContextEndsAlone)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadParallel(2, 512), ErrorCode::Success);
+
+    std::shared_ptr<InferenceJob> overflowing=submitStreaming(longRequest(2000));
+    ASSERT_TRUE(waitFor([&overflowing]() { return overflowing->completionTokens.load()>=300; },
+        std::chrono::seconds(60)));
+    std::shared_ptr<InferenceJob> neighbour=submitStreaming(longRequest(300));
+
+    ASSERT_TRUE(waitForJob(overflowing, std::chrono::seconds(60)));
+    EXPECT_EQ(overflowing->result, ErrorCode::GenerationError);
+    EXPECT_LT(overflowing->completionTokens.load(), 512);
+    EXPECT_FALSE(neighbour->complete.load())<<"the neighbour ended before the overflow";
+    ASSERT_TRUE(waitForJob(neighbour, std::chrono::seconds(60)));
+    EXPECT_EQ(neighbour->result, ErrorCode::Success)<<neighbour->errorDetail;
+    EXPECT_EQ(neighbour->completionTokens.load(), 300);
+}
+
+// with kv_unified, context_size stays one request's, and a model promoted
+// from Ready gets back the cache it loaded with
+TEST_F(LlamaParallelSlotsTest, AUnifiedCacheKeepsTheContextOfOneRequest)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadParallel(4, 1024, true), ErrorCode::Success);
+    auto cells=[]() { return llama_n_ctx(ModelRuntime::instance().getSlotEngine(NOTHINK_MODEL_NAME)->context()); };
+    EXPECT_EQ(ModelRuntime::instance().getModelState(NOTHINK_MODEL_NAME)->contextSize, 1024);
+    EXPECT_EQ(cells(), 4096u);
+
+    ASSERT_EQ(ModelRuntime::instance().pinModel(NOTHINK_MODEL_NAME), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().unloadModel(NOTHINK_MODEL_NAME), ErrorCode::Success);
+    ASSERT_EQ(ModelRuntime::instance().getModelState(NOTHINK_MODEL_NAME)->state, ModelState::Ready);
+    ASSERT_EQ(loadParallel(4, 1024, true), ErrorCode::Success);
+    EXPECT_EQ(ModelRuntime::instance().getModelState(NOTHINK_MODEL_NAME)->contextSize, 1024);
+    EXPECT_EQ(cells(), 4096u);
+}
+
+// A measurement, not a check: SLOTS_BENCH=1 runs it. The same 8 requests
+// (128 tokens each, at once through the scheduler) on 1 and on 4 slots;
+// aggregate throughput is every generated token over the wall time.
+TEST_F(LlamaParallelSlotsTest, AggregateThroughputOnOneAndFourSlots)
+{
+    if(!std::getenv("SLOTS_BENCH"))
+        GTEST_SKIP()<<"SLOTS_BENCH not set";
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+
+    const std::vector<std::string> topics={"a lighthouse", "a dragon", "the sea", "a city at night",
+        "a robot", "a forest", "a train journey", "a mountain"};
+    const int tokens=128;
+    for(int slots:{1, 4})
+    {
+        ModelRuntime::instance().unloadModel(NOTHINK_MODEL_NAME);
+        ASSERT_EQ(loadParallel(slots), ErrorCode::Success);
+        CompletionResponse warm;
+        ASSERT_EQ(ArbiterAI::instance().completion(repeatRequest("1"), warm), ErrorCode::Success);
+
+        Clock::time_point start=Clock::now();
+        std::vector<std::shared_ptr<InferenceJob>> jobs;
+        for(const std::string &topic:topics)
+        {
+            CompletionRequest request=longRequest(tokens);
+            request.messages={{"user", "Tell me a story about "+topic+"."}};
+            jobs.push_back(submitStreaming(request));
+        }
+        std::vector<Streamed> runs(jobs.size());
+        std::vector<std::thread> readers;
+        for(size_t i=0; i<jobs.size(); ++i)
+            readers.emplace_back(readStream, jobs[i], std::ref(runs[i]));
+        for(std::thread &reader:readers)
+            reader.join();
+        double seconds=std::chrono::duration<double>(Clock::now()-start).count();
+
+        int generated=0;
+        for(const std::shared_ptr<InferenceJob> &job:jobs)
+        {
+            EXPECT_EQ(job->completionTokens.load(), tokens);
+            generated+=job->completionTokens.load();
+        }
+        std::cout<<"n_parallel "<<slots<<": "<<jobs.size()<<" requests, "<<generated<<" tokens in "
+            <<seconds<<" s = "<<generated/seconds<<" tok/s aggregate"<<std::endl;
+        InferenceScheduler::instance().shutdown();
+    }
+}
+
+// ─── speculative decoding ───────────────────────────────────────────────
+// At temperature 0 a model that speculates writes what it writes alone:
+// NOTHINK_MODEL_PATH (Qwen2.5-1.5B) with the n-gram types; with a draft
+// model, DRAFT_TARGET_MODEL_PATH (Qwen3-1.7B-Q8_0, mm ref qwen3-1.7b-q8-gguf)
+// drafted for by THINK_MODEL_PATH (Qwen3-0.6B); MOE_MODEL_PATH
+// (stories15M_MOE) is a draft model of another vocabulary; with mtp,
+// MTP_MODEL_PATH (Qwen3.5-0.8B-Q8_0, mm ref qwen35-0.8b-vision-test), a
+// hybrid model with one MTP layer.
+
+static const std::string SPECULATIVE_CODE=
+    "def summarize(orders):\n"
+    "    total = 0\n"
+    "    count = 0\n"
+    "    for order in orders:\n"
+    "        if order.status == \"paid\":\n"
+    "            total += order.amount\n"
+    "            count += 1\n"
+    "    average = total / count if count else 0\n"
+    "    return {\"total\": total, \"count\": count, \"average\": average}\n";
+
+class LlamaSpeculativeTest : public LlamaReasoningBudgetTest {
+protected:
+    static constexpr const char *DraftTarget="speculative-target-test";
+    static constexpr const char *Draft="speculative-draft-test";
+
+    ErrorCode loadSpeculative(const std::vector<std::string> &types, int slots=1,
+        const std::string &model=NOTHINK_MODEL_NAME, const std::string &draft="",
+        std::optional<int> reasoningBudget=std::nullopt)
+    {
+        ModelRuntime::instance().unloadModel(model);
+        RuntimeOptions options;
+        options.specTypes=types;
+        options.nParallel=slots;
+        options.reasoningBudget=reasoningBudget;
+        if(!draft.empty())
+            options.specDraftModel=draft;
+        return ArbiterAI::instance().loadModel(model, "test", 4096, &options);
+    }
+
+    /// Registers the GGUFs of \p variables as \p names, linked into one
+    /// models dir; false when a variable is unset or its file is missing.
+    bool useModels(const std::vector<std::pair<const char *, std::string>> &models)
+    {
+        std::filesystem::path dir=std::filesystem::temp_directory_path()/"arbiterai_speculative_models";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        for(const std::pair<const char *, std::string> &model:models)
+        {
+            std::filesystem::path file=modelFileFromEnv(model.first);
+            if(file.empty())
+                return false;
+            std::filesystem::path link=dir/(model.second+".gguf");
+            std::filesystem::create_symlink(std::filesystem::absolute(file), link);
+            if(!registerModelFile(link, model.second, "test"))
+                return false;
+        }
+        return true;
+    }
+
+    /// A model that speculates, and how.
+    struct Setup {
+        std::string name;
+        std::string model;
+        std::vector<std::string> types;
+        std::string draft;
+    };
+
+    /// Registers, linked into one models dir, the GGUFs of every setup whose
+    /// variables are set: n-gram on NOTHINK_MODEL_PATH, draft with
+    /// DRAFT_TARGET_MODEL_PATH and THINK_MODEL_PATH, mtp on MTP_MODEL_PATH.
+    std::vector<Setup> availableSetups()
+    {
+        std::filesystem::path dir=std::filesystem::temp_directory_path()/"arbiterai_speculative_setups";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        auto use=[&dir](const char *variable, const std::string &name)
+        {
+            std::filesystem::path file=modelFileFromEnv(variable);
+            if(file.empty())
+                return false;
+            std::filesystem::path link=dir/(name+".gguf");
+            std::filesystem::create_symlink(std::filesystem::absolute(file), link);
+            return registerModelFile(link, name, "test");
+        };
+
+        std::vector<Setup> setups;
+        if(use("NOTHINK_MODEL_PATH", "spec-ngram"))
+            setups.push_back({"ngram_cache", "spec-ngram", {"ngram_cache"}, ""});
+        if(!modelFileFromEnv("THINK_MODEL_PATH").empty()&&use("DRAFT_TARGET_MODEL_PATH", "spec-draft-target")
+            &&use("THINK_MODEL_PATH", "spec-draft"))
+            setups.push_back({"draft", "spec-draft-target", {"draft"}, "spec-draft"});
+        if(use("MTP_MODEL_PATH", "spec-mtp"))
+            setups.push_back({"mtp", "spec-mtp", {"mtp"}, ""});
+        return setups;
+    }
+
+    ErrorCode load(const Setup &setup, bool speculate, int slots=1, std::optional<int> reasoningBudget=std::nullopt)
+    {
+        return loadSpeculative(speculate?setup.types:std::vector<std::string>{"none"}, slots, setup.model, setup.draft,
+            reasoningBudget);
+    }
+
+    /// A code edit: the reply repeats most of the prompt, as n-gram lookup wants.
+    CompletionRequest editRequest(const std::string &model=NOTHINK_MODEL_NAME) const
+    {
+        CompletionRequest request=LlamaReasoningBudgetTest::request(model);
+        request.max_tokens=200;
+        request.messages={{"user", "Rename the variable `total` to `paid_total` in this Python function and reply "
+            "with the whole function only:\n```python\n"+SPECULATIVE_CODE+"```"}};
+        return request;
+    }
+
+    /// The drafted and kept tokens of the last request in \p log; -1, -1 for none.
+    static std::pair<int, int> draftStats(const std::string &log)
+    {
+        static const std::regex statsRe(R"(speculative decoding kept (\d+) of (\d+) drafted tokens)");
+        std::pair<int, int> stats{-1, -1};
+        for(std::sregex_iterator it(log.begin(), log.end(), statsRe), end; it!=end; ++it)
+            stats={std::stoi((*it)[2].str()), std::stoi((*it)[1].str())};
+        return stats;
+    }
+};
+
+TEST_F(LlamaSpeculativeTest, EachNgramTypeWritesWhatTheModelWritesAlone)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+
+    ASSERT_EQ(loadSpeculative({"none"}), ErrorCode::Success);
+    CompletionResponse alone;
+    ASSERT_EQ(ArbiterAI::instance().completion(editRequest(), alone), ErrorCode::Success);
+    ASSERT_NE(alone.text.find("paid_total"), std::string::npos)<<alone.text;
+
+    for(const std::string type:{"ngram_simple", "ngram_map_k", "ngram_map_k4v", "ngram_mod", "ngram_cache"})
+    {
+        LogCapture log;
+        ASSERT_EQ(loadSpeculative({type}), ErrorCode::Success)<<type;
+        CompletionResponse speculated;
+        ASSERT_EQ(ArbiterAI::instance().completion(editRequest(), speculated), ErrorCode::Success)<<type;
+        EXPECT_EQ(speculated.text, alone.text)<<type;
+        EXPECT_EQ(speculated.usage.completion_tokens, alone.usage.completion_tokens)<<type;
+
+        // the drafts were decoded and checked, and some held
+        std::pair<int, int> stats=draftStats(log.text());
+        std::cout<<type<<": kept "<<stats.second<<" of "<<stats.first<<" drafted tokens, "
+            <<alone.usage.completion_tokens<<" generated"<<std::endl;
+        EXPECT_GT(stats.first, 0)<<type;
+        EXPECT_GT(stats.second, 0)<<type;
+    }
+}
+
+TEST_F(LlamaSpeculativeTest, ADraftModelWritesWhatTheModelWritesAlone)
+{
+    if(!useModels({{"DRAFT_TARGET_MODEL_PATH", DraftTarget}, {"THINK_MODEL_PATH", Draft}}))
+        GTEST_SKIP()<<"DRAFT_TARGET_MODEL_PATH or THINK_MODEL_PATH not set or file missing";
+
+    ASSERT_EQ(loadSpeculative({"none"}, 1, DraftTarget), ErrorCode::Success);
+    CompletionResponse alone;
+    ASSERT_EQ(ArbiterAI::instance().completion(editRequest(DraftTarget), alone), ErrorCode::Success);
+
+    LogCapture log;
+    ASSERT_EQ(loadSpeculative({"draft"}, 1, DraftTarget, Draft), ErrorCode::Success);
+    EXPECT_NE(log.text().find("draft model loaded: 'speculative-draft-test'"), std::string::npos);
+    CompletionResponse speculated;
+    ASSERT_EQ(ArbiterAI::instance().completion(editRequest(DraftTarget), speculated), ErrorCode::Success);
+    EXPECT_EQ(speculated.text, alone.text);
+    EXPECT_EQ(speculated.reasoningContent, alone.reasoningContent);
+    EXPECT_EQ(speculated.usage.completion_tokens, alone.usage.completion_tokens);
+
+    std::pair<int, int> stats=draftStats(log.text());
+    std::cout<<"draft: kept "<<stats.second<<" of "<<stats.first<<" drafted tokens, "
+        <<alone.usage.completion_tokens<<" generated"<<std::endl;
+    EXPECT_GT(stats.first, 0);
+    EXPECT_GT(stats.second, 0);
+}
+
+TEST_F(LlamaSpeculativeTest, ADraftLoadPreservesTheTargetsDeviceAllocations)
+{
+    if(!useModels({{"DRAFT_TARGET_MODEL_PATH", DraftTarget}, {"THINK_MODEL_PATH", Draft}}))
+        GTEST_SKIP()<<"DRAFT_TARGET_MODEL_PATH or THINK_MODEL_PATH not set or file missing";
+
+    for(int layers:{0, 99})
+    {
+        SCOPED_TRACE("n_gpu_layers="+std::to_string(layers));
+        RuntimeOptions options;
+        options.nGpuLayers=layers;
+        options.specTypes=std::vector<std::string>{"none"};
+        ASSERT_EQ(ArbiterAI::instance().loadModel(DraftTarget, "test", 4096, &options), ErrorCode::Success);
+        std::optional<LoadedModel> alone=ModelRuntime::instance().getModelState(DraftTarget);
+        ASSERT_TRUE(alone.has_value());
+        int modelMb=alone->cpuMappedBufferMb;
+        for(const std::pair<const std::string, DeviceAllocation> &device:alone->deviceAllocations)
+            modelMb+=device.second.modelBufferMb;
+        ASSERT_GT(modelMb, 0);
+        ASSERT_EQ(ModelRuntime::instance().unloadModel(DraftTarget), ErrorCode::Success);
+
+        options.specTypes=std::vector<std::string>{"draft"};
+        options.specDraftModel=Draft;
+        options.specDraftNGpuLayers=layers;
+        ASSERT_EQ(ArbiterAI::instance().loadModel(DraftTarget, "test", 4096, &options), ErrorCode::Success);
+        std::optional<LoadedModel> withDraft=ModelRuntime::instance().getModelState(DraftTarget);
+        ASSERT_TRUE(withDraft.has_value());
+        EXPECT_EQ(withDraft->cpuMappedBufferMb, alone->cpuMappedBufferMb);
+        ASSERT_EQ(withDraft->deviceAllocations.size(), alone->deviceAllocations.size());
+        for(const std::pair<const std::string, DeviceAllocation> &device:alone->deviceAllocations)
+        {
+            ASSERT_EQ(withDraft->deviceAllocations.count(device.first), 1u)<<device.first;
+            EXPECT_EQ(withDraft->deviceAllocations.at(device.first).modelBufferMb, device.second.modelBufferMb)<<device.first;
+        }
+        ASSERT_EQ(ModelRuntime::instance().unloadModel(DraftTarget), ErrorCode::Success);
+    }
+}
+
+TEST_F(LlamaSpeculativeTest, ADraftModelOfAnotherVocabularyFailsTheLoad)
+{
+    if(!useModels({{"THINK_MODEL_PATH", DraftTarget}, {"MOE_MODEL_PATH", Draft}}))
+        GTEST_SKIP()<<"THINK_MODEL_PATH or MOE_MODEL_PATH not set or file missing";
+
+    EXPECT_EQ(loadSpeculative({"draft"}, 1, DraftTarget, Draft), ErrorCode::ModelLoadError);
+    LoadErrorDetail error=ModelRuntime::instance().getLastLoadError();
+    EXPECT_EQ(error.reason, LoadFailureReason::DraftVocabMismatch);
+    EXPECT_STREQ(loadFailureReasonToString(error.reason), "draft_vocab_mismatch");
+    EXPECT_EQ(error.summary, "The draft model 'speculative-draft-test' does not share the vocabulary of "
+        "'speculative-target-test': speculative decoding needs the same tokenizer in both");
+    EXPECT_FALSE(ModelRuntime::instance().getModelState(DraftTarget).has_value());
+
+    // without speculation the same model loads
+    EXPECT_EQ(loadSpeculative({"none"}, 1, DraftTarget), ErrorCode::Success);
+}
+
+TEST_F(LlamaSpeculativeTest, MtpWritesWhatTheModelWritesAlone)
+{
+    if(!useModels({{"MTP_MODEL_PATH", DraftTarget}}))
+        GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing";
+
+    ASSERT_EQ(loadSpeculative({"none"}, 1, DraftTarget), ErrorCode::Success);
+    CompletionResponse alone;
+    ASSERT_EQ(ArbiterAI::instance().completion(editRequest(DraftTarget), alone), ErrorCode::Success);
+
+    LogCapture log;
+    ASSERT_EQ(loadSpeculative({"mtp"}, 1, DraftTarget), ErrorCode::Success);
+    EXPECT_NE(log.text().find("load_mtp=true"), std::string::npos);
+    EXPECT_NE(log.text().find("[llama] speculative decoding: draft-mtp"), std::string::npos);
+    CompletionResponse speculated;
+    ASSERT_EQ(ArbiterAI::instance().completion(editRequest(DraftTarget), speculated), ErrorCode::Success);
+    EXPECT_EQ(speculated.text, alone.text);
+    EXPECT_EQ(speculated.reasoningContent, alone.reasoningContent);
+    EXPECT_EQ(speculated.usage.completion_tokens, alone.usage.completion_tokens);
+
+    std::pair<int, int> stats=draftStats(log.text());
+    std::cout<<"mtp: kept "<<stats.second<<" of "<<stats.first<<" drafted tokens, "
+        <<alone.usage.completion_tokens<<" generated"<<std::endl;
+    EXPECT_GT(stats.first, 0);
+    EXPECT_GT(stats.second, 0);
+}
+
+TEST_F(LlamaSpeculativeTest, MtpOnAModelWithoutMtpLayersFailsTheLoad)
+{
+    if(!useModels({{"NOTHINK_MODEL_PATH", DraftTarget}}))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+
+    EXPECT_EQ(loadSpeculative({"mtp"}, 1, DraftTarget), ErrorCode::ModelLoadError);
+    LoadErrorDetail error=ModelRuntime::instance().getLastLoadError();
+    EXPECT_EQ(error.reason, LoadFailureReason::UnsupportedOption);
+    EXPECT_EQ(error.summary, "Model 'speculative-target-test' has no MTP (multi-token prediction) layers: "
+        "speculative type mtp needs a GGUF with them");
+    EXPECT_FALSE(ModelRuntime::instance().getModelState(DraftTarget).has_value());
+}
+
+// The counts of drafted and kept tokens reach the response's usage, the
+// scheduler's job and telemetry.
+TEST_F(LlamaSpeculativeTest, TheDraftCountsReachTheResponseTheJobAndTelemetry)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadSpeculative({"ngram_cache"}), ErrorCode::Success);
+
+    LogCapture log;
+    CompletionResponse response;
+    ASSERT_EQ(ArbiterAI::instance().completion(editRequest(), response), ErrorCode::Success);
+    std::pair<int, int> logged=draftStats(log.text());
+    EXPECT_GT(logged.second, 0);
+    EXPECT_EQ(response.usage.draft_tokens, logged.first);
+    EXPECT_EQ(response.usage.draft_accepted_tokens, logged.second);
+    nlohmann::json usage=response.usage;
+    EXPECT_EQ(usage.value("draft_tokens", -1), logged.first);
+    EXPECT_EQ(usage.value("draft_accepted_tokens", -1), logged.second);
+
+    // the n-gram cache learns from each request, so the second one drafts otherwise
+    std::pair<int, int> scheduledLogged;
+    {
+        LogCapture scheduledLog;
+        std::shared_ptr<InferenceJob> job=schedule(editRequest());
+        ASSERT_EQ(job->result, ErrorCode::Success);
+        scheduledLogged=draftStats(scheduledLog.text());
+        EXPECT_GT(scheduledLogged.second, 0);
+        EXPECT_EQ(job->draftTokens, scheduledLogged.first);
+        EXPECT_EQ(job->draftAcceptedTokens, scheduledLogged.second);
+    }
+
+    std::vector<InferenceStats> history=TelemetryCollector::instance().getHistory(std::chrono::minutes(5));
+    ASSERT_EQ(history.size(), 2u);
+    EXPECT_EQ(history[0].draftTokens, logged.first);
+    EXPECT_EQ(history[0].draftAcceptedTokens, logged.second);
+    EXPECT_EQ(history[1].draftTokens, scheduledLogged.first);
+    EXPECT_EQ(history[1].draftAcceptedTokens, scheduledLogged.second);
+
+    // without speculation the counts are 0 and usage leaves them out
+    ASSERT_EQ(loadSpeculative({"none"}), ErrorCode::Success);
+    ASSERT_EQ(ArbiterAI::instance().completion(editRequest(), response), ErrorCode::Success);
+    EXPECT_EQ(response.usage.draft_tokens, 0);
+    EXPECT_FALSE(nlohmann::json(response.usage).contains("draft_tokens"));
+}
+
+// speculative.n_max and speculative.n_min of a request bound its drafts; the
+// output stays the model's own.
+TEST_F(LlamaSpeculativeTest, ARequestsNMaxAndNMinBoundItsDrafts)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadSpeculative({"ngram_cache"}), ErrorCode::Success);
+
+    CompletionResponse unbounded;
+    ASSERT_EQ(ArbiterAI::instance().completion(editRequest(), unbounded), ErrorCode::Success);
+    // ngram_cache drafts up to 8 tokens a step: more than one per generated token
+    ASSERT_GT(unbounded.usage.draft_tokens, unbounded.usage.completion_tokens);
+
+    CompletionRequest one=editRequest();
+    one.speculative_n_max=1;
+    CompletionResponse capped;
+    ASSERT_EQ(ArbiterAI::instance().completion(one, capped), ErrorCode::Success);
+    EXPECT_EQ(capped.text, unbounded.text);
+    EXPECT_GT(capped.usage.draft_tokens, 0);
+    EXPECT_LE(capped.usage.draft_tokens, capped.usage.completion_tokens);
+
+    CompletionRequest none=editRequest();
+    none.speculative_n_max=0;
+    CompletionResponse off;
+    ASSERT_EQ(ArbiterAI::instance().completion(none, off), ErrorCode::Success);
+    EXPECT_EQ(off.text, unbounded.text);
+    EXPECT_EQ(off.usage.draft_tokens, 0);
+
+    CompletionRequest longer=editRequest();
+    longer.speculative_n_min=9;
+    CompletionResponse dropped;
+    ASSERT_EQ(ArbiterAI::instance().completion(longer, dropped), ErrorCode::Success);
+    EXPECT_EQ(dropped.text, unbounded.text);
+    EXPECT_EQ(dropped.usage.draft_tokens, 0);
+}
+
+// Four requests at once on four slots: each speculates, and with n-gram each
+// writes what the model writes alone. The draft and mtp setups' Qwen3 models
+// are only held to speculating on every slot: on Vulkan their greedy text
+// changes with the batch's size without any speculation (ten requests at once
+// without it: 0 and 1 of 10 replies are the text alone, Qwen2.5's 10 of 10),
+// so their text is counted, not compared.
+TEST_F(LlamaSpeculativeTest, OnFourSlotsEachRequestWritesWhatTheModelWritesAlone)
+{
+    std::vector<Setup> setups=availableSetups();
+    if(setups.empty())
+        GTEST_SKIP()<<"none of NOTHINK_MODEL_PATH, DRAFT_TARGET_MODEL_PATH+THINK_MODEL_PATH, MTP_MODEL_PATH set";
+
+    for(const Setup &setup:setups)
+    {
+        ASSERT_EQ(load(setup, false, 4), ErrorCode::Success)<<setup.name;
+        CompletionResponse alone;
+        ASSERT_EQ(ArbiterAI::instance().completion(editRequest(setup.model), alone), ErrorCode::Success)<<setup.name;
+
+        ASSERT_EQ(load(setup, true, 4), ErrorCode::Success)<<setup.name;
+        std::vector<CompletionResponse> responses(4);
+        std::vector<ErrorCode> results(4, ErrorCode::Success);
+        std::vector<std::thread> threads;
+        for(size_t i=0; i<responses.size(); ++i)
+        {
+            threads.emplace_back([&, i]()
+            {
+                results[i]=ArbiterAI::instance().completion(editRequest(setup.model), responses[i]);
+            });
+        }
+        for(std::thread &thread:threads)
+            thread.join();
+
+        const bool heldToAlone=setup.name=="ngram_cache";
+        int same=0;
+        for(size_t i=0; i<responses.size(); ++i)
+        {
+            ASSERT_EQ(results[i], ErrorCode::Success)<<setup.name<<" #"<<i;
+            EXPECT_FALSE(responses[i].text.empty()&&responses[i].reasoningContent.empty())<<setup.name<<" #"<<i;
+            EXPECT_GT(responses[i].usage.draft_accepted_tokens, 0)<<setup.name<<" #"<<i;
+            if(heldToAlone)
+            {
+                EXPECT_EQ(responses[i].text, alone.text)<<setup.name<<" #"<<i;
+                EXPECT_EQ(responses[i].reasoningContent, alone.reasoningContent)<<setup.name<<" #"<<i;
+            }
+            same+=responses[i].text==alone.text&&responses[i].reasoningContent==alone.reasoningContent?1:0;
+        }
+        std::cout<<setup.name<<" on 4 slots: kept "<<responses[0].usage.draft_accepted_tokens<<" of "
+            <<responses[0].usage.draft_tokens<<" drafted tokens (first request); "<<same
+            <<" of 4 replies are the text alone"<<std::endl;
+    }
+}
+
+// A json_schema's grammar constrains the drafts' verification as it does the
+// model alone: the reply is the same, and valid JSON of the schema.
+TEST_F(LlamaSpeculativeTest, WithAJsonSchemaEachSetupWritesWhatTheModelWritesAlone)
+{
+    std::vector<Setup> setups=availableSetups();
+    if(setups.empty())
+        GTEST_SKIP()<<"none of NOTHINK_MODEL_PATH, DRAFT_TARGET_MODEL_PATH+THINK_MODEL_PATH, MTP_MODEL_PATH set";
+
+    const nlohmann::json schema={
+        {"type", "object"},
+        {"properties", {{"function", {{"type", "string"}}}, {"renamed", {{"type", "array"}, {"items", {{"type", "string"}}}}}}},
+        {"required", {"function", "renamed"}}
+    };
+    for(const Setup &setup:setups)
+    {
+        CompletionRequest request=editRequest(setup.model);
+        request.messages={{"user", "Rename the variable `total` to `paid_total` in this Python function. Reply with JSON: "
+            "\"function\" is the whole new function, \"renamed\" the names you changed.\n```python\n"+SPECULATIVE_CODE+"```"}};
+        request.json_schema=schema;
+        request.max_tokens=400;
+
+        // without reasoning, so the tokens go to the JSON
+        ASSERT_EQ(load(setup, false, 1, 0), ErrorCode::Success)<<setup.name;
+        CompletionResponse alone;
+        ASSERT_EQ(ArbiterAI::instance().completion(request, alone), ErrorCode::Success)<<setup.name;
+
+        ASSERT_EQ(load(setup, true, 1, 0), ErrorCode::Success)<<setup.name;
+        CompletionResponse speculated;
+        ASSERT_EQ(ArbiterAI::instance().completion(request, speculated), ErrorCode::Success)<<setup.name;
+        EXPECT_EQ(speculated.text, alone.text)<<setup.name;
+        EXPECT_GT(speculated.usage.draft_accepted_tokens, 0)<<setup.name;
+        std::cout<<setup.name<<" with a json_schema: kept "<<speculated.usage.draft_accepted_tokens<<" of "
+            <<speculated.usage.draft_tokens<<" drafted tokens"<<std::endl;
+
+        nlohmann::json reply=nlohmann::json::parse(speculated.text, nullptr, false);
+        ASSERT_FALSE(reply.is_discarded())<<setup.name<<": "<<speculated.text<<" REASONING "<<speculated.reasoningContent<<" FINISH "<<speculated.finishReason;
+        EXPECT_TRUE(reply.contains("function")&&reply["function"].is_string())<<setup.name<<": "<<speculated.text;
+        EXPECT_TRUE(reply.contains("renamed")&&reply["renamed"].is_array())<<setup.name<<": "<<speculated.text;
+    }
+}
+
+// Generation tok/s with and without speculation on the code-edit prompt: the
+// median of 3 runs after a warm-up, from telemetry. A measurement, not a check:
+// it runs only when SPECULATIVE_BENCH names the setups ("all", or a comma list
+// of ngram_simple, ngram_map_k, ngram_map_k4v, ngram_mod, ngram_cache, draft,
+// mtp), one per `mm run --lock gpu` for a quiet GPU.
+TEST_F(LlamaSpeculativeTest, BenchGenerationSpeedWithAndWithoutSpeculation)
+{
+    const char *only=std::getenv("SPECULATIVE_BENCH");
+    if(!only)
+        GTEST_SKIP()<<"SPECULATIVE_BENCH not set";
+    std::vector<Setup> setups;
+    for(const Setup &setup:availableSetups())
+    {
+        if(setup.name!="ngram_cache")
+        {
+            setups.push_back(setup);
+            continue;
+        }
+        for(const char *type:{"ngram_simple", "ngram_map_k", "ngram_map_k4v", "ngram_mod", "ngram_cache"})
+            setups.push_back({type, setup.model, {type}, ""});
+    }
+    const std::string wanted=std::string(",")+only+",";
+    auto speed=[this](const Setup &setup, CompletionResponse &last)
+    {
+        std::vector<double> runs;
+        for(int i=0; i<4; ++i)
+        {
+            EXPECT_EQ(ArbiterAI::instance().completion(editRequest(setup.model), last), ErrorCode::Success);
+            if(i>0)
+                runs.push_back(TelemetryCollector::instance().getHistory(std::chrono::minutes(60)).back().generationTokensPerSecond);
+        }
+        std::sort(runs.begin(), runs.end());
+        return runs[runs.size()/2];
+    };
+    int measured=0;
+    for(const Setup &setup:setups)
+    {
+        if(wanted!=",all,"&&wanted.find(","+setup.name+",")==std::string::npos)
+            continue;
+        ASSERT_EQ(load(setup, false), ErrorCode::Success)<<setup.name;
+        CompletionResponse alone;
+        const double without=speed(setup, alone);
+        ASSERT_EQ(load(setup, true), ErrorCode::Success)<<setup.name;
+        CompletionResponse speculated;
+        const double with=speed(setup, speculated);
+        ++measured;
+        std::cout<<"BENCH "<<setup.name<<" ("<<setup.model<<(setup.draft.empty()?"":" drafted by "+setup.draft)<<"): "
+            <<std::fixed<<std::setprecision(1)<<without<<" tok/s without, "<<with<<" tok/s with ("
+            <<std::setprecision(2)<<(without>0.0?with/without:0.0)<<"x); kept "<<speculated.usage.draft_accepted_tokens
+            <<" of "<<speculated.usage.draft_tokens<<" drafted; "<<speculated.usage.completion_tokens<<" tokens; same text: "
+            <<(speculated.text==alone.text&&speculated.reasoningContent==alone.reasoningContent?"yes":"no")<<std::endl;
+    }
+    if(measured==0)
+        GTEST_SKIP()<<"no setup of SPECULATIVE_BENCH='"<<only<<"' has its model";
 }
 
 } // namespace arbiterAI

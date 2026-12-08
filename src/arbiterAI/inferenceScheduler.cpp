@@ -5,6 +5,7 @@
 #include "arbiterAI/hardwareDetector.h"
 #include "arbiterAI/telemetryCollector.h"
 #include "arbiterAI/providers/llama.h"
+#include "arbiterAI/slotEngine.h"
 
 #include <llama.h>
 #include <spdlog/spdlog.h>
@@ -16,13 +17,13 @@ namespace arbiterAI
 
 // ── TokenChannel ──────────────────────────────────────────────
 
-void TokenChannel::push(const std::string &token)
+void TokenChannel::push(const ChatDelta &delta)
 {
     if(m_cancelled.load()) return;
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_tokens.push(token);
+        m_tokens.push(delta);
     }
     m_cv.notify_one();
 }
@@ -32,12 +33,12 @@ void TokenChannel::finish(ErrorCode result)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_result=result;
+        m_done.store(true);
     }
-    m_done.store(true);
     m_cv.notify_all();
 }
 
-bool TokenChannel::pop(std::string &token, std::chrono::milliseconds timeout)
+bool TokenChannel::pop(ChatDelta &delta, std::chrono::milliseconds timeout)
 {
     std::unique_lock<std::mutex> lock(m_mutex);
 
@@ -58,7 +59,7 @@ bool TokenChannel::pop(std::string &token, std::chrono::milliseconds timeout)
 
     if(!m_tokens.empty())
     {
-        token=std::move(m_tokens.front());
+        delta=std::move(m_tokens.front());
         m_tokens.pop();
         return true;
     }
@@ -79,7 +80,10 @@ ErrorCode TokenChannel::getResult() const
 
 void TokenChannel::cancel()
 {
-    m_cancelled.store(true);
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_cancelled.store(true);
+    }
     m_cv.notify_all();
 }
 
@@ -116,7 +120,7 @@ void InferenceScheduler::initialize(const std::vector<int> &gpuIndices)
     {
         auto q=std::make_unique<AcceleratorQueue>();
         q->gpuIndex=idx;
-        q->running.store(true);
+        q->running=true;
 
         auto gpus=HardwareDetector::instance().getGpus();
         for(const GpuInfo &gpu:gpus)
@@ -138,7 +142,7 @@ void InferenceScheduler::initialize(const std::vector<int> &gpuIndices)
         auto q=std::make_unique<AcceleratorQueue>();
         q->gpuIndex=-1;
         q->deviceName="CPU";
-        q->running.store(true);
+        q->running=true;
         spdlog::info("[scheduler] no GPUs specified, using single CPU accelerator queue");
         m_accelerators.push_back(std::move(q));
     }
@@ -163,22 +167,35 @@ void InferenceScheduler::shutdown()
     if(!m_running.load()) return;
 
     spdlog::info("[scheduler] shutting down");
-    m_running.store(false);
 
-    // Wake tokenizer
-    m_tokenizerCv.notify_all();
-
-    // Wake all accelerators
-    for(auto &q:m_accelerators)
+    // the stop flags are set under the mutex their threads wait under, so
+    // a thread between its check and its wait cannot miss the wake (#915)
     {
-        q->running.store(false);
-        q->cv.notify_all();
+        std::lock_guard<std::mutex> lock(m_tokenizerMutex);
+        m_running.store(false);
     }
-
-    // Join threads
+    m_tokenizerCv.notify_all();
     if(m_tokenizerThread.joinable())
         m_tokenizerThread.join();
 
+    std::deque<std::shared_ptr<InferenceJob>> untokenized;
+    {
+        std::lock_guard<std::mutex> lock(m_tokenizerMutex);
+        untokenized.swap(m_tokenizerQueue);
+    }
+    for(const std::shared_ptr<InferenceJob> &job:untokenized)
+        finishJob(job, ErrorCode::Cancelled);
+
+    // the tokenizer hands nothing over now: each accelerator cancels its
+    // jobs and exits once their engines ended them
+    for(auto &q:m_accelerators)
+    {
+        {
+            std::lock_guard<std::mutex> lock(q->mutex);
+            q->running=false;
+        }
+        q->cv.notify_all();
+    }
     for(auto &q:m_accelerators)
     {
         if(q->workerThread.joinable())
@@ -272,8 +289,7 @@ int InferenceScheduler::getTotalQueueDepth() const
     for(const auto &q:m_accelerators)
     {
         std::lock_guard<std::mutex> lock(q->mutex);
-        total+=static_cast<int>(q->jobs.size());
-        if(q->activeJob) total++;
+        total+=static_cast<int>(q->jobs.size()+q->handed.size());
     }
     return total;
 }
@@ -285,9 +301,7 @@ int InferenceScheduler::getQueueDepth(int gpuIndex) const
         if(q->gpuIndex==gpuIndex)
         {
             std::lock_guard<std::mutex> lock(q->mutex);
-            int depth=static_cast<int>(q->jobs.size());
-            if(q->activeJob) depth++;
-            return depth;
+            return static_cast<int>(q->jobs.size()+q->handed.size());
         }
     }
     return 0;
@@ -339,6 +353,19 @@ std::vector<JobSnapshot> InferenceScheduler::getActiveJobs() const
         result.push_back(snap);
     }
     return result;
+}
+
+/// The handed jobs still waiting for a slot are 1, 2, ... in order.
+static void updateQueuePositions(AcceleratorQueue &queue)
+{
+    int pos=1;
+    for(HandedJob &handed:queue.handed)
+    {
+        if(handed.job->stage.load()==InferenceStage::WaitingAccelerator)
+            handed.job->queuePosition.store(pos++);
+    }
+    for(std::shared_ptr<InferenceJob> &queued:queue.jobs)
+        queued->queuePosition.store(pos++);
 }
 
 // ── Tokenizer Thread ──────────────────────────────────────────
@@ -409,31 +436,21 @@ void InferenceScheduler::tokenizerLoop()
 
         // Tokenize — this only reads llama_model/vocab (thread-safe, no context needed)
         Llama llamaProvider;
-        job->reasoningBudget=Llama::reasoningBudgetFor(job->request, *modelInfo);
-        ErrorCode tokenizeResult;
-
+        job->reasoningBudget=runtime.getActiveOptions(job->request.model).reasoningBudget;
+        ErrorCode tokenizeResult=ErrorCode::Success;
         if(hasImageContent(job->request.messages))
         {
-            mtmd_context *mtmdCtx=runtime.getMtmdContext(job->request.model);
-            if(!mtmdCtx)
-            {
-                spdlog::warn("[scheduler:tokenizer] job {} carries images but model '{}' has no projector loaded",
-                    job->id, job->request.model);
-                job->errorDetail="model '"+job->request.model+"' does not accept image input";
-                finishJob(job, ErrorCode::InvalidRequest);
-                continue;
-            }
-
             tokenizeResult=llamaProvider.tokenizeMultimodalPrompt(
-                llamaModel, mtmdCtx, job->request, *modelInfo, job->reasoningBudget,
-                job->multimodal, job->tokens, job->formattedPrompt,
-                &job->chatPrompt);
+                llamaModel, runtime.getMtmdContext(job->request.model), job->request, *modelInfo,
+                job->reasoningBudget, job->multimodal, job->formattedPrompt, &job->chatSession);
+            if(tokenizeResult==ErrorCode::Success)
+                job->tokens=job->multimodal.textTokens();
         }
         else
         {
             tokenizeResult=llamaProvider.tokenizePrompt(
                 llamaModel, job->request, *modelInfo, job->reasoningBudget, job->tokens, job->formattedPrompt,
-                &job->chatPrompt);
+                &job->chatSession);
         }
 
         if(tokenizeResult!=ErrorCode::Success)
@@ -459,14 +476,7 @@ void InferenceScheduler::tokenizerLoop()
         {
             std::lock_guard<std::mutex> lock(accel.mutex);
             accel.jobs.push_back(job);
-
-            // Update queue positions
-            int pos=1;
-            if(accel.activeJob) pos++;
-            for(auto &queued:accel.jobs)
-            {
-                queued->queuePosition.store(pos++);
-            }
+            updateQueuePositions(accel);
         }
         accel.cv.notify_one();
     }
@@ -481,208 +491,263 @@ void InferenceScheduler::acceleratorLoop(AcceleratorQueue &queue)
     spdlog::info("[scheduler:accel:{}] thread started (device='{}')",
         queue.gpuIndex, queue.deviceName);
 
-    while(queue.running.load())
+    bool cancelledHanded=false;
+    std::unique_lock<std::mutex> lock(queue.mutex);
+    for(;;)
     {
-        std::shared_ptr<InferenceJob> job;
-
+        queue.cv.wait(lock, [&queue, &cancelledHanded]()
         {
-            std::unique_lock<std::mutex> lock(queue.mutex);
-            queue.cv.wait(lock, [&queue]()
-            {
-                return !queue.jobs.empty()||!queue.running.load();
-            });
+            return !queue.jobs.empty()||!queue.ended.empty()
+                ||(!queue.running&&(!cancelledHanded||queue.handed.empty()));
+        });
 
-            if(!queue.running.load()) break;
-            if(queue.jobs.empty()) continue;
+        const bool stopping=!queue.running;
+        if(stopping&&queue.jobs.empty()&&queue.ended.empty()&&queue.handed.empty())
+            break;
 
-            job=queue.jobs.front();
-            queue.jobs.pop_front();
-            queue.activeJob=job;
+        std::vector<std::pair<uint64_t, ErrorCode>> ended;
+        ended.swap(queue.ended);
+        std::deque<std::shared_ptr<InferenceJob>> jobs;
+        jobs.swap(queue.jobs);
+        if(stopping&&!cancelledHanded)
+        {
+            // the engines end the handed jobs at their next step
+            for(HandedJob &handed:queue.handed)
+                handed.job->cancelled.store(true);
+            cancelledHanded=true;
+        }
+        lock.unlock();
 
-            // Update queue positions for remaining jobs
-            int pos=1;
-            for(auto &queued:queue.jobs)
-            {
-                queued->queuePosition.store(pos++);
-            }
+        for(const std::pair<uint64_t, ErrorCode> &end:ended)
+            completeHanded(queue, end.first, end.second);
+        for(const std::shared_ptr<InferenceJob> &job:jobs)
+        {
+            if(stopping)
+                finishJob(job, ErrorCode::Cancelled);
+            else
+                handOff(queue, job);
         }
 
-        if(job->cancelled.load())
-        {
-            finishJob(job, ErrorCode::Cancelled);
-            std::lock_guard<std::mutex> lock(queue.mutex);
-            queue.activeJob=nullptr;
-            continue;
-        }
-
-        if(!ComputeGate::instance().waitOpen([&job, &queue]() { return job->cancelled.load()||!queue.running.load(); }))
-        {
-            finishJob(job, ErrorCode::Cancelled);
-            std::lock_guard<std::mutex> lock(queue.mutex);
-            queue.activeJob=nullptr;
-            continue;
-        }
-
-        job->stage.store(InferenceStage::Inferring);
-        job->inferenceStartTime=std::chrono::steady_clock::now();
-        job->queuePosition.store(0);
-
-        spdlog::info("[scheduler:accel:{}] starting inference for job {} (model='{}', {} prompt tokens)",
-            queue.gpuIndex, job->id, job->request.model, job->tokens.size());
-
-        // Acquire inference lock and run
-        ModelRuntime &runtime=ModelRuntime::instance();
-
-        llama_model *llamaModel=runtime.getLlamaModel(job->request.model);
-        llama_context *llamaCtx=runtime.getLlamaContext(job->request.model);
-
-        if(!llamaModel||!llamaCtx)
-        {
-            spdlog::error("[scheduler:accel:{}] model handles not available for job {}",
-                queue.gpuIndex, job->id);
-            finishJob(job, ErrorCode::ModelNotLoaded);
-
-            std::lock_guard<std::mutex> lock(queue.mutex);
-            queue.activeJob=nullptr;
-            continue;
-        }
-
-        std::optional<ModelInfo> modelInfo=runtime.getLoadedModelInfo(job->request.model);
-        if(!modelInfo)
-        {
-            finishJob(job, ErrorCode::ModelNotFound);
-
-            std::lock_guard<std::mutex> lock(queue.mutex);
-            queue.activeJob=nullptr;
-            continue;
-        }
-
-        // Lock the inference mutex (one inference at a time per context)
-        runtime.beginInference(job->request.model);
-        std::lock_guard<std::timed_mutex> inferenceLock(runtime.getInferenceMutex());
-
-        // Check for cancellation after acquiring lock
-        if(job->cancelled.load())
-        {
-            runtime.endInference(job->request.model);
-            finishJob(job, ErrorCode::Cancelled);
-            std::lock_guard<std::mutex> lock(queue.mutex);
-            queue.activeJob=nullptr;
-            continue;
-        }
-
-        // Build stream callback that pushes to channel
-        std::function<void(const std::string &)> streamCallback=nullptr;
-        if(job->streaming&&job->channel)
-        {
-            streamCallback=[&job](const std::string &token)
-            {
-                if(job->channel->isCancelled()) return;
-                job->channel->push(token);
-                job->completionTokens.fetch_add(1);
-            };
-        }
-
-        // Abort callback — checks if the job was cancelled by client disconnect.
-        // Also the pause point: while the compute gate is closed generation
-        // waits here between batches/tokens with the KV cache intact.
-        auto abortCheck=[&job, &queue]() -> bool
-        {
-            if(!ComputeGate::instance().waitOpen([&job, &queue]() { return job->cancelled.load()||!queue.running.load(); }))
-                return true;
-            return job->cancelled.load();
-        };
-
-        // Run inference with pre-tokenized prompt
-        int completionTokens=0;
-
-        Llama llamaProvider;
-        ErrorCode code=llamaProvider.runInferenceWithTokens(
-            llamaModel, llamaCtx, job->request, *modelInfo,
-            job->tokens, job->reasoningBudget, job->resultText,
-            job->promptTokens, completionTokens,
-            job->promptTimeMs, job->generationTimeMs,
-            streamCallback, abortCheck,
-            job->multimodal.valid()?&job->multimodal:nullptr,
-            job->chatPrompt.get());
-
-        runtime.endInference(job->request.model);
-        job->completionTokens.store(completionTokens);
-
-        if(code!=ErrorCode::Success)
-        {
-            job->errorDetail=llamaProvider.lastErrorDetail();
-        }
-
-        auto endTime=std::chrono::steady_clock::now();
-        double totalTimeMs=std::chrono::duration<double, std::milli>(
-            endTime-job->inferenceStartTime).count();
-
-        finishJob(job, code);
-
-        // Record telemetry
-        if(code==ErrorCode::Success)
-        {
-            spdlog::info("[scheduler:accel:{}] job {} complete: prompt={} ({:.1f}ms), gen={} ({:.1f}ms), total={:.1f}ms",
-                queue.gpuIndex, job->id, job->promptTokens, job->promptTimeMs,
-                completionTokens, job->generationTimeMs, totalTimeMs);
-
-            std::optional<LoadedModel> state=runtime.getModelState(job->request.model);
-
-            InferenceStats stats;
-            stats.jobId=job->id;
-            stats.cancelled=false;
-            stats.model=job->request.model;
-            stats.variant=state?state->variant:"";
-            stats.promptTokens=job->promptTokens;
-            stats.completionTokens=completionTokens;
-            stats.totalTimeMs=totalTimeMs;
-            stats.promptTimeMs=job->promptTimeMs;
-            stats.generationTimeMs=job->generationTimeMs;
-            stats.latencyMs=std::chrono::duration<double, std::milli>(job->inferenceStartTime-job->submitTime).count();
-            stats.tokensPerSecond=totalTimeMs>0.0?(completionTokens/(totalTimeMs/1000.0)):0.0;
-            stats.promptTokensPerSecond=job->promptTimeMs>0.0?(job->promptTokens/(job->promptTimeMs/1000.0)):0.0;
-            stats.generationTokensPerSecond=job->generationTimeMs>0.0?(completionTokens/(job->generationTimeMs/1000.0)):0.0;
-            stats.timestamp=std::chrono::system_clock::now();
-            TelemetryCollector::instance().recordInference(stats);
-        }
-        else if(code==ErrorCode::Cancelled)
-        {
-            spdlog::info("[scheduler:accel:{}] job {} cancelled after {} gen tokens ({:.1f}ms)",
-                queue.gpuIndex, job->id, completionTokens, totalTimeMs);
-
-            std::optional<LoadedModel> state=runtime.getModelState(job->request.model);
-
-            InferenceStats stats;
-            stats.jobId=job->id;
-            stats.cancelled=true;
-            stats.model=job->request.model;
-            stats.variant=state?state->variant:"";
-            stats.promptTokens=job->promptTokens;
-            stats.completionTokens=completionTokens;
-            stats.totalTimeMs=totalTimeMs;
-            stats.promptTimeMs=job->promptTimeMs;
-            stats.generationTimeMs=job->generationTimeMs;
-            stats.latencyMs=std::chrono::duration<double, std::milli>(job->inferenceStartTime-job->submitTime).count();
-            stats.tokensPerSecond=0.0;
-            stats.promptTokensPerSecond=0.0;
-            stats.generationTokensPerSecond=0.0;
-            stats.timestamp=std::chrono::system_clock::now();
-            TelemetryCollector::instance().recordInference(stats);
-        }
-        else
-        {
-            spdlog::error("[scheduler:accel:{}] job {} failed (error={})",
-                queue.gpuIndex, job->id, static_cast<int>(code));
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(queue.mutex);
-            queue.activeJob=nullptr;
-        }
+        lock.lock();
     }
 
     spdlog::info("[scheduler:accel:{}] thread exiting", queue.gpuIndex);
+}
+
+void InferenceScheduler::handOff(AcceleratorQueue &queue, const std::shared_ptr<InferenceJob> &job)
+{
+    if(job->cancelled.load())
+    {
+        finishJob(job, ErrorCode::Cancelled);
+        return;
+    }
+
+    ModelRuntime &runtime=ModelRuntime::instance();
+    std::shared_ptr<SlotEngine> engine=runtime.getSlotEngine(job->request.model);
+    if(!engine)
+    {
+        spdlog::error("[scheduler:accel:{}] model handles not available for job {}",
+            queue.gpuIndex, job->id);
+        finishJob(job, ErrorCode::ModelNotLoaded);
+        return;
+    }
+
+    std::optional<ModelInfo> modelInfo=runtime.getLoadedModelInfo(job->request.model);
+    if(!modelInfo)
+    {
+        finishJob(job, ErrorCode::ModelNotFound);
+        return;
+    }
+
+    if(job->multimodal.valid()&&runtime.getMtmdContext(job->request.model)!=job->multimodal.context())
+    {
+        // the model was reloaded after the images were tokenized
+        job->errorDetail="model '"+job->request.model+"' was reloaded while the request waited; send it again";
+        finishJob(job, ErrorCode::ModelNotLoaded);
+        return;
+    }
+
+    // the job outlives its generation: it stays in queue.handed until it ended
+    InferenceJob *raw=job.get();
+    std::function<void(const ChatDelta &)> deltaCallback=nullptr;
+    if(job->streaming&&job->channel)
+    {
+        deltaCallback=[raw](const ChatDelta &delta)
+        {
+            if(raw->channel->isCancelled()) return;
+            raw->channel->push(delta);
+            raw->completionTokens.fetch_add(1);
+        };
+    }
+
+    // Abort callback — checks if the job was cancelled by client disconnect
+    std::function<bool()> abortCheck=[raw]() -> bool
+    {
+        return raw->cancelled.load();
+    };
+
+    Llama llamaProvider;
+    std::shared_ptr<LlamaGeneration> generation;
+    ErrorCode code=llamaProvider.prepareGeneration(*engine, job->request, *modelInfo,
+        job->tokens, job->reasoningBudget, job->chatSession.get(), job->resultText,
+        deltaCallback, abortCheck, job->multimodal.valid()?&job->multimodal:nullptr, generation);
+    if(code!=ErrorCode::Success)
+    {
+        job->errorDetail=llamaProvider.lastErrorDetail();
+        finishJob(job, code);
+        return;
+    }
+
+    generation->jobId=job->id;
+    const int gpuIndex=queue.gpuIndex;
+    generation->onStart=[raw, gpuIndex]()
+    {
+        if(!raw->cancelled.load())
+            raw->stage.store(InferenceStage::Inferring);
+        raw->inferenceStartTime=std::chrono::steady_clock::now();
+        raw->queuePosition.store(0);
+        spdlog::info("[scheduler:accel:{}] starting inference for job {} (model='{}', {} prompt tokens)",
+            gpuIndex, raw->id, raw->request.model, raw->tokens.size());
+    };
+    const uint64_t jobId=job->id;
+    AcceleratorQueue *target=&queue;
+    generation->onFinish=[target, jobId](ErrorCode result)
+    {
+        // under the lock: once it is released, shutdown() may free the queue
+        std::lock_guard<std::mutex> lock(target->mutex);
+        target->ended.emplace_back(jobId, result);
+        target->cv.notify_all();
+    };
+
+    runtime.beginInference(job->request.model);
+    {
+        std::lock_guard<std::mutex> lock(queue.mutex);
+        queue.handed.push_back(HandedJob{job, generation, *modelInfo});
+        updateQueuePositions(queue);
+    }
+
+    code=engine->submit(generation);
+    if(code!=ErrorCode::Success)
+    {
+        {
+            std::lock_guard<std::mutex> lock(queue.mutex);
+            queue.handed.pop_back();
+        }
+        runtime.endInference(job->request.model);
+        job->errorDetail=generation->errorDetail;
+        finishJob(job, code);
+    }
+}
+
+void InferenceScheduler::completeHanded(AcceleratorQueue &queue, uint64_t jobId, ErrorCode code)
+{
+    HandedJob handed;
+    {
+        std::lock_guard<std::mutex> lock(queue.mutex);
+        std::vector<HandedJob>::iterator it=std::find_if(queue.handed.begin(), queue.handed.end(),
+            [jobId](const HandedJob &candidate) { return candidate.job->id==jobId; });
+        if(it==queue.handed.end())
+            return;
+        handed=std::move(*it);
+        queue.handed.erase(it);
+        updateQueuePositions(queue);
+    }
+    std::shared_ptr<InferenceJob> job=handed.job;
+    LlamaGeneration &generation=*handed.generation;
+
+    ModelRuntime &runtime=ModelRuntime::instance();
+    runtime.endInference(job->request.model);
+
+    auto endTime=std::chrono::steady_clock::now();
+    if(job->inferenceStartTime==std::chrono::steady_clock::time_point())
+        job->inferenceStartTime=endTime; // it ended before it got a slot
+
+    int completionTokens=generation.completionTokens();
+    job->promptTokens=generation.promptCells;
+    job->promptTimeMs=generation.promptTimeMs;
+    job->generationTimeMs=generation.generationTimeMs;
+    job->draftTokens=generation.draftTokens;
+    job->draftAcceptedTokens=generation.acceptedTokens;
+    job->completionTokens.store(completionTokens);
+
+    if(code!=ErrorCode::Success)
+    {
+        if(job->errorDetail.empty())
+            job->errorDetail=generation.errorDetail;
+    }
+    else
+    {
+        generation.complete(code);
+        job->finishReason=generation.finishReason();
+        job->reply=job->chatSession?job->chatSession->result():Llama::rawReply(job->resultText, handed.modelInfo);
+        if(!job->reply.toolCalls.empty())
+            job->finishReason="tool_calls";
+    }
+
+    double totalTimeMs=std::chrono::duration<double, std::milli>(
+        endTime-job->inferenceStartTime).count();
+
+    finishJob(job, code);
+
+    // Record telemetry
+    if(code==ErrorCode::Success)
+    {
+        spdlog::info("[scheduler:accel:{}] job {} complete: prompt={} ({:.1f}ms), gen={} ({:.1f}ms), total={:.1f}ms",
+            queue.gpuIndex, job->id, job->promptTokens, job->promptTimeMs,
+            completionTokens, job->generationTimeMs, totalTimeMs);
+
+        std::optional<LoadedModel> state=runtime.getModelState(job->request.model);
+
+        InferenceStats stats;
+        stats.jobId=job->id;
+        stats.cancelled=false;
+        stats.model=job->request.model;
+        stats.variant=state?state->variant:"";
+        stats.promptTokens=job->promptTokens;
+        stats.completionTokens=completionTokens;
+        stats.totalTimeMs=totalTimeMs;
+        stats.promptTimeMs=job->promptTimeMs;
+        stats.generationTimeMs=job->generationTimeMs;
+        stats.draftTokens=job->draftTokens;
+        stats.draftAcceptedTokens=job->draftAcceptedTokens;
+        stats.latencyMs=std::chrono::duration<double, std::milli>(job->inferenceStartTime-job->submitTime).count();
+        stats.tokensPerSecond=totalTimeMs>0.0?(completionTokens/(totalTimeMs/1000.0)):0.0;
+        stats.promptTokensPerSecond=job->promptTimeMs>0.0?(job->promptTokens/(job->promptTimeMs/1000.0)):0.0;
+        stats.generationTokensPerSecond=job->generationTimeMs>0.0?(completionTokens/(job->generationTimeMs/1000.0)):0.0;
+        stats.timestamp=std::chrono::system_clock::now();
+        TelemetryCollector::instance().recordInference(stats);
+    }
+    else if(code==ErrorCode::Cancelled)
+    {
+        spdlog::info("[scheduler:accel:{}] job {} cancelled after {} gen tokens ({:.1f}ms)",
+            queue.gpuIndex, job->id, completionTokens, totalTimeMs);
+
+        std::optional<LoadedModel> state=runtime.getModelState(job->request.model);
+
+        InferenceStats stats;
+        stats.jobId=job->id;
+        stats.cancelled=true;
+        stats.model=job->request.model;
+        stats.variant=state?state->variant:"";
+        stats.promptTokens=job->promptTokens;
+        stats.completionTokens=completionTokens;
+        stats.totalTimeMs=totalTimeMs;
+        stats.promptTimeMs=job->promptTimeMs;
+        stats.generationTimeMs=job->generationTimeMs;
+        stats.draftTokens=job->draftTokens;
+        stats.draftAcceptedTokens=job->draftAcceptedTokens;
+        stats.latencyMs=std::chrono::duration<double, std::milli>(job->inferenceStartTime-job->submitTime).count();
+        stats.tokensPerSecond=0.0;
+        stats.promptTokensPerSecond=0.0;
+        stats.generationTokensPerSecond=0.0;
+        stats.timestamp=std::chrono::system_clock::now();
+        TelemetryCollector::instance().recordInference(stats);
+    }
+    else
+    {
+        spdlog::error("[scheduler:accel:{}] job {} failed (error={})",
+            queue.gpuIndex, job->id, static_cast<int>(code));
+    }
 }
 
 // ── Accelerator Selection ─────────────────────────────────────
@@ -697,8 +762,7 @@ AcceleratorQueue &InferenceScheduler::selectAccelerator(const InferenceJob &job)
     for(auto &q:m_accelerators)
     {
         std::lock_guard<std::mutex> lock(q->mutex);
-        int depth=static_cast<int>(q->jobs.size());
-        if(q->activeJob) depth++;
+        int depth=static_cast<int>(q->jobs.size()+q->handed.size());
         if(depth<bestDepth)
         {
             bestDepth=depth;

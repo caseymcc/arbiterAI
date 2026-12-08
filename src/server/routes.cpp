@@ -4,10 +4,10 @@
 #include "dashboardConfig.h"
 #include "logBuffer.h"
 #include "updateRoutes.h"
+#include "chatRequest.h"
 
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/modelManager.h"
-#include "arbiterAI/thinkTags.h"
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/modelFitCalculator.h"
 #include "arbiterAI/hardwareDetector.h"
@@ -362,6 +362,8 @@ nlohmann::json buildStartupOptionJson(
         {"sort_rank", startupCompatibilitySortRank("cloud")},
         {"api_format", model.apiFormat}
     };
+    if(!model.loraAdapters.empty())
+        option["lora_adapters"]=loraAdaptersToJson(model.loraAdapters);
 
     if(model.variants.empty())
     {
@@ -826,58 +828,6 @@ std::string modelStateToString(ModelState state)
     }
 }
 
-nlohmann::json runtimeOptionsToJson(const RuntimeOptions &opts)
-{
-    nlohmann::json j=nlohmann::json::object();
-
-    if(opts.flashAttn.has_value())
-        j["flash_attn"]=opts.flashAttn.value();
-    if(opts.kvCacheTypeK.has_value())
-        j["kv_cache_type_k"]=opts.kvCacheTypeK.value();
-    if(opts.kvCacheTypeV.has_value())
-        j["kv_cache_type_v"]=opts.kvCacheTypeV.value();
-    if(opts.noMmap.has_value())
-        j["no_mmap"]=opts.noMmap.value();
-    if(opts.reasoningBudget.has_value())
-        j["reasoning_budget"]=opts.reasoningBudget.value();
-    if(opts.swaFull.has_value())
-        j["swa_full"]=opts.swaFull.value();
-    if(opts.nGpuLayers.has_value())
-        j["n_gpu_layers"]=opts.nGpuLayers.value();
-    if(opts.overrideTensor.has_value())
-        j["override_tensor"]=opts.overrideTensor.value();
-    if(opts.vulkanNoHostVisibleVram.has_value())
-        j["vulkan_no_host_visible_vram"]=opts.vulkanNoHostVisibleVram.value();
-
-    return j;
-}
-
-RuntimeOptions parseRuntimeOptions(const nlohmann::json &j)
-{
-    RuntimeOptions opts;
-
-    if(j.contains("flash_attn")&&j["flash_attn"].is_boolean())
-        opts.flashAttn=j["flash_attn"].get<bool>();
-    if(j.contains("kv_cache_type_k")&&j["kv_cache_type_k"].is_string())
-        opts.kvCacheTypeK=j["kv_cache_type_k"].get<std::string>();
-    if(j.contains("kv_cache_type_v")&&j["kv_cache_type_v"].is_string())
-        opts.kvCacheTypeV=j["kv_cache_type_v"].get<std::string>();
-    if(j.contains("no_mmap")&&j["no_mmap"].is_boolean())
-        opts.noMmap=j["no_mmap"].get<bool>();
-    if(j.contains("reasoning_budget")&&j["reasoning_budget"].is_number_integer())
-        opts.reasoningBudget=j["reasoning_budget"].get<int>();
-    if(j.contains("swa_full")&&j["swa_full"].is_boolean())
-        opts.swaFull=j["swa_full"].get<bool>();
-    if(j.contains("n_gpu_layers")&&j["n_gpu_layers"].is_number_integer())
-        opts.nGpuLayers=j["n_gpu_layers"].get<int>();
-    if(j.contains("override_tensor")&&j["override_tensor"].is_string())
-        opts.overrideTensor=j["override_tensor"].get<std::string>();
-    if(j.contains("vulkan_no_host_visible_vram")&&j["vulkan_no_host_visible_vram"].is_boolean())
-        opts.vulkanNoHostVisibleVram=j["vulkan_no_host_visible_vram"].get<bool>();
-
-    return opts;
-}
-
 nlohmann::json loadedModelToJson(const LoadedModel &m)
 {
     nlohmann::json gpuIndices=nlohmann::json::array();
@@ -948,6 +898,35 @@ nlohmann::json loadedModelToJson(const LoadedModel &m)
         j["runtime_options"]=activeOpts;
     }
 
+    if(!m.slots.empty())
+    {
+        nlohmann::json slots=nlohmann::json::array();
+        for(const SlotStatus &slot:m.slots)
+        {
+            slots.push_back({
+                {"id", slot.id},
+                {"state", slot.state},
+                {"job_id", slot.jobId>0?nlohmann::json(slot.jobId):nlohmann::json()},
+                {"tokens_used", slot.tokens}
+            });
+        }
+        j["slots"]=slots;
+    }
+
+    if(!m.loraAdapters.empty())
+    {
+        nlohmann::json adapters=nlohmann::json::array();
+        for(size_t i=0; i<m.loraAdapters.size(); ++i)
+        {
+            adapters.push_back({
+                {"id", static_cast<int>(i)},
+                {"name", m.loraAdapters[i].name},
+                {"scale", m.loraAdapters[i].scale}
+            });
+        }
+        j["lora_adapters"]=adapters;
+    }
+
     return j;
 }
 
@@ -967,6 +946,8 @@ nlohmann::json inferenceStatsToJson(const InferenceStats &s)
         {"total_time_ms", s.totalTimeMs},
         {"prompt_time_ms", s.promptTimeMs},
         {"generation_time_ms", s.generationTimeMs},
+        {"draft_tokens", s.draftTokens},
+        {"draft_accepted_tokens", s.draftAcceptedTokens},
         // Modality-aware fields (non-token engines). Clients group by
         // (model, variant, hardware) to benchmark/normalize STT/image speed.
         {"modality", s.modality},
@@ -978,6 +959,27 @@ nlohmann::json inferenceStatsToJson(const InferenceStats &s)
         {"steps_per_second", s.stepsPerSecond},
         {"cost", s.cost}
     };
+}
+
+/// llama-server's timings object of a finished job of a local model; draft_n
+/// and draft_n_accepted when it speculated
+nlohmann::json jobTimingsJson(const InferenceJob &job)
+{
+    const int predicted=job.completionTokens.load();
+    nlohmann::json j={
+        {"prompt_n", job.promptTokens},
+        {"prompt_ms", job.promptTimeMs},
+        {"prompt_per_second", job.promptTimeMs>0.0?job.promptTokens/(job.promptTimeMs/1000.0):0.0},
+        {"predicted_n", predicted},
+        {"predicted_ms", job.generationTimeMs},
+        {"predicted_per_second", job.generationTimeMs>0.0?predicted/(job.generationTimeMs/1000.0):0.0}
+    };
+    if(job.draftTokens>0)
+    {
+        j["draft_n"]=job.draftTokens;
+        j["draft_n_accepted"]=job.draftAcceptedTokens;
+    }
+    return j;
 }
 
 nlohmann::json swapEventToJson(const SwapEvent &e)
@@ -1439,17 +1441,6 @@ private:
     bool m_hasToolCall=false;
 };
 
-/// Check if a model wraps its reasoning in <think> tags.
-bool isThinkTagFormat(const std::string &modelName)
-{
-    ModelInfo info;
-    if(ArbiterAI::instance().getModelInfo(modelName, info)==ErrorCode::Success)
-    {
-        return info.apiFormat=="think_tags";
-    }
-    return false;
-}
-
 /// Check if a model uses harmony API format.
 bool isHarmonyFormat(const std::string &modelName)
 {
@@ -1572,6 +1563,8 @@ void registerRoutes(httplib::Server &server)
     server.Post(R"(/api/models/([^/]+)/download)", handleDownloadModel);
     server.Get(R"(/api/models/([^/]+)/download)", handleGetDownloadStatus);
     server.Delete(R"(/api/models/([^/]+)/download)", handleCancelDownload);
+    server.Get(R"(/api/models/([^/]+)/lora)", handleGetLora);
+    server.Post(R"(/api/models/([^/]+)/lora)", handleSetLora);
 
     // Model config injection
     server.Post("/api/models/config", handleAddModelConfig);
@@ -1659,6 +1652,17 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
         auto [baseName, requestedVariant]=parseModelVariant(arbiterRequest.model);
         arbiterRequest.model=baseName;
 
+        // Images are checked before a variant is loaded for them
+        RequestError messagesError;
+        if(!parseChatMessages(requestJson.at("messages"), arbiterRequest.messages, messagesError)
+            || !checkImageInput(arbiterRequest.messages, baseName, messagesError))
+        {
+            res.status=400;
+            res.set_content(errorJson(messagesError.message, "invalid_request_error",
+                messagesError.param, messagesError.code).dump(), "application/json");
+            return;
+        }
+
         if(!requestedVariant.empty())
         {
             ErrorCode loadErr=ArbiterAI::instance().loadModel(baseName, requestedVariant);
@@ -1677,87 +1681,10 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
             }
         }
 
-        // Parse messages with full OpenAI message format support
-        for(const nlohmann::json &msg:requestJson.at("messages"))
-        {
-            Message m;
-            m.role=msg.at("role").get<std::string>();
-
-            // content can be null for assistant messages with tool_calls
-            // content can be a string or an array of content parts (OpenAI spec)
-            if(msg.contains("content") && !msg.at("content").is_null())
-            {
-                m.content=contentToString(msg.at("content"));
-
-                std::string partsError;
-                if(!contentToParts(msg.at("content"), m.parts, partsError))
-                {
-                    res.status=400;
-                    res.set_content(errorJson(partsError, "invalid_request_error",
-                        "messages", "invalid_content").dump(), "application/json");
-                    return;
-                }
-
-                // Text-only content needs no parts representation; the flattened
-                // string is what every text provider consumes.
-                if(!m.hasImageParts())
-                {
-                    m.parts.clear();
-                }
-            }
-
-            // tool_call_id for role="tool" messages
-            if(msg.contains("tool_call_id"))
-                m.toolCallId=msg.at("tool_call_id").get<std::string>();
-
-            // tool_calls for role="assistant" messages
-            if(msg.contains("tool_calls"))
-            {
-                std::vector<ToolCall> calls;
-                for(const nlohmann::json &tc:msg.at("tool_calls"))
-                {
-                    ToolCall call;
-                    call.id=tc.at("id").get<std::string>();
-                    call.name=tc.at("function").at("name").get<std::string>();
-                    std::string argsStr=tc.at("function").at("arguments").get<std::string>();
-                    try
-                    {
-                        call.arguments=nlohmann::json::parse(argsStr);
-                    }
-                    catch(...)
-                    {
-                        call.arguments=argsStr;
-                    }
-                    calls.push_back(std::move(call));
-                }
-                m.toolCalls=std::move(calls);
-            }
-
-            // name field
-            if(msg.contains("name"))
-                m.name=msg.at("name").get<std::string>();
-
-            arbiterRequest.messages.push_back(std::move(m));
-        }
-
-        // Reject images for models that don't declare image input, instead of
-        // silently answering from the text alone.
-        if(hasImageContent(arbiterRequest.messages))
-        {
-            std::optional<ModelInfo> imageModelInfo=ModelManager::instance().getModelInfo(baseName);
-            if(!imageModelInfo.has_value()||!imageModelInfo->supportsImageInput())
-            {
-                res.status=400;
-                res.set_content(errorJson(
-                    "Model '"+baseName+"' does not accept image input",
-                    "invalid_request_error", "messages", "unsupported_content").dump(),
-                    "application/json");
-                return;
-            }
-        }
-
         if(requestJson.contains("temperature"))
             arbiterRequest.temperature=requestJson.at("temperature").get<double>();
+        if(requestJson.contains("seed"))
+            arbiterRequest.seed=requestJson.at("seed").get<int64_t>();
 
         // Accept both max_tokens and max_completion_tokens
         if(requestJson.contains("max_tokens"))
@@ -1782,6 +1709,59 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
         // llama.cpp extension: reuse the KV cache for the common prompt prefix
         if(requestJson.contains("cache_prompt"))
             arbiterRequest.cache_prompt=requestJson.at("cache_prompt").get<bool>();
+
+        // llama-server's per-request LoRA scales: [{id, scale}]
+        if(requestJson.contains("lora"))
+        {
+            std::vector<LoraRequest> lora;
+            std::string loraError;
+            if(!parseLoraList(requestJson.at("lora"), lora, loraError))
+            {
+                res.status=400;
+                res.set_content(errorJson(loraError, "invalid_request_error", "lora", "invalid_request").dump(), "application/json");
+                return;
+            }
+            arbiterRequest.lora=lora;
+        }
+
+        // llama-server's sampling fields; logit_bias is OpenAI's map of token id to bias
+        samplingFieldsFromJson(requestJson, arbiterRequest);
+        if(arbiterRequest.logit_bias.has_value())
+        {
+            for(const std::pair<const std::string, double> &entry:*arbiterRequest.logit_bias)
+            {
+                if(entry.first.empty()||entry.first.find_first_not_of("0123456789")!=std::string::npos)
+                {
+                    res.status=400;
+                    res.set_content(errorJson("logit_bias key '"+entry.first+"' is not a token id", "invalid_request_error", "logit_bias", "invalid_request").dump(), "application/json");
+                    return;
+                }
+            }
+        }
+        // llama-server's per-request speculative fields; p_min is the drafter's load-time value
+        if(requestJson.contains("speculative.p_min"))
+        {
+            res.status=400;
+            res.set_content(errorJson("speculative.p_min cannot be set per request: llama.cpp reads it when the model loads "
+                "(runtime_options.speculative.p_min)", "invalid_request_error", "speculative.p_min", "invalid_request").dump(), "application/json");
+            return;
+        }
+        speculativeFieldsFromJson(requestJson, arbiterRequest);
+        nlohmann::json speculativeFields;
+        if(arbiterRequest.speculative_n_max.has_value())
+            speculativeFields["n_max"]=arbiterRequest.speculative_n_max.value();
+        if(arbiterRequest.speculative_n_min.has_value())
+            speculativeFields["n_min"]=arbiterRequest.speculative_n_min.value();
+        nlohmann::json samplingFields;
+        samplingFieldsToJson(samplingFields, arbiterRequest);
+        std::vector<std::string> samplingErrors;
+        if(!checkSamplingFields(samplingFields, samplingErrors)
+            ||!checkSamplingFields(speculativeFields, samplingErrors, SpeculativeGroup))
+        {
+            res.status=400;
+            res.set_content(errorJson(samplingErrors.front(), "invalid_request_error", "", "invalid_request").dump(), "application/json");
+            return;
+        }
 
         // Parse tools in OpenAI format: [{type: "function", function: {...}}]
         if(requestJson.contains("tools"))
@@ -1811,7 +1791,15 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                 arbiterRequest.tool_choice=requestJson.at("tool_choice").dump();
         }
 
-        // n, response_format, logprobs, user, seed: accepted but not used for inference
+        // structured output: OpenAI's response_format, llama-server's json_schema and grammar
+        if(requestJson.contains("response_format")&&!requestJson.at("response_format").is_null())
+            arbiterRequest.response_format=requestJson.at("response_format");
+        if(requestJson.contains("json_schema")&&!requestJson.at("json_schema").is_null())
+            arbiterRequest.json_schema=requestJson.at("json_schema");
+        if(requestJson.contains("grammar")&&!requestJson.at("grammar").is_null())
+            arbiterRequest.grammar=requestJson.at("grammar").get<std::string>();
+
+        // n, logprobs, user: accepted but not used for inference
         // (prevents client-side errors from unrecognized parameters)
     }
     catch(const nlohmann::json::exception &e)
@@ -1844,14 +1832,13 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
     }
 
     bool harmonyMode=isHarmonyFormat(arbiterRequest.model);
-    bool thinkTagMode=isThinkTagFormat(arbiterRequest.model);
     bool useScheduler=isLocalModel(arbiterRequest.model)&&InferenceScheduler::instance().isRunning();
 
     if(stream)
     {
         res.set_chunked_content_provider(
             "text/event-stream",
-            [arbiterRequest, requestId, created, includeUsage, responseModelId, harmonyMode, thinkTagMode, useScheduler](size_t, httplib::DataSink &sink)
+            [arbiterRequest, requestId, created, includeUsage, responseModelId, harmonyMode, useScheduler](size_t, httplib::DataSink &sink)
             {
                 // Send initial chunk with role
                 nlohmann::json roleChunk={
@@ -1870,55 +1857,12 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                 sink.write(roleLine.c_str(), roleLine.length());
 
                 HarmonyStreamParser harmonyParser;
-                ThinkTagStreamParser thinkParser;
-
-                // Template-derived streaming: common_chat re-parses the whole
-                // output each token (is_partial=true) and returns the message so
-                // far, so emit only what grew since the last chunk.
-                std::string rawSoFar;
-                std::string emittedContent;
-                std::string emittedReasoning;
-                std::vector<ToolCall> templateToolCalls;
-
-                auto deltaFrom=[](const std::string &now, std::string &alreadySent) -> std::string
-                {
-                    // A partial parse can revise earlier text (a tag turning out
-                    // to be something else); resend from scratch if it no longer
-                    // extends what the client already has.
-                    if(now.size()>=alreadySent.size()&&now.compare(0, alreadySent.size(), alreadySent)==0)
-                    {
-                        std::string delta=now.substr(alreadySent.size());
-                        alreadySent=now;
-                        return delta;
-                    }
-                    alreadySent=now;
-                    return now;
-                };
-
-                // Build one SSE delta chunk. Reasoning goes to reasoning_content
-                // (the DeepSeek convention) so clients can show or hide it.
-                auto makeDelta=[&](const std::string &content, const std::string &reasoning)
-                {
-                    nlohmann::json delta=nlohmann::json::object();
-                    if(!content.empty()) delta["content"]=content;
-                    if(!reasoning.empty()) delta["reasoning_content"]=reasoning;
-
-                    return nlohmann::json{
-                        {"id", requestId},
-                        {"object", "chat.completion.chunk"},
-                        {"created", created},
-                        {"model", responseModelId},
-                        {"system_fingerprint", nullptr},
-                        {"choices", {{
-                            {"index", 0},
-                            {"delta", delta},
-                            {"finish_reason", nullptr}
-                        }}}
-                    };
-                };
+                bool sawToolCall=false;
                 ErrorCode err=ErrorCode::Success;
                 int usagePromptTokens=0;
                 int usageCompletionTokens=0;
+                nlohmann::json timings;
+                std::string finishReason;
 
                 if(useScheduler)
                 {
@@ -1928,8 +1872,8 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                     // Read tokens from the channel, sending keepalive while queued
                     while(true)
                     {
-                        std::string token;
-                        bool alive=job->channel->pop(token, std::chrono::milliseconds(500));
+                        ChatDelta delta;
+                        bool alive=job->channel->pop(delta, std::chrono::milliseconds(500));
 
                         if(!alive)
                         {
@@ -1937,7 +1881,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                             break;
                         }
 
-                        if(token.empty())
+                        if(delta.empty())
                         {
                             // Timeout — send keepalive based on current stage
                             InferenceStage stage=job->stage.load();
@@ -1972,33 +1916,52 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                             continue;
                         }
 
-                        // Emit token via SSE
-                        std::string emitContent;
-                        std::string emitReasoning;
-                        if(job->chatPrompt)
+                        // Emit the delta via SSE: the chat template's parser split
+                        // reasoning from content; with api_format harmony the
+                        // content is raw and parsed here
+                        nlohmann::json deltaJson=nlohmann::json::object();
+                        if(harmonyMode)
                         {
-                            rawSoFar+=token;
-                            ChatParseResult partial=job->chatPrompt->parse(rawSoFar, true);
-                            emitContent=deltaFrom(partial.content, emittedContent);
-                            emitReasoning=deltaFrom(partial.reasoningContent, emittedReasoning);
-                            if(emitContent.empty()&&emitReasoning.empty()) continue;
-                        }
-                        else if(harmonyMode)
-                        {
-                            emitContent=harmonyParser.feed(token);
+                            std::string emitContent=harmonyParser.feed(delta.content);
                             if(emitContent.empty()) continue;
-                        }
-                        else if(thinkTagMode)
-                        {
-                            thinkParser.feed(token, emitContent, emitReasoning);
-                            if(emitContent.empty()&&emitReasoning.empty()) continue;
+                            deltaJson["content"]=emitContent;
                         }
                         else
                         {
-                            emitContent=token;
+                            if(!delta.reasoningContent.empty())
+                                deltaJson["reasoning_content"]=delta.reasoningContent;
+                            if(!delta.content.empty())
+                                deltaJson["content"]=delta.content;
+                            if(delta.toolCallIndex.has_value())
+                            {
+                                // a call's first delta names it, the later ones extend its arguments
+                                nlohmann::json call={{"index", delta.toolCallIndex.value()},
+                                    {"function", {{"arguments", delta.toolCallArguments}}}};
+                                if(!delta.toolCallId.empty())
+                                {
+                                    call["id"]=delta.toolCallId;
+                                    call["type"]="function";
+                                    call["function"]["name"]=delta.toolCallName;
+                                }
+                                deltaJson["tool_calls"]=nlohmann::json::array({call});
+                                sawToolCall=true;
+                            }
+                            if(deltaJson.empty()) continue;
                         }
 
-                        std::string line="data: "+safeDump(makeDelta(emitContent, emitReasoning))+"\n\n";
+                        nlohmann::json sseChunk={
+                            {"id", requestId},
+                            {"object", "chat.completion.chunk"},
+                            {"created", created},
+                            {"model", responseModelId},
+                            {"system_fingerprint", nullptr},
+                            {"choices", {{
+                                {"index", 0},
+                                {"delta", deltaJson},
+                                {"finish_reason", nullptr}
+                            }}}
+                        };
+                        std::string line="data: "+safeDump(sseChunk)+"\n\n";
                         if(!sink.write(line.c_str(), line.length()))
                         {
                             // Client disconnected — cancel the job
@@ -2007,34 +1970,11 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                         }
                     }
 
-                    if(job->chatPrompt&&!rawSoFar.empty())
-                    {
-                        // Re-parse complete rather than partial: a trailing tag
-                        // can only be resolved once generation has stopped.
-                        ChatParseResult finalParse=job->chatPrompt->parse(rawSoFar, false);
-                        std::string tailContent=deltaFrom(finalParse.content, emittedContent);
-                        std::string tailReasoning=deltaFrom(finalParse.reasoningContent, emittedReasoning);
-                        if(!tailContent.empty()||!tailReasoning.empty())
-                        {
-                            std::string line="data: "+safeDump(makeDelta(tailContent, tailReasoning))+"\n\n";
-                            sink.write(line.c_str(), line.length());
-                        }
-                        templateToolCalls=std::move(finalParse.toolCalls);
-                    }
-                    else if(thinkTagMode)
-                    {
-                        std::string tailContent, tailReasoning;
-                        thinkParser.flush(tailContent, tailReasoning);
-                        if(!tailContent.empty()||!tailReasoning.empty())
-                        {
-                            std::string line="data: "+safeDump(makeDelta(tailContent, tailReasoning))+"\n\n";
-                            sink.write(line.c_str(), line.length());
-                        }
-                    }
-
                     err=job->channel->getResult();
                     usagePromptTokens=job->promptTokens;
                     usageCompletionTokens=job->completionTokens.load();
+                    finishReason=job->finishReason;
+                    timings=jobTimingsJson(*job);
                 }
                 else
                 {
@@ -2044,23 +1984,29 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                         if(chunk.empty()) return;
 
                         std::string emitContent;
-                        std::string emitReasoning;
                         if(harmonyMode)
                         {
                             emitContent=harmonyParser.feed(chunk);
                             if(emitContent.empty()) return;
-                        }
-                        else if(thinkTagMode)
-                        {
-                            thinkParser.feed(chunk, emitContent, emitReasoning);
-                            if(emitContent.empty()&&emitReasoning.empty()) return;
                         }
                         else
                         {
                             emitContent=chunk;
                         }
 
-                        std::string line="data: "+safeDump(makeDelta(emitContent, emitReasoning))+"\n\n";
+                        nlohmann::json sseChunk={
+                            {"id", requestId},
+                            {"object", "chat.completion.chunk"},
+                            {"created", created},
+                            {"model", responseModelId},
+                            {"system_fingerprint", nullptr},
+                            {"choices", {{
+                                {"index", 0},
+                                {"delta", {{"content", emitContent}}},
+                                {"finish_reason", nullptr}
+                            }}}
+                        };
+                        std::string line="data: "+safeDump(sseChunk)+"\n\n";
                         sink.write(line.c_str(), line.length());
                     };
 
@@ -2071,43 +2017,28 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                     };
 
                     err=ArbiterAI::instance().streamingCompletion(arbiterRequest, callback, waitCallback);
-
-                    if(thinkTagMode)
-                    {
-                        std::string tailContent, tailReasoning;
-                        thinkParser.flush(tailContent, tailReasoning);
-                        if(!tailContent.empty()||!tailReasoning.empty())
-                        {
-                            std::string line="data: "+safeDump(makeDelta(tailContent, tailReasoning))+"\n\n";
-                            sink.write(line.c_str(), line.length());
-                        }
-                    }
                 }
 
-                std::string finishReason=(err==ErrorCode::Success)?"stop":"error";
+                if(err!=ErrorCode::Success)
+                    finishReason="error";
+                else if(sawToolCall)
+                    finishReason="tool_calls";
+                else if(finishReason.empty())
+                    finishReason="stop";
 
                 if(err!=ErrorCode::Success)
                 {
                     spdlog::error("Streaming completion failed: {}", errorCodeToString(err));
                 }
 
-                // Tool calls go out after the text, one chunk per call, as
-                // complete calls (OpenAI clients accept a call in one delta).
-                std::vector<ToolCall> toolCalls=std::move(templateToolCalls);
+                // For harmony mode, check if tool calls were detected and emit them
                 if(harmonyMode&&harmonyParser.hasToolCall())
                 {
-                    for(const HarmonyToolCall &call:harmonyParser.getToolCalls())
-                        toolCalls.push_back({"call_"+generateId(""), call.name, call.arguments});
-                }
-
-                if(!toolCalls.empty()&&err==ErrorCode::Success)
-                {
                     finishReason="tool_calls";
+                    const std::vector<HarmonyToolCall> &toolCalls=harmonyParser.getToolCalls();
                     for(size_t i=0; i<toolCalls.size(); i++)
                     {
-                        std::string argsStr=toolCalls[i].arguments.is_string()
-                            ?toolCalls[i].arguments.get<std::string>()
-                            :toolCalls[i].arguments.dump();
+                        std::string callId="call_"+generateId("");
                         nlohmann::json toolCallChunk={
                             {"id", requestId},
                             {"object", "chat.completion.chunk"},
@@ -2119,11 +2050,11 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                                 {"delta", {
                                     {"tool_calls", {{
                                         {"index", static_cast<int>(i)},
-                                        {"id", toolCalls[i].id},
+                                        {"id", callId},
                                         {"type", "function"},
                                         {"function", {
                                             {"name", toolCalls[i].name},
-                                            {"arguments", argsStr}
+                                            {"arguments", toolCalls[i].arguments}
                                         }}
                                     }}}
                                 }},
@@ -2148,6 +2079,8 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                         {"finish_reason", finishReason}
                     }}}
                 };
+                if(!timings.is_null())
+                    finishChunk["timings"]=timings;
                 std::string finishLine="data: "+finishChunk.dump()+"\n\n";
                 sink.write(finishLine.c_str(), finishLine.length());
 
@@ -2167,6 +2100,11 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                             {"total_tokens", usagePromptTokens+usageCompletionTokens}
                         }}
                     };
+                    if(timings.contains("draft_n"))
+                    {
+                        usageChunk["usage"]["draft_tokens"]=timings["draft_n"];
+                        usageChunk["usage"]["draft_accepted_tokens"]=timings["draft_n_accepted"];
+                    }
                     std::string usageLine="data: "+usageChunk.dump()+"\n\n";
                     sink.write(usageLine.c_str(), usageLine.length());
                 }
@@ -2229,7 +2167,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
         // newlines every ~30s to keep the client alive while queued/inferring.
         res.set_chunked_content_provider(
             "application/json",
-            [job, arbiterRequest, requestId, created, responseModelId, harmonyMode, thinkTagMode](size_t, httplib::DataSink &sink)
+            [job, arbiterRequest, requestId, created, responseModelId, harmonyMode](size_t, httplib::DataSink &sink)
             {
                 // Poll for completion, sending heartbeat newlines every ~30s
                 constexpr auto heartbeatInterval=std::chrono::seconds(30);
@@ -2261,13 +2199,17 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
 
                 if(err==ErrorCode::Success)
                 {
-                    arbiterResponse.text=job->resultText;
+                    arbiterResponse.text=job->reply.content;
+                    arbiterResponse.reasoningContent=job->reply.reasoningContent;
+                    arbiterResponse.toolCalls=job->reply.toolCalls;
                     arbiterResponse.provider="llama";
                     arbiterResponse.model=arbiterRequest.model;
                     arbiterResponse.usage.prompt_tokens=job->promptTokens;
                     arbiterResponse.usage.completion_tokens=job->completionTokens.load();
                     arbiterResponse.usage.total_tokens=job->promptTokens+job->completionTokens.load();
-                    arbiterResponse.finishReason="stop";
+                    arbiterResponse.usage.draft_tokens=job->draftTokens;
+                    arbiterResponse.usage.draft_accepted_tokens=job->draftAcceptedTokens;
+                    arbiterResponse.finishReason=job->finishReason.empty()?"stop":job->finishReason;
                 }
 
                 if(err!=ErrorCode::Success)
@@ -2286,26 +2228,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
 
                 std::string finishReason=arbiterResponse.finishReason.empty()?"stop":arbiterResponse.finishReason;
 
-                // Preferred: the parser the model's own chat template produced.
-                // api_format (harmony / think_tags) remains an explicit override.
-                if(job->chatPrompt&&!arbiterResponse.text.empty())
-                {
-                    ChatParseResult parsed=job->chatPrompt->parse(arbiterResponse.text, false);
-                    arbiterResponse.text=parsed.content;
-                    if(!parsed.reasoningContent.empty())
-                        arbiterResponse.reasoningContent=parsed.reasoningContent;
-                    if(!parsed.toolCalls.empty())
-                        arbiterResponse.toolCalls=parsed.toolCalls;
-                }
-                else if(thinkTagMode&&!arbiterResponse.text.empty())
-                {
-                    ThinkTagParseResult parsed=parseThinkTags(arbiterResponse.text);
-                    arbiterResponse.text=parsed.content;
-                    if(!parsed.reasoningContent.empty())
-                        arbiterResponse.reasoningContent=parsed.reasoningContent;
-                }
-
-                if(harmonyMode&&!job->chatPrompt&&!arbiterResponse.text.empty())
+                if(harmonyMode&&!arbiterResponse.text.empty())
                 {
                     HarmonyParseResult parsed=parseHarmonyFormat(arbiterResponse.text);
                     arbiterResponse.text=parsed.content;
@@ -2361,6 +2284,8 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                         });
                     }
                     messageJson["tool_calls"]=toolCallsJson;
+                    if(!arbiterResponse.reasoningContent.empty())
+                        messageJson["reasoning_content"]=arbiterResponse.reasoningContent;
                     if(finishReason=="stop") finishReason="tool_calls";
                 }
                 else
@@ -2382,11 +2307,8 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                         {"message", messageJson},
                         {"finish_reason", finishReason}
                     }}},
-                    {"usage", {
-                        {"prompt_tokens", arbiterResponse.usage.prompt_tokens},
-                        {"completion_tokens", arbiterResponse.usage.completion_tokens},
-                        {"total_tokens", arbiterResponse.usage.total_tokens}
-                    }}
+                    {"usage", nlohmann::json(arbiterResponse.usage)},
+                    {"timings", jobTimingsJson(*job)}
                 };
 
                 std::string body=safeDump(responseJson);
@@ -2432,14 +2354,6 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
         std::string finishReason=arbiterResponse.finishReason.empty()?"stop":arbiterResponse.finishReason;
 
         // Convert harmony format to standard OpenAI format if needed
-        if(thinkTagMode&&!arbiterResponse.text.empty())
-        {
-            ThinkTagParseResult parsed=parseThinkTags(arbiterResponse.text);
-            arbiterResponse.text=parsed.content;
-            if(!parsed.reasoningContent.empty())
-                arbiterResponse.reasoningContent=parsed.reasoningContent;
-        }
-
         if(harmonyMode&&!arbiterResponse.text.empty())
         {
             HarmonyParseResult parsed=parseHarmonyFormat(arbiterResponse.text);
@@ -2501,6 +2415,8 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                 });
             }
             messageJson["tool_calls"]=toolCallsJson;
+            if(!arbiterResponse.reasoningContent.empty())
+                messageJson["reasoning_content"]=arbiterResponse.reasoningContent;
             if(finishReason=="stop") finishReason="tool_calls";
         }
         else
@@ -2522,25 +2438,17 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                 {"message", messageJson},
                 {"finish_reason", finishReason}
             }}},
-            {"usage", {
-                {"prompt_tokens", arbiterResponse.usage.prompt_tokens},
-                {"completion_tokens", arbiterResponse.usage.completion_tokens},
-                {"total_tokens", arbiterResponse.usage.total_tokens}
-            }}
+            {"usage", nlohmann::json(arbiterResponse.usage)}
         };
 
         res.set_content(safeDump(responseJson), "application/json");
     }
 }
 
-/// Input modalities advertised for a model — defaults to text-only when the
-/// config doesn't declare any.
 nlohmann::json modelInputModalities(const ModelInfo &info)
 {
     if(info.inputModalities.empty())
-    {
         return nlohmann::json::array({"text"});
-    }
     return info.inputModalities;
 }
 
@@ -3564,8 +3472,16 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
                     contextSize=body["context"].get<int>();
                 if(body.contains("context_size")&&body["context_size"].is_number_integer())
                     contextSize=body["context_size"].get<int>();
-                if(body.contains("runtime_options")&&body["runtime_options"].is_object())
-                    optionsOverride=parseRuntimeOptions(body["runtime_options"]);
+                if(body.contains("runtime_options"))
+                {
+                    std::vector<std::string> errors;
+                    if(!parseRuntimeOptions(body["runtime_options"], optionsOverride, errors))
+                    {
+                        res.status=400;
+                        res.set_content(errorJson(errors.front(), "invalid_request_error", "runtime_options", "invalid_runtime_option").dump(), "application/json");
+                        return;
+                    }
+                }
                 if(body.contains("devices")&&body["devices"].is_array())
                 {
                     for(const auto &d:body["devices"])
@@ -3724,6 +3640,57 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
         res.status=500;
         res.set_content(errorJson(std::string("Internal error: ")+e.what(), "server_error").dump(), "application/json");
     }
+}
+
+void handleGetLora(const httplib::Request &req, httplib::Response &res)
+{
+    std::string modelName=req.matches[1];
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(modelName);
+    if(!info.has_value())
+    {
+        res.status=404;
+        res.set_content(errorJson("Model '"+modelName+"' not found", "invalid_request_error", "model", "model_not_found").dump(), "application/json");
+        return;
+    }
+    res.set_content(loraAdaptersJson(modelName, info.value(), ModelRuntime::instance().getLoraAdapters(modelName)).dump(), "application/json");
+}
+
+void handleSetLora(const httplib::Request &req, httplib::Response &res)
+{
+    std::string modelName=req.matches[1];
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(modelName);
+    if(!info.has_value())
+    {
+        res.status=404;
+        res.set_content(errorJson("Model '"+modelName+"' not found", "invalid_request_error", "model", "model_not_found").dump(), "application/json");
+        return;
+    }
+
+    nlohmann::json body=nlohmann::json::parse(req.body, nullptr, false);
+    std::vector<LoraRequest> scales;
+    std::string error;
+    if(body.is_discarded())
+    {
+        res.status=400;
+        res.set_content(errorJson("Failed to parse JSON body", "invalid_request_error", "", "parse_error").dump(), "application/json");
+        return;
+    }
+    // llama-server's POST /lora-adapters body, or the same list under "lora"
+    if(!parseLoraList(body.is_object()&&body.contains("lora")?body["lora"]:body, scales, error))
+    {
+        res.status=400;
+        res.set_content(errorJson(error, "invalid_request_error", "lora", "invalid_request").dump(), "application/json");
+        return;
+    }
+
+    ErrorCode err=ModelRuntime::instance().setLoraScales(modelName, scales, error);
+    if(err!=ErrorCode::Success)
+    {
+        res.status=err==ErrorCode::ModelNotLoaded?409:400;
+        res.set_content(errorJson(error, "invalid_request_error", "lora", errorCodeToString(err)).dump(), "application/json");
+        return;
+    }
+    res.set_content(loraAdaptersJson(modelName, info.value(), ModelRuntime::instance().getLoraAdapters(modelName)).dump(), "application/json");
 }
 
 void handleUnloadModel(const httplib::Request &req, httplib::Response &res)
@@ -4968,58 +4935,7 @@ void handleGetRuntimeOptions(const httplib::Request &, httplib::Response &res)
 {
     // Return a schema describing all available runtime options, their types,
     // defaults, and valid values — so callers know what can be set.
-    nlohmann::json options=nlohmann::json::array();
-
-    options.push_back({
-        {"name", "flash_attn"},
-        {"type", "boolean"},
-        {"description", "Enable or disable flash attention (-fa). Some models crash with it enabled."},
-        {"default", nullptr}
-    });
-    options.push_back({
-        {"name", "kv_cache_type_k"},
-        {"type", "string"},
-        {"description", "KV cache data type for keys (-ctk). Lower precision uses less VRAM."},
-        {"valid_values", {"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"}},
-        {"default", "f16"}
-    });
-    options.push_back({
-        {"name", "kv_cache_type_v"},
-        {"type", "string"},
-        {"description", "KV cache data type for values (-ctv). Lower precision uses less VRAM."},
-        {"valid_values", {"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"}},
-        {"default", "f16"}
-    });
-    options.push_back({
-        {"name", "no_mmap"},
-        {"type", "boolean"},
-        {"description", "Disable memory-mapped file I/O (--no-mmap). Required for some models/systems."},
-        {"default", false}
-    });
-    options.push_back({
-        {"name", "reasoning_budget"},
-        {"type", "integer"},
-        {"description", "Token budget for the <think> block of local models with single-token <think>/</think> (a no-op for other models and harmony). Unset: unlimited; 0: thinking off; N: the block is closed after N tokens. Applies live on a load call to a loaded model."},
-        {"default", nullptr}
-    });
-    options.push_back({
-        {"name", "swa_full"},
-        {"type", "boolean"},
-        {"description", "Use full-size sliding window attention cache (--swa-full)."},
-        {"default", nullptr}
-    });
-    options.push_back({
-        {"name", "n_gpu_layers"},
-        {"type", "integer"},
-        {"description", "Number of layers to offload to GPU (-ngl). 99 offloads all layers."},
-        {"default", 99}
-    });
-    options.push_back({
-        {"name", "override_tensor"},
-        {"type", "string"},
-        {"description", "Tensor override pattern (-ot). Advanced: route specific tensors to CPU/GPU."},
-        {"default", nullptr}
-    });
+    nlohmann::json options=runtimeOptionCatalog();
 
     nlohmann::json backendPriorityInfo={
         {"name", "backend_priority"},

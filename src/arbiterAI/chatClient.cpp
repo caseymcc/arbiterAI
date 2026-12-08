@@ -73,6 +73,12 @@ ErrorCode ChatClient::completion(const CompletionRequest& request, CompletionRes
 {
     std::lock_guard<std::mutex> lock(m_mutex);
 
+    // Images only go to a model whose config lists "image" in input_modalities
+    if (hasImageContent(request.messages) && !m_modelInfo.supportsImageInput())
+    {
+        return ErrorCode::InvalidRequest;
+    }
+
     // Build the full request with session context
     CompletionRequest fullRequest = buildRequest(request);
 
@@ -133,6 +139,12 @@ ErrorCode ChatClient::completion(const CompletionRequest& request, CompletionRes
 ErrorCode ChatClient::streamingCompletion(const CompletionRequest& request, StreamCallback callback)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+
+    // Images only go to a model whose config lists "image" in input_modalities
+    if (hasImageContent(request.messages) && !m_modelInfo.supportsImageInput())
+    {
+        return ErrorCode::InvalidRequest;
+    }
 
     // Build the full request with session context
     CompletionRequest fullRequest = buildRequest(request);
@@ -211,6 +223,8 @@ CompletionRequest ChatClient::buildRequest(const CompletionRequest& userRequest)
         ? userRequest.top_p
         : m_config.topP;
 
+    fullRequest.seed = userRequest.seed;
+
     fullRequest.presence_penalty = userRequest.presence_penalty.has_value()
         ? userRequest.presence_penalty
         : m_config.presencePenalty;
@@ -231,11 +245,40 @@ CompletionRequest ChatClient::buildRequest(const CompletionRequest& userRequest)
     }
 
     fullRequest.tool_choice = userRequest.tool_choice;
+    fullRequest.response_format = userRequest.response_format;
+    fullRequest.json_schema = userRequest.json_schema;
+    fullRequest.grammar = userRequest.grammar;
     fullRequest.stop = userRequest.stop;
     fullRequest.timeout_ms = userRequest.timeout_ms;
     fullRequest.cache_prompt = userRequest.cache_prompt.has_value()
         ? userRequest.cache_prompt
         : m_config.cachePrompt;
+    fullRequest.lora = userRequest.lora;
+
+    fullRequest.logit_bias = userRequest.logit_bias;
+    fullRequest.top_k = userRequest.top_k;
+    fullRequest.min_p = userRequest.min_p;
+    fullRequest.typical_p = userRequest.typical_p;
+    fullRequest.top_n_sigma = userRequest.top_n_sigma;
+    fullRequest.min_keep = userRequest.min_keep;
+    fullRequest.repeat_penalty = userRequest.repeat_penalty;
+    fullRequest.repeat_last_n = userRequest.repeat_last_n;
+    fullRequest.ignore_eos = userRequest.ignore_eos;
+    fullRequest.speculative_n_max = userRequest.speculative_n_max;
+    fullRequest.speculative_n_min = userRequest.speculative_n_min;
+    fullRequest.dry_multiplier = userRequest.dry_multiplier;
+    fullRequest.dry_base = userRequest.dry_base;
+    fullRequest.dry_allowed_length = userRequest.dry_allowed_length;
+    fullRequest.dry_penalty_last_n = userRequest.dry_penalty_last_n;
+    fullRequest.dry_sequence_breakers = userRequest.dry_sequence_breakers;
+    fullRequest.xtc_probability = userRequest.xtc_probability;
+    fullRequest.xtc_threshold = userRequest.xtc_threshold;
+    fullRequest.mirostat = userRequest.mirostat;
+    fullRequest.mirostat_tau = userRequest.mirostat_tau;
+    fullRequest.mirostat_eta = userRequest.mirostat_eta;
+    fullRequest.dynatemp_range = userRequest.dynatemp_range;
+    fullRequest.dynatemp_exponent = userRequest.dynatemp_exponent;
+    fullRequest.samplers = userRequest.samplers;
 
     return fullRequest;
 }

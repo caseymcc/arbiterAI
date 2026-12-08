@@ -1,6 +1,7 @@
 #include "arbiterAI/storageManager.h"
 #ifdef ARBITERAI_ENABLE_LLAMA
 #include "arbiterAI/modelRuntime.h"
+#include "arbiterAI/llamaSpeculative.h"
 #endif
 
 #include <spdlog/spdlog.h>
@@ -326,9 +327,11 @@ bool StorageManager::deleteModelFile(const std::string &modelName, const std::st
                 }
             }
 
-            // Delete additional shard files
+            // Delete additional shard files, keeping those another entry shares (LoRA adapters)
             for(const std::string &extraFile:entry.additionalFiles)
             {
+                if(listedByAnother(extraFile, entry))
+                    continue;
                 std::filesystem::path extraPath=m_modelsDir/extraFile;
                 if(std::filesystem::exists(extraPath, ec))
                 {
@@ -373,9 +376,11 @@ bool StorageManager::deleteModelFile(const std::string &modelName, const std::st
                     }
                 }
 
-                // Delete additional shard files
+                // Delete additional shard files, keeping those another entry shares (LoRA adapters)
                 for(const std::string &extraFile:it->additionalFiles)
                 {
+                    if(listedByAnother(extraFile, *it))
+                        continue;
                     std::filesystem::path extraPath=m_modelsDir/extraFile;
                     if(std::filesystem::exists(extraPath, ec))
                     {
@@ -614,9 +619,16 @@ RuntimeStateMap StorageManager::snapshotRuntimeState()
 #ifdef ARBITERAI_ENABLE_LLAMA
     // Takes ModelRuntime's lock and releases it before we take ours, so the two
     // mutexes are never held simultaneously by this path.
-    for(const LoadedModel &m:ModelRuntime::instance().getModelStates())
+    std::vector<LoadedModel> models=ModelRuntime::instance().getModelStates();
+    for(const LoadedModel &m:models)
     {
         states[m.modelName]=modelStateToRuntimeState(m.variant, m.state);
+    }
+    // a draft model is in use while the model it drafts for is
+    for(const LoadedModel &m:models)
+    {
+        if(states[m.modelName].busy&&speculationUsesDraftModel(m.activeOptions))
+            states[m.activeOptions.specDraftModel.value_or("")].busy=true;
     }
 #endif
 
@@ -722,6 +734,18 @@ const StorageManager::ModelFileEntry *StorageManager::findEntry(
         }
     }
     return nullptr;
+}
+
+bool StorageManager::listedByAnother(const std::string &filename, const ModelFileEntry &self) const
+{
+    for(const ModelFileEntry &entry:m_entries)
+    {
+        if(&entry==&self)
+            continue;
+        if(entry.filename==filename||std::find(entry.additionalFiles.begin(), entry.additionalFiles.end(), filename)!=entry.additionalFiles.end())
+            return true;
+    }
+    return false;
 }
 
 void StorageManager::loadUsageData()

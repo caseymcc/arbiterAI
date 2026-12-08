@@ -1,0 +1,1014 @@
+#include "arbiterAI/slotEngine.h"
+#include "arbiterAI/computeGate.h"
+#include "arbiterAI/llamaSampler.h"
+#include "arbiterAI/llamaSpeculative.h"
+#include "arbiterAI/providers/llama.h"
+
+#include <llama.h>
+#include <mtmd.h>
+#include <mtmd-helper.h>
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+
+namespace arbiterAI
+{
+
+namespace
+{
+
+double msSince(std::chrono::steady_clock::time_point start)
+{
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count();
+}
+
+} // namespace
+
+SlotEngine::SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock,
+    std::unique_ptr<LlamaSpeculative> speculative):
+    m_model(model),
+    m_ctx(ctx),
+    m_speculative(std::move(speculative)),
+    m_batch(llama_batch_ext_init(ctx)),
+    m_gpuLock(gpuLock)
+{
+    m_slots.resize(std::max<uint32_t>(1, llama_n_seq_max(ctx)));
+    m_slotContext=static_cast<int>(llama_n_ctx(ctx)/m_slots.size());
+    for(size_t i=0; i<m_slots.size(); ++i)
+        m_slots[i].id=static_cast<int>(i);
+    publishStatus();
+    m_thread=std::thread(&SlotEngine::workerLoop, this);
+}
+
+SlotEngine::~SlotEngine()
+{
+    stop();
+}
+
+std::vector<int32_t> SlotEngine::kvRecord(int slot) const
+{
+    if(slot<0||slot>=slotCount())
+        return {};
+    std::lock_guard<std::mutex> lock(m_recordMutex);
+    return m_slots[slot].record;
+}
+
+ErrorCode SlotEngine::submit(std::shared_ptr<SlotJob> job)
+{
+    const bool multimodal=job->multimodal&&job->multimodal->valid();
+    if(multimodal?job->multimodal->kvRecord().empty():(!job->promptTokens||job->promptTokens->empty()))
+    {
+        job->errorDetail="the prompt is empty";
+        return ErrorCode::InvalidRequest;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if(m_stopping)
+        {
+            job->errorDetail="the model was unloaded";
+            return ErrorCode::ModelNotLoaded;
+        }
+        m_queue.push_back(std::move(job));
+    }
+    m_cv.notify_all();
+    return ErrorCode::Success;
+}
+
+ErrorCode SlotEngine::run(SlotJob &job, const std::function<void()> &waitCallback, std::chrono::milliseconds startTimeout)
+{
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool started=false;
+    bool done=false;
+    ErrorCode result=ErrorCode::Success;
+    job.onStart=[&]()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        started=true;
+    };
+    job.onFinish=[&](ErrorCode code)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        result=code;
+        done=true;
+        cv.notify_all();
+    };
+
+    // the callbacks point into this frame
+    struct Detach {
+        SlotJob &job;
+        ~Detach()
+        {
+            job.onStart=nullptr;
+            job.onFinish=nullptr;
+        }
+    } detach{job};
+
+    // the job lives on the caller's stack: run returns only once it ended
+    ErrorCode submitted=submit(std::shared_ptr<SlotJob>(&job, [](SlotJob *) {}));
+    if(submitted!=ErrorCode::Success)
+        return submitted;
+
+    const std::chrono::steady_clock::time_point waitStart=std::chrono::steady_clock::now();
+    std::unique_lock<std::mutex> lock(mutex);
+    while(!done)
+    {
+        if(cv.wait_for(lock, std::chrono::milliseconds(500), [&]() { return done; }))
+            break;
+        if(started)
+            continue;
+        if(startTimeout.count()>0&&std::chrono::steady_clock::now()-waitStart>=startTimeout)
+        {
+            lock.unlock();
+            bool withdrawn=withdraw(&job);
+            lock.lock();
+            if(withdrawn)
+            {
+                job.errorDetail="no slot of the model came free in "+std::to_string(startTimeout.count()/1000)+" s";
+                return ErrorCode::ServerOverloaded;
+            }
+            continue;
+        }
+        if(waitCallback)
+        {
+            lock.unlock();
+            waitCallback();
+            lock.lock();
+        }
+    }
+    return result;
+}
+
+bool SlotEngine::withdraw(const SlotJob *job)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::deque<std::shared_ptr<SlotJob>>::iterator it=std::find_if(m_queue.begin(), m_queue.end(),
+        [job](const std::shared_ptr<SlotJob> &queued) { return queued.get()==job; });
+    if(it==m_queue.end())
+        return false;
+    m_queue.erase(it);
+    return true;
+}
+
+void SlotEngine::stop()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if(m_stopping&&!m_thread.joinable())
+            return;
+        m_stopping=true;
+    }
+    m_cv.notify_all();
+    if(!m_thread.joinable()||m_thread.get_id()==std::this_thread::get_id())
+        return;
+    m_thread.join();
+
+    // the context goes now, while its model still exists: a request may
+    // hold the engine after its model is freed
+    llama_batch_ext_free(m_batch);
+    m_batch=nullptr;
+    m_speculative.reset();
+    llama_free(m_ctx);
+    m_ctx=nullptr;
+}
+
+bool SlotEngine::busy() const
+{
+    return std::any_of(m_slots.begin(), m_slots.end(),
+        [](const Slot &slot) { return slot.state!=SlotState::Idle; });
+}
+
+bool SlotEngine::runExclusive(const std::function<void()> &task)
+{
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done=false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if(m_stopping)
+            return false;
+        m_tasks.push_back([&]()
+        {
+            task();
+            std::lock_guard<std::mutex> doneLock(mutex);
+            done=true;
+            cv.notify_all();
+        });
+    }
+    m_cv.notify_all();
+
+    std::unique_lock<std::mutex> lock(mutex);
+    cv.wait(lock, [&]() { return done; });
+    return true;
+}
+
+void SlotEngine::finishQueued(const std::shared_ptr<SlotJob> &job, ErrorCode result)
+{
+    if(result==ErrorCode::ModelNotLoaded)
+        job->errorDetail="the model was unloaded while the request waited for a slot";
+    std::function<void(ErrorCode)> onFinish=std::move(job->onFinish);
+    if(onFinish)
+        onFinish(result);
+}
+
+void SlotEngine::workerLoop()
+{
+    for(;;)
+    {
+        std::vector<std::shared_ptr<SlotJob>> starting;
+        std::vector<std::shared_ptr<SlotJob>> aborted;
+        std::function<void()> task;
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_cv.wait(lock, [this]()
+            {
+                return m_stopping||busy()||!m_queue.empty()||!m_tasks.empty();
+            });
+            if(m_stopping)
+                break;
+
+            // a request that left while it waited gives its place up at once
+            for(std::deque<std::shared_ptr<SlotJob>>::iterator it=m_queue.begin(); it!=m_queue.end();)
+            {
+                if((*it)->shouldAbort&&(*it)->shouldAbort())
+                {
+                    aborted.push_back(*it);
+                    it=m_queue.erase(it);
+                }
+                else
+                    ++it;
+            }
+
+            if(!m_tasks.empty())
+            {
+                // a task waits for the busy slots, and no job starts before it
+                if(!busy())
+                {
+                    task=std::move(m_tasks.front());
+                    m_tasks.pop_front();
+                }
+            }
+            else
+            {
+                size_t freeSlots=std::count_if(m_slots.begin(), m_slots.end(),
+                    [](const Slot &slot) { return slot.state==SlotState::Idle; });
+                while(starting.size()<freeSlots&&!m_queue.empty())
+                {
+                    starting.push_back(std::move(m_queue.front()));
+                    m_queue.pop_front();
+                }
+            }
+        }
+
+        for(const std::shared_ptr<SlotJob> &job:aborted)
+            finishQueued(job, ErrorCode::Cancelled);
+
+        // quiet mode: running slots pause between steps with their KV intact
+        if(!ComputeGate::instance().waitOpen([this]() { return m_stopping.load(); }))
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for(std::shared_ptr<SlotJob> &job:starting)
+                m_queue.push_front(std::move(job));
+            if(task)
+                m_tasks.push_front(std::move(task));
+            continue;
+        }
+
+        std::lock_guard<std::timed_mutex> gpu(m_gpuLock);
+        if(task)
+        {
+            task();
+            publishStatus();
+            continue;
+        }
+        for(const std::shared_ptr<SlotJob> &job:starting)
+        {
+            if(start(chooseSlot(*job), job)&&job->onStart)
+                job->onStart();
+        }
+        if(busy())
+            step();
+        publishStatus();
+    }
+
+    // stopping: every job ends, those on a slot after the step they were in
+    for(Slot &slot:m_slots)
+    {
+        if(slot.state==SlotState::Idle)
+            continue;
+        slot.job->errorDetail="the model was unloaded while the request ran";
+        finish(slot, ErrorCode::ModelNotLoaded);
+    }
+    std::deque<std::shared_ptr<SlotJob>> queued;
+    std::deque<std::function<void()>> tasks;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        queued.swap(m_queue);
+        tasks.swap(m_tasks);
+    }
+    for(const std::shared_ptr<SlotJob> &job:queued)
+        finishQueued(job, ErrorCode::ModelNotLoaded);
+    // a task's waiter returns once it ran; with the engine stopped it does nothing
+    for(std::function<void()> &pending:tasks)
+        pending();
+    publishStatus();
+}
+
+std::vector<SlotStatus> SlotEngine::slotStatus() const
+{
+    std::lock_guard<std::mutex> lock(m_recordMutex);
+    return m_status;
+}
+
+void SlotEngine::publishStatus()
+{
+    std::lock_guard<std::mutex> lock(m_recordMutex);
+    m_status.resize(m_slots.size());
+    for(size_t i=0; i<m_slots.size(); ++i)
+    {
+        const Slot &slot=m_slots[i];
+        SlotStatus &status=m_status[i];
+        status.id=slot.id;
+        status.state=slot.state==SlotState::Prefill?"prefill":slot.state==SlotState::Generating?"generating":"idle";
+        status.jobId=slot.job?slot.job->jobId:0;
+        status.tokens=slot.state==SlotState::Idle?static_cast<int>(slot.record.size()):slot.nPast;
+    }
+}
+
+int SlotEngine::reuseLength(const Slot &slot, const SlotJob &job) const
+{
+    // the cells hold what the record's adapters made of it
+    if(!job.cachePrompt||slot.record.empty()||slot.recordLora!=job.lora)
+        return 0;
+    if(job.multimodal&&job.multimodal->valid())
+        return multimodalReuseLength(slot.record, job.multimodal->kvRecord(), job.multimodal->imageSpans(),
+            mtmd_decode_use_mrope(job.multimodal->context()));
+    return kvPrefixReuseLength(slot.record, *job.promptTokens);
+}
+
+SlotEngine::Slot &SlotEngine::chooseSlot(const SlotJob &job)
+{
+    const int promptCells=static_cast<int>(job.multimodal&&job.multimodal->valid()
+        ?job.multimodal->kvRecord().size():job.promptTokens->size());
+    Slot *continued=nullptr;
+    int continuedLength=0;
+    Slot *empty=nullptr;
+    Slot *oldest=nullptr;
+    for(Slot &slot:m_slots)
+    {
+        if(slot.state!=SlotState::Idle)
+            continue;
+        // a reuse always leaves the prompt's last cell to decode
+        int reused=reuseLength(slot, job);
+        if(reused>continuedLength&&reused>=std::min(slot.recordPromptCells, promptCells-1))
+        {
+            continued=&slot;
+            continuedLength=reused;
+        }
+        if(!empty&&slot.record.empty())
+            empty=&slot;
+        if(!oldest||slot.lastUsed<oldest->lastUsed)
+            oldest=&slot;
+    }
+    if(continued)
+        return *continued;
+    return empty?*empty:*oldest;
+}
+
+bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
+{
+    SlotJob &job=*shared;
+    const bool multimodal=job.multimodal&&job.multimodal->valid();
+    const std::vector<int32_t> &prompt=multimodal?job.multimodal->kvRecord():*job.promptTokens;
+
+    if(static_cast<int>(prompt.size())>m_slotContext)
+    {
+        job.errorDetail="the prompt's "+std::to_string(prompt.size())+" cells exceed the context of a request ("
+            +std::to_string(m_slotContext)+")";
+        spdlog::error("[llama] slot {}: {}", slot.id, job.errorDetail);
+        std::function<void(ErrorCode)> onFinish=std::move(job.onFinish);
+        if(onFinish)
+            onFinish(ErrorCode::GenerationError);
+        return false;
+    }
+
+    int reused=reuseLength(slot, job);
+    // the draft context holds a slot's cells only after jobs that speculate
+    const bool speculating=m_speculative&&!multimodal;
+    if(speculating&&!slot.draftInSync)
+        reused=0;
+
+    if(reused>0&&removeCells(slot.id, reused, -1))
+    {
+        if(multimodal)
+        {
+            const std::vector<ImageSpan> &spans=job.multimodal->imageSpans();
+            size_t imagesReused=std::count_if(spans.begin(), spans.end(),
+                [reused](const ImageSpan &span) { return span.second<=reused; });
+            spdlog::info("[llama] cache_prompt: reusing {} of {} prompt cells from KV cache ({} of {} images) on slot {}",
+                reused, prompt.size(), imagesReused, spans.size(), slot.id);
+        }
+        else
+        {
+            spdlog::info("[llama] cache_prompt: reusing {} of {} prompt tokens from KV cache on slot {}", reused, prompt.size(), slot.id);
+        }
+    }
+    else
+    {
+        if(reused>0)
+            spdlog::warn("[llama] cache_prompt: partial KV erase unsupported — full prefill");
+        else if(multimodal&&job.cachePrompt)
+            spdlog::info("[llama] cache_prompt: no KV prefix to reuse for this multimodal prompt");
+        spdlog::debug("[llama] clearing slot {}'s KV cells, prompt cells={}", slot.id, prompt.size());
+        // alone, the slot takes the whole cache: its prompt starts at cell 0
+        // again, where a seq_rm would leave it after the freed cells
+        if(slotCount()==1)
+            clearCells();
+        else
+            removeCells(slot.id, -1, -1);
+        reused=0;
+    }
+
+    // an error or a cancel leaves the record empty: the next request on the
+    // slot starts from clean cells
+    {
+        std::lock_guard<std::mutex> lock(m_recordMutex);
+        slot.record.clear();
+    }
+    slot.recordPromptCells=0;
+    slot.promptRecord=prompt;
+    slot.nPast=reused;
+    slot.chunk=0;
+    slot.chunkPos=reused;
+    if(multimodal)
+    {
+        // multimodalReuseLength never ends inside an image
+        mtmd_input_chunks *chunks=job.multimodal->chunks();
+        int offset=0;
+        for(slot.chunk=0; slot.chunk<mtmd_input_chunks_size(chunks); ++slot.chunk)
+        {
+            int nTokens=static_cast<int>(mtmd_input_chunk_get_n_tokens(mtmd_input_chunks_get(chunks, slot.chunk)));
+            if(offset+nTokens>reused)
+                break;
+            offset+=nTokens;
+        }
+        slot.chunkPos=reused-offset;
+    }
+
+    slot.job=shared;
+    slot.state=SlotState::Prefill;
+    slot.hasPending=false;
+    slot.outputIndex=-1;
+    slot.generated=0;
+    slot.generatedInKv.clear();
+    slot.lastDecode=0;
+    slot.speculating=speculating;
+    slot.draftInSync=speculating;
+    slot.history.clear();
+    slot.draft.clear();
+    slot.draftIndices.clear();
+    slot.startTime=std::chrono::steady_clock::now();
+    slot.lastUsed=slot.startTime;
+
+    job.promptCells=static_cast<int>(prompt.size());
+    job.stopped=false;
+    job.promptTimeMs=0.0;
+    job.generationTimeMs=0.0;
+    job.draftTokens=0;
+    job.acceptedTokens=0;
+    job.errorDetail.clear();
+    return true;
+}
+
+bool SlotEngine::prefillDone(const Slot &slot) const
+{
+    const SlotJob &job=*slot.job;
+    if(job.multimodal&&job.multimodal->valid())
+        return slot.chunk>=mtmd_input_chunks_size(job.multimodal->chunks());
+    return slot.chunkPos>=static_cast<int>(job.promptTokens->size());
+}
+
+bool SlotEngine::evalImages(Slot &slot, int nBatch)
+{
+    const SlotJob &job=*slot.job;
+    if(!job.multimodal||!job.multimodal->valid())
+        return true;
+
+    mtmd_input_chunks *chunks=job.multimodal->chunks();
+    const size_t chunkCount=mtmd_input_chunks_size(chunks);
+    while(slot.chunk<chunkCount)
+    {
+        const mtmd_input_chunk *chunk=mtmd_input_chunks_get(chunks, slot.chunk);
+        if(mtmd_input_chunk_get_type(chunk)==MTMD_INPUT_CHUNK_TYPE_TEXT)
+            break;
+
+        llama_pos newPast=0;
+        int32_t evaluated=mtmd_helper_eval_chunk_single(job.multimodal->context(), m_ctx, chunk, slot.nPast, slot.id,
+            nBatch, slot.chunk+1==chunkCount, &newPast);
+        if(evaluated!=0)
+        {
+            slot.job->errorDetail="the image encoder or llama_decode failed on an image (mtmd_helper_eval_chunk_single result="
+                +std::to_string(evaluated)+", "+std::to_string(mtmd_input_chunk_get_n_tokens(chunk))
+                +" image tokens at position "+std::to_string(slot.nPast)+")";
+            spdlog::error("[llama] {}", slot.job->errorDetail);
+            finish(slot, ErrorCode::GenerationError);
+            return false;
+        }
+        slot.nPast=static_cast<int>(newPast);
+        ++slot.chunk;
+        slot.chunkPos=0;
+    }
+    return true;
+}
+
+int SlotEngine::addPrefill(Slot &slot, int budget)
+{
+    const SlotJob &job=*slot.job;
+    const bool multimodal=job.multimodal&&job.multimodal->valid();
+
+    const llama_token *tokens=nullptr;
+    int nTokens=0;
+    bool lastChunk=true;
+    if(multimodal)
+    {
+        mtmd_input_chunks *chunks=job.multimodal->chunks();
+        const mtmd_input_chunk *chunk=mtmd_input_chunks_get(chunks, slot.chunk);
+        if(mtmd_input_chunk_get_type(chunk)!=MTMD_INPUT_CHUNK_TYPE_TEXT)
+            return 0;
+        size_t count=0;
+        tokens=mtmd_input_chunk_get_tokens_text(chunk, &count);
+        nTokens=static_cast<int>(count);
+        lastChunk=slot.chunk+1==mtmd_input_chunks_size(chunks);
+    }
+    else
+    {
+        tokens=job.promptTokens->data();
+        nTokens=static_cast<int>(job.promptTokens->size());
+    }
+
+    int added=0;
+    while(added<budget&&slot.chunkPos<nTokens)
+    {
+        int32_t index=llama_batch_ext_add_token(m_batch, slot.id, tokens[slot.chunkPos]);
+        if(index<0)
+            break;
+        llama_pos pos=slot.nPast;
+        llama_batch_ext_set_pos(m_batch, index, &pos);
+        if(slot.speculating)
+            m_speculative->add(tokens[slot.chunkPos], pos, slot.id);
+        if(lastChunk&&slot.chunkPos+1==nTokens)
+        {
+            llama_batch_ext_set_output_logits(m_batch, index, true);
+            slot.outputIndex=index;
+        }
+        ++slot.nPast;
+        ++slot.chunkPos;
+        ++added;
+    }
+
+    if(multimodal&&slot.chunkPos>=nTokens)
+    {
+        ++slot.chunk;
+        slot.chunkPos=0;
+    }
+    return added;
+}
+
+void SlotEngine::applyLora(const LoraSet &lora)
+{
+    if(lora==m_lora)
+        return;
+    llama_set_adapters_lora(m_ctx, const_cast<llama_adapter_lora **>(lora.adapters.data()), lora.adapters.size(),
+        const_cast<float *>(lora.scales.data()));
+    m_lora=lora;
+}
+
+bool SlotEngine::removeCells(int seq, int p0, int p1)
+{
+    const bool removed=llama_memory_seq_rm(llama_get_memory(m_ctx), seq, p0, p1);
+    if(m_speculative)
+        m_speculative->removeCells(seq, p0, p1);
+    return removed;
+}
+
+void SlotEngine::clearCells()
+{
+    llama_memory_clear(llama_get_memory(m_ctx), true);
+    if(m_speculative)
+        m_speculative->clearCells();
+}
+
+void SlotEngine::step()
+{
+    const int nBatch=static_cast<int>(llama_n_batch(m_ctx));
+    ++m_steps;
+
+    for(Slot &slot:m_slots)
+    {
+        if(slot.state==SlotState::Idle||!slot.job->shouldAbort||!slot.job->shouldAbort())
+            continue;
+        if(slot.state==SlotState::Prefill)
+            spdlog::info("[llama] inference aborted during prompt processing (slot {}, {} of {} cells)",
+                slot.id, slot.nPast, slot.job->promptCells);
+        else
+            spdlog::info("[llama] inference aborted during generation (slot {}, after {} tokens)", slot.id, slot.generated);
+        finish(slot, ErrorCode::Cancelled);
+    }
+
+    // this step's adapters: those of the slot that waited longest for a decode
+    const Slot *longest=nullptr;
+    for(const Slot &slot:m_slots)
+    {
+        if(slot.state!=SlotState::Idle&&(!longest||slot.lastDecode<longest->lastDecode))
+            longest=&slot;
+    }
+    if(!longest)
+        return;
+    const LoraSet lora=longest->job->lora;
+    applyLora(lora);
+
+    // images are evaluated alone; one that ends the prompt leaves the
+    // slot's logits as the last output
+    for(Slot &slot:m_slots)
+    {
+        if(slot.state!=SlotState::Prefill||slot.job->lora!=lora)
+            continue;
+        if(!evalImages(slot, nBatch)||!prefillDone(slot))
+            continue;
+        beginGeneration(slot);
+        if(slot.state==SlotState::Generating)
+            sample(slot, -1);
+    }
+
+    if(m_speculative)
+        draftSlots(nBatch);
+
+    llama_batch_ext_clear(m_batch);
+    if(m_speculative)
+        m_speculative->clearBatch();
+    int budget=nBatch;
+    const int reservedGenerating=static_cast<int>(std::count_if(m_slots.begin(), m_slots.end(),
+        [&lora](const Slot &slot)
+        {
+            return !slot.speculating&&slot.state==SlotState::Generating&&slot.hasPending&&slot.job->lora==lora;
+        }));
+    std::vector<Slot *> decoded;
+    // the speculating slots' tokens come first, at the indices they have in
+    // the draft context's batch
+    for(bool speculating:{true, false})
+    {
+        for(Slot &slot:m_slots)
+        {
+            if(slot.speculating!=speculating||slot.state!=SlotState::Generating||!slot.hasPending||budget<=0||slot.job->lora!=lora)
+                continue;
+            if(static_cast<int>(slot.promptRecord.size()+slot.generatedInKv.size())>=m_slotContext)
+            {
+                // it ends alone, before a decode that would fail its neighbours too
+                slot.job->errorDetail="the request's context is full ("+std::to_string(m_slotContext)
+                    +" cells) after "+std::to_string(slot.generated)+" generated tokens";
+                spdlog::error("[llama] slot {}: {}", slot.id, slot.job->errorDetail);
+                finish(slot, ErrorCode::GenerationError);
+                continue;
+            }
+            int32_t index=llama_batch_ext_add_token(m_batch, slot.id, slot.pending);
+            if(index<0)
+                break;
+            llama_pos pos=slot.nPast;
+            llama_batch_ext_set_pos(m_batch, index, &pos);
+            llama_batch_ext_set_output_logits(m_batch, index, true);
+            slot.outputIndex=index;
+            --budget;
+            if(slot.speculating)
+                m_speculative->add(slot.pending, pos, slot.id);
+            if(!slot.draft.empty())
+            {
+                slot.draftIndices.assign(1, index);
+                for(size_t i=0; i<slot.draft.size(); ++i)
+                {
+                    int32_t draftIndex=budget>0?llama_batch_ext_add_token(m_batch, slot.id, slot.draft[i]):-1;
+                    if(draftIndex<0)
+                    {
+                        slot.draft.resize(i);
+                        break;
+                    }
+                    llama_pos draftPos=slot.nPast+1+static_cast<int>(i);
+                    llama_batch_ext_set_pos(m_batch, draftIndex, &draftPos);
+                    llama_batch_ext_set_output_logits(m_batch, draftIndex, true);
+                    m_speculative->add(slot.draft[i], draftPos, slot.id);
+                    slot.draftIndices.push_back(draftIndex);
+                    --budget;
+                }
+            }
+            ++slot.nPast;
+            decoded.push_back(&slot);
+        }
+        for(Slot &slot:m_slots)
+        {
+            if(slot.speculating!=speculating||slot.state!=SlotState::Prefill||budget<=0||prefillDone(slot)||slot.job->lora!=lora)
+                continue;
+            slot.outputIndex=-1;
+            // image streams still get a token when speculative prefill comes first
+            int added=addPrefill(slot, budget-(speculating?reservedGenerating:0));
+            if(added>0)
+            {
+                budget-=added;
+                decoded.push_back(&slot);
+            }
+        }
+    }
+    if(decoded.empty())
+        return;
+    for(Slot *slot:decoded)
+        slot->lastDecode=m_steps;
+
+    int32_t result=llama_process(m_ctx, LLAMA_PROCESS_TYPE_DECODE, m_batch);
+    if(result!=0)
+    {
+        for(Slot *slot:decoded)
+        {
+            if(slot->state==SlotState::Prefill)
+            {
+                slot->job->errorDetail="llama backend failed to process the prompt (llama_process result="
+                    +std::to_string(result)+" at position "+std::to_string(slot->nPast)+", "
+                    +std::to_string(slot->job->promptCells)
+                    +" prompt cells) — the context may exceed the model/hardware limit or the GPU backend errored";
+            }
+            else
+            {
+                slot->job->errorDetail="llama backend failed during token generation (llama_process result="
+                    +std::to_string(result)+" at position "+std::to_string(slot->nPast-1)
+                    +") — likely a GPU/backend error or the context was exhausted";
+            }
+            spdlog::error("[llama] slot {}: {}", slot->id, slot->job->errorDetail);
+            finish(*slot, ErrorCode::GenerationError);
+        }
+        return;
+    }
+
+    // the draft model decodes what the model did
+    if(m_speculative&&!m_speculative->process())
+    {
+        for(Slot *slot:decoded)
+        {
+            if(!slot->speculating)
+                continue;
+            slot->job->errorDetail="the draft model failed to decode the batch (at position "+std::to_string(slot->nPast-1)+")";
+            spdlog::error("[llama] slot {}: {}", slot->id, slot->job->errorDetail);
+            finish(*slot, ErrorCode::GenerationError);
+        }
+    }
+
+    for(Slot *slot:decoded)
+    {
+        if(slot->state==SlotState::Idle)
+            continue;
+        if(slot->state==SlotState::Generating&&!slot->draft.empty())
+        {
+            verifyDraft(*slot);
+        }
+        else if(slot->state==SlotState::Generating)
+        {
+            slot->generatedInKv.push_back(slot->pending);
+            if(slot->speculating)
+                slot->history.push_back(slot->pending);
+            slot->hasPending=false;
+            if(++slot->generated>=slot->job->maxTokens)
+                finish(*slot, ErrorCode::Success);
+            else
+                sample(*slot, slot->outputIndex);
+        }
+        else if(prefillDone(*slot))
+        {
+            int index=slot->outputIndex;
+            beginGeneration(*slot);
+            if(slot->state==SlotState::Generating)
+                sample(*slot, index);
+        }
+    }
+}
+
+void SlotEngine::beginGeneration(Slot &slot)
+{
+    slot.job->promptTimeMs=msSince(slot.startTime);
+    slot.generationStart=std::chrono::steady_clock::now();
+    slot.state=SlotState::Generating;
+    if(slot.speculating)
+    {
+        slot.history=slot.promptRecord;
+        m_speculative->begin(slot.id, slot.history);
+    }
+    if(slot.job->maxTokens<=0)
+        finish(slot, ErrorCode::Success);
+}
+
+void SlotEngine::sample(Slot &slot, int index)
+{
+    SlotJob &job=*slot.job;
+    int32_t token=job.sampler->sample(m_ctx, index);
+    job.sampler->accept(token, true);
+    if(job.onToken(token))
+    {
+        job.stopped=true;
+        finish(slot, ErrorCode::Success);
+        return;
+    }
+    slot.pending=token;
+    slot.hasPending=true;
+}
+
+void SlotEngine::draftSlots(int budget)
+{
+    const int generating=static_cast<int>(std::count_if(m_slots.begin(), m_slots.end(),
+        [this](const Slot &slot)
+        {
+            return slot.state==SlotState::Generating&&slot.hasPending&&slot.job->lora==m_lora;
+        }));
+    bool drafting=false;
+    for(Slot &slot:m_slots)
+    {
+        if(!slot.speculating||slot.state!=SlotState::Generating||!slot.hasPending||slot.job->lora!=m_lora)
+            continue;
+        // the draft fits the slot's context and the request's max_tokens, past
+        // the pending token, and the context can drop it again
+        const int cells=static_cast<int>(slot.promptRecord.size()+slot.generatedInKv.size());
+        int nMax=std::min({m_slotContext-cells-2, slot.job->maxTokens-slot.generated-1, budget/generating-1,
+            m_speculative->maxDraft()});
+        if(slot.job->draftMax>=0)
+            nMax=std::min(nMax, slot.job->draftMax);
+        if(nMax<=0)
+            continue;
+        slot.draft.clear();
+        m_speculative->request(slot.id, &slot.history, slot.pending, slot.nPast, nMax, &slot.draft);
+        drafting=true;
+    }
+    if(!drafting)
+        return;
+    m_speculative->draft();
+    for(Slot &slot:m_slots)
+    {
+        if(slot.speculating&&slot.state==SlotState::Generating&&slot.job->lora==m_lora
+            &&static_cast<int>(slot.draft.size())<slot.job->draftMin)
+            slot.draft.clear();
+    }
+}
+
+void SlotEngine::verifyDraft(Slot &slot)
+{
+    SlotJob &job=*slot.job;
+    std::vector<int32_t> tokens=job.sampler->sampleAndAccept(m_ctx, slot.draftIndices, slot.draft);
+    const int kept=static_cast<int>(tokens.size())-1;
+    m_speculative->accept(slot.id, kept);
+    job.draftTokens+=static_cast<int>(slot.draft.size());
+    job.acceptedTokens+=kept;
+    slot.draft.clear();
+    slot.draftIndices.clear();
+
+    // nPast is past the pending token; the kept draft tokens follow it
+    removeCells(slot.id, slot.nPast+kept, -1);
+
+    slot.generatedInKv.push_back(slot.pending);
+    slot.history.push_back(slot.pending);
+    slot.hasPending=false;
+    if(++slot.generated>=job.maxTokens)
+    {
+        removeCells(slot.id, slot.nPast, -1);
+        finish(slot, ErrorCode::Success);
+        return;
+    }
+    for(int i=0; i<kept; ++i)
+    {
+        if(job.onToken(tokens[i]))
+        {
+            // the cells end with the last token the generation keeps
+            removeCells(slot.id, slot.nPast, -1);
+            job.stopped=true;
+            finish(slot, ErrorCode::Success);
+            return;
+        }
+        slot.generatedInKv.push_back(tokens[i]);
+        slot.history.push_back(tokens[i]);
+        ++slot.nPast;
+        if(++slot.generated>=job.maxTokens)
+        {
+            removeCells(slot.id, slot.nPast, -1);
+            finish(slot, ErrorCode::Success);
+            return;
+        }
+    }
+
+    const int32_t next=tokens.back();
+    if(job.onToken(next))
+    {
+        job.stopped=true;
+        finish(slot, ErrorCode::Success);
+        return;
+    }
+    slot.pending=next;
+    slot.hasPending=true;
+}
+
+void SlotEngine::finish(Slot &slot, ErrorCode result)
+{
+    SlotJob &job=*slot.job;
+    if(slot.state==SlotState::Generating)
+        job.generationTimeMs=msSince(slot.generationStart);
+    else
+        job.promptTimeMs=msSince(slot.startTime);
+    if(slot.speculating)
+        spdlog::info("[llama] slot {}: speculative decoding kept {} of {} drafted tokens", slot.id,
+            job.acceptedTokens, job.draftTokens);
+
+    if(result==ErrorCode::Success)
+    {
+        // what now sits in the slot's KV cells, for the next cache_prompt request
+        slot.recordPromptCells=static_cast<int>(slot.promptRecord.size());
+        std::vector<int32_t> record=std::move(slot.promptRecord);
+        record.insert(record.end(), slot.generatedInKv.begin(), slot.generatedInKv.end());
+        std::lock_guard<std::mutex> lock(m_recordMutex);
+        slot.record.swap(record);
+        slot.recordLora=job.lora;
+    }
+    slot.promptRecord.clear();
+    slot.generatedInKv.clear();
+    slot.history.clear();
+    slot.draft.clear();
+    slot.draftIndices.clear();
+    slot.hasPending=false;
+    slot.state=SlotState::Idle;
+
+    std::shared_ptr<SlotJob> ended=std::move(slot.job);
+    std::function<void(ErrorCode)> onFinish=std::move(ended->onFinish);
+    if(onFinish)
+        onFinish(result);
+}
+
+ErrorCode SlotEngine::embed(const std::vector<int32_t> &tokens, std::vector<float> &embedding, std::string &errorDetail)
+{
+    ErrorCode code=ErrorCode::ModelNotLoaded;
+    errorDetail="the model was unloaded";
+    runExclusive([&]()
+    {
+        if(m_stopping)
+            return;
+        errorDetail.clear();
+        code=embedNow(tokens, embedding, errorDetail);
+    });
+    return code;
+}
+
+ErrorCode SlotEngine::embedNow(const std::vector<int32_t> &tokens, std::vector<float> &embedding, std::string &errorDetail)
+{
+    // the embedding batches overwrite the cells the slots' records describe
+    {
+        std::lock_guard<std::mutex> lock(m_recordMutex);
+        for(Slot &slot:m_slots)
+        {
+            slot.record.clear();
+            slot.recordPromptCells=0;
+            slot.draftInSync=true;
+        }
+    }
+    clearCells();
+    applyLora(LoraSet());
+
+    const int nTokens=static_cast<int>(tokens.size());
+    const int nBatch=static_cast<int>(llama_n_batch(m_ctx));
+    for(int start=0; start<nTokens; start+=nBatch)
+    {
+        const int count=std::min(nBatch, nTokens-start);
+        llama_batch_ext_clear(m_batch);
+        for(int i=0; i<count; ++i)
+        {
+            int32_t index=llama_batch_ext_add_token(m_batch, 0, tokens[start+i]);
+            if(index<0)
+            {
+                errorDetail="the embedding batch is full at "+std::to_string(i)+" of "+std::to_string(count)+" tokens";
+                return ErrorCode::GenerationError;
+            }
+            llama_pos pos=start+i;
+            llama_batch_ext_set_pos(m_batch, index, &pos);
+            if(start+i+1==nTokens)
+                llama_batch_ext_set_output_embd(m_batch, index, true);
+        }
+
+        int32_t result=llama_process(m_ctx, LLAMA_PROCESS_TYPE_DECODE, m_batch);
+        if(result!=0)
+        {
+            errorDetail="llama_process failed for embeddings (result="+std::to_string(result)
+                +", chunk at offset "+std::to_string(start)+")";
+            return ErrorCode::GenerationError;
+        }
+    }
+
+    const float *values=llama_get_embeddings(m_ctx);
+    if(!values)
+    {
+        errorDetail="llama_get_embeddings returned null";
+        return ErrorCode::GenerationError;
+    }
+    embedding.assign(values, values+llama_model_n_embd(m_model));
+    return ErrorCode::Success;
+}
+
+} // namespace arbiterAI

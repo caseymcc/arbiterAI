@@ -59,8 +59,8 @@ const char *llama_build_info(void)
     return info.c_str();
 }
 
-void llama_print_build_info(void)
+void llama_print_build_info(const char *prefix, FILE *file)
 {
-    fprintf(stderr, "llama.cpp build = %s (linked into arbiterAI, built with %s)\n",
-        ARBITERAI_LLAMACPP_BUILD, llama_compiler());
+    fprintf(file, "%sllama.cpp build = %s (linked into arbiterAI, built with %s)\n",
+        prefix?prefix:"", ARBITERAI_LLAMACPP_BUILD, llama_compiler());
 }

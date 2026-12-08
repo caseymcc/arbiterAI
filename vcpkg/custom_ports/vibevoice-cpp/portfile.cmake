@@ -1,33 +1,30 @@
-# vibevoice.cpp is a ggml sibling (add_subdirectory(third_party/ggml)). Like the
-# whisper and stable-diffusion ports, it bundles and stages its own ggml which
-# would collide with the ggml installed by the llama-cpp dependency. We strip
-# vibevoice's staged ggml and link against the llama ggml so exactly one copy
-# exists. Keep the two ggml versions compatible.
+# vibevoice.cpp is a ggml sibling that bundles ggml as a submodule. We build it
+# against the ggml installed by the llama-cpp dependency instead
+# (VIBEVOICE_USE_SYSTEM_GGML, added by our first patch), so exactly one copy of
+# ggml exists and vibevoice is compiled against the headers it links with.
+#
+# Upstream has no release tags; pin a commit. The patches adapt it to the ggml
+# that llama-cpp ships; drop each one once upstream catches up.
 #
 # The upstream installs a library + header + an EXPORT targets file but no
 # package Config, so arbiterAI links it with find_library/find_path rather than
 # find_package.
-#
-# No pinned release tags upstream — clone master (depth 1). Pin a commit here if
-# reproducibility matters.
 
-file(MAKE_DIRECTORY "${CURRENT_BUILDTREES_DIR}/src")
-
-set(SOURCE_PATH "${CURRENT_BUILDTREES_DIR}/src/vibevoice-cpp-master")
-if(NOT EXISTS "${SOURCE_PATH}/.git")
-    file(REMOVE_RECURSE "${SOURCE_PATH}")
-    vcpkg_execute_required_process(
-        COMMAND git clone --depth 1 --recursive https://github.com/localai-org/vibevoice.cpp.git "${SOURCE_PATH}"
-        WORKING_DIRECTORY "${CURRENT_BUILDTREES_DIR}/src"
-        LOGNAME clone-vibevoice-cpp
-    )
-endif()
+vcpkg_from_github(
+    OUT_SOURCE_PATH SOURCE_PATH
+    REPO localai-org/vibevoice.cpp
+    REF 000e37282bc5bb09edc20f7047a47924122ba3a0
+    SHA512 0683982ea08c4f2cf0a1e898f9c09dbb7632e89b5bb6bef680f9f640de5732983717d1472aa9c9b8b8898448fef312e176626b7f44cfbd39fab9e9b96e6aadb0
+    HEAD_REF master
+    PATCHES
+        0001-cmake-optionally-build-against-an-installed-ggml.patch
+        0002-qwen2-ggml-1.x-replaced-the-per-op-set_prec-calls-wi.patch
+)
 
 vcpkg_cmake_configure(
     SOURCE_PATH "${SOURCE_PATH}"
     OPTIONS
-      -DGGML_CCACHE=OFF
-      -DVIBEVOICE_GGML_VULKAN=ON
+      -DVIBEVOICE_USE_SYSTEM_GGML=ON
       -DCMAKE_POSITION_INDEPENDENT_CODE=ON
       -DVIBEVOICE_SHARED=OFF
       -DVIBEVOICE_BUILD_TESTS=OFF
@@ -37,23 +34,6 @@ vcpkg_cmake_configure(
 )
 
 vcpkg_cmake_install()
-
-# Strip vibevoice's bundled ggml (provided by llama-cpp instead).
-file(GLOB _vv_ggml_headers
-    "${CURRENT_PACKAGES_DIR}/include/ggml*.h"
-    "${CURRENT_PACKAGES_DIR}/include/gguf*.h")
-file(REMOVE ${_vv_ggml_headers})
-file(GLOB _vv_ggml_libs
-    "${CURRENT_PACKAGES_DIR}/lib/libggml*"
-    "${CURRENT_PACKAGES_DIR}/debug/lib/libggml*")
-file(REMOVE ${_vv_ggml_libs})
-file(REMOVE_RECURSE
-    "${CURRENT_PACKAGES_DIR}/share/ggml"
-    "${CURRENT_PACKAGES_DIR}/debug/share/ggml"
-    "${CURRENT_PACKAGES_DIR}/lib/cmake/ggml"
-    "${CURRENT_PACKAGES_DIR}/debug/lib/cmake/ggml"
-    "${CURRENT_PACKAGES_DIR}/lib/cmake/gguf"
-    "${CURRENT_PACKAGES_DIR}/debug/lib/cmake/gguf")
 
 file(REMOVE_RECURSE "${CURRENT_PACKAGES_DIR}/debug/include")
 file(REMOVE_RECURSE "${CURRENT_PACKAGES_DIR}/debug/share")

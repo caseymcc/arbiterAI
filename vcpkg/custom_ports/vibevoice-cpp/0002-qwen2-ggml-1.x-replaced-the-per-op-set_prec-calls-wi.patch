@@ -1,0 +1,47 @@
+From c537146b625887a8970a897fa2c9971c1c54f218 Mon Sep 17 00:00:00 2001
+From: agent <a@b>
+Date: Sun, 6 Dec 2026 05:45:28 +0000
+Subject: [PATCH] qwen2: ggml 1.x replaced the per-op set_prec calls with
+ ggml_prec_set_acc
+
+---
+ src/qwen2.cpp | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/src/qwen2.cpp b/src/qwen2.cpp
+index 828ba6c..3e76dd3 100644
+--- a/src/qwen2.cpp
++++ b/src/qwen2.cpp
+@@ -159,13 +159,13 @@ Qwen2LayerOutput qwen2_layer_forward(struct ggml_context*     ctx,
+         // permute and collapse directly.
+         o = ggml_flash_attn_ext(ctx, q_p, k_fa, v_fa, mask,
+                                 scale, /*max_bias=*/0.0f, /*logit_softcap=*/0.0f);
+-        ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
++        ggml_prec_set_acc(o, GGML_PREC_F32);
+         o = ggml_cont_2d(ctx, o, n_h * hd, n_tokens * n_batch);
+     } else {
+         // Eager path: scores = K^T @ Q  -> [seq_kv, seq_q, n_h, b].
+         // GQA broadcasting is handled inside ggml_mul_mat (n_h % n_kv == 0).
+         struct ggml_tensor* scores = ggml_mul_mat(ctx, k_p, q_p);
+-        ggml_mul_mat_set_prec(scores, GGML_PREC_F32);
++        ggml_prec_set_acc(scores, GGML_PREC_F32);
+ 
+         // Scaled softmax with additive mask.
+         struct ggml_tensor* attn = ggml_soft_max_ext(ctx, scores, mask, scale, /*max_bias=*/0.0f);
+@@ -331,11 +331,11 @@ Qwen2LayerOutputResident qwen2_layer_forward_resident(
+                                    ? ggml_cast(ctx, v_p, GGML_TYPE_F16) : v_p;
+         o = ggml_flash_attn_ext(ctx, q_p, k_fa, v_fa, mask,
+                                 scale, /*max_bias=*/0.0f, /*logit_softcap=*/0.0f);
+-        ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
++        ggml_prec_set_acc(o, GGML_PREC_F32);
+         o = ggml_cont_2d(ctx, o, n_h * hd, n_tokens * n_batch);
+     } else {
+         struct ggml_tensor* scores = ggml_mul_mat(ctx, k_p, q_p);
+-        ggml_mul_mat_set_prec(scores, GGML_PREC_F32);
++        ggml_prec_set_acc(scores, GGML_PREC_F32);
+         struct ggml_tensor* attn = ggml_soft_max_ext(ctx, scores, mask, scale, /*max_bias=*/0.0f);
+         struct ggml_tensor* v_t  = maybe_cont(ctx, ggml_transpose(ctx, v_p));
+         o = ggml_mul_mat(ctx, v_t, attn);
+-- 
+2.43.0
+
