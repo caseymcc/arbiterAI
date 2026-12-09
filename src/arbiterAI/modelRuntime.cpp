@@ -705,23 +705,38 @@ ErrorCode ModelRuntime::loadModelLocked(
                     fit.minVramMb, fit.cpuWeightsMb, fit.canRun?"fits":"does not fit ("+fit.limitingFactor+")");
             }
 
-            // If caller specified target devices, override the auto-selected GPU indices
+            // Devices the caller names: the fit is theirs alone
             if(!targetDevices.empty())
             {
-                fit.gpuIndices=targetDevices;
-                // Recalculate available VRAM for target devices only
-                int targetVram=ModelFitCalculator::sumFreeVram(hw, targetDevices);
-                if(targetVram>0)
+                SystemInfo targetHw=hw;
+                for(GpuInfo &gpu:targetHw.gpus)
                 {
-                    fit.canRun=true;
-                    fit.limitingFactor.clear();
-                    // Recalculate max context for the specified devices
-                    int targetTotalVram=ModelFitCalculator::sumTotalVram(hw, targetDevices);
-                    if(fit.maxContextSize<=0&&targetTotalVram>0)
+                    if(std::find(targetDevices.begin(), targetDevices.end(), gpu.index)==targetDevices.end())
                     {
-                        fit.maxContextSize=fit.maxContextSize;
+                        gpu.vramFreeMb=0;
+                        gpu.vramTotalMb=0;
                     }
                 }
+                ModelFit targetFit=ModelFitCalculator::calculateModelFit(modelInfo.value(), *selectedVar, targetHw, fitOptions,
+                    placement, draftVramMb, draftVramPer1k);
+                if(targetFit.canRun&&targetFit.maxContextSize>0)
+                {
+                    fit=targetFit;
+                }
+                else if(ModelFitCalculator::sumFreeVram(hw, targetDevices)>0)
+                {
+                    // asked for, the devices load it even when the estimate says
+                    // no, at the config's base context: an unresolved context
+                    // would be the model's training context, which a GPU the
+                    // estimate already rejects cannot hold
+                    fit.canRun=true;
+                    fit.limitingFactor.clear();
+                    fit.maxContextSize=modelInfo->contextScaling.has_value()
+                        ?modelInfo->contextScaling->baseContext:std::min(modelInfo->contextWindow, 4096);
+                    spdlog::warn("Model '{}' variant '{}' does not fit devices {} by the estimate; loading there as asked, "
+                        "at context {}", model, selectedVariant, nlohmann::json(targetDevices).dump(), fit.maxContextSize);
+                }
+                fit.gpuIndices=targetDevices;
             }
 
             if(!fit.canRun)
