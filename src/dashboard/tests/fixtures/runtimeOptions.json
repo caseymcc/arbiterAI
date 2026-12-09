@@ -152,6 +152,19 @@
     },
     {
       "apply": "load",
+      "default": null,
+      "description": "On-demand reading of the tensors the architecture marks, such as the per-layer embedding (engram) tables of Qwen4 and Gemma 3n (--lazy-mode): on reads their rows from the file as tokens need them, through the page cache (needs mmap); off reads them whole into RAM at load; auto is on for such tensors over 4 GiB. Unset: auto.",
+      "label": "Lazy Tensors",
+      "name": "lazy_mode",
+      "type": "string",
+      "valid_values": [
+        "auto",
+        "on",
+        "off"
+      ]
+    },
+    {
+      "apply": "load",
       "default": false,
       "description": "Keep the KV cache and the KQV ops on the CPU (-nkvo).",
       "label": "No KV Offload",

@@ -417,6 +417,15 @@
                 "description": "With n_parallel > 1: one KV buffer that the slots share (-kvu), instead of a fixed part per slot. Each request still gets at most its context, and shared prompt prefixes attend faster; without it, sequences that share little run faster. Unset: llama.cpp's default, off.",
                 "type": "boolean"
               },
+              "lazy_mode": {
+                "description": "On-demand reading of the tensors the architecture marks, such as the per-layer embedding (engram) tables of Qwen4 and Gemma 3n (--lazy-mode): on reads their rows from the file as tokens need them, through the page cache (needs mmap); off reads them whole into RAM at load; auto is on for such tensors over 4 GiB. Unset: auto.",
+                "enum": [
+                  "auto",
+                  "on",
+                  "off"
+                ],
+                "type": "string"
+              },
               "load_mode": {
                 "description": "How the model file is loaded (--load-mode): auto (mmap unless a device lacks it), none, mmap, mlock (keep in RAM), mmap_mlock, direct_io. Unset: auto, except that a unified-memory GPU uses none.",
                 "enum": [

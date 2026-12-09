@@ -27,6 +27,23 @@ llama_load_mode loadModeFromName(const std::string &name)
     return LLAMA_LOAD_MODE_AUTO;
 }
 
+llama_lazy_mode lazyModeFromName(const std::string &name)
+{
+    if(name=="on") return LLAMA_LAZY_MODE_ON;
+    if(name=="off") return LLAMA_LAZY_MODE_OFF;
+    return LLAMA_LAZY_MODE_AUTO;
+}
+
+const char *lazyModeName(llama_lazy_mode mode)
+{
+    switch(mode)
+    {
+    case LLAMA_LAZY_MODE_ON: return "on";
+    case LLAMA_LAZY_MODE_OFF: return "off";
+    default: return "auto";
+    }
+}
+
 llama_split_mode splitModeFromName(const std::string &name)
 {
     if(name=="none") return LLAMA_SPLIT_MODE_NONE;
@@ -155,6 +172,19 @@ bool tensorOverrides(const RuntimeOptions &options, std::vector<TensorOverride> 
     return true;
 }
 
+namespace
+{
+
+/// The tensors llama.cpp loads as the input layer (LLM_TENSOR_LAYER_INPUT),
+/// which it keeps on the CPU whatever n_gpu_layers is.
+bool isInputLayerTensor(const std::string &name)
+{
+    static const char *inputs[]={"token_embd.", "token_types.", "position_embd.", "per_layer_token_embd.", "value_embd."};
+    return std::any_of(std::begin(inputs), std::end(inputs), [&name](const char *prefix) { return name.rfind(prefix, 0)==0; });
+}
+
+} // namespace
+
 bool readWeightPlacement(const std::vector<std::string> &files, const RuntimeOptions &options,
     WeightPlacement &placement, std::string &error)
 {
@@ -202,8 +232,8 @@ bool readWeightPlacement(const std::vector<std::string> &files, const RuntimeOpt
                 onGpu=!match->second;
             else if(std::regex_search(name, layer, layerRe))
                 onGpu=std::stoi(layer[1].str())>=firstGpuLayer;
-            else if(name.compare(0, 6, "token_")==0)
-                onGpu=false; // the input layer stays on the CPU
+            else if(isInputLayerTensor(name))
+                onGpu=false; // llama.cpp keeps the input layer on the CPU
             else
                 onGpu=outputOnGpu;
             (onGpu?placement.gpuBytes:placement.cpuBytes)+=bytes;
@@ -224,6 +254,8 @@ llama_model_params buildModelParams(const RuntimeOptions &options, LlamaModelSto
     std::optional<std::string> loadMode=options.resolvedLoadMode();
     if(loadMode.has_value())
         params.load_mode=loadModeFromName(loadMode.value());
+    if(options.lazyMode.has_value())
+        params.lazy_mode=lazyModeFromName(options.lazyMode.value());
 
     if(options.splitMode.has_value())
         params.split_mode=splitModeFromName(options.splitMode.value());
@@ -331,6 +363,7 @@ std::string describeModelParams(const llama_model_params &model)
     std::ostringstream out;
     out<<"ngl="<<model.n_gpu_layers
         <<", load_mode="<<llama_load_mode_name(model.load_mode)
+        <<", lazy_mode="<<lazyModeName(model.lazy_mode)
         <<", split_mode="<<splitModeName(model.split_mode)
         <<", main_gpu="<<model.main_gpu
         <<(model.load_mtp?", load_mtp=true":"")

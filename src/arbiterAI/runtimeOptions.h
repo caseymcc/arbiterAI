@@ -29,6 +29,7 @@ struct RuntimeOptions {
     std::optional<int> nThreads;
     std::optional<int> nThreadsBatch;
     std::optional<std::string> loadMode;
+    std::optional<std::string> lazyMode;
     std::optional<bool> noKvOffload;
     std::optional<std::string> splitMode;
     std::optional<std::vector<double>> tensorSplit;

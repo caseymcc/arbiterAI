@@ -50,6 +50,9 @@ std::vector<RuntimeOptionSpec> buildRegistry()
     specs.push_back({"load_mode", "Load Mode", &RuntimeOptions::loadMode, RuntimeOptionApply::LoadTime, nullptr,
         {"auto", "none", "mmap", "mlock", "mmap_mlock", "direct_io"}, {}, {},
         "How the model file is loaded (--load-mode): auto (mmap unless a device lacks it), none, mmap, mlock (keep in RAM), mmap_mlock, direct_io. Unset: auto, except that a unified-memory GPU uses none."});
+    specs.push_back({"lazy_mode", "Lazy Tensors", &RuntimeOptions::lazyMode, RuntimeOptionApply::LoadTime, nullptr,
+        {"auto", "on", "off"}, {}, {},
+        "On-demand reading of the tensors the architecture marks, such as the per-layer embedding (engram) tables of Qwen4 and Gemma 3n (--lazy-mode): on reads their rows from the file as tokens need them, through the page cache (needs mmap); off reads them whole into RAM at load; auto is on for such tensors over 4 GiB. Unset: auto."});
     specs.push_back({"no_kv_offload", "No KV Offload", &RuntimeOptions::noKvOffload, RuntimeOptionApply::LoadTime, false, {}, {}, {},
         "Keep the KV cache and the KQV ops on the CPU (-nkvo)."});
     specs.push_back({"split_mode", "Split Mode", &RuntimeOptions::splitMode, RuntimeOptionApply::LoadTime, "layer",
