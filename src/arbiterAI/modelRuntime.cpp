@@ -2749,18 +2749,11 @@ ErrorCode ModelRuntime::loadLlamaModel(
                 mtmdParams.image_max_tokens=options.imageMaxTokens.value();
 
             // libmtmd puts the projector on the first GPU it finds unless told
-            // otherwise; keep it with the model (it reads this at init)
-            const char *previousDevice=std::getenv("MTMD_BACKEND_DEVICE");
-            std::string savedDevice=previousDevice?previousDevice:"";
+            // otherwise; keep it with the model
             if(mtmdParams.use_gpu&&!primaryDeviceName.empty())
-                setenv("MTMD_BACKEND_DEVICE", primaryDeviceName.c_str(), 1);
+                mtmdParams.device=ggml_backend_dev_by_name(primaryDeviceName.c_str());
 
             mtmdCtx=mtmd_init_from_file(mmprojPath.c_str(), llamaModel, mtmdParams);
-
-            if(previousDevice)
-                setenv("MTMD_BACKEND_DEVICE", savedDevice.c_str(), 1);
-            else
-                unsetenv("MTMD_BACKEND_DEVICE");
             if(!mtmdCtx||!mtmd_support_vision(mtmdCtx))
             {
                 m_lastLoadError=LoadErrorDetail{};
