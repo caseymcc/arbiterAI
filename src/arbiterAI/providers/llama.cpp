@@ -330,6 +330,7 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     stats.model=request.model;
     stats.variant=state?state->variant:"";
     stats.promptTokens=promptTokens;
+    stats.cachedPromptTokens=call.m_lastCachedPromptTokens;
     stats.completionTokens=completionTokens;
     stats.totalTimeMs=totalTimeMs;
     stats.promptTimeMs=promptTimeMs;
@@ -337,7 +338,7 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     stats.draftTokens=call.m_lastDraftTokens;
     stats.draftAcceptedTokens=call.m_lastDraftAcceptedTokens;
     stats.tokensPerSecond=totalTimeMs>0.0?(completionTokens/(totalTimeMs/1000.0)):0.0;
-    stats.promptTokensPerSecond=promptTimeMs>0.0?(promptTokens/(promptTimeMs/1000.0)):0.0;
+    stats.promptTokensPerSecond=InferenceStats::promptRate(promptTokens, call.m_lastCachedPromptTokens, promptTimeMs);
     stats.generationTokensPerSecond=generationTimeMs>0.0?(completionTokens/(generationTimeMs/1000.0)):0.0;
     stats.timestamp=std::chrono::system_clock::now();
     TelemetryCollector::instance().recordInference(stats);
@@ -404,6 +405,7 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
         stats.model=request.model;
         stats.variant=state?state->variant:"";
         stats.promptTokens=promptTokens;
+        stats.cachedPromptTokens=call.m_lastCachedPromptTokens;
         stats.completionTokens=completionTokens;
         stats.totalTimeMs=totalTimeMs;
         stats.promptTimeMs=promptTimeMs;
@@ -411,7 +413,7 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
         stats.draftTokens=call.m_lastDraftTokens;
         stats.draftAcceptedTokens=call.m_lastDraftAcceptedTokens;
         stats.tokensPerSecond=totalTimeMs>0.0?(completionTokens/(totalTimeMs/1000.0)):0.0;
-        stats.promptTokensPerSecond=promptTimeMs>0.0?(promptTokens/(promptTimeMs/1000.0)):0.0;
+        stats.promptTokensPerSecond=InferenceStats::promptRate(promptTokens, call.m_lastCachedPromptTokens, promptTimeMs);
         stats.generationTokensPerSecond=generationTimeMs>0.0?(completionTokens/(generationTimeMs/1000.0)):0.0;
         stats.timestamp=std::chrono::system_clock::now();
         TelemetryCollector::instance().recordInference(stats);
@@ -1279,6 +1281,7 @@ ErrorCode Llama::runInferenceWithTokens(SlotEngine &engine,
 
     ErrorCode code=engine.run(*generation, waitCallback, startTimeout);
     promptTokenCount=generation->promptCells;
+    m_lastCachedPromptTokens=generation->cachedCells;
     completionTokens=generation->completionTokens();
     promptTimeMs=generation->promptTimeMs;
     generationTimeMs=generation->generationTimeMs;
@@ -1372,6 +1375,7 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
         stats.model=request.model;
         stats.variant=state?state->variant:"";
         stats.promptTokens=promptTokens;
+        stats.cachedPromptTokens=call.m_lastCachedPromptTokens;
         stats.completionTokens=completionTokens;
         stats.totalTimeMs=totalTimeMs;
         stats.promptTimeMs=promptTimeMs;
@@ -1379,7 +1383,7 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
         stats.draftTokens=call.m_lastDraftTokens;
         stats.draftAcceptedTokens=call.m_lastDraftAcceptedTokens;
         stats.tokensPerSecond=totalTimeMs>0.0?(completionTokens/(totalTimeMs/1000.0)):0.0;
-        stats.promptTokensPerSecond=promptTimeMs>0.0?(promptTokens/(promptTimeMs/1000.0)):0.0;
+        stats.promptTokensPerSecond=InferenceStats::promptRate(promptTokens, call.m_lastCachedPromptTokens, promptTimeMs);
         stats.generationTokensPerSecond=generationTimeMs>0.0?(completionTokens/(generationTimeMs/1000.0)):0.0;
         stats.timestamp=std::chrono::system_clock::now();
         TelemetryCollector::instance().recordInference(stats);

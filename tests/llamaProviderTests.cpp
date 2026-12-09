@@ -3842,6 +3842,13 @@ TEST_F(LlamaCheckpointTest, AFollowUpTurnResumesFromACheckpoint)
         EXPECT_NE(log.text().find("cache_prompt: restored the context checkpoint at "+std::to_string(cells.back())+" cells"),
             std::string::npos)<<log.text();
         EXPECT_EQ(log.text().find("full prefill"), std::string::npos)<<log.text();
+        // the reused cells count in the request's prompt, not in its prompt speed
+        std::vector<InferenceStats> history=TelemetryCollector::instance().getHistory(std::chrono::minutes(5));
+        ASSERT_FALSE(history.empty());
+        EXPECT_EQ(history.back().promptTokens, resumed.usage.prompt_tokens);
+        EXPECT_EQ(history.back().cachedPromptTokens, cells.back());
+        EXPECT_DOUBLE_EQ(history.back().promptTokensPerSecond, InferenceStats::promptRate(history.back().promptTokens,
+            cells.back(), history.back().promptTimeMs));
 
         ASSERT_EQ(loadHybrid(speculate), ErrorCode::Success);
         CompletionResponse fresh;

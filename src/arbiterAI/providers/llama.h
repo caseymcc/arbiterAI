@@ -221,6 +221,7 @@ private:
     // speculative decoding of the last generation: tokens drafted and kept
     int m_lastDraftTokens=0;
     int m_lastDraftAcceptedTokens=0;
+    int m_lastCachedPromptTokens=0;
 };
 
 } // namespace arbiterAI

@@ -664,6 +664,7 @@ void InferenceScheduler::completeHanded(AcceleratorQueue &queue, uint64_t jobId,
 
     int completionTokens=generation.completionTokens();
     job->promptTokens=generation.promptCells;
+    job->cachedPromptTokens=generation.cachedCells;
     job->promptTimeMs=generation.promptTimeMs;
     job->generationTimeMs=generation.generationTimeMs;
     job->draftTokens=generation.draftTokens;
@@ -692,8 +693,8 @@ void InferenceScheduler::completeHanded(AcceleratorQueue &queue, uint64_t jobId,
     // Record telemetry
     if(code==ErrorCode::Success)
     {
-        spdlog::info("[scheduler:accel:{}] job {} complete: prompt={} ({:.1f}ms), gen={} ({:.1f}ms), total={:.1f}ms",
-            queue.gpuIndex, job->id, job->promptTokens, job->promptTimeMs,
+        spdlog::info("[scheduler:accel:{}] job {} complete: prompt={} ({} cached, {:.1f}ms), gen={} ({:.1f}ms), total={:.1f}ms",
+            queue.gpuIndex, job->id, job->promptTokens, job->cachedPromptTokens, job->promptTimeMs,
             completionTokens, job->generationTimeMs, totalTimeMs);
 
         std::optional<LoadedModel> state=runtime.getModelState(job->request.model);
@@ -704,6 +705,7 @@ void InferenceScheduler::completeHanded(AcceleratorQueue &queue, uint64_t jobId,
         stats.model=job->request.model;
         stats.variant=state?state->variant:"";
         stats.promptTokens=job->promptTokens;
+        stats.cachedPromptTokens=job->cachedPromptTokens;
         stats.completionTokens=completionTokens;
         stats.totalTimeMs=totalTimeMs;
         stats.promptTimeMs=job->promptTimeMs;
@@ -712,7 +714,7 @@ void InferenceScheduler::completeHanded(AcceleratorQueue &queue, uint64_t jobId,
         stats.draftAcceptedTokens=job->draftAcceptedTokens;
         stats.latencyMs=std::chrono::duration<double, std::milli>(job->inferenceStartTime-job->submitTime).count();
         stats.tokensPerSecond=totalTimeMs>0.0?(completionTokens/(totalTimeMs/1000.0)):0.0;
-        stats.promptTokensPerSecond=job->promptTimeMs>0.0?(job->promptTokens/(job->promptTimeMs/1000.0)):0.0;
+        stats.promptTokensPerSecond=InferenceStats::promptRate(job->promptTokens, job->cachedPromptTokens, job->promptTimeMs);
         stats.generationTokensPerSecond=job->generationTimeMs>0.0?(completionTokens/(job->generationTimeMs/1000.0)):0.0;
         stats.timestamp=std::chrono::system_clock::now();
         TelemetryCollector::instance().recordInference(stats);
@@ -730,6 +732,7 @@ void InferenceScheduler::completeHanded(AcceleratorQueue &queue, uint64_t jobId,
         stats.model=job->request.model;
         stats.variant=state?state->variant:"";
         stats.promptTokens=job->promptTokens;
+        stats.cachedPromptTokens=job->cachedPromptTokens;
         stats.completionTokens=completionTokens;
         stats.totalTimeMs=totalTimeMs;
         stats.promptTimeMs=job->promptTimeMs;

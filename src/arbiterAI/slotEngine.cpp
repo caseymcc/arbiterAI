@@ -517,6 +517,7 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
         planCheckpoints(slot, static_cast<int>(prompt.size()));
 
     job.promptCells=static_cast<int>(prompt.size());
+    job.cachedCells=reused;
     job.stopped=false;
     job.promptTimeMs=0.0;
     job.generationTimeMs=0.0;

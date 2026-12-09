@@ -650,12 +650,14 @@ ErrorCode ModelRuntime::loadModelLocked(
 
         if(selectedVar)
         {
-            // options that keep weights off the GPU change what fits: once
-            // the files are on disk their tensor tables say by how much
+            // options that keep weights off the GPU, and the KV cache types,
+            // change what fits: once the files are on disk their tensor tables
+            // say by how much
             RuntimeOptions fitOptions=modelInfo->runtimeOptions;
             fitOptions.mergeFrom(optionsOverride);
             std::optional<WeightPlacement> placement;
-            if(fitOptions.movesWeightsOffGpu()||fitOptions.nGpuLayers.has_value())
+            if(fitOptions.movesWeightsOffGpu()||fitOptions.nGpuLayers.has_value()
+                ||fitOptions.kvCacheTypeK.has_value()||fitOptions.kvCacheTypeV.has_value())
             {
                 std::vector<std::string> paths;
                 for(const VariantDownload &file:selectedVar->getAllFiles())
@@ -707,6 +709,14 @@ ErrorCode ModelRuntime::loadModelLocked(
 
             ModelFit fit=ModelFitCalculator::calculateModelFit(modelInfo.value(), *selectedVar, hw, fitOptions, placement,
                 draftVramMb, draftVramPer1k);
+            if(modelInfo->contextScaling.has_value()&&fit.vramPer1kContextMb!=modelInfo->contextScaling->vramPer1kContextMb)
+            {
+                spdlog::info("Fit check of '{}' variant '{}': {} MiB per 1K context tokens with KV cache k={} v={}"
+                    " (vram_per_1k_context_mb {} at f16, of which the attention layers' KV {:.1f})",
+                    model, selectedVariant, fit.vramPer1kContextMb, fitOptions.kvCacheTypeK.value_or("f16"),
+                    fitOptions.kvCacheTypeV.value_or("f16"), modelInfo->contextScaling->vramPer1kContextMb,
+                    placement->kvBytesPerTokenF16*1024.0/(1024.0*1024.0));
+            }
             if(fitOptions.movesWeightsOffGpu()||(placement.has_value()&&placement->layersOffGpu))
             {
                 spdlog::info("Fit check of '{}' variant '{}' with weights off the GPU ({}): needs {} MiB of VRAM and {} MiB of RAM for the moved weights: {}",

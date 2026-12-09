@@ -183,6 +183,15 @@ bool isInputLayerTensor(const std::string &name)
     return std::any_of(std::begin(inputs), std::end(inputs), [&name](const char *prefix) { return name.rfind(prefix, 0)==0; });
 }
 
+/// The bytes one element of a KV cache of type \p name takes; f16 when unset.
+double kvElementBytes(const std::optional<std::string> &name)
+{
+    ggml_type type=name.has_value()?kvCacheType(name.value()):GGML_TYPE_F16;
+    if(type==GGML_TYPE_COUNT)
+        type=GGML_TYPE_F16;
+    return static_cast<double>(ggml_type_size(type))/static_cast<double>(ggml_blck_size(type));
+}
+
 } // namespace
 
 bool readWeightPlacement(const std::vector<std::string> &files, const RuntimeOptions &options,
@@ -197,11 +206,17 @@ bool readWeightPlacement(const std::vector<std::string> &files, const RuntimeOpt
         patterns.push_back({std::regex(item.pattern), item.bufferType.compare(0, 3, "CPU")==0});
 
     static const std::regex layerRe(R"(^blk\.(\d+)\.)");
+    static const std::regex kvRe(R"(^blk\.\d+\.attn_([kv])\.weight$)");
+    const double keyBytes=kvElementBytes(options.kvCacheTypeK);
+    const double valueBytes=kvElementBytes(options.kvCacheTypeV);
+    const double f16Bytes=kvElementBytes(std::nullopt);
     const int gpuLayers=options.nGpuLayers.value_or(99);
     int layerCount=-1;
     for(const std::string &file:files)
     {
-        gguf_init_params params={true, nullptr};
+        // the metadata context holds the tensors' shapes, no data
+        ggml_context *meta=nullptr;
+        gguf_init_params params={true, &meta};
         gguf_context *gguf=gguf_init_from_file(file.c_str(), params);
         if(!gguf)
         {
@@ -237,7 +252,19 @@ bool readWeightPlacement(const std::vector<std::string> &files, const RuntimeOpt
             else
                 onGpu=outputOnGpu;
             (onGpu?placement.gpuBytes:placement.cpuBytes)+=bytes;
+
+            // a K or V projection's output width is what the layer caches per token
+            std::smatch kv;
+            const ggml_tensor *tensor=meta?ggml_get_tensor(meta, name.c_str()):nullptr;
+            if(tensor&&std::regex_search(name, kv, kvRe))
+            {
+                const double width=static_cast<double>(tensor->ne[1]);
+                placement.kvBytesPerTokenF16+=width*f16Bytes;
+                placement.kvBytesPerToken+=width*(kv[1].str()=="k"?keyBytes:valueBytes);
+            }
         }
+        if(meta)
+            ggml_free(meta);
         gguf_free(gguf);
     }
     return true;

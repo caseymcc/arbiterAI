@@ -941,6 +941,7 @@ nlohmann::json inferenceStatsToJson(const InferenceStats &s)
         {"prompt_tokens_per_second", s.promptTokensPerSecond},
         {"generation_tokens_per_second", s.generationTokensPerSecond},
         {"prompt_tokens", s.promptTokens},
+        {"cached_prompt_tokens", s.cachedPromptTokens},
         {"completion_tokens", s.completionTokens},
         {"latency_ms", s.latencyMs},
         {"total_time_ms", s.totalTimeMs},
@@ -961,15 +962,17 @@ nlohmann::json inferenceStatsToJson(const InferenceStats &s)
     };
 }
 
-/// llama-server's timings object of a finished job of a local model; draft_n
+/// llama-server's timings object of a finished job of a local model: prompt_n
+/// the prompt tokens processed, cache_n those cache_prompt reused; draft_n
 /// and draft_n_accepted when it speculated
 nlohmann::json jobTimingsJson(const InferenceJob &job)
 {
     const int predicted=job.completionTokens.load();
     nlohmann::json j={
-        {"prompt_n", job.promptTokens},
+        {"cache_n", job.cachedPromptTokens},
+        {"prompt_n", job.promptTokens-job.cachedPromptTokens},
         {"prompt_ms", job.promptTimeMs},
-        {"prompt_per_second", job.promptTimeMs>0.0?job.promptTokens/(job.promptTimeMs/1000.0):0.0},
+        {"prompt_per_second", InferenceStats::promptRate(job.promptTokens, job.cachedPromptTokens, job.promptTimeMs)},
         {"predicted_n", predicted},
         {"predicted_ms", job.generationTimeMs},
         {"predicted_per_second", job.generationTimeMs>0.0?predicted/(job.generationTimeMs/1000.0):0.0}

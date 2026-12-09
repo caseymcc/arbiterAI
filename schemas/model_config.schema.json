@@ -246,7 +246,7 @@
               },
               "vram_per_1k_context_mb": {
                 "type": "integer",
-                "description": "Additional VRAM in MB per 1K context tokens",
+                "description": "Additional VRAM in MB per 1K context tokens, measured with an f16 KV cache: with kv_cache_type_k/_v set, the fit check takes its KV part (the attention layers' attn_k/attn_v widths) at those types. A figure smaller than that KV part at f16 is used as it is.",
                 "minimum": 0
               }
             }

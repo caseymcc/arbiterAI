@@ -476,8 +476,12 @@ Create a chat completion. Supports both streaming and non-streaming modes.
 }
 ```
 
-A local model's response also carries llama-server's `timings` (`prompt_n`, `prompt_ms`, `prompt_per_second`,
-`predicted_n`, `predicted_ms`, `predicted_per_second`), streaming in the chunk with the `finish_reason`. When it
+A local model's response also carries llama-server's `timings` (`cache_n`, `prompt_n`, `prompt_ms`, `prompt_per_second`,
+`predicted_n`, `predicted_ms`, `predicted_per_second`), streaming in the chunk with the `finish_reason`. `cache_n` is the
+prompt tokens `cache_prompt` reused from the slot's KV cache, `prompt_n` those processed, and `prompt_per_second`
+counts only those; `usage.prompt_tokens` is the whole prompt. In `/api/stats`, each request's `prompt_tokens_per_second`
+likewise counts the processed tokens (`cached_prompt_tokens` gives the rest), and the average prompt speed leaves out
+the requests that reused cached tokens. When it
 speculated, `usage` adds `draft_tokens` and `draft_accepted_tokens`, and `timings` adds `draft_n` and
 `draft_n_accepted`: the tokens drafted and those the model kept.
 
@@ -1263,7 +1267,7 @@ Add one or more new model configurations. Fails if any model already exists (ato
 | `max_output_tokens` | No | Maximum output tokens |
 | `pricing` | No | `{prompt_token_cost, completion_token_cost}` |
 | `hardware_requirements` | No | `{min_system_ram_mb, parameter_count}` |
-| `context_scaling` | No | `{base_context, max_context, vram_per_1k_context_mb}` |
+| `context_scaling` | No | `{base_context, max_context, vram_per_1k_context_mb}`. `vram_per_1k_context_mb` is measured with an f16 KV cache; with `kv_cache_type_k`/`_v` set, the fit check replaces its KV part (the attention layers' `attn_k`/`attn_v` widths in the GGUF) with the same at those types. A figure smaller than that KV part at f16 is taken as measured at the configured types and used as it is. |
 | `variants` | No | Array of quantization variants (local models) |
 
 **Variant object fields:**

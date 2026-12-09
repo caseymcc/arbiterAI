@@ -113,6 +113,8 @@ struct InferenceJob {
     std::string resultText;
     ChatParseResult reply;
     int promptTokens=0;
+    /// Of promptTokens, those cache_prompt reused from the slot's KV cache.
+    int cachedPromptTokens=0;
     double promptTimeMs=0.0;
     double generationTimeMs=0.0;
     /// Speculative decoding: the tokens drafted, and those of them the model kept.

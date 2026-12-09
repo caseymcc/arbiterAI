@@ -312,6 +312,42 @@ TEST_F(ModelFitCalculatorTest, EachParallelSlotHoldsTheContextOfARequest)
     EXPECT_EQ(four.estimatedVramUsageMb, 4864+20*64*4);
 }
 
+// vram_per_1k_context_mb is an f16 figure: a quantized KV cache takes its KV
+// part (the GGUF's attn_k/attn_v widths) at the cache's types
+TEST_F(ModelFitCalculatorTest, AQuantizedKvCacheFitsMoreContext)
+{
+    GpuInfo gpu=makeGpu(0, 12000, 10000);
+    SystemInfo hw=makeSystemInfo(32000, 24000, {gpu});
+    ModelInfo model=makeLocalModel("llama-7b", 8192, "7B", 4096, 1048576, 64);
+    ModelVariant variant=makeVariant("Q4_K_M", 4370, 4096, 8192);
+
+    // 48 MiB per 1K tokens of KV at f16; q8_0 takes 34 bytes per 32 elements
+    WeightPlacement q8;
+    q8.kvBytesPerTokenF16=48.0*1024.0;
+    q8.kvBytesPerToken=q8.kvBytesPerTokenF16*34.0/64.0;
+    EXPECT_EQ(ModelFitCalculator::contextVramPer1k(64, std::nullopt), 64);
+    // 64-48+25.5, rounded up
+    EXPECT_EQ(ModelFitCalculator::contextVramPer1k(64, q8), 42);
+
+    ModelFit f16=ModelFitCalculator::calculateModelFit(model, variant, hw);
+    ModelFit quantized=ModelFitCalculator::calculateModelFit(model, variant, hw, RuntimeOptions(), q8);
+    EXPECT_EQ(f16.maxContextSize, 4096+92*1024);
+    EXPECT_EQ(quantized.vramPer1kContextMb, 42);
+    // (10000-4096)/42 = 140 extra 1K blocks
+    EXPECT_EQ(quantized.maxContextSize, 4096+140*1024);
+    EXPECT_EQ(quantized.estimatedVramUsageMb, 4096+140*42);
+}
+
+// a figure below the KV part at f16 was measured at the configured types: it stays
+TEST_F(ModelFitCalculatorTest, AContextCostBelowItsF16KvIsUsedAsItIs)
+{
+    WeightPlacement q8;
+    q8.kvBytesPerTokenF16=80.0*1024.0;
+    q8.kvBytesPerToken=q8.kvBytesPerTokenF16*34.0/64.0;
+    EXPECT_EQ(ModelFitCalculator::contextVramPer1k(64, q8), 64);
+    EXPECT_EQ(ModelFitCalculator::contextVramPer1k(0, q8), 0);
+}
+
 TEST_F(ModelFitCalculatorTest, ParallelSlotsNeedTheirBaseKvToFit)
 {
     GpuInfo gpu=makeGpu(0, 6000, 4500);
