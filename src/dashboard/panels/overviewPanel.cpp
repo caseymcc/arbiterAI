@@ -157,7 +157,7 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
 
     gweni::controls::Base *models=addCard(content, "LOADED MODELS", gweni::DockPosition::Top, 0, TableHeight+40);
     m_models=addTable(models, TableHeight, {{"Model", 200}, {"Variant", 90}, {"State", 90}, {"Context", 90}, {"Max Context", 100},
-        {"GPU(s)", 70}, {"VRAM (MB)", 160}, {"RAM (MB)", 80}, {"Pinned", 60}, {"Actions", 160}});
+        {"GPU(s)", 70}, {"VRAM (MB)", 160}, {"RAM (MB)", 80}, {"Pinned / Locked", 110}, {"Actions", 190}});
     setRows(m_models, {}, "No models loaded");
 
     gweni::controls::Base *slots=addCard(content, "PARALLEL SLOTS", gweni::DockPosition::Top, 0, TableHeight+40);
@@ -179,9 +179,9 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
     gweni::controls::Base *recent=content->newChild<gweni::controls::Base>();
     recent->setDock(gweni::DockPosition::Top);
     recent->setHeight(TableHeight+40);
-    gweni::controls::Base *inferences=addCard(recent, "RECENT INFERENCES", gweni::DockPosition::Left, 790, 0);
+    gweni::controls::Base *inferences=addCard(recent, "RECENT INFERENCES", gweni::DockPosition::Left, 930, 0);
     m_inferences=addTable(inferences, TableHeight, {{"Job", 60}, {"Status", 90}, {"Model", 170}, {"Prompt t/s", 80},
-        {"Gen t/s", 80}, {"Input", 70}, {"Output", 70}, {"Accepted", 70}, {"Latency", 80}});
+        {"Gen t/s", 80}, {"Input", 70}, {"Output", 70}, {"Accepted", 70}, {"Wait", 60}, {"Processing", 80}, {"Total", 60}});
     setRows(m_inferences, {}, "No recent inferences");
     gweni::controls::Base *swaps=addCard(recent, "RECENT SWAPS", gweni::DockPosition::Center, 0, 0);
     m_swaps=addTable(swaps, TableHeight, {{"From", 150}, {"To", 150}, {"Time (ms)", 80}});
@@ -285,7 +285,9 @@ void OverviewPanel::updateHistory(const nlohmann::json &history)
             formatFixed(number(run, "prompt_tokens"), 0),
             formatFixed(number(run, "completion_tokens"), 0),
             drafted>0?formatFixed(100.0*number(run, "draft_accepted_tokens")/drafted, 0)+"%":"-",
-            formatFixed(number(run, "latency_ms"), 0)+"ms"});
+            formatElapsedMs(number(run, "latency_ms")),
+            formatElapsedMs(number(run, "total_time_ms")),
+            formatElapsedMs(number(run, "latency_ms")+number(run, "total_time_ms"))});
     }
     setRows(m_inferences, rows, "No recent inferences");
     for(int i=0; i<static_cast<int>(rows.size()); ++i)
@@ -499,6 +501,7 @@ void OverviewPanel::renderModels(const nlohmann::json &models)
         const std::string name=text(model, "model");
         const std::string state=text(model, "state");
         const bool pinned=flag(model, "pinned");
+        const bool locked=flag(model, "locked");
         double vram=number(model, "estimated_vram_mb");
         if(vram==0)
             vram=number(model, "vram_usage_mb");
@@ -525,15 +528,19 @@ void OverviewPanel::renderModels(const nlohmann::json &models)
         row->setCellText(6, vramText);
         row->getCell(6)->setToolTipText(allocationToolTip(model));
         row->setCellText(7, formatFixed(number(model, "ram_usage_mb"), 0));
-        row->setCellText(8, pinned?"Yes":"No");
+        row->setCellText(8, pinned&&locked?"Pinned, Locked":(locked?"Locked":(pinned?"Pinned":"No")));
 
         gweni::controls::Base *actions=m_models->newChild<gweni::controls::Base>();
         std::vector<std::pair<std::string, std::string>> buttons;
-        if(state=="Loaded")
+        if(state=="Loaded" && !locked)
             buttons.push_back({"Unload", "unload"});
         if(state=="Ready" || state=="Unloaded")
             buttons.push_back({"Load", "load"});
         buttons.push_back(pinned?std::make_pair(std::string("Unpin"), std::string("unpin")):std::make_pair(std::string("Pin"), std::string("pin")));
+        if(locked)
+            buttons.push_back({"Unlock", "unlock"});
+        else if(state=="Loaded")
+            buttons.push_back({"Lock", "lock"});
         for(const auto &[caption, action]:buttons)
         {
             gweni::controls::Button *button=actions->newChild<gweni::controls::Button>();

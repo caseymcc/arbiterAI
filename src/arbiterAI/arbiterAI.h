@@ -97,7 +97,8 @@ enum class ErrorCode
     ModelDownloadFailed,
     InsufficientStorage,
     ServerOverloaded,
-    Cancelled
+    Cancelled,
+    ModelLocked
 };
 
 /**
@@ -1299,6 +1300,23 @@ public:
      * @return ErrorCode indicating success or failure
      */
     ErrorCode unpinModel(const std::string &model);
+
+    /**
+     * @brief Lock a loaded model: it is not unloaded, evicted, swapped out or
+     * reloaded with new settings until unlocked, and a model that does not fit
+     * on the GPU beside it fails to load (ModelLocked) instead of falling back
+     * to the CPU
+     * @param model Model name
+     * @return ErrorCode indicating success or failure
+     */
+    ErrorCode lockModel(const std::string &model);
+
+    /**
+     * @brief Unlock a locked model
+     * @param model Model name
+     * @return ErrorCode indicating success or failure
+     */
+    ErrorCode unlockModel(const std::string &model);
 
     /**
      * @brief Get hardware fit capabilities for all local models

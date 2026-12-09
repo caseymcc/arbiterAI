@@ -415,6 +415,7 @@ void InferenceScheduler::tokenizerLoop()
         ErrorCode loadResult=runtime.loadModel(job->request.model);
         if(loadResult!=ErrorCode::Success)
         {
+            job->errorDetail=runtime.getLastLoadError().summary;
             finishJob(job, loadResult);
             continue;
         }

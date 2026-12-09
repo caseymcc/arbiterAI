@@ -1698,6 +1698,10 @@ function renderStartupModels()
             +'</select>'
             +'<div style="margin-top:4px;font-size:12px;color:#8891a4;">When set to Harmony, the server parses channel tags from model output and converts to standard OpenAI format.</div>'
             +'</div>'
+            +'<div style="margin-bottom:10px;">'
+            +'<label class="startup-field-label"><input type="checkbox" id="smLocked_'+i+'"'+(entry.locked?' checked':'')+' onchange="updateStartupModelField('+i+', \'locked\', this.checked)"> Lock</label>'
+            +'<div style="margin-top:4px;font-size:12px;color:#8891a4;">A locked model stays loaded: unload, eviction and reloads with other settings are refused, and a request for a model that does not fit beside it fails instead of loading on the CPU. Save &amp; Load unlocks it to reload it.</div>'
+            +'</div>'
             +'<div class="runtime-opts-section">'
             +'<button type="button" class="runtime-opts-toggle" onclick="toggleStartupModelRuntime('+i+')">Runtime Options <span id="smRuntimeChevron_'+i+'">&#9654;</span></button>'
             +'<div class="runtime-opts-body" id="smRuntimeBody_'+i+'">'
@@ -1736,7 +1740,8 @@ async function saveAllStartupModels()
         context_size: e.context_size||0,
         runtime_options: e.runtime_options||{},
         devices: e.devices||[],
-        api_format: e.api_format||''
+        api_format: e.api_format||'',
+        locked: e.locked===true
     }));
 
     try
@@ -1815,11 +1820,13 @@ async function saveStartupModelEntry(index)
 
     try
     {
+
         const body={
             variant: entry.variant||'',
             context_size: entry.context_size||0,
             runtime_options: entry.runtime_options||{},
-            devices: entry.devices||[]
+            devices: entry.devices||[],
+            locked: entry.locked===true
         };
 
         const resp=await fetch('/api/models/'+encodeURIComponent(entry.model)+'/load', {
@@ -1927,7 +1934,8 @@ async function initializePage()
             context_size: e.context_size||0,
             runtime_options: e.runtime_options||{},
             devices: e.devices||[],
-            api_format: e.api_format||''
+            api_format: e.api_format||'',
+            locked: e.locked===true
         }));
     }
     else

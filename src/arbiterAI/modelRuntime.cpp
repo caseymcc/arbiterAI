@@ -478,6 +478,15 @@ ErrorCode ModelRuntime::loadModel(
         }
     }
 
+    if(it->second.locked)
+    {
+        m_lastLoadError=LoadErrorDetail{};
+        m_lastLoadError.summary="Model '"+model+"' is locked; unlock it to reload it with new settings";
+        m_lastLoadError.recoverable=true;
+        spdlog::warn("Not reloading '{}' with new settings: it is locked", model);
+        return ErrorCode::ModelLocked;
+    }
+
     LoadedModel &entry=it->second;
     std::string previousVariant=entry.variant;
     int previousContext=entry.requestedContextSize>0?entry.requestedContextSize:entry.contextSize;
@@ -726,6 +735,7 @@ ErrorCode ModelRuntime::loadModelLocked(
             }
 
             // Devices the caller names: the fit is theirs alone
+            bool forcedOntoDevices=false;
             if(!targetDevices.empty())
             {
                 SystemInfo targetHw=hw;
@@ -750,6 +760,7 @@ ErrorCode ModelRuntime::loadModelLocked(
                     // would be the model's training context, which a GPU the
                     // estimate already rejects cannot hold
                     fit.canRun=true;
+                    forcedOntoDevices=true;
                     fit.limitingFactor.clear();
                     fit.maxContextSize=modelInfo->contextScaling.has_value()
                         ?modelInfo->contextScaling->baseContext:std::min(modelInfo->contextWindow, 4096);
@@ -757,6 +768,24 @@ ErrorCode ModelRuntime::loadModelLocked(
                         "at context {}", model, selectedVariant, nlohmann::json(targetDevices).dump(), fit.maxContextSize);
                 }
                 fit.gpuIndices=targetDevices;
+            }
+
+            std::vector<std::string> locks=lockedModelsLocked(model);
+            if(!locks.empty()&&lockBlocksLoad(fit, !hw.gpus.empty(), forcedOntoDevices, fitOptions))
+            {
+                std::string lockedNames;
+                for(const std::string &name:locks)
+                    lockedNames+=(lockedNames.empty()?"'":", '")+name+"'";
+                std::string available;
+                for(const std::string &name:availableModelsLocked())
+                    available+=(available.empty()?"":", ")+name;
+                m_lastLoadError.reason=LoadFailureReason::InsufficientVram;
+                m_lastLoadError.summary="Model '"+model+"' does not fit on the GPU beside the locked model"
+                    +(locks.size()>1?"s ":" ")+lockedNames+"; available models: "+(available.empty()?"none":available);
+                m_lastLoadError.suggestion="Use one of the available models, or unlock "+lockedNames+" to load this one.";
+                m_lastLoadError.recoverable=true;
+                spdlog::warn("{}", m_lastLoadError.summary);
+                return ErrorCode::ModelLocked;
             }
 
             if(!fit.canRun)
@@ -1349,6 +1378,12 @@ ErrorCode ModelRuntime::unloadModel(const std::string &model)
         return ErrorCode::Success;
     }
 
+    if(entry.locked)
+    {
+        spdlog::warn("Model '{}' is locked; unlock it to unload it", model);
+        return ErrorCode::ModelLocked;
+    }
+
     if(entry.pinned)
     {
         // Move pinned model to Ready (keep in RAM)
@@ -1406,12 +1441,88 @@ ErrorCode ModelRuntime::unpinModel(const std::string &model)
     return ErrorCode::Success;
 }
 
+ErrorCode ModelRuntime::lockModel(const std::string &model)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it==m_models.end())
+        return ErrorCode::ModelNotFound;
+    if(it->second.state!=ModelState::Loaded&&it->second.state!=ModelState::Loading)
+        return ErrorCode::ModelNotLoaded;
+
+    it->second.locked=true;
+    spdlog::info("Model '{}' locked", model);
+    return ErrorCode::Success;
+}
+
+ErrorCode ModelRuntime::unlockModel(const std::string &model)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it==m_models.end())
+        return ErrorCode::ModelNotFound;
+
+    it->second.locked=false;
+    spdlog::info("Model '{}' unlocked", model);
+    return ErrorCode::Success;
+}
+
+std::vector<std::string> ModelRuntime::getAvailableModels() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return availableModelsLocked();
+}
+
+std::vector<std::string> ModelRuntime::availableModelsLocked() const
+{
+    std::vector<std::string> models;
+    for(const auto &pair:m_models)
+    {
+        if(pair.second.state==ModelState::Loaded)
+            models.push_back(pair.first);
+    }
+    return models;
+}
+
+std::vector<std::string> ModelRuntime::lockedModelsLocked(const std::string &except) const
+{
+    std::vector<std::string> models;
+    for(const auto &pair:m_models)
+    {
+        const ModelState state=pair.second.state;
+        if(pair.second.locked&&pair.first!=except
+            &&(state==ModelState::Loaded||state==ModelState::Loading||state==ModelState::Ready))
+            models.push_back(pair.first);
+    }
+    return models;
+}
+
+bool ModelRuntime::lockBlocksLoad(const ModelFit &fit, bool hasGpus, bool forcedOntoDevices, const RuntimeOptions &options)
+{
+    if(!fit.canRun||forcedOntoDevices)
+        return true;
+    const bool asksForGpu=options.nGpuLayers.value_or(-1)!=0;
+    return hasGpus&&asksForGpu&&fit.gpuIndices.empty();
+}
+
 ErrorCode ModelRuntime::swapModel(
     const std::string &newModel,
     const std::string &variant,
     int contextSize,
     const RuntimeOptions &optionsOverride)
 {
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::vector<std::string> locks=lockedModelsLocked(newModel);
+        if(!locks.empty())
+        {
+            spdlog::warn("Not swapping to '{}': '{}' is locked", newModel, locks.front());
+            return ErrorCode::ModelLocked;
+        }
+    }
+
     if(!m_activeInference.empty())
     {
         // Queue the swap for when inference completes
@@ -1766,7 +1877,7 @@ void ModelRuntime::evictIfNeeded(int requiredVramMb, int gpuIndex)
         for(const auto &pair:m_models)
         {
             if(pair.second.state==ModelState::Loaded&&
-                !pair.second.pinned&&
+                !pair.second.pinned&&!pair.second.locked&&
                 !m_activeInference.count(pair.first))
             {
                 auto gpuIt=pair.second.perGpuVramMb.find(gpuIndex);
@@ -1837,7 +1948,7 @@ void ModelRuntime::evictIfNeeded(int requiredVramMb, int gpuIndex)
     for(const auto &pair:m_models)
     {
         if(pair.second.state==ModelState::Loaded&&
-            !pair.second.pinned&&
+            !pair.second.pinned&&!pair.second.locked&&
             !m_activeInference.count(pair.first))
         {
             candidates.push_back({pair.first, pair.second.estimatedVramUsageMb, pair.second.lastUsed});
@@ -1978,7 +2089,7 @@ SystemInfo ModelRuntime::hardwareWithReclaimableVramLocked() const
     for(const auto &pair:m_models)
     {
         const LoadedModel &entry=pair.second;
-        if(entry.state!=ModelState::Loaded||entry.pinned||m_activeInference.count(pair.first))
+        if(entry.state!=ModelState::Loaded||entry.pinned||entry.locked||m_activeInference.count(pair.first))
             continue;
 
         for(const auto &[gpuIndex, vramMb]:entry.perGpuVramMb)

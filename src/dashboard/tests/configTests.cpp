@@ -6,6 +6,7 @@
 
 using arbiterAI::dashboard::ConfigPanel;
 using arbiterAI::dashboard::ContextFit;
+using arbiterAI::dashboard::StartupModel;
 using arbiterAI::dashboard::Tab;
 using arbiterAI::dashboard::contextFit;
 namespace palette=arbiterAI::dashboard::palette;
@@ -182,11 +183,33 @@ TEST_F(ConfigTest, SaveAndLoadSavesTheConfigThenLoadsTheModel)
     EXPECT_EQ(*lastBody("PUT", "/api/models/config"), nlohmann::json({{"model", "gpt-oss-120b"}, {"api_format", "harmony"}}));
     EXPECT_EQ((*lastBody("PUT", "/api/server/config"))["startup_models"].size(), 2u);
     EXPECT_EQ(*lastBody("POST", "/api/models/gpt-oss-120b/load"), nlohmann::json({{"variant", "Q4_K_M"}, {"context_size", 32768},
-        {"runtime_options", {{"kv_cache_type_k", "q8_0"}, {"flash_attn", true}}}, {"devices", {0}}}));
+        {"runtime_options", {{"kv_cache_type_k", "q8_0"}, {"flash_attn", true}}}, {"devices", {0}}, {"locked", false}}));
     EXPECT_EQ(config().entries()[0].status->getText(), "Model loaded successfully.");
     EXPECT_TRUE(config().entries()[0].status->getTextColor()==palette::good);
     EXPECT_FALSE(config().entries()[0].save->isDisabled());
     shot("config-saved");
+}
+
+// the lock is saved with the startup entry, and given to the load call, which
+// may reload a locked model
+TEST_F(ConfigTest, TheLockIsSavedAndLoadedWithTheEntry)
+{
+    ok("/api/models/config", "PUT");
+    ok("/api/server/config", "PUT", loadFixture("serverConfig.json"));
+    ok("/api/models/gpt-oss-120b/load", "POST", {{"status", "loaded"}});
+    start("/dashboard/config");
+    EXPECT_FALSE(config().entries()[0].locked->checkBox()->isChecked());
+    config().entries()[0].locked->checkBox()->setChecked(true);
+    click(config().entries()[0].save);
+
+    ASSERT_NE(lastBody("PUT", "/api/server/config"), nullptr);
+    const nlohmann::json saved=(*lastBody("PUT", "/api/server/config"))["startup_models"];
+    EXPECT_EQ(saved[0]["locked"], true);
+    EXPECT_FALSE(saved[1].contains("locked"));
+    ASSERT_NE(lastBody("POST", "/api/models/gpt-oss-120b/load"), nullptr);
+    EXPECT_EQ((*lastBody("POST", "/api/models/gpt-oss-120b/load"))["locked"], true);
+    EXPECT_TRUE(StartupModel::fromJson(saved[0]).locked);
+    EXPECT_FALSE(StartupModel::fromJson(saved[1]).locked);
 }
 
 TEST_F(ConfigTest, LoraAdaptersShowWithTheirDefaultScales)

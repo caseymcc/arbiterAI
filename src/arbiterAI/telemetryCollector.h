@@ -47,8 +47,8 @@ struct InferenceStats {
     double realtimeFactor=0.0;  // transcription: audioSeconds / wall-time (x realtime)
     double stepsPerSecond=0.0;  // image: total diffusion steps / wall-time
     double cost=0.0;            // estimated cost for this request
-    double latencyMs=0.0;      // time to first token
-    double totalTimeMs=0.0;    // total request time
+    double latencyMs=0.0;      // from the request until it got a slot: queue, tokenizing, model load
+    double totalTimeMs=0.0;    // from then until the end: prompt and generation
     double promptTimeMs=0.0;   // time spent processing prompt
     double generationTimeMs=0.0; // time spent generating tokens
     int draftTokens=0;          // speculative decoding: tokens drafted

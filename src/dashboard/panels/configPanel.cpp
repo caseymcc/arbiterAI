@@ -266,9 +266,12 @@ std::string selectedName(gweni::controls::ComboBox *combo)
 
 nlohmann::json StartupModel::toJson() const
 {
-    return {{"model", model}, {"variant", variant}, {"context_size", contextSize},
+    nlohmann::json json={{"model", model}, {"variant", variant}, {"context_size", contextSize},
         {"runtime_options", runtimeOptions.is_object()?runtimeOptions:nlohmann::json::object()},
         {"devices", devices}, {"api_format", apiFormat}};
+    if(locked)
+        json["locked"]=true;
+    return json;
 }
 
 StartupModel StartupModel::fromJson(const nlohmann::json &json)
@@ -288,6 +291,7 @@ StartupModel StartupModel::fromJson(const nlohmann::json &json)
         }
     }
     entry.apiFormat=text(json, "api_format");
+    entry.locked=flag(json, "locked");
     return entry;
 }
 
@@ -569,8 +573,10 @@ void ConfigPanel::removeModel(size_t index)
         return;
     }
     // unloaded whether or not it was loaded, as the old page did
-    m_data.postJson("/api/models/"+urlEncode(name)+"/unload", nlohmann::json::object(), [save](const Response &)
+    m_data.postJson("/api/models/"+urlEncode(name)+"/unload", nlohmann::json::object(), [this, save](const Response &response)
     {
+        if(response.status==409)
+            notify(m_page, gweni::controls::ToastKind::Negative, "Still loaded: "+response.error);
         save();
     });
 }
@@ -628,7 +634,7 @@ void ConfigPanel::saveAndLoad(size_t index)
             }
             setStatus(id, "Loading model...", palette::muted);
             const nlohmann::json body={{"variant", entry.variant}, {"context_size", entry.contextSize},
-                {"runtime_options", entry.runtimeOptions}, {"devices", entry.devices}};
+                {"runtime_options", entry.runtimeOptions}, {"devices", entry.devices}, {"locked", entry.locked}};
             m_data.postJson("/api/models/"+urlEncode(entry.model)+"/load", body, [finish](const Response &response)
             {
                 if(!response.ok)
@@ -742,6 +748,12 @@ void ConfigPanel::setApiFormat(size_t index, const std::string &format)
 {
     if(index<m_models.size())
         m_models[index].apiFormat=format;
+}
+
+void ConfigPanel::setLocked(size_t index, bool locked)
+{
+    if(index<m_models.size())
+        m_models[index].locked=locked;
 }
 
 void ConfigPanel::addLoraAdapter(size_t index)
@@ -1076,6 +1088,17 @@ void ConfigPanel::renderModels()
         view.noDevices=addLine(view.box, "No devices selected - auto-assignment will be used.", LabelHeight, palette::warn);
         view.noDevices->setHidden(!entry.devices.empty());
         height+=LabelHeight;
+
+        view.locked=view.box->newChild<gweni::controls::CheckBoxWithLabel>();
+        view.locked->setDock(gweni::DockPosition::Top);
+        view.locked->setHeight(22);
+        view.locked->label()->setText("Lock: keep it loaded; a model that does not fit beside it is refused");
+        view.locked->checkBox()->setChecked(entry.locked);
+        view.locked->checkBox()->onCheckChanged.addCallback(view.locked, [this, i](gweni::event::Handler &, gweni::event::Info)
+        {
+            setLocked(i, m_entries[i].locked->checkBox()->isChecked());
+        });
+        height+=22;
 
         // none saved: the option's, shown and saved, as the old page did
         if(entry.apiFormat.empty())

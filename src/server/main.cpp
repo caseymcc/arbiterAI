@@ -58,7 +58,19 @@ struct StartupModelEntry {
     int contextSize=0;
     arbiterAI::RuntimeOptions runtimeOptions;
     std::vector<int> devices;
+    bool locked=false;
 };
+
+/// Lock a startup model once it is loaded, when its entry asks for it.
+void lockStartupModel(const StartupModelEntry &entry)
+{
+    if(!entry.locked)
+        return;
+    if(arbiterAI::ArbiterAI::instance().lockModel(entry.model)==arbiterAI::ErrorCode::Success)
+        spdlog::info("Startup model '{}' locked", entry.model);
+    else
+        spdlog::warn("Could not lock startup model '{}'", entry.model);
+}
 
 arbiterAI::RuntimeOptions parseStartupRuntimeOptions(const nlohmann::json &j)
 {
@@ -164,6 +176,7 @@ std::vector<StartupModelEntry> parseStartupModels(const nlohmann::json &cfg)
         entry.model=item.value("model", "");
         entry.variant=item.value("variant", "");
         entry.contextSize=sanitizeContextSize(item.value("context_size", 0));
+        entry.locked=item.value("locked", nlohmann::json()).is_boolean()&&item["locked"].get<bool>();
 
         if(item.contains("runtime_options"))
         {
@@ -391,6 +404,7 @@ void scheduleStartupModelLoadAfterDownload(const StartupModelEntry &entry)
             if(loadErr==arbiterAI::ErrorCode::Success)
             {
                 spdlog::info("Startup model '{}' loaded successfully after download", entry.model);
+                lockStartupModel(entry);
                 return;
             }
             if(loadErr==arbiterAI::ErrorCode::ModelDownloading)
@@ -617,6 +631,9 @@ void reloadModelsAfterUpdate(const nlohmann::json &models)
         bool pinned=entry.value("pinned", nlohmann::json()).is_boolean()&&entry["pinned"].get<bool>();
         if(pinned&&ai.pinModel(model)!=arbiterAI::ErrorCode::Success)
             spdlog::warn("Could not pin '{}' after the update", model);
+        bool locked=entry.value("locked", nlohmann::json()).is_boolean()&&entry["locked"].get<bool>();
+        if(locked&&ai.lockModel(model)!=arbiterAI::ErrorCode::Success)
+            spdlog::warn("Could not lock '{}' after the update", model);
     }
 }
 
@@ -1064,6 +1081,7 @@ int main(int argc, char *argv[])
                 if(loadErr==arbiterAI::ErrorCode::Success)
                 {
                     spdlog::info("Startup model '{}' loaded successfully", entry.model);
+                    lockStartupModel(entry);
                 }
                 else if(loadErr==arbiterAI::ErrorCode::ModelDownloading)
                 {
@@ -1421,7 +1439,8 @@ int main(int argc, char *argv[])
         if(model.state==arbiterAI::ModelState::Loaded||model.state==arbiterAI::ModelState::Ready)
         {
             spdlog::info("Unloading model '{}'", model.modelName);
-            // A pinned model only drops to Ready on unload.
+            // A pinned model only drops to Ready on unload, a locked one refuses it.
+            ai.unlockModel(model.modelName);
             ai.unpinModel(model.modelName);
             ai.unloadModel(model.modelName);
         }

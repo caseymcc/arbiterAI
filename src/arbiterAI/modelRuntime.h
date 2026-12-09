@@ -128,6 +128,9 @@ struct LoadedModel {
     int cpuMappedBufferMb=0;
     std::chrono::steady_clock::time_point lastUsed;
     bool pinned=false;
+    /// Locked: not unloaded, evicted, swapped out or reloaded with new
+    /// settings, and models that do not fit beside it fail to load.
+    bool locked=false;
     llama_model *llamaModel=nullptr;
     std::shared_ptr<SlotEngine> engine; // owns the llama_context and serves its slots; null in Ready and in getModelState(s)' copies
     std::vector<SlotStatus> slots; // the engine's slots, in getModelState(s)' copies
@@ -226,6 +229,25 @@ public:
 
     /// Unpin a model, allowing LRU eviction from RAM.
     ErrorCode unpinModel(const std::string &model);
+
+    /// Lock a loaded (or loading) model: unload, eviction, swaps and reloads
+    /// with new settings are refused with ModelLocked until it is unlocked,
+    /// and a model that does not fit on the GPU beside it fails to load
+    /// with ModelLocked rather than falling back to the CPU.
+    ErrorCode lockModel(const std::string &model);
+
+    /// Unlock a locked model.
+    ErrorCode unlockModel(const std::string &model);
+
+    /// The models that can serve a request now: the loaded ones, as GET /v1/models lists them.
+    std::vector<std::string> getAvailableModels() const;
+
+    /// Whether a load blocked by a lock: \p fit is the load's fit, \p hasGpus
+    /// whether the host has GPUs, \p forcedOntoDevices whether the load was
+    /// placed on named devices the estimate rejected.  A load that fails the
+    /// fit, or would fall back to the CPU though its options ask for the GPU,
+    /// is blocked.
+    static bool lockBlocksLoad(const ModelFit &fit, bool hasGpus, bool forcedOntoDevices, const RuntimeOptions &options);
 
     /// Swap the active model: unload current, load new.
     /// If inference is active, the swap is queued.
@@ -388,6 +410,12 @@ private:
     /// idle) counted as free, so a load can plan around models it may evict.
     /// Caller must hold m_mutex.
     SystemInfo hardwareWithReclaimableVramLocked() const;
+
+    /// The resident locked models other than \p except.  Caller must hold m_mutex.
+    std::vector<std::string> lockedModelsLocked(const std::string &except) const;
+
+    /// getAvailableModels without taking m_mutex.  Caller must hold it.
+    std::vector<std::string> availableModelsLocked() const;
     /// The draft model of speculative type draft: another llama config entry
     /// and the variant that drafts.
     struct DraftModel {

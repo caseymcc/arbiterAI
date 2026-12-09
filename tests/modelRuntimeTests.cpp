@@ -557,6 +557,96 @@ TEST_F(ModelRuntimeTest, UnloadUnpinnedModelGoesToUnloaded)
     EXPECT_EQ(state->state, ModelState::Unloaded);
 }
 
+// --- Lock ---
+
+TEST_F(ModelRuntimeTest, LockNeedsALoadedModel)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    EXPECT_EQ(rt.lockModel("nonexistent-model"), ErrorCode::ModelNotFound);
+    ASSERT_EQ(rt.loadModel("mock-model"), ErrorCode::Success);
+    ASSERT_EQ(rt.unloadModel("mock-model"), ErrorCode::Success);
+    EXPECT_EQ(rt.lockModel("mock-model"), ErrorCode::ModelNotLoaded);
+}
+
+TEST_F(ModelRuntimeTest, ALockedModelRefusesUnloadUntilUnlocked)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model"), ErrorCode::Success);
+    ASSERT_EQ(rt.lockModel("mock-model"), ErrorCode::Success);
+    EXPECT_TRUE(rt.getModelState("mock-model")->locked);
+
+    EXPECT_EQ(rt.unloadModel("mock-model"), ErrorCode::ModelLocked);
+    EXPECT_EQ(rt.getModelState("mock-model")->state, ModelState::Loaded);
+
+    ASSERT_EQ(rt.unlockModel("mock-model"), ErrorCode::Success);
+    EXPECT_EQ(rt.unloadModel("mock-model"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("mock-model")->state, ModelState::Unloaded);
+}
+
+// a load call with the settings it has still applies; one with new settings is refused
+TEST_F(ModelRuntimeTest, ALockedModelRefusesAReloadWithNewSettings)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model", "", 4096), ErrorCode::Success);
+    ASSERT_EQ(rt.lockModel("mock-model"), ErrorCode::Success);
+
+    EXPECT_EQ(rt.loadModel("mock-model", "", 6144), ErrorCode::ModelLocked);
+    EXPECT_EQ(rt.getModelState("mock-model")->contextSize, 4096);
+    EXPECT_NE(rt.getLastLoadError().summary.find("locked"), std::string::npos);
+    EXPECT_EQ(rt.loadModel("mock-model", "", 4096), ErrorCode::Success);
+    EXPECT_TRUE(rt.getModelState("mock-model")->locked);
+}
+
+TEST_F(ModelRuntimeTest, ALockedModelIsNotSwappedOut)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model"), ErrorCode::Success);
+    ASSERT_EQ(rt.lockModel("mock-model"), ErrorCode::Success);
+
+    EXPECT_EQ(rt.swapModel("mock-model-2"), ErrorCode::ModelLocked);
+    EXPECT_EQ(rt.getModelState("mock-model")->state, ModelState::Loaded);
+    EXPECT_FALSE(rt.getModelState("mock-model-2").has_value()
+        &&rt.getModelState("mock-model-2")->state==ModelState::Loaded);
+}
+
+TEST_F(ModelRuntimeTest, TheAvailableModelsAreTheLoadedOnes)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model"), ErrorCode::Success);
+    ASSERT_EQ(rt.loadModel("mock-model-2"), ErrorCode::Success);
+    ASSERT_EQ(rt.unloadModel("mock-model-2"), ErrorCode::Success);
+    EXPECT_EQ(rt.getAvailableModels(), std::vector<std::string>{"mock-model"});
+}
+
+// beside a locked model, a load that fails the fit, falls back to the CPU or
+// is forced onto devices that cannot hold it is refused
+TEST_F(ModelRuntimeTest, ALockBlocksLoadsThatDoNotFitOnTheGpu)
+{
+    ModelFit onGpu;
+    onGpu.canRun=true;
+    onGpu.gpuIndices={0};
+    ModelFit onCpu;
+    onCpu.canRun=true;
+    ModelFit none;
+    none.canRun=false;
+    RuntimeOptions defaults;
+    RuntimeOptions cpuOnly;
+    cpuOnly.nGpuLayers=0;
+
+    EXPECT_FALSE(ModelRuntime::lockBlocksLoad(onGpu, true, false, defaults));
+    EXPECT_TRUE(ModelRuntime::lockBlocksLoad(onGpu, true, true, defaults));
+    EXPECT_TRUE(ModelRuntime::lockBlocksLoad(onCpu, true, false, defaults));
+    EXPECT_TRUE(ModelRuntime::lockBlocksLoad(none, true, false, defaults));
+    // a model configured for the CPU, or a host without GPUs, is not blocked
+    EXPECT_FALSE(ModelRuntime::lockBlocksLoad(onCpu, true, false, cpuOnly));
+    EXPECT_FALSE(ModelRuntime::lockBlocksLoad(onCpu, false, false, defaults));
+}
+
 // --- Swap ---
 
 TEST_F(ModelRuntimeTest, SwapModelWhenIdle)

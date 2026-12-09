@@ -129,7 +129,7 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 | `models_dir` | `string` | `"/models"` | Directory for downloaded model files |
 | `default_model` | `string` | `""` | Model to load on startup |
 | `default_variant` | `string` | `""` | Default quantization variant (e.g., `Q4_K_M`) |
-| `startup_models` | `object[]` | — | Models loaded at startup: `model`, optional `variant`, `context_size`, `runtime_options`, `devices` (GPU indices from `/api/hardware`). They load in the background after the server starts, showing state `Loading` until ready; an empty list loads nothing. Takes precedence over `startup_defaults`. |
+| `startup_models` | `object[]` | — | Models loaded at startup: `model`, optional `variant`, `context_size`, `runtime_options`, `devices` (GPU indices from `/api/hardware`), `locked` (lock the model once loaded; see `POST /api/models/:name/lock`). They load in the background after the server starts, showing state `Loading` until ready; an empty list loads nothing. Takes precedence over `startup_defaults`. |
 | `startup_defaults` | `object` | `{}` | Per-accelerator startup defaults used on restart. Keys: `cpu`, `cuda`, `vulkan`, each with `model` and optional `variant`. If unset, the server falls back to `default_model` / `default_variant`. |
 | `override_path` | `string` | `""` | Path to write runtime model config overrides |
 | `ram_budget_mb` | `int` | `0` | Ready-model RAM budget in MB (`0` = auto 50%) |
@@ -837,6 +837,7 @@ List currently loaded or tracked models.
       "context_size": 4096,
       "gpu_indices": [0],
       "pinned": false,
+      "locked": false,
       "slots": [
         {"id": 0, "state": "generating", "job_id": 113, "tokens_used": 1650},
         {"id": 1, "state": "idle", "job_id": null, "tokens_used": 310}
@@ -876,12 +877,16 @@ Load a model into VRAM for inference.
 | `variant` | Quantization variant (e.g., `Q4_K_M`). Omit to auto-select. |
 | `context` | Context size. Omit for the model config's `default_context`, or else the largest that fits. |
 
-**Request body (optional, JSON; takes precedence over the query string):** `variant`, `context` (or `context_size`), `devices` (array of GPU indices) and `runtime_options` (object). `GET /api/runtime-options` lists the options: each entry has `name`, `label` (a short display name), `type`, `default`, `description`, `apply` (`load` or `live`) and, where they apply, `valid_values`, `minimum` and `maximum`. An option that is not listed, or a value of the wrong type or outside its values or range, is refused with 400 (`code: invalid_runtime_option`). A `runtime_options` value given here overrides the same key in the model config's `runtime_options`, and a key that is absent falls back to the config.
+**Request body (optional, JSON; takes precedence over the query string):** `variant`, `context` (or `context_size`), `devices` (array of GPU indices), `locked` (boolean) and `runtime_options` (object). `GET /api/runtime-options` lists the options: each entry has `name`, `label` (a short display name), `type`, `default`, `description`, `apply` (`load` or `live`) and, where they apply, `valid_values`, `minimum` and `maximum`. An option that is not listed, or a value of the wrong type or outside its values or range, is refused with 400 (`code: invalid_runtime_option`). A `runtime_options` value given here overrides the same key in the model config's `runtime_options`, and a key that is absent falls back to the config.
 
 If the model is already loaded with the same settings this is a no-op. If the request asks for a
 different variant, context size, load-time runtime options or devices, the model is unloaded and reloaded
 with them; if that reload fails, the previous settings are restored and the error is returned. The live
 options (`reasoning_budget`, `sampling`) apply from the next request without a reload.
+
+A locked model refuses a reload with other settings (409, `model_locked`) unless the call gives `locked`:
+then it is reloaded, and left locked (`true`) or unlocked (`false`) once loaded. If that load fails, the lock
+stays as it was. `GET /api/models/loaded` shows it as `locked`.
 
 **The options** (`GET /api/runtime-options` is the authority; the schema's `runtime_options` and the dashboard's Config tab are built from the same registry, `src/arbiterAI/runtimeOptions.cpp`). All but `reasoning_budget` and the `sampling` object apply at load:
 
@@ -1083,9 +1088,15 @@ Unload a model from VRAM. Pinned models move to `Ready` state instead.
 
 **Response (200):** `{"status": "unloaded", "model": "qwen2.5-7b-instruct"}`
 
+**Response (409):** the model is locked (`code: model_locked`); unlock it first.
+
 #### `POST /api/models/:name/pin`
 
-Pin a model to keep it in RAM for quick reload after eviction from VRAM.
+Pin a model to keep it in RAM for quick reload after eviction from VRAM. Pinning only changes which model gives way:
+
+- **Eviction:** a pinned model is not evicted to make room for another model.
+- **Unload:** an explicit unload (or a swap) moves it to `Ready`, its weights kept in RAM.
+- **Other loads:** it does not stop them. A model that does not fit on the GPU beside it loads on the CPU instead. To refuse such loads, lock the model.
 
 **Response (200):** `{"status": "pinned", "model": "qwen2.5-7b-instruct"}`
 
@@ -1094,6 +1105,33 @@ Pin a model to keep it in RAM for quick reload after eviction from VRAM.
 Unpin a model, allowing LRU eviction.
 
 **Response (200):** `{"status": "unpinned", "model": "qwen2.5-7b-instruct"}`
+
+#### `POST /api/models/:name/lock`
+
+Lock a loaded model so it stays loaded until it is unlocked. While it is locked:
+
+- **Removal is refused** (409, `code: model_locked`): unload, eviction, `swapModel`, a load call that would reload it with other settings, and deleting its config or files. A load call with its current settings still applies the live options (`reasoning_budget`, `sampling`).
+- **A model that does not fit on the GPU beside it fails to load,** instead of falling back to the CPU or being placed on named devices that cannot hold it. This holds for a load call and for a chat request that would load the model.
+
+A request refused because of a lock gets HTTP 409, in OpenAI's error format. `code` is `model_locked`, and `available_models` lists the models loaded now (`GET /v1/models` lists them too):
+
+```json
+{"error": {"message": "Model 'Qwen3.6-35B-A3B' does not fit on the GPU beside the locked model 'Qwen4-35B-A3B'; available models: Qwen4-35B-A3B",
+           "type": "invalid_request_error", "param": "model", "code": "model_locked",
+           "available_models": ["Qwen4-35B-A3B"]}}
+```
+
+A streaming request gets this status too when the refusal comes within its first 2 s, which it does unless the scheduler is busy loading another model.
+
+`locked: true` on a `startup_models` entry locks the model once it loads at startup. The dashboard's Loaded Models table has Lock and Unlock buttons, and each startup model on its Config tab a Lock checkbox; that entry's Save & Load reloads the model with the entry's settings even when it is locked, and leaves it locked as the checkbox says.
+
+**Response (200):** `{"status": "locked", "model": "Qwen4-35B-A3B"}`. **400** `model_not_loaded` when the model is not loaded; **404** when it is not tracked.
+
+#### `POST /api/models/:name/unlock`
+
+Unlock a locked model.
+
+**Response (200):** `{"status": "unlocked", "model": "Qwen4-35B-A3B"}`
 
 #### `POST /api/models/:name/download`
 
@@ -1519,6 +1557,10 @@ Inference history within a time window.
   }
 ]
 ```
+
+`latency_ms` is the wait: from the request until a local model's slot took it (the queue, tokenizing, and a model load
+when one was needed). `total_time_ms` is the processing time from then until the end, the prompt and the generation;
+the two add up to the whole request. The dashboard's Recent Inferences shows them as Wait, Processing and Total.
 
 `draft_tokens` and `draft_accepted_tokens` are the tokens a local model's speculative decoding drafted and kept
 (0 without speculation).
@@ -2151,7 +2193,7 @@ Installing it (see [`POST /api/update/apply`](#post-apiupdateapply)):
   model swaps), system memory and CPU, a tokens/s chart (prompt on the left axis, generation on
   the right, the last two minutes, 0 while idle), the GPUs (memory bar, unified-memory figures,
   the Vulkan heap breakdown as a tooltip, CUDA utilisation, the models on each GPU, VRAM override
-  set/clear), the loaded models (load/unload/pin/unpin, the per-device allocation as a tooltip),
+  set/clear), the loaded models (load/unload/pin/unpin/lock/unlock, the per-device allocation as a tooltip),
   their parallel slots (state, job and tokens of each) and LoRA adapters (current scale of each; 0 shows as
   off), active requests with the downloads in progress, and the last ten inferences and swaps.
   An inference that speculated shows its acceptance rate in the **Accepted** column (`draft_accepted_tokens`

@@ -880,6 +880,16 @@ ErrorCode ArbiterAI::unpinModel(const std::string &model)
     return ModelRuntime::instance().unpinModel(model);
 }
 
+ErrorCode ArbiterAI::lockModel(const std::string &model)
+{
+    return ModelRuntime::instance().lockModel(model);
+}
+
+ErrorCode ArbiterAI::unlockModel(const std::string &model)
+{
+    return ModelRuntime::instance().unlockModel(model);
+}
+
 std::vector<ModelFit> ArbiterAI::getLocalModelCapabilities()
 {
     return ModelRuntime::instance().getLocalModelCapabilities();
@@ -899,6 +909,8 @@ int ArbiterAI::getMaxConcurrentDownloads() const { return 0; }
 ErrorCode ArbiterAI::unloadModel(const std::string &) { return ErrorCode::NotImplemented; }
 ErrorCode ArbiterAI::pinModel(const std::string &) { return ErrorCode::NotImplemented; }
 ErrorCode ArbiterAI::unpinModel(const std::string &) { return ErrorCode::NotImplemented; }
+ErrorCode ArbiterAI::lockModel(const std::string &) { return ErrorCode::NotImplemented; }
+ErrorCode ArbiterAI::unlockModel(const std::string &) { return ErrorCode::NotImplemented; }
 std::vector<ModelFit> ArbiterAI::getLocalModelCapabilities() { return {}; }
 std::vector<LoadedModel> ArbiterAI::getLoadedModels() { return {}; }
 #endif

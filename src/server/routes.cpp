@@ -27,6 +27,7 @@
 #include <iomanip>
 #include <cmath>
 #include <mutex>
+#include <thread>
 
 namespace arbiterAI
 {
@@ -727,6 +728,16 @@ nlohmann::json errorJson(const std::string &message, const std::string &type="se
     return {{"error", err}};
 }
 
+/// A request a locked model blocked: 409, model_locked, and the models that
+/// can serve it now in error.available_models
+void respondModelLocked(httplib::Response &res, const std::string &message)
+{
+    nlohmann::json body=errorJson(message, "invalid_request_error", "model", "model_locked");
+    body["error"]["available_models"]=ModelRuntime::instance().getAvailableModels();
+    res.status=409;
+    res.set_content(body.dump(), "application/json");
+}
+
 std::string gpuBackendToString(GpuBackend backend)
 {
     switch(backend)
@@ -847,6 +858,7 @@ nlohmann::json loadedModelToJson(const LoadedModel &m)
         {"max_context_size", m.maxContextSize},
         {"gpu_indices", gpuIndices},
         {"pinned", m.pinned},
+        {"locked", m.locked},
         {"graph_splits", m.graphSplits},
         {"cpu_mapped_buffer_mb", m.cpuMappedBufferMb}
     };
@@ -1034,6 +1046,7 @@ std::string errorCodeToString(ErrorCode code)
         case ErrorCode::ApiKeyNotFound:      return "api_key_not_found";
         case ErrorCode::ServerOverloaded:    return "server_overloaded";
         case ErrorCode::Cancelled:           return "cancelled";
+        case ErrorCode::ModelLocked:         return "model_locked";
         default:                             return "unknown_error";
     }
 }
@@ -1563,6 +1576,8 @@ void registerRoutes(httplib::Server &server)
     server.Post(R"(/api/models/([^/]+)/unload)", handleUnloadModel);
     server.Post(R"(/api/models/([^/]+)/pin)", handlePinModel);
     server.Post(R"(/api/models/([^/]+)/unpin)", handleUnpinModel);
+    server.Post(R"(/api/models/([^/]+)/lock)", handleLockModel);
+    server.Post(R"(/api/models/([^/]+)/unlock)", handleUnlockModel);
     server.Post(R"(/api/models/([^/]+)/download)", handleDownloadModel);
     server.Get(R"(/api/models/([^/]+)/download)", handleGetDownloadStatus);
     server.Delete(R"(/api/models/([^/]+)/download)", handleCancelDownload);
@@ -1839,9 +1854,32 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
 
     if(stream)
     {
+        // Submit before the event stream commits to a 200, so a request a
+        // locked model refuses gets its HTTP status
+        std::shared_ptr<InferenceJob> streamJob;
+        if(useScheduler)
+        {
+            streamJob=InferenceScheduler::instance().submit(arbiterRequest, true);
+            // the load happens before the job leaves tokenizing: wait at most
+            // that long, so the stream's first token is not held back
+            const std::chrono::steady_clock::time_point until=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+            while(!streamJob->complete.load()&&std::chrono::steady_clock::now()<until)
+            {
+                const InferenceStage stage=streamJob->stage.load();
+                if(stage!=InferenceStage::Queued&&stage!=InferenceStage::Tokenizing)
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            if(streamJob->complete.load()&&streamJob->result==ErrorCode::ModelLocked)
+            {
+                respondModelLocked(res, streamJob->errorDetail);
+                return;
+            }
+        }
+
         res.set_chunked_content_provider(
             "text/event-stream",
-            [arbiterRequest, requestId, created, includeUsage, responseModelId, harmonyMode, useScheduler](size_t, httplib::DataSink &sink)
+            [arbiterRequest, requestId, created, includeUsage, responseModelId, harmonyMode, useScheduler, streamJob](size_t, httplib::DataSink &sink)
             {
                 // Send initial chunk with role
                 nlohmann::json roleChunk={
@@ -1869,8 +1907,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
 
                 if(useScheduler)
                 {
-                    // Submit to the inference scheduler pipeline
-                    auto job=InferenceScheduler::instance().submit(arbiterRequest, true);
+                    std::shared_ptr<InferenceJob> job=streamJob;
 
                     // Read tokens from the channel, sending keepalive while queued
                     while(true)
@@ -2134,6 +2171,12 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
             });
         }
 
+        if(job->complete.load()&&job->result==ErrorCode::ModelLocked)
+        {
+            respondModelLocked(res, job->errorDetail);
+            return;
+        }
+
         if(job->complete.load()&&job->result!=ErrorCode::Success)
         {
             ErrorCode err=job->result;
@@ -2347,6 +2390,11 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
             {
                 status=503;
                 errType="server_error";
+            }
+            else if(err==ErrorCode::ModelLocked)
+            {
+                respondModelLocked(res, ModelRuntime::instance().getLastLoadError().summary);
+                return;
             }
 
             res.status=status;
@@ -3441,7 +3489,8 @@ nlohmann::json loadedModelsSnapshot()
             {"context", m.contextSize},
             {"runtime_options", runtimeOptionsToJson(m.activeOptions)},
             {"devices", m.gpuIndices},
-            {"pinned", m.pinned}
+            {"pinned", m.pinned},
+            {"locked", m.locked}
         });
     }
     return models;
@@ -3456,6 +3505,7 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
         int contextSize=0;
         RuntimeOptions optionsOverride;
         std::vector<int> targetDevices;
+        std::optional<bool> locked;
 
         // Accept parameters from query string
         if(req.has_param("variant"))
@@ -3485,6 +3535,8 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
                         return;
                     }
                 }
+                if(body.contains("locked")&&body["locked"].is_boolean())
+                    locked=body["locked"].get<bool>();
                 if(body.contains("devices")&&body["devices"].is_array())
                 {
                     for(const auto &d:body["devices"])
@@ -3502,7 +3554,21 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
 
         spdlog::info("Load request: model='{}' variant='{}' context={} devices={}", modelName, variant, contextSize, targetDevices.size());
 
+        // a load call that names the lock is the explicit one that may reload a
+        // locked model; a failed one leaves the lock as it was
+        bool wasLocked=false;
+        if(locked.has_value())
+        {
+            std::optional<LoadedModel> before=ModelRuntime::instance().getModelState(modelName);
+            wasLocked=before.has_value()&&before->locked;
+            if(wasLocked)
+                ArbiterAI::instance().unlockModel(modelName);
+        }
+
         ErrorCode err=ArbiterAI::instance().loadModel(modelName, variant, contextSize, &optionsOverride, targetDevices);
+
+        if(locked.has_value()&&(err==ErrorCode::Success?locked.value():wasLocked))
+            ArbiterAI::instance().lockModel(modelName);
 
         if(err==ErrorCode::Success)
         {
@@ -3514,6 +3580,7 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
             {
                 response["context_size"]=state->contextSize;
                 response["max_context_size"]=state->maxContextSize;
+                response["locked"]=state->locked;
 
                 nlohmann::json activeOpts=runtimeOptionsToJson(state->activeOptions);
                 if(!activeOpts.empty())
@@ -3583,6 +3650,7 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
                     reason="The provider for model '"+modelName+"' is not supported or not enabled in this build.";
                     break;
                 case ErrorCode::ServerOverloaded:
+                case ErrorCode::ModelLocked:
                     reason=ModelRuntime::instance().getLastLoadError().summary;
                     break;
                 default:
@@ -3632,8 +3700,10 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
                     {"details", details}
                 }}
             };
-            // Busy: the request is valid, the model just can't be reloaded mid-inference.
-            res.status=(err==ErrorCode::ServerOverloaded)?409:400;
+            // Busy or locked: the request is valid, the model just can't be (re)loaded now.
+            if(err==ErrorCode::ModelLocked)
+                body["error"]["available_models"]=ModelRuntime::instance().getAvailableModels();
+            res.status=(err==ErrorCode::ServerOverloaded||err==ErrorCode::ModelLocked)?409:400;
             res.set_content(body.dump(), "application/json");
         }
     }
@@ -3706,6 +3776,12 @@ void handleUnloadModel(const httplib::Request &req, httplib::Response &res)
     {
         res.set_content(nlohmann::json{{"status", "unloaded"}, {"model", modelName}}.dump(), "application/json");
     }
+    else if(err==ErrorCode::ModelLocked)
+    {
+        res.status=409;
+        res.set_content(errorJson("Model '"+modelName+"' is locked; unlock it to unload it", "invalid_request_error", "model",
+            errorCodeToString(err)).dump(), "application/json");
+    }
     else
     {
         res.status=400;
@@ -3727,6 +3803,44 @@ void handlePinModel(const httplib::Request &req, httplib::Response &res)
     {
         res.status=400;
         res.set_content(errorJson("Failed to pin model: "+errorCodeToString(err), "invalid_request_error", "model", errorCodeToString(err)).dump(), "application/json");
+    }
+}
+
+void handleLockModel(const httplib::Request &req, httplib::Response &res)
+{
+    std::string modelName=req.matches[1];
+
+    ErrorCode err=ArbiterAI::instance().lockModel(modelName);
+
+    if(err==ErrorCode::Success)
+    {
+        res.set_content(nlohmann::json{{"status", "locked"}, {"model", modelName}}.dump(), "application/json");
+    }
+    else
+    {
+        res.status=(err==ErrorCode::ModelNotFound)?404:400;
+        std::string message=(err==ErrorCode::ModelNotLoaded)
+            ?"Model '"+modelName+"' is not loaded; load it before locking it"
+            :"Failed to lock model: "+errorCodeToString(err);
+        res.set_content(errorJson(message, "invalid_request_error", "model", errorCodeToString(err)).dump(), "application/json");
+    }
+}
+
+void handleUnlockModel(const httplib::Request &req, httplib::Response &res)
+{
+    std::string modelName=req.matches[1];
+
+    ErrorCode err=ArbiterAI::instance().unlockModel(modelName);
+
+    if(err==ErrorCode::Success)
+    {
+        res.set_content(nlohmann::json{{"status", "unlocked"}, {"model", modelName}}.dump(), "application/json");
+    }
+    else
+    {
+        res.status=(err==ErrorCode::ModelNotFound)?404:400;
+        res.set_content(errorJson("Failed to unlock model: "+errorCodeToString(err), "invalid_request_error", "model",
+            errorCodeToString(err)).dump(), "application/json");
     }
 }
 
@@ -4234,6 +4348,13 @@ void handleDeleteModelConfig(const httplib::Request &req, httplib::Response &res
 
     // Unload from ModelRuntime if loaded
     std::optional<LoadedModel> state=ModelRuntime::instance().getModelState(modelName);
+    if(state.has_value()&&state->locked)
+    {
+        res.status=409;
+        res.set_content(errorJson("Model '"+modelName+"' is locked; unlock it to remove its config", "invalid_request_error",
+            "model", "model_locked").dump(), "application/json");
+        return;
+    }
     if(state.has_value()&&state->state!=ModelState::Unloaded)
     {
         ArbiterAI::instance().unloadModel(modelName);
@@ -4676,6 +4797,13 @@ void handleDeleteModelFiles(const httplib::Request &req, httplib::Response &res)
     {
         if(variant.empty()||state->variant==variant)
         {
+            if(state->locked)
+            {
+                res.status=409;
+                res.set_content(errorJson("Model '"+modelName+"' is locked; unlock it to delete its files",
+                    "invalid_request_error", "model", "model_locked").dump(), "application/json");
+                return;
+            }
             ArbiterAI::instance().unloadModel(modelName);
         }
     }

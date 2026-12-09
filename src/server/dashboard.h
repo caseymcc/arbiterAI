@@ -698,7 +698,7 @@ td
                     <th>GPU(s)</th>
                     <th>VRAM (MB)</th>
                     <th>RAM (MB)</th>
-                    <th>Pinned</th>
+                    <th>Pinned / Locked</th>
                     <th>Actions</th>
                 </tr>
             </thead>
@@ -735,9 +735,9 @@ td
         <div class="card">
             <h2>Recent Inferences</h2>
             <table>
-                <thead><tr><th>Job</th><th>Status</th><th>Model</th><th>Prompt t/s</th><th>Gen t/s</th><th>Prompt</th><th>Completion</th><th>Latency</th></tr></thead>
+                <thead><tr><th>Job</th><th>Status</th><th>Model</th><th>Prompt t/s</th><th>Gen t/s</th><th>Prompt</th><th>Completion</th><th title="From the request until it got a slot: the queue, tokenizing, and a model load when one was needed">Wait</th><th title="From the start of processing until the end: the prompt and the generation">Processing</th><th title="From the request until its output was complete">Total</th></tr></thead>
                 <tbody id="inferenceTable">
-                    <tr><td colspan="8" style="color:#666;text-align:center;">No recent inferences</td></tr>
+                    <tr><td colspan="10" style="color:#666;text-align:center;">No recent inferences</td></tr>
                 </tbody>
             </table>
         </div>
@@ -1160,7 +1160,12 @@ async function modelAction(name, action)
 {
     try
     {
-        await fetch("/api/models/"+encodeURIComponent(name)+"/"+action, {method: "POST"});
+        const resp=await fetch("/api/models/"+encodeURIComponent(name)+"/"+action, {method: "POST"});
+        if(!resp.ok)
+        {
+            const data=await resp.json().catch(() => ({}));
+            alert((data.error&&data.error.message)||(action+" failed (HTTP "+resp.status+")"));
+        }
         await refresh();
     }
     catch(e)
@@ -1444,10 +1449,12 @@ function renderModels(models)
     for(const m of models)
     {
         const actions=[];
-        if(m.state==="Loaded") actions.push(`<button class="btn btn-danger" onclick="modelAction('${m.model}','unload')">Unload</button>`);
+        if(m.state==="Loaded"&&!m.locked) actions.push(`<button class="btn btn-danger" onclick="modelAction('${m.model}','unload')">Unload</button>`);
         if(m.state==="Ready"||m.state==="Unloaded") actions.push(`<button class="btn" onclick="modelAction('${m.model}','load')">Load</button>`);
         if(!m.pinned) actions.push(`<button class="btn" onclick="modelAction('${m.model}','pin')">Pin</button>`);
         else actions.push(`<button class="btn" onclick="modelAction('${m.model}','unpin')">Unpin</button>`);
+        if(m.locked) actions.push(`<button class="btn" onclick="modelAction('${m.model}','unlock')">Unlock</button>`);
+        else if(m.state==="Loaded") actions.push(`<button class="btn" title="Keep it loaded: unload, eviction and reloads are refused, and models that do not fit beside it fail" onclick="modelAction('${m.model}','lock')">Lock</button>`);
 
         const ctxDisplay=m.context_size? m.context_size.toLocaleString() : "-";
         const maxCtxDisplay=m.max_context_size? m.max_context_size.toLocaleString() : "-";
@@ -1499,11 +1506,19 @@ function renderModels(models)
             <td>${gpuDisplay}</td>
             <td>${vramDisplay}</td>
             <td>${m.ram_usage_mb||0}</td>
-            <td>${m.pinned?"Yes":"No"}</td>
+            <td>${[m.pinned?"Pinned":"", m.locked?"Locked":""].filter(Boolean).join(", ")||"No"}</td>
             <td>${actions.join("")}</td>
         </tr>`;
     }
     setHtml(el, html);
+}
+
+function formatElapsedMs(ms)
+{
+    if(ms<1000) return ms.toFixed(0)+"ms";
+    if(ms<60000) return (ms/1000).toFixed(1)+"s";
+    const seconds=Math.round(ms/1000);
+    return Math.floor(seconds/60)+"m "+(seconds%60)+"s";
 }
 
 function renderInferences(history)
@@ -1512,7 +1527,7 @@ function renderInferences(history)
 
     if(!history||history.length===0)
     {
-        setHtml(el, '<tr><td colspan="8" style="color:#666;text-align:center;">No recent inferences</td></tr>');
+        setHtml(el, '<tr><td colspan="10" style="color:#666;text-align:center;">No recent inferences</td></tr>');
         return;
     }
 
@@ -1535,7 +1550,9 @@ function renderInferences(history)
             <td>${genTps.toFixed(1)}</td>
             <td>${s.prompt_tokens}</td>
             <td>${s.completion_tokens}</td>
-            <td>${s.latency_ms.toFixed(0)}ms</td>
+            <td>${formatElapsedMs(s.latency_ms||0)}</td>
+            <td title="prompt ${formatElapsedMs(s.prompt_time_ms||0)}, generation ${formatElapsedMs(s.generation_time_ms||0)}">${formatElapsedMs(s.total_time_ms||0)}</td>
+            <td>${formatElapsedMs((s.latency_ms||0)+(s.total_time_ms||0))}</td>
         </tr>`;
     }
     setHtml(el, html);
