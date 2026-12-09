@@ -41,6 +41,8 @@ struct RuntimeOptions {
     std::optional<int> imageMinTokens;
     std::optional<int> imageMaxTokens;
     std::optional<int> nParallel;
+    std::optional<int> ctxCheckpoints;
+    std::optional<int> checkpointMinStep;
     std::optional<bool> kvUnified;
 
     // the "sampling" group: per-model defaults of llama-server's request fields

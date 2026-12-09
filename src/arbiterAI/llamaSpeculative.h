@@ -110,6 +110,12 @@ public:
     /// The engine dropped every cell.
     void clearCells();
 
+    /// For a context checkpoint of \p seq: the draft context's state that its
+    /// memory cannot roll back, and the drafter's own.
+    void saveState(int seq, std::vector<uint8_t> &context, std::vector<uint8_t> &drafter) const;
+    /// Restores what saveState saved; false when the draft context refuses it.
+    bool loadState(int seq, const std::vector<uint8_t> &context, const std::vector<uint8_t> &drafter);
+
 private:
     LlamaSpeculative(common_speculative *speculative, llama_context *target, llama_context *draft, int maxDraft);
 

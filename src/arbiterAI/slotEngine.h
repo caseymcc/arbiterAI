@@ -47,6 +47,17 @@ struct LoraSet {
     bool operator!=(const LoraSet &other) const { return !(*this==other); }
 };
 
+/// Context checkpoints (llama-server's --ctx-checkpoints) of a model whose
+/// memory cannot drop the end of a sequence (a hybrid or recurrent one).
+struct CheckpointConfig {
+    /// The most a slot keeps; 0: none.
+    int maxPerSlot=32;
+    /// The fewest prompt tokens between two checkpoints in the middle of a prompt.
+    int minStep=8192;
+    /// The context keeps the whole SWA cache (swa_full): its SWA layers roll back.
+    bool swaFull=false;
+};
+
 /// One generation on a slot of a SlotEngine: what the caller gives it, and
 /// what it reports back once SlotEngine::run returns.
 struct SlotJob {
@@ -106,14 +117,17 @@ struct SlotJob {
 /// keeps the record of the tokens its KV cells hold, and the LoRA set they
 /// were decoded with, for cache_prompt.  With speculative decoding a generating
 /// slot decodes its pending token with a draft of the next ones, and keeps
-/// the draft tokens the model would have sampled itself.
+/// the draft tokens the model would have sampled itself.  A model whose
+/// memory cannot drop the end of a sequence keeps context checkpoints of
+/// each slot's prompt, so a cache_prompt request that shares only part of
+/// the slot's cells resumes from one instead of decoding its whole prompt.
 class SlotEngine {
 public:
     /// Takes ownership of \p ctx, which serves llama_n_seq_max(ctx) slots, and
     /// of \p speculative (null: no speculative decoding), built on \p ctx;
     /// \p gpuLock is held for each step (ModelRuntime's inference mutex).
     SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock,
-        std::unique_ptr<LlamaSpeculative> speculative=nullptr);
+        std::unique_ptr<LlamaSpeculative> speculative=nullptr, const CheckpointConfig &checkpoints=CheckpointConfig());
     ~SlotEngine();
 
     SlotEngine(const SlotEngine &)=delete;
@@ -153,11 +167,31 @@ public:
     /// Each slot's state as of the engine's last step.
     std::vector<SlotStatus> slotStatus() const;
 
+    /// Whether the engine keeps context checkpoints: its model's memory
+    /// cannot drop the end of a sequence and the config asks for some.
+    bool checkpointing() const { return m_checkpointing; }
+    /// The record prefixes \p slot has checkpoints of, oldest first.
+    std::vector<int> checkpointCells(int slot) const;
+
 private:
     enum class SlotState {
         Idle,
         Prefill,
         Generating
+    };
+
+    /// The state of a slot's sequence after its first \p cells record
+    /// entries, where the memory cannot roll back to (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY).
+    struct Checkpoint {
+        int cells=0;
+        int posMin=0;                   // the positions the sequence's memory held
+        int posMax=0;
+        uint64_t jobSerial=0;           // the job that made it
+        std::vector<uint8_t> context;
+        std::vector<uint8_t> draftContext;
+        std::vector<uint8_t> drafter;
+
+        size_t bytes() const { return context.size()+draftContext.size()+drafter.size(); }
     };
 
     struct Slot {
@@ -187,6 +221,11 @@ private:
         std::vector<int32_t> draft;         // decoded with pending, not yet verified
         std::vector<int> draftIndices;      // batch indices of pending and of each draft token
         bool draftInSync=true;              // the draft context holds the slot's cells (a draft model's)
+
+        // context checkpoints, oldest first; written under m_recordMutex
+        std::vector<Checkpoint> checkpoints;
+        std::vector<int> checkpointAt;      // the prompt positions this job's prefill saves one at, ascending
+        uint64_t jobSerial=0;
 
         std::chrono::steady_clock::time_point startTime;
         std::chrono::steady_clock::time_point generationStart;
@@ -224,6 +263,23 @@ private:
     bool removeCells(int seq, int p0, int p1);
     /// Drops every cell, from the draft context too.
     void clearCells();
+
+    /// Whether \p slot's memory still holds what decoding after its first
+    /// \p cells needs: a recurrent state holds only its last position, a SWA
+    /// cache only the window before it.
+    bool rollbackReaches(int slot, int cells) const;
+    /// Restores the newest of \p slot's checkpoints within its first
+    /// \p cells and drops the cells after it; returns the cells it keeps, 0
+    /// when none could be restored.
+    int restoreCheckpoint(Slot &slot, int cells);
+    /// Drops \p slot's checkpoints of more than \p cells.
+    void dropCheckpoints(Slot &slot, int cells);
+    /// The positions the prefill of \p slot's \p promptCells-cell prompt
+    /// saves checkpoints at: n_ubatch + 4 and 4 before its end, and minStep
+    /// apart before those.
+    void planCheckpoints(Slot &slot, int promptCells);
+    /// Saves the state of \p slot's sequence as it is now, after its first nPast cells.
+    void saveCheckpoint(Slot &slot);
 
     /// One decode of the active slots that share the LoRA set of the one
     /// that waited longest.
@@ -273,6 +329,11 @@ private:
     std::unique_ptr<LlamaSpeculative> m_speculative;
     llama_batch_ext *m_batch;
     int m_slotContext; // the cells one slot may hold: one request's context
+    CheckpointConfig m_checkpointConfig;
+    bool m_limitedRollback=false; // the memory cannot drop the end of a sequence (recurrent, hybrid or SWA)
+    bool m_checkpointing=false;
+    int m_swaReuse=0;             // the SWA window a reuse needs; 0 with a recurrent state
+    uint64_t m_jobSerial=0;
     LoraSet m_lora;    // the set on the context
     uint64_t m_steps=0;
     std::timed_mutex &m_gpuLock;

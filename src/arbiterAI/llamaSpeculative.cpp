@@ -303,4 +303,26 @@ void LlamaSpeculative::clearCells()
         llama_memory_clear(llama_get_memory(m_draftCtx), true);
 }
 
+void LlamaSpeculative::saveState(int seq, std::vector<uint8_t> &context, std::vector<uint8_t> &drafter) const
+{
+    context.clear();
+    if(m_draftCtx)
+    {
+        context.resize(llama_state_seq_get_size_ext(m_draftCtx, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        context.resize(llama_state_seq_get_data_ext(m_draftCtx, context.data(), context.size(), seq,
+            LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    }
+    drafter.clear();
+    common_speculative_get_state(m_speculative, seq, drafter);
+}
+
+bool LlamaSpeculative::loadState(int seq, const std::vector<uint8_t> &context, const std::vector<uint8_t> &drafter)
+{
+    if(m_draftCtx&&!context.empty()&&llama_state_seq_set_data_ext(m_draftCtx, context.data(), context.size(), seq,
+        LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)==0)
+        return false;
+    common_speculative_set_state(m_speculative, seq, drafter);
+    return true;
+}
+
 } // namespace arbiterAI

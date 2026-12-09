@@ -413,6 +413,18 @@
                 ],
                 "type": "string"
               },
+              "ctx_checkpoints": {
+                "default": 32,
+                "description": "Hybrid and recurrent models (Qwen3.5 and later, Mamba, LFM2): the most context checkpoints a slot keeps (--ctx-checkpoints). Their memory cannot drop the end of a sequence, so a cache_prompt request that shares only part of the slot's cells would decode its whole prompt again; a checkpoint is the state the memory cannot roll back, saved during the prompt (in RAM, about one recurrent state each), and the request resumes from the last one inside the shared prefix. 0: off.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "checkpoint_min_step": {
+                "default": 8192,
+                "description": "The fewest prompt tokens between two checkpoints in the middle of a prompt (--checkpoint-min-step); every prompt also gets one n_ubatch + 4 and one 4 tokens before its end, where the next turn of a conversation resumes.",
+                "minimum": 1,
+                "type": "integer"
+              },
               "kv_unified": {
                 "description": "With n_parallel > 1: one KV buffer that the slots share (-kvu), instead of a fixed part per slot. Each request still gets at most its context, and shared prompt prefixes attend faster; without it, sequences that share little run faster. Unset: llama.cpp's default, off.",
                 "type": "boolean"

@@ -3752,4 +3752,100 @@ TEST_F(LlamaSpeculativeTest, BenchGenerationSpeedWithAndWithoutSpeculation)
         GTEST_SKIP()<<"no setup of SPECULATIVE_BENCH='"<<only<<"' has its model";
 }
 
+// ─── context checkpoints ────────────────────────────────────────────────
+// A hybrid model's recurrent state cannot drop the end of a sequence: a
+// follow-up turn that shares only part of the slot's cells resumes from the
+// checkpoint its first turn saved 4 tokens before the prompt's end, and
+// writes what a full prefill writes.
+
+class LlamaCheckpointTest : public LlamaSpeculativeTest {
+protected:
+    static constexpr const char *Hybrid="checkpoint-hybrid-test";
+
+    ErrorCode loadHybrid(bool speculate, std::optional<int> checkpoints=std::nullopt)
+    {
+        ModelRuntime::instance().unloadModel(Hybrid);
+        RuntimeOptions options;
+        options.specTypes=speculate?std::vector<std::string>{"mtp"}:std::vector<std::string>{"none"};
+        options.ctxCheckpoints=checkpoints;
+        return ArbiterAI::instance().loadModel(Hybrid, "test", 4096, &options);
+    }
+
+    CompletionRequest turn(const std::vector<Message> &messages) const
+    {
+        CompletionRequest request=LlamaReasoningBudgetTest::request(Hybrid);
+        request.max_tokens=40;
+        request.cache_prompt=true;
+        request.messages=messages;
+        return request;
+    }
+
+    std::vector<Message> firstTurn() const
+    {
+        return {{"user", "Here is a Python function:\n```python\n"+SPECULATIVE_CODE+"```\nWhat does it return? One sentence."}};
+    }
+};
+
+TEST_F(LlamaCheckpointTest, AFollowUpTurnResumesFromACheckpoint)
+{
+    if(!useModels({{"MTP_MODEL_PATH", Hybrid}}))
+        GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing";
+
+    for(bool speculate:{false, true})
+    {
+        SCOPED_TRACE(speculate?"mtp":"no speculation");
+        ASSERT_EQ(loadHybrid(speculate), ErrorCode::Success);
+        std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(Hybrid);
+        ASSERT_NE(engine, nullptr);
+        EXPECT_TRUE(engine->checkpointing());
+
+        CompletionResponse first;
+        ASSERT_EQ(ArbiterAI::instance().completion(turn(firstTurn()), first), ErrorCode::Success);
+        std::vector<int> cells=engine->checkpointCells(0);
+        ASSERT_FALSE(cells.empty());
+        EXPECT_EQ(cells.back(), first.usage.prompt_tokens-4);
+
+        std::vector<Message> messages=firstTurn();
+        messages.push_back({"assistant", first.text});
+        messages.push_back({"user", "Now rename `count` to `paid_count`. Just say which lines change."});
+
+        LogCapture log;
+        CompletionResponse resumed;
+        ASSERT_EQ(ArbiterAI::instance().completion(turn(messages), resumed), ErrorCode::Success);
+        EXPECT_NE(log.text().find("cache_prompt: restored the context checkpoint at "+std::to_string(cells.back())+" cells"),
+            std::string::npos)<<log.text();
+        EXPECT_EQ(log.text().find("full prefill"), std::string::npos)<<log.text();
+
+        ASSERT_EQ(loadHybrid(speculate), ErrorCode::Success);
+        CompletionResponse fresh;
+        ASSERT_EQ(ArbiterAI::instance().completion(turn(messages), fresh), ErrorCode::Success);
+        EXPECT_EQ(resumed.text, fresh.text);
+    }
+    ModelRuntime::instance().unloadModel(Hybrid);
+}
+
+TEST_F(LlamaCheckpointTest, WithoutCheckpointsAFollowUpTurnPrefillsAgain)
+{
+    if(!useModels({{"MTP_MODEL_PATH", Hybrid}}))
+        GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing";
+
+    ASSERT_EQ(loadHybrid(false, 0), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(Hybrid);
+    ASSERT_NE(engine, nullptr);
+    EXPECT_FALSE(engine->checkpointing());
+
+    CompletionResponse first;
+    ASSERT_EQ(ArbiterAI::instance().completion(turn(firstTurn()), first), ErrorCode::Success);
+    EXPECT_TRUE(engine->checkpointCells(0).empty());
+
+    std::vector<Message> messages=firstTurn();
+    messages.push_back({"assistant", first.text});
+    messages.push_back({"user", "Thanks."});
+    LogCapture log;
+    CompletionResponse second;
+    ASSERT_EQ(ArbiterAI::instance().completion(turn(messages), second), ErrorCode::Success);
+    EXPECT_NE(log.text().find("full prefill"), std::string::npos)<<log.text();
+    ModelRuntime::instance().unloadModel(Hybrid);
+}
+
 } // namespace arbiterAI
