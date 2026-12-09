@@ -853,6 +853,19 @@ void ModelManager::mergeModelInfo(ModelInfo &existing, const ModelInfo &source, 
         existing.sdOptions=source.sdOptions;
     if(sourceJson.contains("sherpa_options"))
         existing.sherpaOptions=source.sherpaOptions;
+    if(sourceJson.contains("onnx_options"))
+        existing.onnxOptions=source.onnxOptions;
+    if(sourceJson.contains("runtime_options"))
+        existing.runtimeOptions=source.runtimeOptions;
+    if(sourceJson.contains("backend_priority"))
+        existing.backendPriority=source.backendPriority;
+    if(sourceJson.contains("disabled_backends"))
+        existing.disabledBackends=source.disabledBackends;
+    if(sourceJson.contains("compatibility"))
+    {
+        existing.minClientVersion=source.minClientVersion;
+        existing.maxClientVersion=source.maxClientVersion;
+    }
 }
 
 bool ModelManager::addModelFromJson(const nlohmann::json &modelJson, std::string &error)

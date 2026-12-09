@@ -385,6 +385,22 @@ TEST_F(ModelManagerConfigInjectionTest, DefaultContextIsReadWrittenAndMerged)
     ASSERT_TRUE(ModelManager::instance().updateModelFromJson({{"model", "default-context"}, {"provider", "mock"}, {"ranking", 60}}, error))<<error;
     EXPECT_EQ(ModelManager::instance().getModelInfo("default-context")->defaultContext, 8192);
 
+    // the other optional objects an update carries replace the model's
+    nlohmann::json update={{"model", "default-context"}, {"provider", "mock"},
+        {"runtime_options", {{"load_mode", "none"}, {"lazy_mode", "off"}, {"speculative", {{"types", {"mtp"}}, {"n_max", 2}}}}},
+        {"backend_priority", {"vulkan"}}, {"disabled_backends", {"cuda"}},
+        {"compatibility", {{"min_client_version", "0.1.0"}}}};
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson(update, error))<<error;
+    std::optional<ModelInfo> updated=ModelManager::instance().getModelInfo("default-context");
+    EXPECT_EQ(updated->runtimeOptions.loadMode, std::optional<std::string>("none"));
+    EXPECT_EQ(updated->runtimeOptions.lazyMode, std::optional<std::string>("off"));
+    EXPECT_EQ(updated->runtimeOptions.specNMax, std::optional<int>(2));
+    EXPECT_EQ(updated->backendPriority, std::vector<std::string>{"vulkan"});
+    EXPECT_EQ(updated->disabledBackends, std::vector<std::string>{"cuda"});
+    EXPECT_EQ(updated->minClientVersion, std::optional<std::string>("0.1.0"));
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson({{"model", "default-context"}, {"provider", "mock"}, {"ranking", 61}}, error))<<error;
+    EXPECT_EQ(ModelManager::instance().getModelInfo("default-context")->runtimeOptions.lazyMode, std::optional<std::string>("off"));
+
     // unset: absent from the JSON
     ASSERT_TRUE(ModelManager::instance().addModelFromJson({{"model", "no-default-context"}, {"provider", "mock"}}, error))<<error;
     EXPECT_FALSE(ModelManager::modelInfoToJson(ModelManager::instance().getModelInfo("no-default-context").value()).contains("default_context"));
