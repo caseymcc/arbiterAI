@@ -3752,6 +3752,33 @@ TEST_F(LlamaSpeculativeTest, BenchGenerationSpeedWithAndWithoutSpeculation)
         GTEST_SKIP()<<"no setup of SPECULATIVE_BENCH='"<<only<<"' has its model";
 }
 
+TEST_F(LlamaSpeculativeTest, TheMtpCacheTakesTheModelsCacheTypes)
+{
+    if(!useModels({{"MTP_MODEL_PATH", DraftTarget}}))
+        GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing";
+
+    auto loadLog=[this](const std::optional<std::string> &draftK)
+    {
+        ModelRuntime::instance().unloadModel(DraftTarget);
+        RuntimeOptions options;
+        options.specTypes=std::vector<std::string>{"mtp"};
+        options.kvCacheTypeK="q8_0";
+        options.kvCacheTypeV="q8_0";
+        options.specCacheTypeK=draftK;
+        LogCapture log;
+        EXPECT_EQ(ArbiterAI::instance().loadModel(DraftTarget, "test", 4096, &options), ErrorCode::Success);
+        return log.text();
+    };
+
+    std::string inherited=loadLog(std::nullopt);
+    EXPECT_NE(inherited.find("K (q8_0)"), std::string::npos)<<inherited;
+    EXPECT_EQ(inherited.find("K (f16)"), std::string::npos)<<inherited;
+
+    std::string explicitType=loadLog(std::string("f16"));
+    EXPECT_NE(explicitType.find("K (f16)"), std::string::npos)<<explicitType;
+    ModelRuntime::instance().unloadModel(DraftTarget);
+}
+
 // ─── context checkpoints ────────────────────────────────────────────────
 // A hybrid model's recurrent state cannot drop the end of a sequence: a
 // follow-up turn that shares only part of the slot's cells resumes from the

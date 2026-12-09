@@ -177,8 +177,16 @@ std::unique_ptr<LlamaSpeculative> LlamaSpeculative::create(const RuntimeOptions 
         draftParams.n_outputs_max=sequences;
         draftParams.n_outputs_max_per_seq=1;
         draftParams.n_rs_seq=0;
-        draftParams.type_k=GGML_TYPE_F16;
-        draftParams.type_v=GGML_TYPE_F16;
+        // mtp keeps the model's cache types (buildContextParams set them); a draft model f16
+        if(!usesMtp)
+        {
+            draftParams.type_k=GGML_TYPE_F16;
+            draftParams.type_v=GGML_TYPE_F16;
+        }
+        if(options.specCacheTypeK.has_value()&&kvCacheType(options.specCacheTypeK.value())!=GGML_TYPE_COUNT)
+            draftParams.type_k=kvCacheType(options.specCacheTypeK.value());
+        if(options.specCacheTypeV.has_value()&&kvCacheType(options.specCacheTypeV.value())!=GGML_TYPE_COUNT)
+            draftParams.type_v=kvCacheType(options.specCacheTypeV.value());
         if(usesMtp)
         {
             // the MTP layers of the model, reading its hidden states

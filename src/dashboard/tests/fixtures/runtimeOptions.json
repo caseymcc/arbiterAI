@@ -614,6 +614,48 @@
     },
     {
       "apply": "load",
+      "default": null,
+      "description": "The key type of the draft context's KV cache (-ctkd). Unset: mtp uses kv_cache_type_k, as the drafting layers are the model's own; a draft model f16.",
+      "group": "speculative",
+      "label": "Draft KV Cache (K)",
+      "name": "cache_type_k",
+      "type": "string",
+      "valid_values": [
+        "f32",
+        "f16",
+        "bf16",
+        "f8_e4m3",
+        "q8_0",
+        "q4_0",
+        "q4_1",
+        "iq4_nl",
+        "q5_0",
+        "q5_1"
+      ]
+    },
+    {
+      "apply": "load",
+      "default": null,
+      "description": "The value type of the draft context's KV cache (-ctvd). Unset: mtp uses kv_cache_type_v, as the drafting layers are the model's own; a draft model f16.",
+      "group": "speculative",
+      "label": "Draft KV Cache (V)",
+      "name": "cache_type_v",
+      "type": "string",
+      "valid_values": [
+        "f32",
+        "f16",
+        "bf16",
+        "f8_e4m3",
+        "q8_0",
+        "q4_0",
+        "q4_1",
+        "iq4_nl",
+        "q5_0",
+        "q5_1"
+      ]
+    },
+    {
+      "apply": "load",
       "default": 3,
       "description": "The most tokens drafted in one step (--spec-draft-n-max). draft and mtp only: the n-gram types draft as much as their match holds.",
       "group": "speculative",

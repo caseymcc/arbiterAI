@@ -710,6 +710,38 @@
                 "additionalProperties": false,
                 "description": "Speculative decoding: a proposer guesses the next tokens and the model checks them in one batch, so the output is the same, sooner. Load-time options.",
                 "properties": {
+                  "cache_type_k": {
+                    "description": "The key type of the draft context's KV cache (-ctkd). Unset: mtp uses kv_cache_type_k, as the drafting layers are the model's own; a draft model f16.",
+                    "enum": [
+                      "f32",
+                      "f16",
+                      "bf16",
+                      "f8_e4m3",
+                      "q8_0",
+                      "q4_0",
+                      "q4_1",
+                      "iq4_nl",
+                      "q5_0",
+                      "q5_1"
+                    ],
+                    "type": "string"
+                  },
+                  "cache_type_v": {
+                    "description": "The value type of the draft context's KV cache (-ctvd). Unset: mtp uses kv_cache_type_v, as the drafting layers are the model's own; a draft model f16.",
+                    "enum": [
+                      "f32",
+                      "f16",
+                      "bf16",
+                      "f8_e4m3",
+                      "q8_0",
+                      "q4_0",
+                      "q4_1",
+                      "iq4_nl",
+                      "q5_0",
+                      "q5_1"
+                    ],
+                    "type": "string"
+                  },
                   "draft_model": {
                     "description": "draft: the model config whose model drafts (-md); it must share the model's vocabulary. It downloads and loads with the model.",
                     "type": "string"

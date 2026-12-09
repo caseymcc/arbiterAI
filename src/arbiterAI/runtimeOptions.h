@@ -76,6 +76,8 @@ struct RuntimeOptions {
     std::optional<std::string> specDraftModel;
     std::optional<std::string> specDraftVariant;
     std::optional<int> specDraftNGpuLayers;
+    std::optional<std::string> specCacheTypeK;
+    std::optional<std::string> specCacheTypeV;
     std::optional<int> specNMax;
     std::optional<int> specNMin;
     std::optional<double> specPMin;

@@ -942,6 +942,8 @@ writes alone (at `temperature: 0`, the same text), sooner when the guesses hold.
 | `draft_model` | string | none | `draft`: the model config whose model drafts (`-md`). |
 | `draft_variant` | string | its default | `draft`: the variant of `draft_model`. |
 | `draft_n_gpu_layers` | integer ≥ 0 | the model's `n_gpu_layers` | `draft`: the draft model's offloaded layers (`-ngld`). |
+| `cache_type_k` | KV cache type | `mtp`: `kv_cache_type_k`; `draft`: `f16` | The key type of the draft context's KV cache (`-ctkd`). The MTP cache grows with the context like the model's (about 2.5 MiB per 1K tokens on Qwen4 at f16). |
+| `cache_type_v` | KV cache type | `mtp`: `kv_cache_type_v`; `draft`: `f16` | The value type of the draft context's KV cache (`-ctvd`). |
 | `n_max` | integer ≥ 0 | 3 | The most tokens drafted in one step (`--spec-draft-n-max`); `draft` and `mtp` only, the n-gram types draft as much as their match holds. |
 | `n_min` | integer ≥ 0 | 0 | A shorter draft is not checked (`--spec-draft-n-min`); `draft` and `mtp` only. |
 | `p_min` | number 0–1 | 0 | Drafting stops at a token the drafter is less sure of (`--spec-draft-p-min`); `draft` and `mtp` only. |

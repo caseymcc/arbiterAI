@@ -168,6 +168,10 @@ std::vector<RuntimeOptionSpec> buildRegistry()
         "draft: the variant of draft_model. Unset: its default variant."});
     speculative({"draft_n_gpu_layers", "Draft GPU Layers", &RuntimeOptions::specDraftNGpuLayers, {}, nullptr, {}, 0, {},
         "draft: the layers of the draft model offloaded to the GPU (-ngld). Unset: the model's n_gpu_layers."});
+    speculative({"cache_type_k", "Draft KV Cache (K)", &RuntimeOptions::specCacheTypeK, {}, nullptr, kvCacheTypes, {}, {},
+        "The key type of the draft context's KV cache (-ctkd). Unset: mtp uses kv_cache_type_k, as the drafting layers are the model's own; a draft model f16."});
+    speculative({"cache_type_v", "Draft KV Cache (V)", &RuntimeOptions::specCacheTypeV, {}, nullptr, kvCacheTypes, {}, {},
+        "The value type of the draft context's KV cache (-ctvd). Unset: mtp uses kv_cache_type_v, as the drafting layers are the model's own; a draft model f16."});
     speculative({"n_max", "Max Draft", &RuntimeOptions::specNMax, {}, 3, {}, 0, {},
         "The most tokens drafted in one step (--spec-draft-n-max)."+draftOnly});
     speculative({"n_min", "Min Draft", &RuntimeOptions::specNMin, {}, 0, {}, 0, {},
