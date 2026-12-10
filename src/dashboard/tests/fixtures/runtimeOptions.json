@@ -267,10 +267,11 @@
     {
       "apply": "load",
       "default": 0,
-      "description": "With n_parallel > 1: the most prompt tokens a step takes from long prompts while a request with far less left to do shares the GPU: one that is generating, or whose prompt is at most a quarter as long. A prompt is long from 4 times this value; shorter ones, and a long one on its own, run at full speed. Lower keeps the other replies moving, higher finishes the long prompt sooner. 0: off, a long prompt may fill every step.",
-      "label": "Long Prompt Cap",
+      "description": "With n_parallel > 1: the percentage of the time that requests with far less left to do get while a long prompt is processed. The prompt is then decoded in pieces of 512 tokens, and the others run between the pieces at their full speed. It applies only to a prompt with 2048 or more tokens left, and only while another request is generating or has a prompt at most a quarter as long; a long prompt on its own runs at full speed. 0: off, a long prompt may fill every step until it is done.",
+      "label": "Long Prompt Yield %",
+      "maximum": 90,
       "minimum": 0,
-      "name": "prefill_cap",
+      "name": "prefill_yield",
       "type": "integer"
     },
     {

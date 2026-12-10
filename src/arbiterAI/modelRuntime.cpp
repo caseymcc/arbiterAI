@@ -592,7 +592,7 @@ ErrorCode ModelRuntime::loadModelLocked(
                     it->second.llamaModel, llamaCtx, it->second.draftModel, speculativeError);
                 it->second.engine=std::make_shared<SlotEngine>(it->second.llamaModel, llamaCtx, m_inferenceMutex,
                     std::move(speculative), checkpointConfig(it->second.activeOptions),
-                    it->second.activeOptions.prefillCap.value_or(0));
+                    it->second.activeOptions.prefillYield.value_or(0));
             }
             it->second.state=ModelState::Loaded;
             it->second.lastUsed=std::chrono::steady_clock::now();
@@ -2981,7 +2981,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
         entry.llamaModel=llamaModel;
         entry.loraAdapters=std::move(loras);
         entry.engine=std::make_shared<SlotEngine>(llamaModel, llamaCtx, m_inferenceMutex, std::move(speculative),
-            checkpointConfig(options), options.prefillCap.value_or(0));
+            checkpointConfig(options), options.prefillYield.value_or(0));
         entry.mtmdCtx=mtmdCtx;
         entry.draftModel=draftModel;
         entry.chatFormat=std::move(chatFormat);

@@ -47,12 +47,14 @@ struct LoraSet {
     bool operator!=(const LoraSet &other) const { return !(*this==other); }
 };
 
-/// The most tokens each prompt in prefill may add to the next step, from the
-/// tokens it has left (\p remaining); -1: no limit.  Prompts of at least
-/// 4 * \p cap tokens share \p cap between them while a request with far less
-/// to do waits on the same step: one that is \p generating, or a prompt at
-/// most a quarter as long.  \p cap 0: no limits.
-std::vector<int> prefillLimits(const std::vector<int> &remaining, bool generating, int cap);
+/// Which of the prompts in prefill, by the tokens each has left
+/// (\p remaining), take turns with a request that has far less to do: one
+/// that is \p generating, or a prompt at most a quarter as long.  Only
+/// prompts of LongPromptTokens or more do.
+std::vector<bool> yieldingPrompts(const std::vector<int> &remaining, bool generating);
+constexpr int LongPromptTokens=2048;
+/// How many tokens of the yielding prompts one step decodes, all together.
+constexpr int YieldingPieceTokens=512;
 
 /// Context checkpoints (llama-server's --ctx-checkpoints) of a model whose
 /// memory cannot drop the end of a sequence (a hybrid or recurrent one).
@@ -135,10 +137,11 @@ public:
     /// Takes ownership of \p ctx, which serves llama_n_seq_max(ctx) slots, and
     /// of \p speculative (null: no speculative decoding), built on \p ctx;
     /// \p gpuLock is held for each step (ModelRuntime's inference mutex);
-    /// \p prefillCap as prefillLimits takes it.
+    /// \p prefillYield is the percentage of the time the other requests get
+    /// while a long prompt yields to them (yieldingPrompts); 0: it never does.
     SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock,
         std::unique_ptr<LlamaSpeculative> speculative=nullptr, const CheckpointConfig &checkpoints=CheckpointConfig(),
-        int prefillCap=0);
+        int prefillYield=0);
     ~SlotEngine();
 
     SlotEngine(const SlotEngine &)=delete;
@@ -221,6 +224,7 @@ private:
 
         int32_t pending=-1;                 // sampled, waiting to be decoded
         bool hasPending=false;
+        bool yielding=false;                // its prompt takes turns with the other slots
         int outputIndex=-1;                 // batch index of the slot's logits in the last decode
         int generated=0;
         std::vector<int32_t> generatedInKv;
@@ -292,6 +296,11 @@ private:
     /// Saves the state of \p slot's sequence as it is now, after its first nPast cells.
     void saveCheckpoint(Slot &slot);
 
+    /// Splits \p lora's slots between the yielding prompts and the rest: a
+    /// step decodes one or the other.  Sets each slot's yielding; returns the
+    /// tokens each yielding prompt may add (0: it is the others' turn), -1 when none yields.
+    int yieldShare(const LoraSet &lora);
+
     /// One decode of the active slots that share the LoRA set of the one
     /// that waited longest.
     void step();
@@ -340,7 +349,8 @@ private:
     std::unique_ptr<LlamaSpeculative> m_speculative;
     llama_batch_ext *m_batch;
     int m_slotContext; // the cells one slot may hold: one request's context
-    int m_prefillCap;
+    int m_prefillYield;
+    double m_yieldedMs=0.0;       // what the yielding prompts still owe the other requests
     CheckpointConfig m_checkpointConfig;
     bool m_limitedRollback=false; // the memory cannot drop the end of a sequence (recurrent, hybrid or SWA)
     bool m_checkpointing=false;

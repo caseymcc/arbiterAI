@@ -24,32 +24,25 @@ double msSince(std::chrono::steady_clock::time_point start)
 
 } // namespace
 
-std::vector<int> prefillLimits(const std::vector<int> &remaining, bool generating, int cap)
+std::vector<bool> yieldingPrompts(const std::vector<int> &remaining, bool generating)
 {
     constexpr int farLess=4;
-    std::vector<int> limits(remaining.size(), -1);
-    if(cap<=0||remaining.empty())
-        return limits;
-
+    std::vector<bool> yielding(remaining.size(), false);
+    if(remaining.empty())
+        return yielding;
     const int shortest=*std::min_element(remaining.begin(), remaining.end());
-    std::vector<size_t> capped;
     for(size_t i=0; i<remaining.size(); ++i)
-    {
-        if(remaining[i]/farLess>=cap&&(generating||remaining[i]/farLess>=shortest))
-            capped.push_back(i);
-    }
-    for(size_t i:capped)
-        limits[i]=std::max(1, cap/static_cast<int>(capped.size()));
-    return limits;
+        yielding[i]=remaining[i]>=LongPromptTokens&&(generating||remaining[i]/farLess>=shortest);
+    return yielding;
 }
 
 SlotEngine::SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock,
-    std::unique_ptr<LlamaSpeculative> speculative, const CheckpointConfig &checkpoints, int prefillCap):
+    std::unique_ptr<LlamaSpeculative> speculative, const CheckpointConfig &checkpoints, int prefillYield):
     m_model(model),
     m_ctx(ctx),
     m_speculative(std::move(speculative)),
     m_batch(llama_batch_ext_init(ctx)),
-    m_prefillCap(prefillCap),
+    m_prefillYield(std::clamp(prefillYield, 0, 90)),
     m_checkpointConfig(checkpoints),
     m_gpuLock(gpuLock)
 {
@@ -774,6 +767,41 @@ void SlotEngine::saveCheckpoint(Slot &slot)
         list.back().cells, list.back().bytes()/1048576.0, list.size(), bytes/1048576.0);
 }
 
+int SlotEngine::yieldShare(const LoraSet &lora)
+{
+    std::vector<Slot *> prefilling;
+    std::vector<int> remaining;
+    bool generating=false;
+    for(Slot &slot:m_slots)
+    {
+        slot.yielding=false;
+        if(slot.state==SlotState::Idle||slot.job->lora!=lora)
+            continue;
+        generating=generating||(slot.state==SlotState::Generating&&slot.hasPending);
+        if(slot.state!=SlotState::Prefill||prefillDone(slot))
+            continue;
+        prefilling.push_back(&slot);
+        remaining.push_back(slot.job->promptCells-slot.nPast);
+    }
+
+    int count=0;
+    if(m_prefillYield>0)
+    {
+        const std::vector<bool> yielding=yieldingPrompts(remaining, generating);
+        for(size_t i=0; i<prefilling.size(); ++i)
+        {
+            prefilling[i]->yielding=yielding[i];
+            count+=yielding[i]?1:0;
+        }
+    }
+    if(count==0)
+    {
+        m_yieldedMs=0.0;
+        return -1;
+    }
+    return m_yieldedMs>0.0?0:std::max(1, YieldingPieceTokens/count);
+}
+
 void SlotEngine::step()
 {
     const int nBatch=static_cast<int>(llama_n_batch(m_ctx));
@@ -816,7 +844,10 @@ void SlotEngine::step()
             sample(slot, -1);
     }
 
-    if(m_speculative)
+    const int share=yieldShare(lora);
+    const bool generate=share<=0;
+    const std::chrono::steady_clock::time_point stepStart=std::chrono::steady_clock::now();
+    if(m_speculative&&generate)
         draftSlots(nBatch);
 
     llama_batch_ext_clear(m_batch);
@@ -828,25 +859,6 @@ void SlotEngine::step()
         {
             return !slot.speculating&&slot.state==SlotState::Generating&&slot.hasPending&&slot.job->lora==lora;
         }));
-    std::vector<int> slotLimits(m_slots.size(), -1);
-    if(m_prefillCap>0)
-    {
-        std::vector<size_t> prefilling;
-        std::vector<int> remaining;
-        bool generating=false;
-        for(size_t i=0; i<m_slots.size(); ++i)
-        {
-            const Slot &slot=m_slots[i];
-            generating=generating||slot.state==SlotState::Generating;
-            if(slot.state!=SlotState::Prefill||prefillDone(slot))
-                continue;
-            prefilling.push_back(i);
-            remaining.push_back(slot.job->promptCells-slot.nPast);
-        }
-        const std::vector<int> limits=prefillLimits(remaining, generating, m_prefillCap);
-        for(size_t i=0; i<prefilling.size(); ++i)
-            slotLimits[prefilling[i]]=limits[i];
-    }
     std::vector<Slot *> decoded;
     // the speculating slots' tokens come first, at the indices they have in
     // the draft context's batch
@@ -854,7 +866,7 @@ void SlotEngine::step()
     {
         for(Slot &slot:m_slots)
         {
-            if(slot.speculating!=speculating||slot.state!=SlotState::Generating||!slot.hasPending||budget<=0||slot.job->lora!=lora)
+            if(!generate||slot.speculating!=speculating||slot.state!=SlotState::Generating||!slot.hasPending||budget<=0||slot.job->lora!=lora)
                 continue;
             if(static_cast<int>(slot.promptRecord.size()+slot.generatedInKv.size())>=m_slotContext)
             {
@@ -903,11 +915,10 @@ void SlotEngine::step()
                 continue;
             slot.outputIndex=-1;
             // image streams still get a token when speculative prefill comes first
-            int share=budget-(speculating?reservedGenerating:0);
-            const int limit=slotLimits[&slot-m_slots.data()];
-            if(limit>=0)
-                share=std::min(share, limit);
-            int added=addPrefill(slot, share);
+            if(share>=0&&slot.yielding!=(share>0))
+                continue;
+            int room=budget-(speculating?reservedGenerating:0);
+            int added=addPrefill(slot, share>0?std::min(room, share):room);
             if(added>0)
             {
                 budget-=added;
@@ -955,6 +966,13 @@ void SlotEngine::step()
             spdlog::error("[llama] slot {}: {}", slot->id, slot->job->errorDetail);
             finish(*slot, ErrorCode::GenerationError);
         }
+    }
+
+    if(share>=0)
+    {
+        llama_synchronize(m_ctx);
+        const double ms=msSince(stepStart);
+        m_yieldedMs+=share>0?ms*m_prefillYield/(100-m_prefillYield):-ms;
     }
 
     for(Slot *slot:decoded)

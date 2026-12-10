@@ -1101,36 +1101,26 @@ TEST_F(LlamaConfigInjectionTest, InjectWithoutVariantsFails)
 
 // ── cache_prompt prefix reuse ────────────────────────────────────────────
 
-TEST(PrefillLimits, OffLimitsNothing)
+TEST(YieldingPrompts, ALongPromptAloneDoesNotYield)
 {
-    EXPECT_EQ(prefillLimits({100000, 50}, true, 0), std::vector<int>({-1, -1}));
-    EXPECT_TRUE(prefillLimits({}, true, 256).empty());
+    EXPECT_TRUE(yieldingPrompts({}, true).empty());
+    EXPECT_EQ(yieldingPrompts({100000}, false), std::vector<bool>({false}));
 }
 
-TEST(PrefillLimits, ALongPromptAloneRunsAtFullSpeed)
+TEST(YieldingPrompts, ALongPromptYieldsToAGeneratingSlot)
 {
-    EXPECT_EQ(prefillLimits({100000}, false, 256), std::vector<int>({-1}));
+    EXPECT_EQ(yieldingPrompts({100000}, true), std::vector<bool>({true}));
+    // what is left of it counts
+    EXPECT_EQ(yieldingPrompts({2048}, true), std::vector<bool>({true}));
+    EXPECT_EQ(yieldingPrompts({2047}, true), std::vector<bool>({false}));
 }
 
-TEST(PrefillLimits, ALongPromptYieldsToAGeneratingSlot)
+TEST(YieldingPrompts, ALongPromptYieldsToAMuchShorterOne)
 {
-    EXPECT_EQ(prefillLimits({100000}, true, 256), std::vector<int>({256}));
-    // what is left of it counts: its last 4 * cap tokens are not worth capping
-    EXPECT_EQ(prefillLimits({1024}, true, 256), std::vector<int>({256}));
-    EXPECT_EQ(prefillLimits({1023}, true, 256), std::vector<int>({-1}));
-}
-
-TEST(PrefillLimits, ALongPromptYieldsToAMuchShorterOne)
-{
-    EXPECT_EQ(prefillLimits({100000, 500}, false, 256), std::vector<int>({256, -1}));
+    EXPECT_EQ(yieldingPrompts({100000, 500}, false), std::vector<bool>({true, false}));
+    EXPECT_EQ(yieldingPrompts({100000, 25000}, false), std::vector<bool>({true, false}));
     // prompts of similar length do not slow each other down
-    EXPECT_EQ(prefillLimits({100000, 60000}, false, 256), std::vector<int>({-1, -1}));
-}
-
-TEST(PrefillLimits, LongPromptsShareTheCap)
-{
-    EXPECT_EQ(prefillLimits({100000, 90000, 300}, true, 256), std::vector<int>({128, 128, -1}));
-    EXPECT_EQ(prefillLimits({100, 100, 100}, true, 2), std::vector<int>({1, 1, 1}));
+    EXPECT_EQ(yieldingPrompts({100000, 60000}, false), std::vector<bool>({false, false}));
 }
 
 TEST(KvPrefixReuse, EmptyCacheReusesNothing)
@@ -3143,6 +3133,51 @@ TEST_F(LlamaParallelSlotsTest, CachePromptIsOnUnlessTheRequestSaysFalse)
     ASSERT_EQ(ArbiterAI::instance().completion(request, reply), ErrorCode::Success);
     EXPECT_EQ(log.text().find("reusing"), std::string::npos)<<log.text();
     EXPECT_NE(reply.text.find("4817"), std::string::npos)<<reply.text;
+}
+
+// prefill_yield: the generating slot goes on between the pieces of a long
+// prompt, and neither reply suffers
+TEST_F(LlamaParallelSlotsTest, ALongPromptTakesTurnsWithAGeneratingSlot)
+{
+    const std::string Hybrid="yield-hybrid-test";
+    if(!useModel("MTP_MODEL_PATH", Hybrid))
+        GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing";
+
+    for(bool speculate:{false, true})
+    {
+        SCOPED_TRACE(speculate?"mtp":"no speculation");
+        ModelRuntime::instance().unloadModel(Hybrid);
+        RuntimeOptions options;
+        options.specTypes=speculate?std::vector<std::string>{"mtp"}:std::vector<std::string>{"none"};
+        options.nParallel=2;
+        options.prefillYield=50;
+        ASSERT_EQ(ArbiterAI::instance().loadModel(Hybrid, "test", 8192, &options), ErrorCode::Success);
+
+        CompletionRequest story=longRequest(4000);
+        story.model=Hybrid;
+        std::shared_ptr<InferenceJob> generating=submitStreaming(story);
+        ASSERT_TRUE(waitFor([&generating]() { return generating->completionTokens.load()>5; }, std::chrono::seconds(60)));
+
+        std::string notes;
+        for(int i=0; i<260; ++i)
+            notes+="Note "+std::to_string(i)+": the lamp was checked and found clean. ";
+        CompletionRequest question=LlamaReasoningBudgetTest::request(Hybrid);
+        question.max_tokens=40;
+        question.messages={{"user", "The secret number is 4817. "+notes+"What is the secret number? Answer with the number only."}};
+        const int before=generating->completionTokens.load();
+        std::shared_ptr<InferenceJob> asked=submitStreaming(question);
+        ASSERT_TRUE(waitFor([&asked]() { return asked->completionTokens.load()>0||asked->complete.load(); }, std::chrono::seconds(180)));
+        const int during=generating->completionTokens.load()-before;
+        std::cout<<during<<" deltas while "<<asked->tokens.size()<<" prompt tokens were decoded"<<std::endl;
+        EXPECT_GE(asked->tokens.size(), 2500u);
+        EXPECT_GT(during, 15)<<"one or two a step without prefill_yield";
+
+        EXPECT_TRUE(waitForJob(asked, std::chrono::seconds(60)));
+        EXPECT_NE(asked->resultText.find("4817"), std::string::npos)<<asked->resultText;
+        EXPECT_FALSE(generating->complete.load());
+        InferenceScheduler::instance().cancel(generating->id);
+        EXPECT_TRUE(waitForJob(generating, std::chrono::seconds(30)));
+    }
 }
 
 // #916: a model unloaded to Ready and loaded again gets a new context, and
