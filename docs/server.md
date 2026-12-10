@@ -528,8 +528,8 @@ model's vision encoder:
   `400 invalid_request_error` with code `unsupported_content`.
 - Image tokens count toward `usage.prompt_tokens`. A single image can be well over a thousand tokens on
   models with dynamic resolution (e.g. Qwen3-VL).
-- Prompt-prefix KV reuse (`cache_prompt`) is disabled for requests carrying images; those prompts are
-  always prefilled from scratch.
+- Prompt-prefix KV reuse (`cache_prompt`) covers images too: the cells of an image are reused only for the
+  same image, and on M-RoPE models (Qwen-VL) the reuse stops at the first image.
 - `runtime_options.image_min_tokens` / `image_max_tokens` bound how many tokens an image expands to.
   llama.cpp recommends a floor of 1024 for Qwen-VL grounding accuracy; raising the floor raises both
   accuracy and prompt cost.
@@ -590,7 +590,12 @@ outside the range is left out.
 | `dynatemp_range`, `dynatemp_exponent` | 0, 1 | Dynamic temperature: varies by up to the range with the entropy; 0 is off. | llama |
 | `samplers` | `["penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature"]` | The chain, in order; a sampler left out does not run. Names outside this list are refused with 400. A seeded random pick always ends the chain, so an order without `temperature` samples at temperature 1, not greedily. | llama |
 
-`stop`, `max_tokens` and `cache_prompt` are described above. `seed` and `logit_bias` are not forwarded to cloud
+**`cache_prompt`** (local models; llama-server's field and default): `true` unless the request gives `false`. The
+part of the prompt that a slot's KV cache already holds, such as the earlier turns of a conversation, is not
+processed again; `timings.cache_n` counts those tokens. With `false` the whole prompt is processed, for replies
+that must not depend on what ran before.
+
+`stop` and `max_tokens` are the usual OpenAI fields. `seed` and `logit_bias` are not forwarded to cloud
 providers.
 
 **`lora`** (local models; llama-server's field): `[{"id": 0, "scale": 1.0}, …]`, the scales of the model's LoRA
@@ -912,6 +917,7 @@ stays as it was. `GET /api/models/loaded` shows it as `locked`.
 | `image_min_tokens`, `image_max_tokens` | integer ≥ 1 | the mmproj's | Vision models with dynamic resolution: the fewest and most tokens an image is encoded to (`--image-min-tokens`/`--image-max-tokens`). Qwen-VL wants 1024 or more for grounding and OCR. |
 | `swa_full` | boolean | llama.cpp's default | Full-size sliding-window attention cache (`--swa-full`). |
 | `n_parallel` | integer ≥ 1 | 1 | Slots: how many requests the model serves at once (`-np`). See *Parallel slots* below. |
+| `prefill_cap` | integer ≥ 0 | 0 (off) | With `n_parallel` > 1, the most prompt tokens a step takes from long prompts while another request has far less left to do. See *Parallel slots* below. |
 | `ctx_checkpoints` | integer ≥ 0 | 32 | Context checkpoints per slot (`--ctx-checkpoints`) for models whose memory cannot drop the end of a sequence: hybrid and recurrent ones (Qwen3.5 and later, Mamba, LFM2) and SWA ones without `swa_full`. With `cache_prompt` the prefill saves the state the memory cannot roll back, `n_ubatch` + 4 and 4 tokens before the prompt's end and every `checkpoint_min_step` tokens before that, in RAM (one recurrent state each, tens of MiB on a 35B model); a request that shares only part of the slot's cells resumes from the newest checkpoint inside the shared prefix instead of decoding its whole prompt again. 0: off. |
 | `checkpoint_min_step` | integer ≥ 1 | 8192 | The fewest prompt tokens between two checkpoints in the middle of a prompt (`--checkpoint-min-step`). |
 | `kv_unified` | boolean | llama.cpp's default (off) | With `n_parallel` > 1, one KV buffer the slots share (`-kvu`) instead of a fixed share per slot. |
@@ -935,9 +941,10 @@ GPU), so `min_vram_mb` counts the model alone.
 **Parallel slots.** A local model loaded with `n_parallel: N` serves N requests at once, each on a slot of its own (a sequence of one llama.cpp context), from the server and the library alike; more requests wait in its queue for a free slot. The slots share each decode step: the prompt chunks of the slots in prefill and one token of every generating slot go into one batch of at most `n_batch` tokens, and each slot samples and streams its own reply. Requests to different models still take turns on the GPU, step by step.
 - `context` (`context_size`) stays the context of **one** request: the KV cache holds `context × n_parallel` tokens (llama.cpp's `n_ctx`), and `context_size` in the responses is the per-slot context. The fit check counts every slot: each slot past the first adds its KV at the config's `base_context` to `min_vram_mb`, and the largest context offered is the one every slot can hold.
 - A request never takes more than its context, with `kv_unified` too: a prompt larger than it fails at once, and a reply that fills it ends with an error on its own slot while the other slots go on.
+- A long prompt can fill every step, and the other slots then get one token (or one draft) per step until it is done. `prefill_cap: N` prevents that: while a slot is generating, or has a prompt at most a quarter as long, the prompts with 4 × N or more tokens left take at most N tokens of a step together. The cap applies only for as long as such a request shares the model: a long prompt on its own, and every shorter prompt, runs at full speed.
 - A client that disconnects frees its slot at once (at the next step), and the first queued request takes it.
 - `cache_prompt` keeps a record of each slot's cells. A request goes to the idle slot whose record its prompt continues (a follow-up turn keeps its whole previous prompt), else to an empty slot, else to the slot used longest ago; the log names it: `cache_prompt: reusing 51 of 66 prompt tokens from KV cache on slot 0`. An image is evaluated into its slot's sequence, and its record is the image's SHA-256, so another image never reuses its cells.
-- With `n_parallel` 1 (the default) a request clears the whole cache as before, so replies are unchanged; with several slots a slot is cleared alone, and a long reply at `temperature: 0` may differ slightly from the one-slot reply (the cells land elsewhere in the cache).
+- With `n_parallel` 1 (the default) a request that reuses nothing clears the whole cache, so its reply does not depend on the one before; with several slots a slot is cleared alone, and a long reply at `temperature: 0` may differ slightly from the one-slot reply (the cells land elsewhere in the cache).
 - Measured on Qwen2.5-1.5B-Instruct Q4_K_M (Radeon 8060S, Vulkan), 8 concurrent requests of 128 tokens: 159 tokens/s in total with `n_parallel` 1, 358 with 4.
 
 **Speculative decoding.** `runtime_options.speculative` lets a proposer guess the next tokens of a reply, and

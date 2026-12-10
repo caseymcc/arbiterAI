@@ -607,7 +607,7 @@ struct CompletionRequest
     std::optional<std::vector<std::string>> samplers;           ///< Order of the sampler chain, by llama-server's names
     std::optional<int> timeout_ms;                              ///< Per-request HTTP timeout in milliseconds (0 or absent = 300s default)
     std::optional<int> low_speed_time_s;                        ///< Low-speed abort threshold in seconds (0 = disabled, absent = 60s default)
-    std::optional<bool> cache_prompt;                           ///< llama.cpp server extension: reuse the KV cache for the common prompt prefix. Only sent when set — OpenAI itself rejects unknown arguments.
+    std::optional<bool> cache_prompt;                           ///< llama.cpp server extension: reuse the KV cache for the common prompt prefix. On for local models unless false. Only sent to a server when set — OpenAI itself rejects unknown arguments.
     std::optional<std::vector<LoraRequest>> lora;               ///< Local models: the LoRA adapters' scales for this request; adapters it leaves out get 0. Unset: the model's current scales.
     std::optional<int> speculative_n_max;                       ///< "speculative.n_max": the most tokens a draft holds (local models that speculate; at most the load-time n_max)
     std::optional<int> speculative_n_min;                       ///< "speculative.n_min": a shorter draft is not checked

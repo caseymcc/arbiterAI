@@ -385,7 +385,7 @@ TEST_F(LlamaLoadOptionsTest, EveryLoadOptionShowsInRuntimeOptionsAndTheLoadLog)
     EXPECT_EQ(runtimeOptionsToJson(state->activeOptions), runtimeOptionsToJson(options));
 
     // our load line
-    EXPECT_EQ(log.count("ngl=99, load_mode=mmap, split_mode=none, main_gpu=0, tensor_split=[1], tensor_overrides=[], n_ctx=4096, n_batch=1024, "
+    EXPECT_EQ(log.count("ngl=99, load_mode=mmap, lazy_mode=auto, split_mode=none, main_gpu=0, tensor_split=[1], tensor_overrides=[], n_ctx=4096, n_batch=1024, "
         "n_ubatch=256, n_threads=3, n_threads_batch=5, flash_attn=enabled, type_k=q8_0, type_v=q8_0, swa_full=true, kv_offload=false"), 1u);
     EXPECT_EQ(log.count("runtime_options="+runtimeOptionsToJson(options).dump()), 1u);
     // llama.cpp's own
@@ -624,6 +624,7 @@ protected:
         request.temperature=0.0;
         request.messages={{"user", "Once upon a time"}};
         request.lora=std::move(lora);
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 
@@ -1100,6 +1101,38 @@ TEST_F(LlamaConfigInjectionTest, InjectWithoutVariantsFails)
 
 // ── cache_prompt prefix reuse ────────────────────────────────────────────
 
+TEST(PrefillLimits, OffLimitsNothing)
+{
+    EXPECT_EQ(prefillLimits({100000, 50}, true, 0), std::vector<int>({-1, -1}));
+    EXPECT_TRUE(prefillLimits({}, true, 256).empty());
+}
+
+TEST(PrefillLimits, ALongPromptAloneRunsAtFullSpeed)
+{
+    EXPECT_EQ(prefillLimits({100000}, false, 256), std::vector<int>({-1}));
+}
+
+TEST(PrefillLimits, ALongPromptYieldsToAGeneratingSlot)
+{
+    EXPECT_EQ(prefillLimits({100000}, true, 256), std::vector<int>({256}));
+    // what is left of it counts: its last 4 * cap tokens are not worth capping
+    EXPECT_EQ(prefillLimits({1024}, true, 256), std::vector<int>({256}));
+    EXPECT_EQ(prefillLimits({1023}, true, 256), std::vector<int>({-1}));
+}
+
+TEST(PrefillLimits, ALongPromptYieldsToAMuchShorterOne)
+{
+    EXPECT_EQ(prefillLimits({100000, 500}, false, 256), std::vector<int>({256, -1}));
+    // prompts of similar length do not slow each other down
+    EXPECT_EQ(prefillLimits({100000, 60000}, false, 256), std::vector<int>({-1, -1}));
+}
+
+TEST(PrefillLimits, LongPromptsShareTheCap)
+{
+    EXPECT_EQ(prefillLimits({100000, 90000, 300}, true, 256), std::vector<int>({128, 128, -1}));
+    EXPECT_EQ(prefillLimits({100, 100, 100}, true, 2), std::vector<int>({1, 1, 1}));
+}
+
 TEST(KvPrefixReuse, EmptyCacheReusesNothing)
 {
     EXPECT_EQ(kvPrefixReuseLength({}, {1, 2, 3}), 0);
@@ -1468,6 +1501,7 @@ protected:
         request.max_tokens=400;
         request.temperature=0.0;
         request.messages={{"user", BUDGET_PROMPT}};
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 
@@ -1726,6 +1760,7 @@ protected:
     {
         CompletionRequest request=LlamaReasoningBudgetTest::request(THINK_MODEL_NAME);
         request.max_tokens=2048;
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 
@@ -1839,6 +1874,7 @@ protected:
         request.tools=std::vector<ToolDefinition>{cityTool("get_weather", "Get the current weather of a city"),
             cityTool("get_traffic", "Get the current road traffic of a city")};
         request.tool_choice=toolChoice;
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 
@@ -2040,6 +2076,7 @@ protected:
     {
         CompletionRequest request=thinkRequest();
         request.messages={{"user", prompt}};
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 
@@ -2191,6 +2228,7 @@ protected:
         request.temperature=0.0;
         request.messages={{"user", WEATHER_PROMPT}};
         request.tools=std::vector<ToolDefinition>{cityTool("get_weather", "Get the current weather of a city")};
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 };
@@ -2345,6 +2383,7 @@ protected:
         request.temperature=temperature;
         request.seed=seed;
         request.messages={{"user", SAMPLING_PROMPT}};
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 
@@ -2468,6 +2507,7 @@ protected:
         CompletionRequest request=samplingRequest(0.0, 1);
         request.max_tokens=200;
         request.messages={{"user", REPETITION_PROMPT}};
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 
@@ -3079,6 +3119,32 @@ TEST_F(LlamaParallelSlotsTest, AFollowUpTurnReusesItsSlotsPrefix)
     }
 }
 
+// as llama-server: a request that does not name cache_prompt reuses, one that
+// says false does not
+TEST_F(LlamaParallelSlotsTest, CachePromptIsOnUnlessTheRequestSaysFalse)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    CompletionRequest request=repeatRequest("4817");
+    request.cache_prompt.reset();
+    CompletionResponse reply;
+    ASSERT_EQ(ArbiterAI::instance().completion(request, reply), ErrorCode::Success);
+    {
+        LogCapture log;
+        ASSERT_EQ(ArbiterAI::instance().completion(request, reply), ErrorCode::Success);
+        EXPECT_NE(log.text().find("cache_prompt: reusing"), std::string::npos)<<log.text();
+        EXPECT_NE(reply.text.find("4817"), std::string::npos)<<reply.text;
+    }
+
+    request.cache_prompt=false;
+    LogCapture log;
+    ASSERT_EQ(ArbiterAI::instance().completion(request, reply), ErrorCode::Success);
+    EXPECT_EQ(log.text().find("reusing"), std::string::npos)<<log.text();
+    EXPECT_NE(reply.text.find("4817"), std::string::npos)<<reply.text;
+}
+
 // #916: a model unloaded to Ready and loaded again gets a new context, and
 // its slots start without a record of the old one's cells
 TEST_F(LlamaParallelSlotsTest, AReloadedModelStartsFromEmptySlots)
@@ -3362,6 +3428,7 @@ protected:
         request.max_tokens=200;
         request.messages={{"user", "Rename the variable `total` to `paid_total` in this Python function and reply "
             "with the whole function only:\n```python\n"+SPECULATIVE_CODE+"```"}};
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 

@@ -47,7 +47,7 @@ struct ChatConfig
     std::optional<double> topP;                 ///< Top-p sampling parameter
     std::optional<double> presencePenalty;      ///< Presence penalty
     std::optional<double> frequencyPenalty;     ///< Frequency penalty
-    std::optional<bool> cachePrompt;            ///< llama.cpp server extension: reuse KV cache for the common prompt prefix (only sent when set)
+    std::optional<bool> cachePrompt;            ///< llama.cpp server extension: reuse KV cache for the common prompt prefix (local models: on unless false; only sent to a server when set)
 };
 
 inline void to_json(nlohmann::json &j, const ChatConfig &c)

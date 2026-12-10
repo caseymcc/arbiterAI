@@ -24,12 +24,32 @@ double msSince(std::chrono::steady_clock::time_point start)
 
 } // namespace
 
+std::vector<int> prefillLimits(const std::vector<int> &remaining, bool generating, int cap)
+{
+    constexpr int farLess=4;
+    std::vector<int> limits(remaining.size(), -1);
+    if(cap<=0||remaining.empty())
+        return limits;
+
+    const int shortest=*std::min_element(remaining.begin(), remaining.end());
+    std::vector<size_t> capped;
+    for(size_t i=0; i<remaining.size(); ++i)
+    {
+        if(remaining[i]/farLess>=cap&&(generating||remaining[i]/farLess>=shortest))
+            capped.push_back(i);
+    }
+    for(size_t i:capped)
+        limits[i]=std::max(1, cap/static_cast<int>(capped.size()));
+    return limits;
+}
+
 SlotEngine::SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock,
-    std::unique_ptr<LlamaSpeculative> speculative, const CheckpointConfig &checkpoints):
+    std::unique_ptr<LlamaSpeculative> speculative, const CheckpointConfig &checkpoints, int prefillCap):
     m_model(model),
     m_ctx(ctx),
     m_speculative(std::move(speculative)),
     m_batch(llama_batch_ext_init(ctx)),
+    m_prefillCap(prefillCap),
     m_checkpointConfig(checkpoints),
     m_gpuLock(gpuLock)
 {
@@ -808,6 +828,25 @@ void SlotEngine::step()
         {
             return !slot.speculating&&slot.state==SlotState::Generating&&slot.hasPending&&slot.job->lora==lora;
         }));
+    std::vector<int> slotLimits(m_slots.size(), -1);
+    if(m_prefillCap>0)
+    {
+        std::vector<size_t> prefilling;
+        std::vector<int> remaining;
+        bool generating=false;
+        for(size_t i=0; i<m_slots.size(); ++i)
+        {
+            const Slot &slot=m_slots[i];
+            generating=generating||slot.state==SlotState::Generating;
+            if(slot.state!=SlotState::Prefill||prefillDone(slot))
+                continue;
+            prefilling.push_back(i);
+            remaining.push_back(slot.job->promptCells-slot.nPast);
+        }
+        const std::vector<int> limits=prefillLimits(remaining, generating, m_prefillCap);
+        for(size_t i=0; i<prefilling.size(); ++i)
+            slotLimits[prefilling[i]]=limits[i];
+    }
     std::vector<Slot *> decoded;
     // the speculating slots' tokens come first, at the indices they have in
     // the draft context's batch
@@ -864,7 +903,11 @@ void SlotEngine::step()
                 continue;
             slot.outputIndex=-1;
             // image streams still get a token when speculative prefill comes first
-            int added=addPrefill(slot, budget-(speculating?reservedGenerating:0));
+            int share=budget-(speculating?reservedGenerating:0);
+            const int limit=slotLimits[&slot-m_slots.data()];
+            if(limit>=0)
+                share=std::min(share, limit);
+            int added=addPrefill(slot, share);
             if(added>0)
             {
                 budget-=added;

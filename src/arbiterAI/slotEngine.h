@@ -47,6 +47,13 @@ struct LoraSet {
     bool operator!=(const LoraSet &other) const { return !(*this==other); }
 };
 
+/// The most tokens each prompt in prefill may add to the next step, from the
+/// tokens it has left (\p remaining); -1: no limit.  Prompts of at least
+/// 4 * \p cap tokens share \p cap between them while a request with far less
+/// to do waits on the same step: one that is \p generating, or a prompt at
+/// most a quarter as long.  \p cap 0: no limits.
+std::vector<int> prefillLimits(const std::vector<int> &remaining, bool generating, int cap);
+
 /// Context checkpoints (llama-server's --ctx-checkpoints) of a model whose
 /// memory cannot drop the end of a sequence (a hybrid or recurrent one).
 struct CheckpointConfig {
@@ -127,9 +134,11 @@ class SlotEngine {
 public:
     /// Takes ownership of \p ctx, which serves llama_n_seq_max(ctx) slots, and
     /// of \p speculative (null: no speculative decoding), built on \p ctx;
-    /// \p gpuLock is held for each step (ModelRuntime's inference mutex).
+    /// \p gpuLock is held for each step (ModelRuntime's inference mutex);
+    /// \p prefillCap as prefillLimits takes it.
     SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock,
-        std::unique_ptr<LlamaSpeculative> speculative=nullptr, const CheckpointConfig &checkpoints=CheckpointConfig());
+        std::unique_ptr<LlamaSpeculative> speculative=nullptr, const CheckpointConfig &checkpoints=CheckpointConfig(),
+        int prefillCap=0);
     ~SlotEngine();
 
     SlotEngine(const SlotEngine &)=delete;
@@ -331,6 +340,7 @@ private:
     std::unique_ptr<LlamaSpeculative> m_speculative;
     llama_batch_ext *m_batch;
     int m_slotContext; // the cells one slot may hold: one request's context
+    int m_prefillCap;
     CheckpointConfig m_checkpointConfig;
     bool m_limitedRollback=false; // the memory cannot drop the end of a sequence (recurrent, hybrid or SWA)
     bool m_checkpointing=false;

@@ -1224,7 +1224,7 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
 
     generation->promptTokens=&promptTokens;
     generation->multimodal=multimodal&&multimodal->valid()?multimodal:nullptr;
-    generation->cachePrompt=request.cache_prompt.value_or(false);
+    generation->cachePrompt=request.cache_prompt.value_or(true);
     generation->lora=loraSet(loras, loraScales);
     generation->draftMax=request.speculative_n_max.value_or(-1);
     generation->draftMin=request.speculative_n_min.value_or(0);

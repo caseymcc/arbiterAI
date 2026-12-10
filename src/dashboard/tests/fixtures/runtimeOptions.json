@@ -266,6 +266,15 @@
     },
     {
       "apply": "load",
+      "default": 0,
+      "description": "With n_parallel > 1: the most prompt tokens a step takes from long prompts while a request with far less left to do shares the GPU: one that is generating, or whose prompt is at most a quarter as long. A prompt is long from 4 times this value; shorter ones, and a long one on its own, run at full speed. Lower keeps the other replies moving, higher finishes the long prompt sooner. 0: off, a long prompt may fill every step.",
+      "label": "Long Prompt Cap",
+      "minimum": 0,
+      "name": "prefill_cap",
+      "type": "integer"
+    },
+    {
+      "apply": "load",
       "default": 32,
       "description": "Hybrid and recurrent models (Qwen3.5 and later, Mamba, LFM2): the most context checkpoints a slot keeps (--ctx-checkpoints). Their memory cannot drop the end of a sequence, so a cache_prompt request that shares only part of the slot's cells would decode its whole prompt again; a checkpoint is the state the memory cannot roll back, saved during the prompt (in RAM, about one recurrent state each), and the request resumes from the last one inside the shared prefix. 0: off.",
       "label": "Context Checkpoints",
