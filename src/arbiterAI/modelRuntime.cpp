@@ -99,6 +99,7 @@ void ModelRuntime::reset()
     }
 
     rt.m_models.clear();
+    rt.m_vramReturnsUntil={};
     rt.m_activeInference.clear();
     while(!rt.m_pendingSwaps.empty())
     {
@@ -644,7 +645,12 @@ ErrorCode ModelRuntime::loadModelLocked(
     {
         // Fit against VRAM the eviction below can reclaim; fitting against
         // only what is free now falls back to CPU whenever another model holds
-        // the GPU, and never evicts it.
+        // the GPU, and never evicts it. The cached reading may be older than
+        // the models loaded since, and a load past the real free VRAM can
+        // lose the device.
+        HardwareDetector::instance().refresh();
+        for(const GpuInfo &gpu:HardwareDetector::instance().getGpus())
+            spdlog::info("Fit check of '{}': GPU {} has {} of {} MiB free", model, gpu.index, gpu.vramFreeMb, gpu.vramTotalMb);
         SystemInfo hw=hardwareWithReclaimableVramLocked();
 
         // Find the selected variant
@@ -769,6 +775,14 @@ ErrorCode ModelRuntime::loadModelLocked(
                         "at context {}", model, selectedVariant, nlohmann::json(targetDevices).dump(), fit.maxContextSize);
                 }
                 fit.gpuIndices=targetDevices;
+            }
+
+            const bool shortOfVram=!hw.gpus.empty()&&(!fit.canRun||fit.gpuIndices.empty()||forcedOntoDevices
+                ||(resolvedContext>0&&fit.maxContextSize<resolvedContext));
+            if(shortOfVram&&std::chrono::steady_clock::now()<m_vramReturnsUntil)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                return loadModelLocked(lock, model, variant, contextSize, optionsOverride, targetDevices, applyToLoaded);
             }
 
             std::vector<std::string> locks=lockedModelsLocked(model);
@@ -3014,8 +3028,15 @@ ErrorCode ModelRuntime::loadLlamaModel(
     return ErrorCode::ModelLoadError;
 }
 
+void ModelRuntime::expectVramReturn()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_vramReturnsUntil=std::chrono::steady_clock::now()+VramReturnTime;
+}
+
 void ModelRuntime::freeLlamaModel(LoadedModel &entry)
 {
+    const bool onGpu=entry.llamaModel&&!entry.gpuIndices.empty();
     // first the engine, whose step may be evaluating an image with the
     // projector; a request may still hold it, but its context is freed here
     if(entry.engine)
@@ -3040,6 +3061,8 @@ void ModelRuntime::freeLlamaModel(LoadedModel &entry)
         llama_model_free(entry.llamaModel);
         entry.llamaModel=nullptr;
     }
+    if(onGpu)
+        m_vramReturnsUntil=std::chrono::steady_clock::now()+VramReturnTime;
 }
 
 void ModelRuntime::parseDeviceAllocations(LoadedModel &entry, const std::string &logOutput)

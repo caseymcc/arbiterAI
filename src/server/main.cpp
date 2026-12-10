@@ -1043,7 +1043,10 @@ int main(int argc, char *argv[])
     {
         // A previous server process (e.g. a redeploy) may still be handing its
         // VRAM back; sizing startup models against that reading clamps them.
+        // The reading can hold still at a low value first, so a load that comes
+        // out short tries again for a while.
         arbiterAI::HardwareDetector::instance().refreshUntilVramSettles(std::chrono::seconds(15));
+        arbiterAI::ModelRuntime::instance().expectVramReturn();
         arbiterAI::SystemInfo startupHardware=arbiterAI::HardwareDetector::instance().getSystemInfo();
 
         // New format: startup_models array (preferred). Present but empty

@@ -242,6 +242,11 @@ public:
     /// The models that can serve a request now: the loaded ones, as GET /v1/models lists them.
     std::vector<std::string> getAvailableModels() const;
 
+    /// VRAM may still come back to the GPUs for a few seconds, from a process
+    /// that just ended: until then a load that does not fit tries again before
+    /// it fails or takes a smaller context. Freeing a model does this itself.
+    void expectVramReturn();
+
     /// Whether a load blocked by a lock: \p fit is the load's fit, \p hasGpus
     /// whether the host has GPUs, \p forcedOntoDevices whether the load was
     /// placed on named devices the estimate rejected.  A load that fails the
@@ -578,6 +583,8 @@ private:
 
     /// Last load error detail (set in loadLlamaModel, cleared in loadModel).
     LoadErrorDetail m_lastLoadError;
+    static constexpr std::chrono::seconds VramReturnTime{15};
+    std::chrono::steady_clock::time_point m_vramReturnsUntil;
 
     /// Buffer for capturing llama.cpp log output during model load.
     std::ostringstream m_llamaLogCapture;
