@@ -608,7 +608,7 @@ protected:
                 const int cells=slot.checkpoints.back().cells;
                 // The latter candidates restore successfully but must still be
                 // rejected by keepResident's final position/synchronization checks.
-                const int restored=m_engine->restoreCheckpoint(slot, cells);
+                const int restored=m_engine->restoreCheckpoint(slot, SlotJob(), cells);
                 if(failure<2)
                     EXPECT_EQ(restored, 0);
                 else

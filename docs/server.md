@@ -857,7 +857,7 @@ model's vision encoder:
 - Image tokens count toward `usage.prompt_tokens`. A single image can be well over a thousand tokens on
   models with dynamic resolution (e.g. Qwen3-VL).
 - Prompt-prefix KV reuse (`cache_prompt`) covers images too: the cells of an image are reused only for the
-  same image, and on M-RoPE models (Qwen-VL) the reuse stops at the first image.
+  same image.
 - `runtime_options.image_min_tokens` / `image_max_tokens` bound how many tokens an image expands to.
   llama.cpp recommends a floor of 1024 for Qwen-VL grounding accuracy; raising the floor raises both
   accuracy and prompt cost.
@@ -1294,8 +1294,7 @@ modality-only checking after data-URI parsing. Image indices below start at 1 ac
 Passing header validation does not guarantee a complete bitmap: an image that the projector cannot decode
 is refused with 400 when the request reaches the model.
 `cache_prompt` keeps an image's KV cells only for the same image (the record holds its SHA-256): a request with
-the same text and another image reuses at most the text before the image, and on M-RoPE models (Qwen-VL) the
-reuse always stops at the first image. `usage.prompt_tokens` counts the image's tokens.
+the same text and another image reuses at most the text before the image. `usage.prompt_tokens` counts the image's tokens.
 
 **Structured output.** On local (llama) models these fields become a grammar the sampler follows, as in
 llama-server; cloud providers ignore them.

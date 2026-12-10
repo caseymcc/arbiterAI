@@ -11,6 +11,9 @@
 #include "arbiterAI/providers/llama.h"
 #include "imageHeaderFixtures.h"
 #include "smallImageFixtures.h"
+#include "arbiterAI/cacheReusePolicy.h"
+#include "arbiterAI/slotEngine.h"
+#include "arbiterAI/telemetryCollector.h"
 
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/ringbuffer_sink.h>
@@ -309,22 +312,44 @@ TEST(MultimodalReuse, AnotherImageStopsTheReuseAtItsStart)
     std::vector<int32_t> other={1, 2, 3, -6, -6, -6, -6, 7, 8};
     std::vector<ImageSpan> spans={{3, 7}};
 
-    EXPECT_EQ(multimodalReuseLength(cached, other, spans, false), 3);
+    EXPECT_EQ(multimodalReuseLength(cached, other, spans), 3);
     // the same image is kept whole, the text after it too
-    EXPECT_EQ(multimodalReuseLength(cached, cached, spans, false), 8);
+    EXPECT_EQ(multimodalReuseLength(cached, cached, spans), 8);
 }
 
 TEST(MultimodalReuse, AReuseEndingInsideAnImageStartsAtTheImage)
 {
     std::vector<int32_t> cached={1, 2, 3, -5, -5};
     std::vector<int32_t> record={1, 2, 3, -5, -5, -5, -5, 7, 8};
-    EXPECT_EQ(multimodalReuseLength(cached, record, {{3, 7}}, false), 3);
+    EXPECT_EQ(multimodalReuseLength(cached, record, {{3, 7}}), 3);
 }
 
-TEST(MultimodalReuse, MRopeKeepsOnlyTheTextBeforeTheFirstImage)
+// with M-RoPE an image of 4 cells may take 2 positions
+TEST(MultimodalReuse, AnImagesPositionsMoveTheTextAfterIt)
 {
-    std::vector<int32_t> record={1, 2, 3, -5, -5, -5, -5, 7, 8};
-    EXPECT_EQ(multimodalReuseLength(record, record, {{3, 7}}, true), 3);
+    const std::vector<ImageSpan> spans={{3, 7}, {9, 15}};
+    const std::vector<int> positions={2, 3};
+    EXPECT_EQ(multimodalPosition(0, spans, positions), 0);
+    EXPECT_EQ(multimodalPosition(3, spans, positions), 3);
+    EXPECT_EQ(multimodalPosition(7, spans, positions), 5);
+    EXPECT_EQ(multimodalPosition(9, spans, positions), 7);
+    EXPECT_EQ(multimodalPosition(15, spans, positions), 10);
+    EXPECT_EQ(multimodalPosition(20, spans, positions), 15);
+    // without it a cell is a position
+    EXPECT_EQ(multimodalPosition(20, spans, {4, 6}), 20);
+}
+
+TEST(SlotChoice, AConversationContinuesPastAnotherReplyOpening)
+{
+    // the next turn writes the reply's opening otherwise, or only its end
+    EXPECT_TRUE(detail::continuesConversation(84793, 84793, 85478));
+    EXPECT_TRUE(detail::continuesConversation(84791, 84793, 85478));
+    // the same prompt again
+    EXPECT_TRUE(detail::continuesConversation(84792, 84793, 84793));
+    // only a system prompt in common
+    EXPECT_FALSE(detail::continuesConversation(12000, 84793, 85478));
+    // a short prompt's chat template is not a conversation
+    EXPECT_FALSE(detail::continuesConversation(10, 16, 24));
 }
 
 // ─── tinygemma3: CIFAR-10 classes ────────────────────────────────────────
@@ -959,14 +984,85 @@ protected:
     }
 };
 
-// Qwen3.5-0.8B: M-RoPE, so no cell after the first image is reused
+// Qwen3.5-0.8B: M-RoPE, a hybrid model; each image differs, so none is reused
 TEST_F(LlamaVisionColourTest, Qwen35NamesTheColourOfAnImage)
 {
     std::string log=namesColours("QWEN35_VL_PATH", "mmproj-Qwen3.5-0.8B-Q8_0.gguf", true);
     if(m_file.empty())
         GTEST_SKIP()<<"QWEN35_VL_PATH not set or file missing";
     EXPECT_NE(log.find("M-RoPE yes"), std::string::npos);
-    EXPECT_EQ(log.find(" of 1 images)"), std::string::npos)<<log;
+    EXPECT_EQ(log.find(" 1 of 1 images)"), std::string::npos)<<log;
+}
+
+// A hybrid model with M-RoPE, as Qwen4: a follow-up turn resumes past the
+// images from a checkpoint, on the slot of its conversation, and writes what a
+// full prefill writes
+TEST_F(LlamaVisionTest, AFollowUpTurnResumesPastTheImages)
+{
+    m_file=modelFileFromEnv("QWEN35_VL_PATH");
+    if(m_file.empty())
+        GTEST_SKIP()<<"QWEN35_VL_PATH not set or file missing";
+    ASSERT_TRUE(registerVisionModel(m_file, "mmproj-Qwen3.5-0.8B-Q8_0.gguf", Model));
+    auto load=[this](bool speculate)
+    {
+        ModelRuntime::instance().unloadModel(Model);
+        RuntimeOptions options;
+        options.nParallel=2;
+        options.reasoningBudget=0;
+        options.specTypes=std::vector<std::string>{speculate?"mtp":"none"};
+        ASSERT_EQ(ModelRuntime::instance().loadModel(Model, "test", 2048, options), ErrorCode::Success);
+    };
+    auto ask=[this](const std::vector<Message> &messages, CompletionResponse &response)
+    {
+        CompletionRequest request;
+        request.model=Model;
+        request.max_tokens=24;
+        request.temperature=0.0;
+        request.messages=messages;
+        ASSERT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+    };
+
+    for(bool speculate:{false, true})
+    {
+        SCOPED_TRACE(speculate?"mtp":"no speculation");
+        ASSERT_NO_FATAL_FAILURE(load(speculate));
+        std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(Model);
+        ASSERT_NE(engine, nullptr);
+        ASSERT_TRUE(engine->checkpointing());
+
+        std::vector<Message> messages={
+            imageMessage("This is the first square. What colour is it?", solidPng(256, 230, 20, 20))};
+        const std::vector<Message> laterTurns={
+            {"user", "Say the colour again, in one word."},
+            imageMessage("This is the second square. What colour is it?", solidPng(192, 20, 20, 230)),
+            {"user", "What colour was the first square, and what colour was the second?"}};
+        CompletionResponse reply;
+        ASSERT_NO_FATAL_FAILURE(ask(messages, reply));
+        for(size_t turn=0; turn<laterTurns.size(); ++turn)
+        {
+            SCOPED_TRACE("turn "+std::to_string(turn+2));
+            const std::vector<int> cells=engine->checkpointCells(0);
+            ASSERT_FALSE(cells.empty());
+            EXPECT_TRUE(engine->checkpointCells(1).empty());
+            const int previousPrompt=reply.usage.prompt_tokens;
+
+            messages.push_back({"assistant", reply.text});
+            messages.push_back(laterTurns[turn]);
+            LogCapture log;
+            ASSERT_NO_FATAL_FAILURE(ask(messages, reply));
+            std::cout<<"turn "<<turn+2<<": "<<reply.text<<std::endl;
+            EXPECT_EQ(log.text().find("full prefill"), std::string::npos)<<log.text();
+            std::vector<InferenceStats> history=TelemetryCollector::instance().getHistory(std::chrono::minutes(5));
+            ASSERT_FALSE(history.empty());
+            EXPECT_GE(history.back().cachedPromptTokens, cells.back());
+            EXPECT_GT(reply.usage.prompt_tokens, previousPrompt);
+        }
+
+        const std::string resumed=reply.text;
+        ASSERT_NO_FATAL_FAILURE(load(speculate));
+        ASSERT_NO_FATAL_FAILURE(ask(messages, reply));
+        EXPECT_EQ(resumed, reply.text);
+    }
 }
 
 TEST_F(LlamaVisionColourTest, RequestThinkingBudgetIsSharedByMultimodalRenderingAndSampling)

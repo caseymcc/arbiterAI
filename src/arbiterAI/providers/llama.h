@@ -51,10 +51,14 @@ std::vector<int32_t> imageRecordIds(const std::string &hashHex, size_t nTokens);
 
 /// How many leading entries of a multimodal prompt's \p record can be kept
 /// from \p cached: kvPrefixReuseLength, cut back to the start of an image it
-/// ends inside (an image is evaluated whole), and with M-RoPE to the first
-/// image (there positions after an image are not record indices).
+/// ends inside (an image is evaluated whole).
 int multimodalReuseLength(const std::vector<int32_t> &cached, const std::vector<int32_t> &record,
-    const std::vector<ImageSpan> &imageSpans, bool mrope);
+    const std::vector<ImageSpan> &imageSpans);
+
+/// The position after the first \p cells KV record entries, which end in no
+/// image: an image of \p imageSpans takes as many positions as its entry in
+/// \p imagePositions says, with M-RoPE fewer than its cells.
+int multimodalPosition(int cells, const std::vector<ImageSpan> &imageSpans, const std::vector<int> &imagePositions);
 
 /// A prompt with images, tokenized by libmtmd into text and image chunks.
 class MultimodalPrompt {
@@ -75,6 +79,8 @@ public:
     /// One entry per KV cell: a text chunk's tokens, an image chunk's imageRecordIds.
     const std::vector<int32_t> &kvRecord() const { return m_kvRecord; }
     const std::vector<ImageSpan> &imageSpans() const { return m_imageSpans; }
+    /// The position after the first \p cells record entries (multimodalPosition).
+    int position(int cells) const { return multimodalPosition(cells, m_imageSpans, m_imagePositions); }
     /// The text chunks' tokens, for the sampler.
     const std::vector<int32_t> &textTokens() const { return m_textTokens; }
 
@@ -83,6 +89,7 @@ private:
     mtmd_input_chunks *m_chunks=nullptr;    // owned
     std::vector<int32_t> m_kvRecord;
     std::vector<ImageSpan> m_imageSpans;
+    std::vector<int> m_imagePositions;      // how many positions each image takes
     std::vector<int32_t> m_textTokens;
 };
 

@@ -1092,17 +1092,25 @@ std::vector<int32_t> imageRecordIds(const std::string &hashHex, size_t nTokens)
 }
 
 int multimodalReuseLength(const std::vector<int32_t> &cached, const std::vector<int32_t> &record,
-    const std::vector<ImageSpan> &imageSpans, bool mrope)
+    const std::vector<ImageSpan> &imageSpans)
 {
     int reused=kvPrefixReuseLength(cached, record);
     for(const ImageSpan &span:imageSpans)
     {
         if(reused<=span.first)
             break;
-        if(mrope||reused<span.second)
+        if(reused<span.second)
             reused=span.first;
     }
     return reused;
+}
+
+int multimodalPosition(int cells, const std::vector<ImageSpan> &imageSpans, const std::vector<int> &imagePositions)
+{
+    int position=cells;
+    for(size_t i=0; i<imageSpans.size()&&imageSpans[i].second<=cells; ++i)
+        position-=imageSpans[i].second-imageSpans[i].first-imagePositions[i];
+    return position;
 }
 
 MultimodalPrompt::~MultimodalPrompt()
@@ -1120,6 +1128,7 @@ void MultimodalPrompt::reset(mtmd_context *ctx, mtmd_input_chunks *chunks)
 
     m_kvRecord.clear();
     m_imageSpans.clear();
+    m_imagePositions.clear();
     m_textTokens.clear();
     if(!m_chunks)
         return;
@@ -1140,6 +1149,7 @@ void MultimodalPrompt::reset(mtmd_context *ctx, mtmd_input_chunks *chunks)
         int start=static_cast<int>(m_kvRecord.size());
         m_kvRecord.insert(m_kvRecord.end(), ids.begin(), ids.end());
         m_imageSpans.emplace_back(start, static_cast<int>(m_kvRecord.size()));
+        m_imagePositions.push_back(static_cast<int>(mtmd_input_chunk_get_n_pos(chunk)));
     }
 }
 

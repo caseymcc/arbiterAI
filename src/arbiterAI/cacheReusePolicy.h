@@ -28,17 +28,39 @@ inline bool rollbackReachable(int posMin, int cells, int swaReuse)
 }
 
 /// Accepts either resident checkpoints or host anchors without copying their payloads.
+/// \p position is the model position after the first \p cells: with M-RoPE an
+/// image takes fewer positions than cells.
 template<class CheckpointAt>
-int reusableCheckpoint(size_t count, const CheckpointAt &at, int cells, int swaReuse)
+int reusableCheckpoint(size_t count, const CheckpointAt &at, int cells, int position, int swaReuse)
 {
     for(size_t i=count; i>0; --i)
     {
         const auto &checkpoint=at(i-1);
-        if(checkpoint.cells<=static_cast<size_t>(cells)&&checkpoint.posMax<=cells
-            &&rollbackReachable(checkpoint.posMin, cells, swaReuse))
+        if(checkpoint.cells<=static_cast<size_t>(cells)&&checkpoint.posMax<=position
+            &&rollbackReachable(checkpoint.posMin, position, swaReuse))
             return static_cast<int>(i-1);
     }
     return -1;
+}
+
+template<class CheckpointAt>
+int reusableCheckpoint(size_t count, const CheckpointAt &at, int cells, int swaReuse)
+{
+    return reusableCheckpoint(count, at, cells, cells, swaReuse);
+}
+
+/// The opening of a reply a prompt ends with: <|im_start|>assistant\n<think>\n
+constexpr int ReplyOpeningCells=8;
+
+/// Whether a prompt of \p promptCells that shares \p sharedCells with a slot
+/// continues that slot's conversation, whose last prompt had \p promptBoundary
+/// cells: it keeps all of that prompt but the opening of its reply, which a
+/// follow-up turn may write otherwise (without the empty <think> block).
+inline bool continuesConversation(int sharedCells, int promptBoundary, int promptCells)
+{
+    const int opening=std::min(ReplyOpeningCells, promptBoundary/8);
+    // a reuse always leaves the prompt's last cell to decode
+    return sharedCells>=std::min(promptBoundary-opening, promptCells-1);
 }
 
 struct ResumePolicy {
@@ -56,6 +78,7 @@ struct ResumeState {
     bool draftInSync=true;
     bool draftValid=true;
     bool multimodal=false;
+    int position=-1;            // the model position after sharedCells; -1: sharedCells
 };
 
 template<class CheckpointAt>
@@ -66,12 +89,12 @@ int resumableCells(const ResumePolicy &policy, const ResumeState &state, size_t 
     const int cells=state.sharedCells;
     const bool rewind=policy.speculative&&!state.multimodal&&policy.requiresBoundaryState
         &&static_cast<size_t>(cells)<state.recordCells;
-    if(cells<=0||(!rewind&&(!policy.limitedRollback||state.multimodal
-        ||rollbackReachable(state.posMin, cells, policy.swaReuse))))
+    const int position=state.position<0?cells:state.position;
+    if(cells<=0||(!rewind&&(!policy.limitedRollback||rollbackReachable(state.posMin, position, policy.swaReuse))))
         return cells;
     if(!policy.checkpointing)
         return 0;
-    const int checkpoint=reusableCheckpoint(count, at, cells, policy.swaReuse);
+    const int checkpoint=reusableCheckpoint(count, at, cells, position, policy.swaReuse);
     return checkpoint<0?0:static_cast<int>(at(checkpoint).cells);
 }
 
@@ -98,7 +121,7 @@ public:
             m_best=slot;
             m_bestCells=usableCells;
         }
-        if(usableCells>m_continuedCells&&sharedCells>=std::min(promptBoundary, m_promptCells-1))
+        if(usableCells>m_continuedCells&&continuesConversation(sharedCells, promptBoundary, m_promptCells))
         {
             m_continued=slot;
             m_continuedCells=usableCells;

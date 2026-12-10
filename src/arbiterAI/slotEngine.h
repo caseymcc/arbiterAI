@@ -455,21 +455,24 @@ private:
     /// Drops every cell, from the draft context too.
     void clearCells();
 
-    /// Whether \p slot's memory still holds what decoding after its first
-    /// \p cells needs: a recurrent state holds only its last position, a SWA
-    /// cache only the window before it.
-    bool rollbackReaches(int slot, int cells) const;
-    /// Restores the newest of \p slot's checkpoints within its first
-    /// \p cells and drops the cells after it; returns the cells it keeps, 0
-    /// when none could be restored.
-    int restoreCheckpoint(Slot &slot, int cells);
+    /// Whether \p slot's memory still holds what decoding at \p position
+    /// needs: a recurrent state holds only its last position, a SWA cache
+    /// only the window before it.
+    bool rollbackReaches(int slot, int position) const;
+    /// The prompt cells of \p slot's job decoded or reused so far; with
+    /// images record cells, not positions.
+    int promptCellsDone(const Slot &slot) const;
+    /// Restores the newest of \p slot's checkpoints within the first
+    /// \p cells of \p job's prompt and drops the cells after it; returns the
+    /// cells it keeps, 0 when none could be restored.
+    int restoreCheckpoint(Slot &slot, const SlotJob &job, int cells);
     /// Drops \p slot's checkpoints of more than \p cells.
     void dropCheckpoints(Slot &slot, int cells);
-    /// The positions the prefill of \p slot's \p promptCells-cell prompt
-    /// saves checkpoints at: n_ubatch + 4 and 4 before its end, and minStep
-    /// apart before those.
-    void planCheckpoints(Slot &slot, int promptCells);
-    /// Saves the state of \p slot's sequence as it is now, after its first nPast cells.
+    /// The prompt cells the prefill of \p slot for \p job saves checkpoints
+    /// at: n_ubatch + 4 and 4 before the prompt's end, and minStep apart
+    /// before those; one in or right after an image moves before it.
+    void planCheckpoints(Slot &slot, const SlotJob &job, int promptCells);
+    /// Saves the state of \p slot's sequence as it is now, after its prompt's first confirmed cells.
     void saveCheckpoint(Slot &slot);
 
     /// Engine-thread-only host-state plumbing; callers hold the inference mutex.

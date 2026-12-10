@@ -812,8 +812,9 @@ libmtmd (`mtmd.h`, `mtmd-helper.h`) is used from `modelRuntime.cpp` and `provide
 - **Prefill:** `runInferenceWithTokens(..., multimodal)` evaluates the chunks on an explicit `seq_id`: text chunks
   by `llama_decode`, image chunks by `mtmd_helper_eval_chunk_single` (b12977's helper returns a wrong
   `new_n_past` for text chunks, so it is not used for them). `multimodalReuseLength` decides the `cache_prompt`
-  prefix: `kvPrefixReuseLength` over the records, cut back to the start of an image it ends inside, and with
-  M-RoPE (`mtmd_decode_use_mrope`) to the first image, where positions stop being cell indices.
+  prefix: `kvPrefixReuseLength` over the records, cut back to the start of an image it ends inside. With
+  M-RoPE an image takes fewer positions than cells; `MultimodalPrompt::position` maps cells to positions, and
+  context checkpoints of hybrid models cover prompts with images too.
 - `Llama::runInference` (the direct path of `ArbiterAI::completion` and `ChatClient`) tokenizes and then calls
   `runInferenceWithTokens`, so both paths share one loop.
 

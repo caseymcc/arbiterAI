@@ -27,6 +27,12 @@ double msSince(std::chrono::steady_clock::time_point start)
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count();
 }
 
+/// The position after the first \p cells of \p job's prompt.
+int promptPosition(const SlotJob &job, int cells)
+{
+    return job.multimodal&&job.multimodal->valid()?job.multimodal->position(cells):cells;
+}
+
 class CacheOperationTimer {
 public:
     CacheOperationTimer(SessionCache *cache, SessionCache::Operation operation, size_t stops=0):
@@ -539,8 +545,7 @@ int SlotEngine::reuseLength(const Slot &slot, const SlotJob &job) const
     if(!job.cachePrompt||slot.record.empty()||slot.recordLora!=job.lora)
         return 0;
     if(job.multimodal&&job.multimodal->valid())
-        return multimodalReuseLength(slot.record, job.multimodal->kvRecord(), job.multimodal->imageSpans(),
-            mtmd_decode_use_mrope(job.multimodal->context()));
+        return multimodalReuseLength(slot.record, job.multimodal->kvRecord(), job.multimodal->imageSpans());
     return kvPrefixReuseLength(slot.record, *job.promptTokens);
 }
 
@@ -552,8 +557,9 @@ int SlotEngine::residentReuseLength(const Slot &slot, const SlotJob &job, int ce
     const detail::ResumePolicy policy{m_limitedRollback, m_swaReuse, m_checkpointing,
         m_speculative!=nullptr, m_speculative&&m_speculative->requiresBoundaryState()};
     const detail::ResumeState state{cells, slot.record.size(),
-        m_limitedRollback&&!multimodal&&cells>0?llama_memory_seq_pos_min(llama_get_memory(m_ctx), slot.id):0,
-        slot.draftInSync, !m_speculative||multimodal||m_speculative->valid(slot.id), multimodal};
+        m_limitedRollback&&cells>0?llama_memory_seq_pos_min(llama_get_memory(m_ctx), slot.id):0,
+        slot.draftInSync, !m_speculative||multimodal||m_speculative->valid(slot.id), multimodal,
+        promptPosition(job, std::max(cells, 0))};
     return detail::resumableCells(policy, state, slot.checkpoints.size(),
         [&slot](size_t i) -> const Checkpoint & { return slot.checkpoints[i]; });
 }
@@ -585,11 +591,11 @@ int SlotEngine::keepResident(Slot &slot, const SlotJob &job, int cells, ReuseSou
         &&cells<static_cast<int>(slot.record.size());
     bool kept=false;
     bool checkpoint=false;
-    if(!rewindDrafter&&(!m_limitedRollback||multimodal||rollbackReaches(slot.id, cells)))
-        kept=removeCells(slot.id, cells, -1);
+    if(!rewindDrafter&&(!m_limitedRollback||rollbackReaches(slot.id, promptPosition(job, cells))))
+        kept=removeCells(slot.id, promptPosition(job, cells), -1);
     else
     {
-        cells=restoreCheckpoint(slot, cells);
+        cells=restoreCheckpoint(slot, job, cells);
         kept=cells>0;
         checkpoint=kept;
         if(kept)
@@ -904,7 +910,7 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared, int p
     slot.recordText=false;
     slot.promptRecord=prompt;
     slot.confirmed.reset(reused);
-    slot.nPast=reused;
+    slot.nPast=promptPosition(job, reused);
     slot.chunk=0;
     slot.chunkPos=reused;
     if(multimodal)
@@ -941,10 +947,11 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared, int p
     slot.jobSerial=++m_jobSerial;
     slot.checkpointAt.clear();
     slot.portableAt.clear();
-    if(job.cachePrompt&&!multimodal)
+    if(job.cachePrompt)
     {
-        planCheckpoints(slot, static_cast<int>(prompt.size()));
-        planPortableCheckpoints(slot);
+        planCheckpoints(slot, job, static_cast<int>(prompt.size()));
+        if(!multimodal)
+            planPortableCheckpoints(slot);
     }
 
     job.promptCells=static_cast<int>(prompt.size());
@@ -1032,8 +1039,12 @@ int SlotEngine::addPrefill(Slot &slot, int budget)
     }
 
     // a checkpoint holds the state after exactly its cells
-    if(!multimodal&&!slot.checkpointAt.empty())
-        budget=std::min(budget, slot.checkpointAt.front()-slot.nPast);
+    const int done=promptCellsDone(slot);
+    // an image chunk decodes whole, so it may carry the prompt past a checkpoint
+    while(multimodal&&!slot.checkpointAt.empty()&&slot.checkpointAt.front()<done)
+        slot.checkpointAt.erase(slot.checkpointAt.begin());
+    if(!slot.checkpointAt.empty())
+        budget=std::min(budget, slot.checkpointAt.front()-done);
     if(!multimodal&&!slot.portableAt.empty())
         budget=std::min(budget, static_cast<int>(slot.portableAt.front().offset)-slot.nPast);
 
@@ -1089,16 +1100,24 @@ void SlotEngine::clearCells()
         m_speculative->clearCells();
 }
 
-bool SlotEngine::rollbackReaches(int slot, int cells) const
+bool SlotEngine::rollbackReaches(int slot, int position) const
 {
     const llama_pos posMin=llama_memory_seq_pos_min(llama_get_memory(m_ctx), slot);
-    return detail::rollbackReachable(posMin, cells, m_swaReuse);
+    return detail::rollbackReachable(posMin, position, m_swaReuse);
 }
 
-int SlotEngine::restoreCheckpoint(Slot &slot, int cells)
+int SlotEngine::promptCellsDone(const Slot &slot) const
+{
+    if(slot.job&&slot.job->multimodal&&slot.job->multimodal->valid())
+        return slot.confirmed.promptCells+slot.confirmed.attemptedPromptCells;
+    return slot.nPast;
+}
+
+int SlotEngine::restoreCheckpoint(Slot &slot, const SlotJob &job, int cells)
 {
     const int index=detail::reusableCheckpoint(slot.checkpoints.size(),
-        [&slot](size_t i) -> const Checkpoint & { return slot.checkpoints[i]; }, cells, m_swaReuse);
+        [&slot](size_t i) -> const Checkpoint & { return slot.checkpoints[i]; }, cells,
+        promptPosition(job, cells), m_swaReuse);
     if(index>=0)
     {
         const Checkpoint &checkpoint=slot.checkpoints[index];
@@ -1111,12 +1130,14 @@ int SlotEngine::restoreCheckpoint(Slot &slot, int cells)
             spdlog::warn("[llama] slot {}: the context checkpoint at {} cells did not restore", slot.id, checkpoint.cells);
             return 0;
         }
-        if(m_speculative&&!m_speculative->loadState(slot.id, checkpoint.draftContext, checkpoint.drafter))
+        // a prompt with images never speculates, so its checkpoints hold no draft state
+        const bool multimodal=job.multimodal&&job.multimodal->valid();
+        if(m_speculative&&!multimodal&&!m_speculative->loadState(slot.id, checkpoint.draftContext, checkpoint.drafter))
         {
             spdlog::warn("[llama] slot {}: the draft context's checkpoint at {} cells did not restore", slot.id, checkpoint.cells);
             return 0;
         }
-        if(!removeCells(slot.id, keep, -1))
+        if(!removeCells(slot.id, promptPosition(job, keep), -1))
             return 0;
         return keep;
     }
@@ -1130,21 +1151,33 @@ void SlotEngine::dropCheckpoints(Slot &slot, int cells)
         [cells](const Checkpoint &checkpoint) { return checkpoint.cells>cells; }), slot.checkpoints.end());
 }
 
-void SlotEngine::planCheckpoints(Slot &slot, int promptCells)
+void SlotEngine::planCheckpoints(Slot &slot, const SlotJob &job, int promptCells)
 {
     if(!m_checkpointing)
         return;
-    const int start=slot.nPast;
+    const int start=promptCellsDone(slot);
     const int ubatch=static_cast<int>(llama_n_ubatch(m_ctx));
     const int nearEnd=promptCells-4-ubatch;
     const int last=slot.checkpoints.empty()?0:slot.checkpoints.back().cells;
-    for(int pos=std::max(last, start)+m_checkpointConfig.minStep; pos<nearEnd; pos+=m_checkpointConfig.minStep)
-        slot.checkpointAt.push_back(pos);
-    for(int pos:{nearEnd, promptCells-4})
+    auto plan=[&](int cells)
     {
-        if(pos>start&&(slot.checkpointAt.empty()||pos>slot.checkpointAt.back()))
-            slot.checkpointAt.push_back(pos);
-    }
+        // never in or right after an image: a checkpoint's last cell is a text token
+        if(job.multimodal&&job.multimodal->valid())
+        {
+            const std::vector<ImageSpan> &spans=job.multimodal->imageSpans();
+            for(auto span=spans.rbegin(); span!=spans.rend(); ++span)
+            {
+                if(cells>span->first&&cells<=span->second)
+                    cells=span->first;
+            }
+        }
+        if(cells>start&&(slot.checkpointAt.empty()||cells>slot.checkpointAt.back()))
+            slot.checkpointAt.push_back(cells);
+    };
+    for(int cells=std::max(last, start)+m_checkpointConfig.minStep; cells<nearEnd; cells+=m_checkpointConfig.minStep)
+        plan(cells);
+    plan(nearEnd);
+    plan(promptCells-4);
 }
 
 void SlotEngine::saveCheckpoint(Slot &slot)
@@ -1889,7 +1922,7 @@ void SlotEngine::step()
             if(slot->state==SlotState::Generating)
                 sample(*slot, index);
         }
-        else if(!slot->checkpointAt.empty()&&slot->nPast==slot->checkpointAt.front())
+        else if(!slot->checkpointAt.empty()&&promptCellsDone(*slot)==slot->checkpointAt.front())
         {
             slot->checkpointAt.erase(slot->checkpointAt.begin());
             saveCheckpoint(*slot);

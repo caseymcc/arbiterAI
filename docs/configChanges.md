@@ -217,8 +217,7 @@ Behaviour a config author may notice:
   images through the server's check, the second loads the projector. A projector that fails to load fails the
   model's load (`backend_error`, "Failed to load the projector (mmproj) …").
 - **The load log** shows the projector: `Model 'm' projector loaded: <path> (on the GPU, image tokens 1024..the mmproj's, M-RoPE yes)`.
-- **`cache_prompt`** never reuses KV cells of another image (the KV record holds each image's SHA-256); on
-  M-RoPE models (Qwen-VL) reuse stops at the first image.
+- **`cache_prompt`** never reuses KV cells of another image (the KV record holds each image's SHA-256).
 
 ### LoRA adapters
 
