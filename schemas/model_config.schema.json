@@ -30,7 +30,7 @@
           "provider": {
             "type": "string",
             "description": "Model provider/service",
-            "enum": ["anthropic", "llama", "openai", "deepseek", "openrouter", "mock", "whisper", "stable-diffusion", "vibevoice", "orpheus", "sherpa-onnx"]
+            "enum": ["anthropic", "llama", "openai", "deepseek", "openrouter", "mock", "whisper", "stable-diffusion", "vibevoice", "orpheus", "sherpa-onnx", "onnx-genai"]
           },
           "ranking": {
             "type": "integer",
@@ -246,7 +246,7 @@
               },
               "vram_per_1k_context_mb": {
                 "type": "integer",
-                "description": "Additional VRAM in MB per 1K context tokens",
+                "description": "Additional VRAM in MB per 1K context tokens, measured with an f16 KV cache: with kv_cache_type_k/_v set, the fit check takes its KV part (the attention layers' attn_k/attn_v widths) at those types. A figure smaller than that KV part at f16 is used as it is.",
                 "minimum": 0
               }
             }
@@ -413,9 +413,37 @@
                 ],
                 "type": "string"
               },
+              "prefill_yield": {
+                "default": 0,
+                "description": "With n_parallel > 1: the percentage of the time that requests with far less left to do get while a long prompt is processed. The prompt is then decoded in pieces of 512 tokens, and the others run between the pieces at their full speed. It applies only to a prompt with 2048 or more tokens left, and only while another request is generating or has a prompt at most a quarter as long; a long prompt on its own runs at full speed. 0: off, a long prompt may fill every step until it is done.",
+                "maximum": 90,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "ctx_checkpoints": {
+                "default": 32,
+                "description": "Hybrid and recurrent models (Qwen3.5 and later, Mamba, LFM2): the most context checkpoints a slot keeps (--ctx-checkpoints). Their memory cannot drop the end of a sequence, so a cache_prompt request that shares only part of the slot's cells would decode its whole prompt again; a checkpoint is the state the memory cannot roll back, saved during the prompt (in RAM, about one recurrent state each), and the request resumes from the last one inside the shared prefix. 0: off.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "checkpoint_min_step": {
+                "default": 8192,
+                "description": "The fewest prompt tokens between two checkpoints in the middle of a prompt (--checkpoint-min-step); every prompt also gets one n_ubatch + 4 and one 4 tokens before its end, where the next turn of a conversation resumes.",
+                "minimum": 1,
+                "type": "integer"
+              },
               "kv_unified": {
                 "description": "With n_parallel > 1: one KV buffer that the slots share (-kvu), instead of a fixed part per slot. Each request still gets at most its context, and shared prompt prefixes attend faster; without it, sequences that share little run faster. Unset: llama.cpp's default, off.",
                 "type": "boolean"
+              },
+              "lazy_mode": {
+                "description": "On-demand reading of the tensors the architecture marks, such as the per-layer embedding (engram) tables of Qwen4 and Gemma 3n (--lazy-mode): on reads their rows from the file as tokens need them, through the page cache (needs mmap); off reads them whole into RAM at load; auto is on for such tensors over 4 GiB. Unset: auto.",
+                "enum": [
+                  "auto",
+                  "on",
+                  "off"
+                ],
+                "type": "string"
               },
               "load_mode": {
                 "description": "How the model file is loaded (--load-mode): auto (mmap unless a device lacks it), none, mmap, mlock (keep in RAM), mmap_mlock, direct_io. Unset: auto, except that a unified-memory GPU uses none.",
@@ -689,6 +717,38 @@
                 "additionalProperties": false,
                 "description": "Speculative decoding: a proposer guesses the next tokens and the model checks them in one batch, so the output is the same, sooner. Load-time options.",
                 "properties": {
+                  "cache_type_k": {
+                    "description": "The key type of the draft context's KV cache (-ctkd). Unset: mtp uses kv_cache_type_k, as the drafting layers are the model's own; a draft model f16.",
+                    "enum": [
+                      "f32",
+                      "f16",
+                      "bf16",
+                      "f8_e4m3",
+                      "q8_0",
+                      "q4_0",
+                      "q4_1",
+                      "iq4_nl",
+                      "q5_0",
+                      "q5_1"
+                    ],
+                    "type": "string"
+                  },
+                  "cache_type_v": {
+                    "description": "The value type of the draft context's KV cache (-ctvd). Unset: mtp uses kv_cache_type_v, as the drafting layers are the model's own; a draft model f16.",
+                    "enum": [
+                      "f32",
+                      "f16",
+                      "bf16",
+                      "f8_e4m3",
+                      "q8_0",
+                      "q4_0",
+                      "q4_1",
+                      "iq4_nl",
+                      "q5_0",
+                      "q5_1"
+                    ],
+                    "type": "string"
+                  },
                   "draft_model": {
                     "description": "draft: the model config whose model drafts (-md); it must share the model's vocabulary. It downloads and loads with the model.",
                     "type": "string"
@@ -839,6 +899,26 @@
               }
             },
             "additionalProperties": false
+          },
+          "onnx_options": {
+            "type": "object",
+            "description": "ONNX Runtime GenAI settings (provider: onnx-genai). execution_providers selects the accelerator at runtime — omit it to use whatever the model's genai_config.json specifies.",
+            "properties": {
+              "execution_providers": {
+                "type": "array",
+                "description": "Ordered execution providers, e.g. [\"VitisAI\"] for the Ryzen AI NPU or [\"CPU\"].",
+                "items": { "type": "string" }
+              },
+              "provider_options": {
+                "type": "object",
+                "description": "Per-provider key/value options, keyed by provider name."
+              },
+              "max_length": {
+                "type": "integer",
+                "description": "Hard cap on prompt + generated tokens.",
+                "minimum": 1
+              }
+            }
           },
           "sherpa_options": {
             "type": "object",

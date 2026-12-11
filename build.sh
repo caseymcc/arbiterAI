@@ -94,6 +94,18 @@ if [ "$REBUILD_CMAKE" = true ]; then
     rm -rf "$BUILD_DIR"
 fi
 
+# --- Check for Ninja ---
+# Done before the configure block so incremental builds (build dir already
+# configured) still have a build command.
+if command -v ninja &> /dev/null; then
+    GENERATOR="Ninja"
+    BUILD_CMD="ninja"
+else
+    echo "Ninja not found. Falling back to Unix Makefiles."
+    GENERATOR="Unix Makefiles"
+    BUILD_CMD="make -j$(nproc)"
+fi
+
 # --- Configure CMake if build directory doesn't exist ---
 if [ ! -d "$BUILD_DIR" ] || [ ! -f "$BUILD_DIR/build.ninja" ]; then
     echo "--- Build directory not ready for Ninja. Configuring CMake for $BUILD_TYPE, $OS on $ARCH... ---"

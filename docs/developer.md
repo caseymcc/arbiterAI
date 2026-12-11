@@ -238,7 +238,7 @@ parse, so a caller that must refuse them calls `contentToParts` (the server's `p
 | `tools` | `std::optional<std::vector<ToolDefinition>>` | Available tools |
 | `tool_choice` | `std::optional<std::string>` | Tool selection mode |
 | `logit_bias` | `std::optional<std::map<std::string, double>>` | Token id (as a string) → bias (local models) |
-| `cache_prompt` | `std::optional<bool>` | Reuse the KV cache for the common prompt prefix |
+| `cache_prompt` | `std::optional<bool>` | Reuse the KV cache for the common prompt prefix. Local models do unless it is `false` |
 | `speculative_n_max`, `speculative_n_min` | `std::optional<int>` | llama-server's `speculative.n_max` / `speculative.n_min`: bound this request's drafts on a local model that speculates (`n_max` at most the load-time value). JSON through `speculativeFieldsToJson` / `speculativeFieldsFromJson`; checked against the speculative group with `checkSamplingFields(fields, errors, SpeculativeGroup)` |
 
 llama-server's sampling fields, all `std::optional`, honoured by local (llama) models and ignored by cloud
@@ -366,6 +366,7 @@ enum class DownloadStatus {
 | `model` | `std::string` | | Model identifier |
 | `provider` | `std::string` | | Provider type |
 | `mode` | `std::string` | `"chat"` | Operation mode |
+| `inputModalities` | `std::vector<std::string>` | empty | Accepted input types (`"text"`, `"image"`); empty = text only. `supportsImageInput()` tests for `"image"` |
 | `configVersion` | `std::string` | `"1.1.0"` | Schema version |
 | `minSchemaVersion` | `std::string` | `"1.0.0"` | Minimum compatible version |
 | `ranking` | `int` | `50` | Priority ranking (0-100) |

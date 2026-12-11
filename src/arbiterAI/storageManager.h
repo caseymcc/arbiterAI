@@ -9,6 +9,8 @@
 #include <chrono>
 #include <thread>
 #include <atomic>
+#include <unordered_set>
+#include <unordered_map>
 
 namespace arbiterAI
 {
@@ -56,6 +58,21 @@ struct CleanupCandidate {
     std::chrono::system_clock::time_point lastUsedAt;
     int usageCount=0;
 };
+
+/// One model's state as seen by ModelRuntime.
+///
+/// StorageManager must never call into ModelRuntime while holding its own
+/// mutex, and vice versa — the two took each other's locks in opposite orders,
+/// which deadlocked the server. Runtime state is therefore captured into a
+/// plain snapshot up front and passed down into the locked region.
+struct RuntimeModelState {
+    std::string variant;
+    std::string state;   // "Loaded" / "Ready" / "Downloading" / "Unloading" / "Unloaded"
+    bool busy=false;     // Loaded, Ready or Downloading — never a cleanup candidate
+};
+
+/// Snapshot of ModelRuntime state keyed by model name.
+using RuntimeStateMap=std::unordered_map<std::string, RuntimeModelState>;
 
 class StorageManager {
 public:
@@ -144,8 +161,26 @@ public:
     std::vector<CleanupCandidate> previewCleanup() const;
 
     /// Run cleanup: remove stale, unguarded, unloaded variants.
+    ///
+    /// Snapshots ModelRuntime's busy models *before* taking m_mutex, so this
+    /// never holds StorageManager's lock while calling into ModelRuntime.
     /// @return Total bytes freed.
     int64_t runCleanup();
+
+    /// Overload for callers that already hold ModelRuntime's lock.
+    ///
+    /// ModelRuntime::loadModel/downloadModel invoke cleanup while holding their
+    /// own mutex; they must pass the snapshot they can read directly instead of
+    /// letting cleanup call back into ModelRuntime, which would re-enter that
+    /// same non-recursive mutex and self-deadlock.
+    /// @param runtimeStates Runtime state snapshot; busy models are never deleted.
+    /// @return Total bytes freed.
+    int64_t runCleanup(const RuntimeStateMap &runtimeStates);
+
+    /// Capture ModelRuntime's current view of every model.
+    /// Takes ModelRuntime's lock, so it must only be called when m_mutex is
+    /// NOT held.
+    static RuntimeStateMap snapshotRuntimeState();
 
 private:
     StorageManager()=default;
@@ -178,10 +213,19 @@ private:
     void saveUsageData() const;
 
     /// Collect cleanup candidates (caller holds m_mutex).
-    std::vector<CleanupCandidate> collectCleanupCandidates() const;
+    ///
+    /// Pure with respect to other subsystems: the caller supplies the busy-model
+    /// set rather than having this query ModelRuntime, which would nest locks.
+    /// @param runtimeStates Runtime snapshot; busy models are skipped.
+    std::vector<CleanupCandidate> collectCleanupCandidates(
+        const RuntimeStateMap &runtimeStates) const;
 
     /// Convert internal entry to public DownloadedModelFile.
-    DownloadedModelFile entryToPublic(const ModelFileEntry &entry) const;
+    /// @param runtimeStates Runtime snapshot, for the cross-referenced
+    ///        runtimeState field. Supplied by the caller for the same
+    ///        lock-ordering reason as collectCleanupCandidates.
+    DownloadedModelFile entryToPublic(const ModelFileEntry &entry,
+        const RuntimeStateMap &runtimeStates) const;
 
     /// Start the background flush/cleanup timer.
     void startBackgroundTimer();

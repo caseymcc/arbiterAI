@@ -129,6 +129,7 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 | `models_dir` | `string` | `"/models"` | Directory for downloaded model files |
 | `default_model` | `string` | `""` | Model to load on startup |
 | `default_variant` | `string` | `""` | Default quantization variant (e.g., `Q4_K_M`) |
+| `startup_models` | `object[]` | — | Models loaded at startup: `model`, optional `variant`, `context_size`, `runtime_options`, `devices` (GPU indices from `/api/hardware`), `locked` (lock the model once loaded; see `POST /api/models/:name/lock`). They load in the background after the server starts, showing state `Loading` until ready; an empty list loads nothing. Takes precedence over `startup_defaults`. |
 | `startup_defaults` | `object` | `{}` | Per-accelerator startup defaults used on restart. Keys: `cpu`, `cuda`, `vulkan`, each with `model` and optional `variant`. If unset, the server falls back to `default_model` / `default_variant`. |
 | `override_path` | `string` | `""` | Path to write runtime model config overrides |
 | `ram_budget_mb` | `int` | `0` | Ready-model RAM budget in MB (`0` = auto 50%) |
@@ -158,6 +159,27 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 | `directory` | `string` | `""` | Directory for log files (empty = console only) |
 | `rotate_hour` | `int` | `0` | Hour of day (0–23) to rotate log files |
 | `retain_days` | `int` | `7` | Number of daily log files to keep |
+
+**`mastermind_quiet` object** (optional, off by default):
+
+Holds local compute while a [master-mind](https://github.com/caseymcc/master-mind) worker on the same host
+is in quiet mode (perf runs). The server polls the worker's host lock socket (`lock_status`) and watches only
+resources of kind `quiet`; the other locks (`gpu`, `mem_gb`, ...) are ignored. While quiet mode is held (or
+requested, see `pause_on_pending`), local inference waits: queued requests stay queued, a running generation
+pauses between tokens with its KV cache intact, and loaded models stay resident. Cloud providers are not held.
+Streaming clients receive `: status: paused - ...` keepalive comments while held. If the socket can't be
+read, nothing is held.
+
+Startup models are held too: if quiet mode is on when the server starts, it comes up and serves right away
+and loads its startup models once quiet mode ends. The section is re-read whenever the config file changes
+on disk, so enabling, disabling or retuning it takes effect without a restart.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `enabled` | `bool` | `false` | Watch the master-mind quiet lock |
+| `socket` | `string` | `"/run/mastermind/locks.sock"` | Worker host lock socket (worker.yaml `host_lock_socket`); mount it into the container |
+| `poll_interval_ms` | `int` | `1000` | How often to poll the socket |
+| `pause_on_pending` | `bool` | `true` | Pause as soon as quiet mode is requested, so the host is already idle when it is granted (master-mind only drains its own agent locks, not arbiterAI) |
 
 **`updates` object:**
 
@@ -454,8 +476,12 @@ Create a chat completion. Supports both streaming and non-streaming modes.
 }
 ```
 
-A local model's response also carries llama-server's `timings` (`prompt_n`, `prompt_ms`, `prompt_per_second`,
-`predicted_n`, `predicted_ms`, `predicted_per_second`), streaming in the chunk with the `finish_reason`. When it
+A local model's response also carries llama-server's `timings` (`cache_n`, `prompt_n`, `prompt_ms`, `prompt_per_second`,
+`predicted_n`, `predicted_ms`, `predicted_per_second`), streaming in the chunk with the `finish_reason`. `cache_n` is the
+prompt tokens `cache_prompt` reused from the slot's KV cache, `prompt_n` those processed, and `prompt_per_second`
+counts only those; `usage.prompt_tokens` is the whole prompt. In `/api/stats`, each request's `prompt_tokens_per_second`
+likewise counts the processed tokens (`cached_prompt_tokens` gives the rest), and the average prompt speed leaves out
+the requests that reused cached tokens. When it
 speculated, `usage` adds `draft_tokens` and `draft_accepted_tokens`, and `timings` adds `draft_n` and
 `draft_n_accepted`: the tokens drafted and those the model kept.
 
@@ -474,6 +500,54 @@ data: [DONE]
 ```
 
 If `stream_options.include_usage` is `true`, a final chunk with usage statistics is included before `[DONE]`.
+
+**Image input (vision models):**
+
+`content` may be an array of content parts. Text parts are concatenated; image parts are passed to the
+model's vision encoder:
+
+```json
+{
+  "model": "Qwen3-VL-32B-Thinking",
+  "messages": [
+    {"role": "user", "content": [
+      {"type": "text", "text": "What is in this image?"},
+      {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}}
+    ]}
+  ],
+  "max_tokens": 256
+}
+```
+
+- Both `{"type": "image_url", "image_url": {"url": "..."}}` and the Responses-API spelling
+  `{"type": "input_image", "image_url": "..."}` are accepted. `detail` is accepted and ignored.
+- Only `data:` URIs are decoded. Remote `http(s)` image URLs are **not** fetched (server-side fetching
+  of client-supplied URLs is an SSRF surface) and return `400 invalid_request_error`.
+- Maximum decoded size per image is 20 MB.
+- Sending an image to a model that does not declare `"image"` in `input_modalities` returns
+  `400 invalid_request_error` with code `unsupported_content`.
+- Image tokens count toward `usage.prompt_tokens`. A single image can be well over a thousand tokens on
+  models with dynamic resolution (e.g. Qwen3-VL).
+- Prompt-prefix KV reuse (`cache_prompt`) covers images too: the cells of an image are reused only for the
+  same image, and on M-RoPE models (Qwen-VL) the reuse stops at the first image.
+- `runtime_options.image_min_tokens` / `image_max_tokens` bound how many tokens an image expands to.
+  llama.cpp recommends a floor of 1024 for Qwen-VL grounding accuracy; raising the floor raises both
+  accuracy and prompt cost.
+
+**Reasoning models:**
+
+Models configured with `api_format: "think_tags"` (Qwen3 Thinking, DeepSeek-R1 distills) wrap their
+chain-of-thought in `<think>…</think>`. The server splits it out so `content` holds only the answer:
+
+```json
+{"message": {"role": "assistant",
+             "content": "The image has red on the left and blue on the right.",
+             "reasoning_content": "So, let's look at the image. It's split into..."}}
+```
+
+When streaming, reasoning arrives as `delta.reasoning_content` and the answer as `delta.content`, so a
+client can render or hide the thinking as it comes in. `api_format: "harmony"` (gpt-oss) splits its
+analysis channel the same way.
 
 **Notes:**
 
@@ -516,7 +590,12 @@ outside the range is left out.
 | `dynatemp_range`, `dynatemp_exponent` | 0, 1 | Dynamic temperature: varies by up to the range with the entropy; 0 is off. | llama |
 | `samplers` | `["penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature"]` | The chain, in order; a sampler left out does not run. Names outside this list are refused with 400. A seeded random pick always ends the chain, so an order without `temperature` samples at temperature 1, not greedily. | llama |
 
-`stop`, `max_tokens` and `cache_prompt` are described above. `seed` and `logit_bias` are not forwarded to cloud
+**`cache_prompt`** (local models; llama-server's field and default): `true` unless the request gives `false`. The
+part of the prompt that a slot's KV cache already holds, such as the earlier turns of a conversation, is not
+processed again; `timings.cache_n` counts those tokens. With `false` the whole prompt is processed, for replies
+that must not depend on what ran before.
+
+`stop` and `max_tokens` are the usual OpenAI fields. `seed` and `logit_bias` are not forwarded to cloud
 providers.
 
 **`lora`** (local models; llama-server's field): `[{"id": 0, "scale": 1.0}, …]`, the scales of the model's LoRA
@@ -655,7 +734,9 @@ Get information about a specific model.
   "id": "gpt-4",
   "object": "model",
   "created": 1711000000,
-  "owned_by": "openai"
+  "owned_by": "openai",
+  "input_modalities": ["text"],
+  "capabilities": {"vision": false}
 }
 ```
 
@@ -761,6 +842,7 @@ List currently loaded or tracked models.
       "context_size": 4096,
       "gpu_indices": [0],
       "pinned": false,
+      "locked": false,
       "slots": [
         {"id": 0, "state": "generating", "job_id": 113, "tokens_used": 1650},
         {"id": 1, "state": "idle", "job_id": null, "tokens_used": 310}
@@ -800,7 +882,16 @@ Load a model into VRAM for inference.
 | `variant` | Quantization variant (e.g., `Q4_K_M`). Omit to auto-select. |
 | `context` | Context size. Omit for the model config's `default_context`, or else the largest that fits. |
 
-**Request body (optional, JSON; takes precedence over the query string):** `variant`, `context` (or `context_size`), `devices` (array of GPU indices) and `runtime_options` (object). `GET /api/runtime-options` lists the options: each entry has `name`, `label` (a short display name), `type`, `default`, `description`, `apply` (`load` or `live`) and, where they apply, `valid_values`, `minimum` and `maximum`. An option that is not listed, or a value of the wrong type or outside its values or range, is refused with 400 (`code: invalid_runtime_option`). A `runtime_options` value given here overrides the same key in the model config's `runtime_options`, and a key that is absent falls back to the config.
+**Request body (optional, JSON; takes precedence over the query string):** `variant`, `context` (or `context_size`), `devices` (array of GPU indices), `locked` (boolean) and `runtime_options` (object). `GET /api/runtime-options` lists the options: each entry has `name`, `label` (a short display name), `type`, `default`, `description`, `apply` (`load` or `live`) and, where they apply, `valid_values`, `minimum` and `maximum`. An option that is not listed, or a value of the wrong type or outside its values or range, is refused with 400 (`code: invalid_runtime_option`). A `runtime_options` value given here overrides the same key in the model config's `runtime_options`, and a key that is absent falls back to the config.
+
+If the model is already loaded with the same settings this is a no-op. If the request asks for a
+different variant, context size, load-time runtime options or devices, the model is unloaded and reloaded
+with them; if that reload fails, the previous settings are restored and the error is returned. The live
+options (`reasoning_budget`, `sampling`) apply from the next request without a reload.
+
+A locked model refuses a reload with other settings (409, `model_locked`) unless the call gives `locked`:
+then it is reloaded, and left locked (`true`) or unlocked (`false`) once loaded. If that load fails, the lock
+stays as it was. `GET /api/models/loaded` shows it as `locked`.
 
 **The options** (`GET /api/runtime-options` is the authority; the schema's `runtime_options` and the dashboard's Config tab are built from the same registry, `src/arbiterAI/runtimeOptions.cpp`). All but `reasoning_budget` and the `sampling` object apply at load:
 
@@ -810,6 +901,7 @@ Load a model into VRAM for inference.
 | `kv_cache_type_k`, `kv_cache_type_v` | `f32`, `f16`, `bf16`, `f8_e4m3`, `q8_0`, `q4_0`, `q4_1`, `iq4_nl`, `q5_0`, `q5_1` | `f16` | KV cache types (`-ctk`/`-ctv`), b12977's list. A type the GPU cannot write (`f8_e4m3` on Vulkan, which would make llama.cpp abort the process) is refused at load with `unsupported_option`; with `no_kv_offload` it loads, the cache on the CPU. |
 | `n_gpu_layers` | integer ≥ 0 | 99 (all) | Layers offloaded (`-ngl`): llama.cpp counts the output layer as one more layer after the last and offloads the last N, so the output layer is on the GPU whenever N ≥ 1 and every layer is with N above the layer count. |
 | `load_mode` | `auto`, `none`, `mmap`, `mlock`, `mmap_mlock`, `direct_io` | `auto` (`none` on a unified-memory GPU) | How the file is loaded (`--load-mode`). |
+| `lazy_mode` | `auto`, `on`, `off` | `auto` | On-demand reading of the tensors the architecture marks, such as Qwen4's engram (per-layer n-gram embedding) table (`--lazy-mode`): `on` reads their rows through the page cache as tokens need them (needs mmap), `off` reads them whole into RAM at load, `auto` is `on` for such tensors over 4 GiB. Keep the table's file on an SSD with `on`, or use `off` when it sits on a spinning disk and the RAM holds it. |
 | `no_mmap` | boolean | unset | Alias of `load_mode`: `true` is `none`, `false` is `mmap`; `load_mode` wins when both are set. |
 | `n_batch`, `n_ubatch` | integer ≥ 1 | 2048, 512 | Logical and physical batch sizes (`-b`/`-ub`). |
 | `n_threads`, `n_threads_batch` | integer ≥ 1 | all CPU cores | Threads for generation and for prompt processing (`-t`/`-tb`). |
@@ -825,6 +917,9 @@ Load a model into VRAM for inference.
 | `image_min_tokens`, `image_max_tokens` | integer ≥ 1 | the mmproj's | Vision models with dynamic resolution: the fewest and most tokens an image is encoded to (`--image-min-tokens`/`--image-max-tokens`). Qwen-VL wants 1024 or more for grounding and OCR. |
 | `swa_full` | boolean | llama.cpp's default | Full-size sliding-window attention cache (`--swa-full`). |
 | `n_parallel` | integer ≥ 1 | 1 | Slots: how many requests the model serves at once (`-np`). See *Parallel slots* below. |
+| `prefill_yield` | integer 0 to 90 | 0 (off) | With `n_parallel` > 1, the percentage of the time that requests with far less left to do get while a long prompt is processed. See *Parallel slots* below. |
+| `ctx_checkpoints` | integer ≥ 0 | 32 | Context checkpoints per slot (`--ctx-checkpoints`) for models whose memory cannot drop the end of a sequence: hybrid and recurrent ones (Qwen3.5 and later, Mamba, LFM2) and SWA ones without `swa_full`. With `cache_prompt` the prefill saves the state the memory cannot roll back, `n_ubatch` + 4 and 4 tokens before the prompt's end and every `checkpoint_min_step` tokens before that, in RAM (one recurrent state each, tens of MiB on a 35B model); a request that shares only part of the slot's cells resumes from the newest checkpoint inside the shared prefix instead of decoding its whole prompt again. 0: off. |
+| `checkpoint_min_step` | integer ≥ 1 | 8192 | The fewest prompt tokens between two checkpoints in the middle of a prompt (`--checkpoint-min-step`). |
 | `kv_unified` | boolean | llama.cpp's default (off) | With `n_parallel` > 1, one KV buffer the slots share (`-kvu`) instead of a fixed share per slot. |
 | `vulkan_no_host_visible_vram` | boolean | `false` | Vulkan: skip the host-visible (BAR) heap, device-local memory only. |
 | `reasoning_budget` | integer ≥ -1 | unlimited | Live: see below. |
@@ -846,9 +941,10 @@ GPU), so `min_vram_mb` counts the model alone.
 **Parallel slots.** A local model loaded with `n_parallel: N` serves N requests at once, each on a slot of its own (a sequence of one llama.cpp context), from the server and the library alike; more requests wait in its queue for a free slot. The slots share each decode step: the prompt chunks of the slots in prefill and one token of every generating slot go into one batch of at most `n_batch` tokens, and each slot samples and streams its own reply. Requests to different models still take turns on the GPU, step by step.
 - `context` (`context_size`) stays the context of **one** request: the KV cache holds `context × n_parallel` tokens (llama.cpp's `n_ctx`), and `context_size` in the responses is the per-slot context. The fit check counts every slot: each slot past the first adds its KV at the config's `base_context` to `min_vram_mb`, and the largest context offered is the one every slot can hold.
 - A request never takes more than its context, with `kv_unified` too: a prompt larger than it fails at once, and a reply that fills it ends with an error on its own slot while the other slots go on.
+- A long prompt can fill every step, and the other slots then get one token (or one draft) per step until it is done. `prefill_yield: N` makes it take turns: while a slot is generating, or has a prompt at most a quarter as long, a prompt with 2048 or more tokens left is decoded 512 tokens at a time, and the other slots run on their own for N% of the time in between. A smaller cap on every step would not do: a step that mixes a prompt with generation costs about the same however few prompt tokens it has. It applies only for as long as such a request shares the model: a long prompt on its own, and every shorter prompt, runs at full speed.
 - A client that disconnects frees its slot at once (at the next step), and the first queued request takes it.
 - `cache_prompt` keeps a record of each slot's cells. A request goes to the idle slot whose record its prompt continues (a follow-up turn keeps its whole previous prompt), else to an empty slot, else to the slot used longest ago; the log names it: `cache_prompt: reusing 51 of 66 prompt tokens from KV cache on slot 0`. An image is evaluated into its slot's sequence, and its record is the image's SHA-256, so another image never reuses its cells.
-- With `n_parallel` 1 (the default) a request clears the whole cache as before, so replies are unchanged; with several slots a slot is cleared alone, and a long reply at `temperature: 0` may differ slightly from the one-slot reply (the cells land elsewhere in the cache).
+- With `n_parallel` 1 (the default) a request that reuses nothing clears the whole cache, so its reply does not depend on the one before; with several slots a slot is cleared alone, and a long reply at `temperature: 0` may differ slightly from the one-slot reply (the cells land elsewhere in the cache).
 - Measured on Qwen2.5-1.5B-Instruct Q4_K_M (Radeon 8060S, Vulkan), 8 concurrent requests of 128 tokens: 159 tokens/s in total with `n_parallel` 1, 358 with 4.
 
 **Speculative decoding.** `runtime_options.speculative` lets a proposer guess the next tokens of a reply, and
@@ -862,6 +958,8 @@ writes alone (at `temperature: 0`, the same text), sooner when the guesses hold.
 | `draft_model` | string | none | `draft`: the model config whose model drafts (`-md`). |
 | `draft_variant` | string | its default | `draft`: the variant of `draft_model`. |
 | `draft_n_gpu_layers` | integer ≥ 0 | the model's `n_gpu_layers` | `draft`: the draft model's offloaded layers (`-ngld`). |
+| `cache_type_k` | KV cache type | `mtp`: `kv_cache_type_k`; `draft`: `f16` | The key type of the draft context's KV cache (`-ctkd`). The MTP cache grows with the context like the model's (about 2.5 MiB per 1K tokens on Qwen4 at f16). |
+| `cache_type_v` | KV cache type | `mtp`: `kv_cache_type_v`; `draft`: `f16` | The value type of the draft context's KV cache (`-ctvd`). |
 | `n_max` | integer ≥ 0 | 3 | The most tokens drafted in one step (`--spec-draft-n-max`); `draft` and `mtp` only, the n-gram types draft as much as their match holds. |
 | `n_min` | integer ≥ 0 | 0 | A shorter draft is not checked (`--spec-draft-n-min`); `draft` and `mtp` only. |
 | `p_min` | number 0–1 | 0 | Drafting stops at a token the drafter is less sure of (`--spec-draft-p-min`); `draft` and `mtp` only. |
@@ -929,9 +1027,12 @@ curl -X POST http://localhost:8080/api/models/qwen3-8b/load \
   -d '{"runtime_options": {"reasoning_budget": 1024}}'
 ```
 
-**Response (200):** `{"status": "loaded", "model": "qwen2.5-7b-instruct"}`, plus `context_size`, `max_context_size` and the model's active `runtime_options` (which `GET /api/models/loaded` also shows).
+**Response (200):** `{"status": "loaded", "model": "qwen2.5-7b-instruct", "context_size": 65536, "max_context_size": 262144}`
+— `context_size` is what was actually allocated, which can be lower than requested when it does not fit. Also carries the model's active `runtime_options` (which `GET /api/models/loaded` also shows).
 
 **Response (202):** `{"status": "downloading", "model": "qwen2.5-7b-instruct"}` — model file is being downloaded.
+
+**Response (409):** The model is running inference and can't be reloaded with new settings until the request finishes.
 
 **Response (400):** Model load failed. The response includes structured error details so callers can programmatically react to the failure.
 
@@ -994,9 +1095,15 @@ Unload a model from VRAM. Pinned models move to `Ready` state instead.
 
 **Response (200):** `{"status": "unloaded", "model": "qwen2.5-7b-instruct"}`
 
+**Response (409):** the model is locked (`code: model_locked`); unlock it first.
+
 #### `POST /api/models/:name/pin`
 
-Pin a model to keep it in RAM for quick reload after eviction from VRAM.
+Pin a model to keep it in RAM for quick reload after eviction from VRAM. Pinning only changes which model gives way:
+
+- **Eviction:** a pinned model is not evicted to make room for another model.
+- **Unload:** an explicit unload (or a swap) moves it to `Ready`, its weights kept in RAM.
+- **Other loads:** it does not stop them. A model that does not fit on the GPU beside it loads on the CPU instead. To refuse such loads, lock the model.
 
 **Response (200):** `{"status": "pinned", "model": "qwen2.5-7b-instruct"}`
 
@@ -1006,15 +1113,69 @@ Unpin a model, allowing LRU eviction.
 
 **Response (200):** `{"status": "unpinned", "model": "qwen2.5-7b-instruct"}`
 
+#### `POST /api/models/:name/lock`
+
+Lock a loaded model so it stays loaded until it is unlocked. While it is locked:
+
+- **Removal is refused** (409, `code: model_locked`): unload, eviction, `swapModel`, a load call that would reload it with other settings, and deleting its config or files. A load call with its current settings still applies the live options (`reasoning_budget`, `sampling`).
+- **A model that does not fit on the GPU beside it fails to load,** instead of falling back to the CPU or being placed on named devices that cannot hold it. This holds for a load call and for a chat request that would load the model.
+
+A request refused because of a lock gets HTTP 409, in OpenAI's error format. `code` is `model_locked`, and `available_models` lists the models loaded now (`GET /v1/models` lists them too):
+
+```json
+{"error": {"message": "Model 'Qwen3.6-35B-A3B' does not fit on the GPU beside the locked model 'Qwen4-35B-A3B'; available models: Qwen4-35B-A3B",
+           "type": "invalid_request_error", "param": "model", "code": "model_locked",
+           "available_models": ["Qwen4-35B-A3B"]}}
+```
+
+A streaming request gets this status too when the refusal comes within its first 2 s, which it does unless the scheduler is busy loading another model.
+
+`locked: true` on a `startup_models` entry locks the model once it loads at startup. The dashboard's Loaded Models table has Lock and Unlock buttons, and each startup model on its Config tab a Lock checkbox; that entry's Save & Load reloads the model with the entry's settings even when it is locked, and leaves it locked as the checkbox says.
+
+**Response (200):** `{"status": "locked", "model": "Qwen4-35B-A3B"}`. **400** `model_not_loaded` when the model is not loaded; **404** when it is not tracked.
+
+#### `POST /api/models/:name/unlock`
+
+Unlock a locked model.
+
+**Response (200):** `{"status": "unlocked", "model": "Qwen4-35B-A3B"}`
+
 #### `POST /api/models/:name/download`
 
-Initiate a model download. Query parameter `variant` selects the quantization variant.
+Initiate a model download. The quantization variant may be given as a query parameter
+(`?variant=Q4_K_M`) or in a JSON body (`{"variant": "Q4_K_M"}`); omitting it auto-selects the best
+fitting variant.
+
+Files of 64 MB or more are fetched over up to 8 ranged connections in parallel when the host supports
+range requests — hosts commonly throttle per connection, so this is several times faster than a single
+stream. The transfer falls back to one stream when ranges aren't supported.
+
+A model downloads one variant at a time. Requesting another variant while one is downloading queues it
+(the response is `202 downloading`); it starts when the current download finishes or fails.
 
 **Response (200):** `{"status": "already_available", "model": "..."}` — already downloaded.
 
 **Response (202):** `{"status": "downloading", "model": "..."}` — download started.
 
 **Response (507):** Insufficient storage. Same format as the load endpoint.
+
+#### `DELETE /api/models/:name/download`
+
+Cancel an in-flight download. The transfer aborts, the partial file is removed, and the model returns to
+`Unloaded`.
+
+**Response (200):**
+
+```json
+{"status": "cancelled", "model": "Qwen3-VL-32B-Thinking"}
+```
+
+**Response (404)** — no download is active for that model:
+
+```json
+{"error": {"message": "No active download for model 'x'", "type": "not_found_error",
+           "param": "model", "code": "no_active_download"}}
+```
 
 #### `GET /api/models/:name/download`
 
@@ -1151,7 +1312,7 @@ Add one or more new model configurations. Fails if any model already exists (ato
 | `max_output_tokens` | No | Maximum output tokens |
 | `pricing` | No | `{prompt_token_cost, completion_token_cost}` |
 | `hardware_requirements` | No | `{min_system_ram_mb, parameter_count}` |
-| `context_scaling` | No | `{base_context, max_context, vram_per_1k_context_mb}` |
+| `context_scaling` | No | `{base_context, max_context, vram_per_1k_context_mb}`. `vram_per_1k_context_mb` is measured with an f16 KV cache; with `kv_cache_type_k`/`_v` set, the fit check replaces its KV part (the attention layers' `attn_k`/`attn_v` widths in the GGUF) with the same at those types. A figure smaller than that KV part at f16 is taken as measured at the configured types and used as it is. |
 | `variants` | No | Array of quantization variants (local models) |
 
 **Variant object fields:**
@@ -1261,6 +1422,80 @@ curl -X POST http://localhost:8080/v1/chat/completions \
   -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "Hello!"}]}'
 ```
 
+#### Adding models from Hugging Face
+
+The dashboard's **Downloaded Models** page (`/dashboard/storage`) has an **Add Model from Hugging Face**
+card: paste a GGUF repo (`https://huggingface.co/unsloth/Qwen3-VL-32B-Thinking-GGUF` or `owner/name`, optionally
+`/tree/<revision>`), pick variants, a vision projector, the KV cache type and a default context, then
+**Add & Download** (progress shows under Active Downloads on the same page) or **Add without downloading**
+(it downloads the first time it is loaded). The model is injected like `POST /api/models/config` (persisted
+when `injected_config_dir` is set) and shows up in the Configuration page's Startup Models picker. Each variant's table row shows its minimum VRAM and the largest context
+that fits on the best single GPU.
+
+The generated config is built from the repo itself:
+
+- **Variants** — one per quantization found in the repo's `.gguf` files (`Q4_K_M`, `UD-Q4_K_XL`, `BF16`, …),
+  with split shards grouped in order and each file's SHA-256 (from Hugging Face's LFS metadata) for verification.
+- **Projectors** — `mmproj*.gguf` files are offered as the vision projector; choosing one adds `image` to
+  `input_modalities`.
+- **Context sizing** — the first 256 KB of a GGUF is read to get the layer count and KV head shape, which
+  give `context_scaling.vram_per_1k_context_mb` for the chosen KV cache type. Hybrid models
+  (`full_attention_interval`) count only their attention layers.
+- **Files** are stored under `<models_dir>/<owner>/<name>/` so files from different repos never collide.
+
+Gated or private repos need a Hugging Face token in the server's environment (`HF_TOKEN`, or
+`HUGGING_FACE_HUB_TOKEN`). It is sent only to `huggingface.co`, never forwarded on the CDN redirect.
+
+#### `GET /api/huggingface/inspect?repo=<repo>`
+
+Look up a repo. **Response:**
+
+```json
+{
+  "repo": "unsloth/Qwen3-VL-32B-Thinking-GGUF",
+  "revision": "main",
+  "gated": false,
+  "token_configured": false,
+  "architecture": "qwen3vl",
+  "context_length": 262144,
+  "parameter_count": 32762123264,
+  "suggested_name": "Qwen3-VL-32B-Thinking",
+  "name_taken": true,
+  "kv_mb_per_1k": {"f16": 256, "q8_0": 136, "q4_0": 72},
+  "variants": [
+    {"quantization": "Q4_K_M", "size_mb": 18847, "files": 1,
+     "min_vram_mb": {"f16": 21760, "q8_0": 21248, "q4_0": 20992}}
+  ],
+  "projectors": [{"path": "mmproj-F16.gguf", "size_mb": 1142}],
+  "default_projector": "mmproj-F16.gguf",
+  "persisted": true
+}
+```
+
+`min_vram_mb` includes `default_projector`. Errors: `400` for a bad or unknown repo (the Hub answers a
+missing repo the same as a private one), `502` when huggingface.co can't be reached.
+
+#### `POST /api/huggingface/add`
+
+```json
+{
+  "repo": "unsloth/Qwen3-VL-32B-Thinking-GGUF",
+  "model": "Qwen3-VL-32B-Thinking-HF",
+  "quantizations": ["Q4_K_M"],
+  "projector": "mmproj-F16.gguf",
+  "kv_cache_type": "q8_0",
+  "default_context": 65536,
+  "replace": false,
+  "download": true
+}
+```
+
+The repo is read again server-side. Returns `201` (`200` when `replace` overwrote an existing model) with
+`{"model", "replaced", "persisted", "downloads": [{"variant", "status"}], "config"}`, where `status` is
+`started`, `queued` (behind the model's other variant), `already_downloaded`, or the error code; `409` if the name exists and `replace` is false. Download progress is on
+`GET /api/downloads`.
+
+
 ---
 
 ### 3.4 Telemetry
@@ -1292,9 +1527,13 @@ Current system snapshot including hardware, loaded models, and performance metri
   },
   "models": [],
   "avg_tokens_per_second": 42.5,
-  "active_requests": 0
+  "active_requests": 0,
+  "compute": {"paused": false}
 }
 ```
+
+`compute` reports whether local inference is held (see `mastermind_quiet`). While held it reads
+`{"paused": true, "reason": "master-mind quiet mode (perf run)", "since": 1760620000, "paused_seconds": 95}`.
 
 #### `GET /api/stats/history`
 
@@ -1325,6 +1564,10 @@ Inference history within a time window.
   }
 ]
 ```
+
+`latency_ms` is the wait: from the request until a local model's slot took it (the queue, tokenizing, and a model load
+when one was needed). `total_time_ms` is the processing time from then until the end, the prompt and the generation;
+the two add up to the whole request. The dashboard's Recent Inferences shows them as Wait, Processing and Total.
 
 `draft_tokens` and `draft_accepted_tokens` are the tokens a local model's speculative decoding drafted and kept
 (0 without speculation).
@@ -1719,6 +1962,9 @@ Health check.
 
 **Response:** `{"status": "ok", "version": "0.2.5"}`
 
+While local compute is held (see `mastermind_quiet`), the response also carries
+`"compute_paused": {"reason": "master-mind quiet mode (perf run)", "since": 1760620000, "paused_seconds": 95}` (`since` in Unix seconds).
+
 #### `GET /api/version`
 
 Library version.
@@ -1727,12 +1973,22 @@ Library version.
 
 ```json
 {
-  "version": "0.2.5",
+  "version": "0.2.5+22.9149379.dirty",
   "major": 0,
   "minor": 2,
-  "patch": 5
+  "patch": 5,
+  "build": "22.9149379.dirty",
+  "buildTime": "2026-10-16T17:50:49Z",
+  "llamaCppBuild": "b9204"
 }
 ```
+
+`build` identifies builds made after the release tag: `<commits since the tag>.<commit>`, plus `.dirty`
+for uncommitted changes. It is empty for a clean build of the tag itself, so a release reports just
+`0.2.5`. `version` (here and in `/health`) carries it as `+build`. `buildTime` is when the build's
+identity last changed (a new commit or new uncommitted edits), so successive test builds of a dirty tree
+are told apart. The classic dashboard version badge shows the build and its time, and refreshes every 15 seconds
+so an open page notices a redeploy.
 
 #### `GET /api/update`
 
@@ -1944,7 +2200,7 @@ Installing it (see [`POST /api/update/apply`](#post-apiupdateapply)):
   model swaps), system memory and CPU, a tokens/s chart (prompt on the left axis, generation on
   the right, the last two minutes, 0 while idle), the GPUs (memory bar, unified-memory figures,
   the Vulkan heap breakdown as a tooltip, CUDA utilisation, the models on each GPU, VRAM override
-  set/clear), the loaded models (load/unload/pin/unpin, the per-device allocation as a tooltip),
+  set/clear), the loaded models (load/unload/pin/unpin/lock/unlock, the per-device allocation as a tooltip),
   their parallel slots (state, job and tokens of each) and LoRA adapters (current scale of each; 0 shows as
   off), active requests with the downloads in progress, and the last ten inferences and swaps.
   An inference that speculated shows its acceptance rate in the **Accepted** column (`draft_accepted_tokens`
@@ -2002,9 +2258,24 @@ Docker image's does (emsdk 6.0.13). A build without emsdk (`-DARBITERAI_WEB_DASH
 `EMSDK`) still builds the server, which then answers `/dashboard` with a short "Dashboard not
 built" page; `-DARBITERAI_WEB_DASHBOARD=ON` without emsdk is a configure error.
 
+#### Classic pages
+
+`/dashboard/classic`, `/dashboard/classic/config` and `/dashboard/classic/storage` serve the earlier HTML
+pages, for what the app does not have yet: **Add Model from Hugging Face** (on the storage page; see
+[Adding models from Hugging Face](#adding-models-from-hugging-face)), the **Inference paused** banner shown
+while local compute is held by `mastermind_quiet`, and the version badge with the build and its time.
+
 Open in a browser: `http://localhost:8080/dashboard`
 
 ---
+
+### Deploying an ONNX Runtime GenAI build
+
+Most engines link statically, but ONNX Runtime GenAI ships as a shared library (it dlopen's its
+execution providers), so `libonnxruntime-genai.so` must be present on the node or the service will not
+start. `push-server.sh` handles this automatically: it checks whether the binary actually links the
+library (`readelf -d`), and if so installs it to `/usr/local/lib` and runs `ldconfig` before starting
+the service. A build with `ARBITERAI_ENABLE_ONNX_GENAI=OFF` pushes nothing extra.
 
 ## 4. Configuration Persistence
 

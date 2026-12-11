@@ -152,6 +152,19 @@
     },
     {
       "apply": "load",
+      "default": null,
+      "description": "On-demand reading of the tensors the architecture marks, such as the per-layer embedding (engram) tables of Qwen4 and Gemma 3n (--lazy-mode): on reads their rows from the file as tokens need them, through the page cache (needs mmap); off reads them whole into RAM at load; auto is on for such tensors over 4 GiB. Unset: auto.",
+      "label": "Lazy Tensors",
+      "name": "lazy_mode",
+      "type": "string",
+      "valid_values": [
+        "auto",
+        "on",
+        "off"
+      ]
+    },
+    {
+      "apply": "load",
       "default": false,
       "description": "Keep the KV cache and the KQV ops on the CPU (-nkvo).",
       "label": "No KV Offload",
@@ -249,6 +262,34 @@
       "label": "Parallel Slots",
       "minimum": 1,
       "name": "n_parallel",
+      "type": "integer"
+    },
+    {
+      "apply": "load",
+      "default": 0,
+      "description": "With n_parallel > 1: the percentage of the time that requests with far less left to do get while a long prompt is processed. The prompt is then decoded in pieces of 512 tokens, and the others run between the pieces at their full speed. It applies only to a prompt with 2048 or more tokens left, and only while another request is generating or has a prompt at most a quarter as long; a long prompt on its own runs at full speed. 0: off, a long prompt may fill every step until it is done.",
+      "label": "Long Prompt Yield %",
+      "maximum": 90,
+      "minimum": 0,
+      "name": "prefill_yield",
+      "type": "integer"
+    },
+    {
+      "apply": "load",
+      "default": 32,
+      "description": "Hybrid and recurrent models (Qwen3.5 and later, Mamba, LFM2): the most context checkpoints a slot keeps (--ctx-checkpoints). Their memory cannot drop the end of a sequence, so a cache_prompt request that shares only part of the slot's cells would decode its whole prompt again; a checkpoint is the state the memory cannot roll back, saved during the prompt (in RAM, about one recurrent state each), and the request resumes from the last one inside the shared prefix. 0: off.",
+      "label": "Context Checkpoints",
+      "minimum": 0,
+      "name": "ctx_checkpoints",
+      "type": "integer"
+    },
+    {
+      "apply": "load",
+      "default": 8192,
+      "description": "The fewest prompt tokens between two checkpoints in the middle of a prompt (--checkpoint-min-step); every prompt also gets one n_ubatch + 4 and one 4 tokens before its end, where the next turn of a conversation resumes.",
+      "label": "Checkpoint Spacing",
+      "minimum": 1,
+      "name": "checkpoint_min_step",
       "type": "integer"
     },
     {
@@ -580,6 +621,48 @@
       "minimum": 0,
       "name": "draft_n_gpu_layers",
       "type": "integer"
+    },
+    {
+      "apply": "load",
+      "default": null,
+      "description": "The key type of the draft context's KV cache (-ctkd). Unset: mtp uses kv_cache_type_k, as the drafting layers are the model's own; a draft model f16.",
+      "group": "speculative",
+      "label": "Draft KV Cache (K)",
+      "name": "cache_type_k",
+      "type": "string",
+      "valid_values": [
+        "f32",
+        "f16",
+        "bf16",
+        "f8_e4m3",
+        "q8_0",
+        "q4_0",
+        "q4_1",
+        "iq4_nl",
+        "q5_0",
+        "q5_1"
+      ]
+    },
+    {
+      "apply": "load",
+      "default": null,
+      "description": "The value type of the draft context's KV cache (-ctvd). Unset: mtp uses kv_cache_type_v, as the drafting layers are the model's own; a draft model f16.",
+      "group": "speculative",
+      "label": "Draft KV Cache (V)",
+      "name": "cache_type_v",
+      "type": "string",
+      "valid_values": [
+        "f32",
+        "f16",
+        "bf16",
+        "f8_e4m3",
+        "q8_0",
+        "q4_0",
+        "q4_1",
+        "iq4_nl",
+        "q5_0",
+        "q5_1"
+      ]
     },
     {
       "apply": "load",

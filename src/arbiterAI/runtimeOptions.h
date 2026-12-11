@@ -29,6 +29,7 @@ struct RuntimeOptions {
     std::optional<int> nThreads;
     std::optional<int> nThreadsBatch;
     std::optional<std::string> loadMode;
+    std::optional<std::string> lazyMode;
     std::optional<bool> noKvOffload;
     std::optional<std::string> splitMode;
     std::optional<std::vector<double>> tensorSplit;
@@ -40,6 +41,9 @@ struct RuntimeOptions {
     std::optional<int> imageMinTokens;
     std::optional<int> imageMaxTokens;
     std::optional<int> nParallel;
+    std::optional<int> prefillYield;
+    std::optional<int> ctxCheckpoints;
+    std::optional<int> checkpointMinStep;
     std::optional<bool> kvUnified;
 
     // the "sampling" group: per-model defaults of llama-server's request fields
@@ -73,6 +77,8 @@ struct RuntimeOptions {
     std::optional<std::string> specDraftModel;
     std::optional<std::string> specDraftVariant;
     std::optional<int> specDraftNGpuLayers;
+    std::optional<std::string> specCacheTypeK;
+    std::optional<std::string> specCacheTypeV;
     std::optional<int> specNMax;
     std::optional<int> specNMin;
     std::optional<double> specPMin;

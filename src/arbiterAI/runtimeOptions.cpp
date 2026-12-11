@@ -50,6 +50,9 @@ std::vector<RuntimeOptionSpec> buildRegistry()
     specs.push_back({"load_mode", "Load Mode", &RuntimeOptions::loadMode, RuntimeOptionApply::LoadTime, nullptr,
         {"auto", "none", "mmap", "mlock", "mmap_mlock", "direct_io"}, {}, {},
         "How the model file is loaded (--load-mode): auto (mmap unless a device lacks it), none, mmap, mlock (keep in RAM), mmap_mlock, direct_io. Unset: auto, except that a unified-memory GPU uses none."});
+    specs.push_back({"lazy_mode", "Lazy Tensors", &RuntimeOptions::lazyMode, RuntimeOptionApply::LoadTime, nullptr,
+        {"auto", "on", "off"}, {}, {},
+        "On-demand reading of the tensors the architecture marks, such as the per-layer embedding (engram) tables of Qwen4 and Gemma 3n (--lazy-mode): on reads their rows from the file as tokens need them, through the page cache (needs mmap); off reads them whole into RAM at load; auto is on for such tensors over 4 GiB. Unset: auto."});
     specs.push_back({"no_kv_offload", "No KV Offload", &RuntimeOptions::noKvOffload, RuntimeOptionApply::LoadTime, false, {}, {}, {},
         "Keep the KV cache and the KQV ops on the CPU (-nkvo)."});
     specs.push_back({"split_mode", "Split Mode", &RuntimeOptions::splitMode, RuntimeOptionApply::LoadTime, "layer",
@@ -74,6 +77,12 @@ std::vector<RuntimeOptionSpec> buildRegistry()
         "Vision models with dynamic resolution: the most tokens an image is encoded to (--image-max-tokens); caps the prompt cost of large images. Unset: the mmproj's own."});
     specs.push_back({"n_parallel", "Parallel Slots", &RuntimeOptions::nParallel, RuntimeOptionApply::LoadTime, 1, {}, 1, {},
         "How many requests the model serves at once (-np), each on a slot of its own; more wait for a free slot. The context size stays the context of one request: the KV cache is the context size times n_parallel, and the fit check counts it."});
+    specs.push_back({"prefill_yield", "Long Prompt Yield %", &RuntimeOptions::prefillYield, RuntimeOptionApply::LoadTime, 0, {}, 0, 90,
+        "With n_parallel > 1: the percentage of the time that requests with far less left to do get while a long prompt is processed. The prompt is then decoded in pieces of 512 tokens, and the others run between the pieces at their full speed. It applies only to a prompt with 2048 or more tokens left, and only while another request is generating or has a prompt at most a quarter as long; a long prompt on its own runs at full speed. 0: off, a long prompt may fill every step until it is done."});
+    specs.push_back({"ctx_checkpoints", "Context Checkpoints", &RuntimeOptions::ctxCheckpoints, RuntimeOptionApply::LoadTime, 32, {}, 0, {},
+        "Hybrid and recurrent models (Qwen3.5 and later, Mamba, LFM2): the most context checkpoints a slot keeps (--ctx-checkpoints). Their memory cannot drop the end of a sequence, so a cache_prompt request that shares only part of the slot's cells would decode its whole prompt again; a checkpoint is the state the memory cannot roll back, saved during the prompt (in RAM, about one recurrent state each), and the request resumes from the last one inside the shared prefix. 0: off."});
+    specs.push_back({"checkpoint_min_step", "Checkpoint Spacing", &RuntimeOptions::checkpointMinStep, RuntimeOptionApply::LoadTime, 8192, {}, 1, {},
+        "The fewest prompt tokens between two checkpoints in the middle of a prompt (--checkpoint-min-step); every prompt also gets one n_ubatch + 4 and one 4 tokens before its end, where the next turn of a conversation resumes."});
     specs.push_back({"kv_unified", "Unified KV Cache", &RuntimeOptions::kvUnified, RuntimeOptionApply::LoadTime, nullptr, {}, {}, {},
         "With n_parallel > 1: one KV buffer that the slots share (-kvu), instead of a fixed part per slot. Each request still gets at most its context, and shared prompt prefixes attend faster; without it, sequences that share little run faster. Unset: llama.cpp's default, off."});
 
@@ -161,6 +170,10 @@ std::vector<RuntimeOptionSpec> buildRegistry()
         "draft: the variant of draft_model. Unset: its default variant."});
     speculative({"draft_n_gpu_layers", "Draft GPU Layers", &RuntimeOptions::specDraftNGpuLayers, {}, nullptr, {}, 0, {},
         "draft: the layers of the draft model offloaded to the GPU (-ngld). Unset: the model's n_gpu_layers."});
+    speculative({"cache_type_k", "Draft KV Cache (K)", &RuntimeOptions::specCacheTypeK, {}, nullptr, kvCacheTypes, {}, {},
+        "The key type of the draft context's KV cache (-ctkd). Unset: mtp uses kv_cache_type_k, as the drafting layers are the model's own; a draft model f16."});
+    speculative({"cache_type_v", "Draft KV Cache (V)", &RuntimeOptions::specCacheTypeV, {}, nullptr, kvCacheTypes, {}, {},
+        "The value type of the draft context's KV cache (-ctvd). Unset: mtp uses kv_cache_type_v, as the drafting layers are the model's own; a draft model f16."});
     speculative({"n_max", "Max Draft", &RuntimeOptions::specNMax, {}, 3, {}, 0, {},
         "The most tokens drafted in one step (--spec-draft-n-max)."+draftOnly});
     speculative({"n_min", "Min Draft", &RuntimeOptions::specNMin, {}, 0, {}, 0, {},

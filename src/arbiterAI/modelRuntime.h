@@ -6,14 +6,20 @@
 #include "arbiterAI/modelFitCalculator.h"
 #include "arbiterAI/modelDownloader.h"
 #include "arbiterAI/slotEngine.h"
+// For RuntimeStateMap, the snapshot handed to StorageManager cleanup so the two
+// subsystems never take each other's locks. storageManager.h pulls in no
+// arbiterAI headers, so this direction cannot cycle.
+#include "arbiterAI/storageManager.h"
 
 #include <string>
 #include <vector>
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <mutex>
 #include <atomic>
 #include <queue>
+#include <deque>
 #include <functional>
 #include <chrono>
 #include <optional>
@@ -39,7 +45,8 @@ enum class ModelState {
     Downloading,
     Ready,      // in system RAM, quick to reload to VRAM
     Loaded,     // fully loaded in VRAM, ready for inference
-    Unloading
+    Unloading,
+    Loading     // llama.cpp is loading it; not usable yet, not evictable
 };
 
 /// Classification of why a model load failed, with actionable guidance.
@@ -100,6 +107,15 @@ struct LoadedModel {
     std::string modelName;
     std::string variant;
     ModelState state=ModelState::Unloaded;
+    /// Provider that owns this model ("llama", "sherpa-onnx", "whisper", …).
+    std::string provider;
+    /// Modality from the model config ("chat", "transcription", "speech", …).
+    std::string mode;
+    /// True when the model lives inside a provider's own cache rather than in
+    /// ModelRuntime.  Speech, transcription and image engines load lazily on
+    /// first use and hold their own handles; these entries exist so they are
+    /// visible to the dashboard and telemetry, and carry no llama handles.
+    bool providerManaged=false;
     int vramUsageMb=0;
     int ramUsageMb=0;
     int estimatedVramUsageMb=0;
@@ -112,6 +128,9 @@ struct LoadedModel {
     int cpuMappedBufferMb=0;
     std::chrono::steady_clock::time_point lastUsed;
     bool pinned=false;
+    /// Locked: not unloaded, evicted, swapped out or reloaded with new
+    /// settings, and models that do not fit beside it fail to load.
+    bool locked=false;
     llama_model *llamaModel=nullptr;
     std::shared_ptr<SlotEngine> engine; // owns the llama_context and serves its slots; null in Ready and in getModelState(s)' copies
     std::vector<SlotStatus> slots; // the engine's slots, in getModelState(s)' copies
@@ -120,6 +139,8 @@ struct LoadedModel {
     llama_model *draftModel=nullptr; // the draft model of speculative type draft, null otherwise
     RuntimeOptions activeOptions; // llama.cpp options active for this loaded model
     std::shared_ptr<ChatFormat> chatFormat; // the chat template (chat_template, else the GGUF's, else ChatML)
+    int requestedContextSize=0;      // context the last load asked for (0 = default), before fit clamping
+    RuntimeOptions requestedOptions; // override the last load asked for, before merging config defaults
 };
 
 class ModelRuntime {
@@ -136,11 +157,20 @@ public:
     /// @param contextSize  Context size (0 = use model default).
     /// @param optionsOverride  Optional runtime options to merge on top of model config defaults.
     /// @param targetDevices  Optional GPU indices to target (empty = auto-select).
-    /// @param applyToLoaded  On a model that is already loaded, re-resolve the
-    ///        per-request options (reasoning_budget) from the model config and
-    ///        optionsOverride.  Set for explicit load requests, not for the
-    ///        ensure-loaded calls made before each inference.
-    /// @return ErrorCode::Success, ModelDownloading, ModelNotFound, ModelLoadError.
+    ///
+    /// A model that is already loaded is reloaded when the request asks for a
+    /// different variant, context size, runtime options or devices; otherwise
+    /// the call is a no-op.  If the reload fails the previous settings are
+    /// restored (the failure is still returned).  A model mid-inference is not
+    /// reloaded: the call returns ServerOverloaded.  A change of
+    /// reasoning_budget alone never reloads.
+    /// @param applyToLoaded  On a model that is already loaded, optionsOverride
+    ///        is the complete set the caller wants: reasoning_budget is
+    ///        re-resolved live and an empty override goes back to the config's
+    ///        options.  Set for explicit load requests.  Without it an empty
+    ///        override (the ensure-loaded calls made before each inference)
+    ///        keeps the options the model was loaded with.
+    /// @return ErrorCode::Success, ModelDownloading, ModelNotFound, ModelLoadError, ServerOverloaded.
     ErrorCode loadModel(
         const std::string &model,
         const std::string &variant="",
@@ -156,6 +186,28 @@ public:
     ErrorCode downloadModel(
         const std::string &model,
         const std::string &variant="");
+
+    /// Record that a provider has loaded a model into its own cache.
+    /// Speech/transcription/image engines load lazily on first use, so without
+    /// this they never appear in the loaded-model list the dashboard, the
+    /// telemetry snapshot and /api/models/loaded are built from.
+    /// Ignored when a ModelRuntime-managed entry of the same name is already
+    /// loaded, so it can never mask a real llama entry.
+    /// @param ramMb  Approximate resident size, 0 when unknown.
+    void registerProviderModel(const std::string &model,
+        const std::string &provider,
+        const std::string &mode,
+        int ramMb=0);
+
+    /// Drop a provider-managed entry (its provider has freed the model).
+    /// Does nothing when the entry is not provider-managed.
+    void unregisterProviderModel(const std::string &model);
+
+    /// Cancel an in-flight download for a model.  The transfer aborts, the
+    /// partial file is removed, and the model returns to Unloaded.
+    /// @return Success if a download was cancelled, ModelNotFound if none was
+    ///         active for that model.
+    ErrorCode cancelDownload(const std::string &model);
 
     /// Set the base directory for model files (default: "/models").
     void setModelsDir(const std::string &dir);
@@ -177,6 +229,30 @@ public:
 
     /// Unpin a model, allowing LRU eviction from RAM.
     ErrorCode unpinModel(const std::string &model);
+
+    /// Lock a loaded (or loading) model: unload, eviction, swaps and reloads
+    /// with new settings are refused with ModelLocked until it is unlocked,
+    /// and a model that does not fit on the GPU beside it fails to load
+    /// with ModelLocked rather than falling back to the CPU.
+    ErrorCode lockModel(const std::string &model);
+
+    /// Unlock a locked model.
+    ErrorCode unlockModel(const std::string &model);
+
+    /// The models that can serve a request now: the loaded ones, as GET /v1/models lists them.
+    std::vector<std::string> getAvailableModels() const;
+
+    /// VRAM may still come back to the GPUs for a few seconds, from a process
+    /// that just ended: until then a load that does not fit tries again before
+    /// it fails or takes a smaller context. Freeing a model does this itself.
+    void expectVramReturn();
+
+    /// Whether a load blocked by a lock: \p fit is the load's fit, \p hasGpus
+    /// whether the host has GPUs, \p forcedOntoDevices whether the load was
+    /// placed on named devices the estimate rejected.  A load that fails the
+    /// fit, or would fall back to the CPU though its options ask for the GPU,
+    /// is blocked.
+    static bool lockBlocksLoad(const ModelFit &fit, bool hasGpus, bool forcedOntoDevices, const RuntimeOptions &options);
 
     /// Swap the active model: unload current, load new.
     /// If inference is active, the swap is queued.
@@ -210,6 +286,18 @@ public:
 
     /// Get a download progress snapshot for a specific model.
     std::optional<DownloadProgressSnapshot> getDownloadSnapshot(const std::string &modelName);
+
+    /// Reason the most recent download attempt failed, if it did.
+    ///
+    /// The downloader records why a transfer died (disk full, transport error,
+    /// bad status) but nothing used to read it back, so the REST layer reported
+    /// a bare state with no reason and callers could not tell a failed download
+    /// apart from a model that was never requested.  A new attempt installs a
+    /// fresh state object, so a stale failure never masks a healthy retry.
+    /// @param modelName Model to query.
+    /// @param error [out] Failure reason; untouched unless this returns true.
+    /// @return true when the last download attempt for this model failed.
+    bool getDownloadFailure(const std::string &modelName, std::string &error);
 
     /// Set the RAM budget for "Ready" tier models (MB).
     void setReadyRamBudget(int mb);
@@ -323,6 +411,16 @@ private:
     /// Select the best variant for a model given current hardware.
     std::string selectBestVariant(const ModelInfo &model) const;
 
+    /// Current hardware with the VRAM of evictable models (loaded, unpinned,
+    /// idle) counted as free, so a load can plan around models it may evict.
+    /// Caller must hold m_mutex.
+    SystemInfo hardwareWithReclaimableVramLocked() const;
+
+    /// The resident locked models other than \p except.  Caller must hold m_mutex.
+    std::vector<std::string> lockedModelsLocked(const std::string &except) const;
+
+    /// getAvailableModels without taking m_mutex.  Caller must hold it.
+    std::vector<std::string> availableModelsLocked() const;
     /// The draft model of speculative type draft: another llama config entry
     /// and the variant that drafts.
     struct DraftModel {
@@ -382,6 +480,22 @@ private:
     /// Free llama.cpp resources for a model.
     void freeLlamaModel(LoadedModel &entry);
 
+    /// loadModel() body; caller holds m_loadMutex and `lock` (on m_mutex).
+    /// Treats an already-loaded model as done.  `lock` is released while
+    /// llama.cpp loads the weights (the model reads as Loading meanwhile), so
+    /// status queries and other models' inference aren't blocked for minutes.
+    ErrorCode loadModelLocked(
+        std::unique_lock<std::mutex> &lock,
+        const std::string &model,
+        const std::string &variant,
+        int contextSize,
+        const RuntimeOptions &optionsOverride,
+        const std::vector<int> &targetDevices,
+        bool applyToLoaded=false);
+
+    /// Whether a load request asks for something the loaded entry does not have.
+    static bool loadRequestDiffers(const LoadedModel &entry, const std::string &variant, int contextSize,
+        const RuntimeOptions &optionsOverride, const std::vector<int> &targetDevices, bool applyToLoaded);
     /// Download a model file synchronously.
     /// @return true on success, false on failure.
     bool downloadModelFile(
@@ -392,8 +506,15 @@ private:
         const std::string &variant,
         const DownloadSpan &span={});
 
+    /// Snapshot of every model's state, for handing to StorageManager.
+    /// Caller must hold m_mutex; reads m_models directly so it never re-enters
+    /// the mutex — which is exactly what StorageManager cleanup used to do via
+    /// getModelState(), deadlocking loadModel() against itself.
+    RuntimeStateMap snapshotRuntimeStateLocked() const;
+
     std::map<std::string, LoadedModel> m_models;
     mutable std::mutex m_mutex;
+    std::mutex m_loadMutex; // one load at a time; taken before m_mutex
     mutable std::timed_mutex m_inferenceMutex; // the GPU lock, held for each engine step
     mutable std::mutex m_activeInferenceMutex; // protects m_activeInference
     std::string m_modelsDir="/models/";
@@ -419,6 +540,27 @@ private:
     std::condition_variable m_downloadCv;
     std::vector<std::thread> m_downloadThreads;
 
+    /// Variants requested while another variant of the same model was
+    /// downloading (a model downloads one variant at a time); started in
+    /// order as each download finishes.
+    std::map<std::string, std::deque<std::string>> m_queuedDownloads;
+
+    /// Model → the variant whose download is in flight.  Tracked apart from
+    /// LoadedModel::state so a model can be loaded (with a variant already on
+    /// disk) while another of its variants downloads.
+    std::map<std::string, std::string> m_activeVariantDownloads;
+
+    /// Mark a variant as downloading and start its background download; caller
+    /// holds m_mutex.  A loaded model keeps its state while the download runs.
+    void launchDownloadLocked(const std::string &model, const std::string &variant, const ModelInfo &info,
+        const RuntimeOptions &options, std::optional<DraftModel> draft);
+
+    /// downloadModel() body; caller holds m_mutex.
+    ErrorCode downloadModelLocked(const std::string &model, const std::string &variant);
+
+    /// Start the next queued variant download for a model; caller holds m_mutex.
+    void startQueuedDownloadLocked(const std::string &model);
+
     /// Internal: run a background download for a model, and for its \p draft
     /// model's files after it.  Respects the concurrent download semaphore and
     /// registers files with StorageManager on success.  Called on a detached
@@ -441,6 +583,8 @@ private:
 
     /// Last load error detail (set in loadLlamaModel, cleared in loadModel).
     LoadErrorDetail m_lastLoadError;
+    static constexpr std::chrono::seconds VramReturnTime{15};
+    std::chrono::steady_clock::time_point m_vramReturnsUntil;
 
     /// Buffer for capturing llama.cpp log output during model load.
     std::ostringstream m_llamaLogCapture;

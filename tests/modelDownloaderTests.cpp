@@ -4,6 +4,7 @@
 #include <fstream>
 #include <memory>
 #include "arbiterAI/fileVerifier.h"
+#include <picosha2.h>
 #include <httplib.h>
 #include <thread>
 
@@ -157,6 +158,30 @@ TEST_F(ModelDownloaderTest, DownloadModelFailsWithTooHighClientVersion)
 
     std::future<bool> result = downloader.downloadModel(url, filePath, hash, "0.5.0", "0.9.0");
     EXPECT_FALSE(result.get());
+}
+
+TEST(FileVerifierTest, HashesFilesLargerThanOneChunk)
+{
+    // 20 MB spans several of the verifier's 8 MB reads.
+    std::vector<unsigned char> data(20*1024*1024+123);
+    for(size_t i=0; i<data.size(); ++i)
+        data[i]=static_cast<unsigned char>((i*31+7)&0xff);
+
+    std::string path="verifier_test.bin";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+    }
+
+    std::string expected;
+    picosha2::hash256_hex_string(data, expected);
+
+    arbiterAI::FileVerifier verifier;
+    EXPECT_TRUE(verifier.verifyFile(path, expected));
+    EXPECT_FALSE(verifier.verifyFile(path, std::string(64, '0')));
+    EXPECT_FALSE(verifier.verifyFile("does_not_exist.bin", expected));
+
+    std::remove(path.c_str());
 }
 
 TEST(DownloadSpanTest, ReportsAFileAsPartOfTheWholeDownload)

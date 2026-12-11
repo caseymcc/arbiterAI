@@ -177,8 +177,16 @@ std::unique_ptr<LlamaSpeculative> LlamaSpeculative::create(const RuntimeOptions 
         draftParams.n_outputs_max=sequences;
         draftParams.n_outputs_max_per_seq=1;
         draftParams.n_rs_seq=0;
-        draftParams.type_k=GGML_TYPE_F16;
-        draftParams.type_v=GGML_TYPE_F16;
+        // mtp keeps the model's cache types (buildContextParams set them); a draft model f16
+        if(!usesMtp)
+        {
+            draftParams.type_k=GGML_TYPE_F16;
+            draftParams.type_v=GGML_TYPE_F16;
+        }
+        if(options.specCacheTypeK.has_value()&&kvCacheType(options.specCacheTypeK.value())!=GGML_TYPE_COUNT)
+            draftParams.type_k=kvCacheType(options.specCacheTypeK.value());
+        if(options.specCacheTypeV.has_value()&&kvCacheType(options.specCacheTypeV.value())!=GGML_TYPE_COUNT)
+            draftParams.type_v=kvCacheType(options.specCacheTypeV.value());
         if(usesMtp)
         {
             // the MTP layers of the model, reading its hidden states
@@ -301,6 +309,28 @@ void LlamaSpeculative::clearCells()
 {
     if(m_draftCtx)
         llama_memory_clear(llama_get_memory(m_draftCtx), true);
+}
+
+void LlamaSpeculative::saveState(int seq, std::vector<uint8_t> &context, std::vector<uint8_t> &drafter) const
+{
+    context.clear();
+    if(m_draftCtx)
+    {
+        context.resize(llama_state_seq_get_size_ext(m_draftCtx, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        context.resize(llama_state_seq_get_data_ext(m_draftCtx, context.data(), context.size(), seq,
+            LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    }
+    drafter.clear();
+    common_speculative_get_state(m_speculative, seq, drafter);
+}
+
+bool LlamaSpeculative::loadState(int seq, const std::vector<uint8_t> &context, const std::vector<uint8_t> &drafter)
+{
+    if(m_draftCtx&&!context.empty()&&llama_state_seq_set_data_ext(m_draftCtx, context.data(), context.size(), seq,
+        LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)==0)
+        return false;
+    common_speculative_set_state(m_speculative, seq, drafter);
+    return true;
 }
 
 } // namespace arbiterAI

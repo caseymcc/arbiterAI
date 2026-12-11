@@ -230,6 +230,30 @@ TEST_F(TelemetryCollectorTest, AvgTokensPerSecondIgnoresZero)
     EXPECT_DOUBLE_EQ(tc.getAvgTokensPerSecond(), 50.0);
 }
 
+// --- Prompt speed and cache_prompt ---
+
+TEST_F(TelemetryCollectorTest, PromptRateCountsTheProcessedTokens)
+{
+    EXPECT_DOUBLE_EQ(InferenceStats::promptRate(1000, 900, 1000.0), 100.0);
+    EXPECT_DOUBLE_EQ(InferenceStats::promptRate(1000, 0, 500.0), 2000.0);
+    EXPECT_DOUBLE_EQ(InferenceStats::promptRate(1000, 0, 0.0), 0.0);
+}
+
+TEST_F(TelemetryCollectorTest, TheAveragePromptSpeedLeavesOutCacheHits)
+{
+    TelemetryCollector &tc=TelemetryCollector::instance();
+
+    InferenceStats processed=makeStats("model-a", 50.0, 8000, 100, 10.0, 1000.0);
+    processed.promptTokensPerSecond=600.0;
+    tc.recordInference(processed);
+    InferenceStats cached=makeStats("model-a", 50.0, 8100, 100, 10.0, 1000.0);
+    cached.cachedPromptTokens=8000;
+    cached.promptTokensPerSecond=150.0;
+    tc.recordInference(cached);
+
+    EXPECT_DOUBLE_EQ(tc.getSnapshot().avgPromptTokensPerSecond, 600.0);
+}
+
 // --- Snapshot ---
 
 TEST_F(TelemetryCollectorTest, SnapshotContainsHardwareInfo)

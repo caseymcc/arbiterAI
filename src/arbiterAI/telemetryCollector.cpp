@@ -86,7 +86,9 @@ SystemSnapshot TelemetryCollector::getSnapshot() const
     {
         if(stat.timestamp>=cutoff)
         {
-            if(stat.promptTokensPerSecond>0.0)
+            // a request that reused cached cells processes a short rest of its prompt:
+            // its speed is not the model's prompt processing speed
+            if(stat.promptTokensPerSecond>0.0&&stat.cachedPromptTokens==0)
             {
                 promptSum+=stat.promptTokensPerSecond;
                 promptCount++;

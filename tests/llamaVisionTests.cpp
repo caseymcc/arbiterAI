@@ -299,6 +299,7 @@ protected:
         request.max_tokens=16;
         request.temperature=0.0;
         request.messages={imageMessage(prompt, image)};
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 

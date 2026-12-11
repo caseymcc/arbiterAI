@@ -194,7 +194,7 @@ TEST_F(OverviewTest, ModelsTableRowsAndTheirActions)
     EXPECT_EQ(first[4], "131,072");
     EXPECT_EQ(first[5], "0");
     EXPECT_EQ(first[6], "65536");
-    EXPECT_EQ(first[8], "Yes");
+    EXPECT_EQ(first[8], "Pinned");
     EXPECT_NE(models->getRow(0)->getCell(6)->getToolTipText().find("AMD Radeon Graphics: Model 60000 MB | KV 4096 MB"), std::string::npos);
     EXPECT_EQ(rowCells(models, 1)[3], "-");
 
@@ -211,6 +211,27 @@ TEST_F(OverviewTest, ModelsTableRowsAndTheirActions)
     ASSERT_NE(unload, nullptr);
     click(unload);
     EXPECT_EQ(m_data.count("/api/models/gpt-oss-120b/unload", "POST"), 1u);
+}
+
+// a locked model offers Unlock and no Unload; a Loaded one Lock, a Ready one neither
+TEST_F(OverviewTest, ALockedModelOffersUnlockAndNoUnload)
+{
+    nlohmann::json stats=loadFixture("stats.json");
+    start();
+    stats["models"][0]["locked"]=true;
+    overview().updateStats(stats);
+    frames(2);
+
+    gweni::controls::DataTable *models=overview().modelsTable();
+    EXPECT_EQ(rowCells(models, 0)[8], "Pinned, Locked");
+    gweni::controls::Base *actions=models->getRow(0)->getCell(9);
+    EXPECT_EQ(findNamed(actions, "unload"), nullptr);
+    EXPECT_EQ(findNamed(actions, "lock"), nullptr);
+    EXPECT_EQ(findNamed(models->getRow(1)->getCell(9), "lock"), nullptr);
+    gweni::controls::Base *unlock=findNamed(actions, "unlock");
+    ASSERT_NE(unlock, nullptr);
+    click(unlock);
+    EXPECT_EQ(m_data.count("/api/models/gpt-oss-120b/unlock", "POST"), 1u);
 }
 
 TEST_F(OverviewTest, SlotsTableShowsEachSlotOfTheLoadedModels)
@@ -286,7 +307,7 @@ TEST_F(OverviewTest, RecentInferencesAndSwapsNewestFirst)
     gweni::controls::DataTable *inferences=overview().inferencesTable();
     ASSERT_EQ(inferences->rowCount(), 10);
     // the draft acceptance rate of a run that speculated; "-" for one that did not
-    EXPECT_EQ(rowCells(inferences, 0), std::vector<std::string>({"#111", "Cancelled", "gpt-oss-120b", "811.0", "41.1", "1310", "311", "70%", "361ms"}));
+    EXPECT_EQ(rowCells(inferences, 0), std::vector<std::string>({"#111", "Cancelled", "gpt-oss-120b", "811.0", "41.1", "1310", "311", "70%", "361ms", "12.5s", "12.9s"}));
     EXPECT_EQ(rowCells(inferences, 1)[7], "-");
     EXPECT_EQ(rowCells(inferences, 9)[0], "#102");
 

@@ -24,6 +24,8 @@ struct ModelFit {
     int minVramMb=0;
     /// the RAM the weights kept off the GPU take
     int cpuWeightsMb=0;
+    /// the VRAM 1K tokens of context take per slot at the options' KV cache types
+    int vramPer1kContextMb=0;
     std::vector<int> gpuIndices;
 };
 
@@ -34,6 +36,10 @@ struct WeightPlacement {
     int64_t cpuBytes=0;
     /// n_gpu_layers leaves layers (or the output layer) on the CPU
     bool layersOffGpu=false;
+    /// The KV cache bytes one token takes in the layers that have attn_k and
+    /// attn_v tensors (their widths): at f16, and at the options' cache types.
+    double kvBytesPerTokenF16=0.0;
+    double kvBytesPerToken=0.0;
 };
 
 class ModelFitCalculator {
@@ -50,6 +56,9 @@ public:
     /// this model's base context, across all slots (the speculative draft).
     /// \p companionVramPer1kContextMb is its additional KV cost per 1K tokens
     /// per slot. Both are zero for a draft with draft_n_gpu_layers=0.
+    /// context_scaling.vram_per_1k_context_mb is the cost with an f16 KV cache:
+    /// with \p placement's KV widths its KV part takes the options' cache types
+    /// (contextVramPer1k).
     static ModelFit calculateModelFit(
         const ModelInfo &model,
         const ModelVariant &variant,
@@ -63,6 +72,12 @@ public:
     static std::vector<ModelFit> calculateFittableModels(
         const std::vector<ModelInfo> &models,
         const SystemInfo &hw);
+
+    /// The VRAM 1K tokens of context take per slot: \p configuredMb (context_scaling,
+    /// measured with an f16 KV cache) with its KV part, \p placement's KV
+    /// widths at f16, at the options' cache types instead.  When those widths
+    /// take more than \p configuredMb, the figure is not an f16 one: it stays.
+    static int contextVramPer1k(int configuredMb, const std::optional<WeightPlacement> &placement);
 
     /// Sum free VRAM across a set of GPU indices.
     /// For unified memory GPUs, uses gpuAccessibleRamFreeMb when available.

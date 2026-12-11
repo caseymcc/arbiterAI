@@ -6,6 +6,8 @@
 #include <string>
 #include <thread>
 #include <cstring>
+#include <cstdlib>
+#include <algorithm>
 
 #ifdef __linux__
     #include <dlfcn.h>
@@ -56,7 +58,9 @@ typedef enum
     VK_STRUCTURE_TYPE_APPLICATION_INFO=0,
     VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO=1,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2=1000059006,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT=1000237000
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT=1000237000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2=1000059001,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT=1000212000
 } VkStructureType;
 
 typedef enum
@@ -170,6 +174,23 @@ typedef struct VkExtensionProperties {
 } VkExtensionProperties;
 
 typedef void (*VkGetPhysicalDeviceMemoryProperties2Func)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2 *);
+
+typedef struct VkPhysicalDeviceProperties2 {
+    VkStructureType sType;
+    void *pNext;
+    VkPhysicalDeviceProperties properties;
+} VkPhysicalDeviceProperties2;
+
+typedef struct VkPhysicalDevicePCIBusInfoPropertiesEXT {
+    VkStructureType sType;
+    void *pNext;
+    uint32_t pciDomain;
+    uint32_t pciBus;
+    uint32_t pciDevice;
+    uint32_t pciFunction;
+} VkPhysicalDevicePCIBusInfoPropertiesEXT;
+
+typedef void (*VkGetPhysicalDeviceProperties2Func)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
 typedef VkResult (*VkEnumerateDeviceExtensionPropertiesFunc)(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *);
 
 const int NVML_DEVICE_NAME_BUFFER_SIZE=96;
@@ -212,6 +233,68 @@ void HardwareDetector::refresh()
     applyVramOverrides();
 
     m_firstRefreshDone=true;
+}
+
+void HardwareDetector::refreshUntilVramSettles(std::chrono::milliseconds timeout,
+    const std::map<int, int> &atLeastFreeMb)
+{
+    const std::chrono::milliseconds interval(250);
+    const int stableReadsNeeded=4;  // ~1s without a change
+    const int toleranceMb=128;
+
+    auto freeByGpu=[this]()
+    {
+        std::map<int, int> free;
+        for(const GpuInfo &gpu:getGpus())
+            free[gpu.index]=gpu.vramFreeMb;
+        return free;
+    };
+
+    auto start=std::chrono::steady_clock::now();
+    auto deadline=start+timeout;
+
+    refresh();
+    std::map<int, int> first=freeByGpu();
+    std::map<int, int> last=first;
+    int stableReads=0;
+
+    while(std::chrono::steady_clock::now()<deadline)
+    {
+        bool reachedFloor=true;
+        for(const auto &[index, floorMb]:atLeastFreeMb)
+        {
+            auto it=last.find(index);
+            if(it!=last.end()&&it->second<floorMb)
+                reachedFloor=false;
+        }
+        if(reachedFloor&&stableReads>=stableReadsNeeded)
+            break;
+
+        std::this_thread::sleep_for(interval);
+        refresh();
+        std::map<int, int> current=freeByGpu();
+
+        bool changed=false;
+        for(const auto &[index, freeMb]:current)
+        {
+            auto it=last.find(index);
+            if(it==last.end()||std::abs(freeMb-it->second)>toleranceMb)
+                changed=true;
+        }
+        stableReads=changed?0:stableReads+1;
+        last=current;
+    }
+
+    long long waitedMs=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now()-start).count();
+    for(const auto &[index, freeMb]:last)
+    {
+        auto it=first.find(index);
+        if(it!=first.end()&&std::abs(freeMb-it->second)>toleranceMb)
+            spdlog::info("GPU {}: free VRAM settled at {}MB (was {}MB, waited {}ms)", index, freeMb, it->second, waitedMs);
+    }
+    if(std::chrono::steady_clock::now()>=deadline)
+        spdlog::warn("Free VRAM still changing after {}ms; using the latest reading", waitedMs);
 }
 
 SystemInfo HardwareDetector::getSystemInfo() const
@@ -594,6 +677,7 @@ bool HardwareDetector::loadVulkan()
 
     // Vulkan 1.1+ optional symbols for memory budget queries
     m_vkGetPhysicalDeviceMemoryProperties2=dlsym(m_vulkanLib, "vkGetPhysicalDeviceMemoryProperties2");
+    m_vkGetPhysicalDeviceProperties2=dlsym(m_vulkanLib, "vkGetPhysicalDeviceProperties2");
     m_vkEnumerateDeviceExtensionProperties=dlsym(m_vulkanLib, "vkEnumerateDeviceExtensionProperties");
 
     if(!m_vkCreateInstance||!m_vkDestroyInstance||
@@ -628,6 +712,7 @@ void HardwareDetector::unloadVulkan()
     m_vkGetPhysicalDeviceProperties=nullptr;
     m_vkGetPhysicalDeviceMemoryProperties=nullptr;
     m_vkGetPhysicalDeviceMemoryProperties2=nullptr;
+    m_vkGetPhysicalDeviceProperties2=nullptr;
     m_vkEnumerateDeviceExtensionProperties=nullptr;
 #endif
 }
@@ -689,10 +774,95 @@ void HardwareDetector::detectVulkanGpus()
     std::vector<VkPhysicalDevice> devices(deviceCount);
     enumDevices(vkInstance, &deviceCount, devices.data());
 
-    int gpuOffset=static_cast<int>(m_systemInfo.gpus.size());
+    auto hasDeviceExtension=[&enumDeviceExtensions](VkPhysicalDevice device, const char *name)
+    {
+        uint32_t extCount=0;
+        if(!enumDeviceExtensions||enumDeviceExtensions(device, nullptr, &extCount, nullptr)!=VK_SUCCESS||extCount==0)
+            return false;
+        std::vector<VkExtensionProperties> exts(extCount);
+        if(enumDeviceExtensions(device, nullptr, &extCount, exts.data())!=VK_SUCCESS)
+            return false;
+        for(uint32_t e=0; e<extCount; ++e)
+        {
+            if(std::strcmp(exts[e].extensionName, name)==0)
+                return true;
+        }
+        return false;
+    };
+
+    // Number Vulkan-only GPUs in PCI bus order, after the NVML GPUs. The
+    // loader's enumeration order is not stable (it can differ between two
+    // enumerations in one process), and GPU indices are what configs pin
+    // models to, so they must not depend on it.
+    VkGetPhysicalDeviceProperties2Func getProperties2=
+        reinterpret_cast<VkGetPhysicalDeviceProperties2Func>(m_vkGetPhysicalDeviceProperties2);
+
+    struct VulkanCandidate
+    {
+        uint32_t enumIndex=0;
+        bool hasPci=false;
+        uint32_t pci[4]={0, 0, 0, 0};
+        std::string name;
+        uint32_t deviceId=0;
+    };
+    std::vector<VulkanCandidate> candidates;
 
     for(uint32_t i=0; i<deviceCount; ++i)
     {
+        VkPhysicalDeviceProperties props{};
+        getProperties(devices[i], &props);
+
+        if(props.deviceType==VK_PHYSICAL_DEVICE_TYPE_CPU)
+            continue;
+
+        bool alreadyDetected=false;
+        for(const GpuInfo &existing:m_systemInfo.gpus)
+        {
+            if(existing.name==props.deviceName)
+                alreadyDetected=true;
+        }
+        if(alreadyDetected)
+            continue;
+
+        VulkanCandidate candidate;
+        candidate.enumIndex=i;
+        candidate.name=props.deviceName;
+        candidate.deviceId=props.deviceID;
+
+        if(getProperties2&&hasDeviceExtension(devices[i], "VK_EXT_pci_bus_info"))
+        {
+            VkPhysicalDevicePCIBusInfoPropertiesEXT pciInfo{};
+            pciInfo.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+            VkPhysicalDeviceProperties2 props2{};
+            props2.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            props2.pNext=&pciInfo;
+            getProperties2(devices[i], &props2);
+
+            candidate.hasPci=true;
+            candidate.pci[0]=pciInfo.pciDomain;
+            candidate.pci[1]=pciInfo.pciBus;
+            candidate.pci[2]=pciInfo.pciDevice;
+            candidate.pci[3]=pciInfo.pciFunction;
+        }
+        candidates.push_back(candidate);
+    }
+
+    std::stable_sort(candidates.begin(), candidates.end(), [](const VulkanCandidate &a, const VulkanCandidate &b)
+    {
+        if(a.hasPci!=b.hasPci)
+            return a.hasPci;
+        if(a.hasPci&&!std::equal(a.pci, a.pci+4, b.pci))
+            return std::lexicographical_compare(a.pci, a.pci+4, b.pci, b.pci+4);
+        if(a.name!=b.name)
+            return a.name<b.name;
+        return a.deviceId<b.deviceId;
+    });
+
+    int gpuOffset=static_cast<int>(m_systemInfo.gpus.size());
+
+    for(size_t rank=0; rank<candidates.size(); ++rank)
+    {
+        uint32_t i=candidates[rank].enumIndex;
         VkPhysicalDeviceProperties props{};
         getProperties(devices[i], &props);
 
@@ -743,7 +913,7 @@ void HardwareDetector::detectVulkanGpus()
 
         bool isIntegrated=(props.deviceType==VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
         GpuInfo gpu;
-        gpu.index=gpuOffset+static_cast<int>(i);
+        gpu.index=gpuOffset+static_cast<int>(rank);
         gpu.name=props.deviceName;
         gpu.backend=GpuBackend::Vulkan;
         gpu.unifiedMemory=isIntegrated;

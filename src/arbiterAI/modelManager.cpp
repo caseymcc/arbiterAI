@@ -581,6 +581,11 @@ bool ModelManager::parseModelInfo(const nlohmann::json &modelJson, ModelInfo &in
         info.sdOptions=modelJson["sd_options"];
     }
 
+    if(modelJson.contains("onnx_options")&&modelJson["onnx_options"].is_object())
+    {
+        info.onnxOptions=modelJson["onnx_options"];
+    }
+
     if(modelJson.contains("sherpa_options")&&modelJson["sherpa_options"].is_object())
     {
         info.sherpaOptions=modelJson["sherpa_options"];
@@ -848,6 +853,19 @@ void ModelManager::mergeModelInfo(ModelInfo &existing, const ModelInfo &source, 
         existing.sdOptions=source.sdOptions;
     if(sourceJson.contains("sherpa_options"))
         existing.sherpaOptions=source.sherpaOptions;
+    if(sourceJson.contains("onnx_options"))
+        existing.onnxOptions=source.onnxOptions;
+    if(sourceJson.contains("runtime_options"))
+        existing.runtimeOptions=source.runtimeOptions;
+    if(sourceJson.contains("backend_priority"))
+        existing.backendPriority=source.backendPriority;
+    if(sourceJson.contains("disabled_backends"))
+        existing.disabledBackends=source.disabledBackends;
+    if(sourceJson.contains("compatibility"))
+    {
+        existing.minClientVersion=source.minClientVersion;
+        existing.maxClientVersion=source.maxClientVersion;
+    }
 }
 
 bool ModelManager::addModelFromJson(const nlohmann::json &modelJson, std::string &error)
@@ -1246,6 +1264,8 @@ nlohmann::json ModelManager::modelInfoToJson(const ModelInfo &info)
         j["sd_options"]=info.sdOptions;
     if(info.sherpaOptions.is_object()&&!info.sherpaOptions.empty())
         j["sherpa_options"]=info.sherpaOptions;
+    if(info.onnxOptions.is_object()&&!info.onnxOptions.empty())
+        j["onnx_options"]=info.onnxOptions;
 
     return j;
 }

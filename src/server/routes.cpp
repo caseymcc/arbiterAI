@@ -1,5 +1,7 @@
 #include "routes.h"
+#include "dashboard.h"
 #include "dashboardAssets.h"
+#include "dashboardConfig.h"
 #include "logBuffer.h"
 #include "updateRoutes.h"
 #include "chatRequest.h"
@@ -12,6 +14,8 @@
 #include "arbiterAI/telemetryCollector.h"
 #include "arbiterAI/storageManager.h"
 #include "arbiterAI/inferenceScheduler.h"
+#include "arbiterAI/computeGate.h"
+#include "arbiterAI/huggingFace.h"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -21,7 +25,9 @@
 #include <random>
 #include <sstream>
 #include <iomanip>
+#include <cmath>
 #include <mutex>
+#include <thread>
 
 namespace arbiterAI
 {
@@ -722,6 +728,16 @@ nlohmann::json errorJson(const std::string &message, const std::string &type="se
     return {{"error", err}};
 }
 
+/// A request a locked model blocked: 409, model_locked, and the models that
+/// can serve it now in error.available_models
+void respondModelLocked(httplib::Response &res, const std::string &message)
+{
+    nlohmann::json body=errorJson(message, "invalid_request_error", "model", "model_locked");
+    body["error"]["available_models"]=ModelRuntime::instance().getAvailableModels();
+    res.status=409;
+    res.set_content(body.dump(), "application/json");
+}
+
 std::string gpuBackendToString(GpuBackend backend)
 {
     switch(backend)
@@ -818,6 +834,7 @@ std::string modelStateToString(ModelState state)
         case ModelState::Ready:       return "Ready";
         case ModelState::Loaded:      return "Loaded";
         case ModelState::Unloading:   return "Unloading";
+        case ModelState::Loading:     return "Loading";
         default:                      return "Unknown";
     }
 }
@@ -841,9 +858,25 @@ nlohmann::json loadedModelToJson(const LoadedModel &m)
         {"max_context_size", m.maxContextSize},
         {"gpu_indices", gpuIndices},
         {"pinned", m.pinned},
+        {"locked", m.locked},
         {"graph_splits", m.graphSplits},
         {"cpu_mapped_buffer_mb", m.cpuMappedBufferMb}
     };
+
+    if(!m.provider.empty())
+    {
+        j["provider"]=m.provider;
+    }
+    if(!m.mode.empty())
+    {
+        j["mode"]=m.mode;
+    }
+    if(m.providerManaged)
+    {
+        // Held in the provider's own cache: no VRAM figures, and it cannot be
+        // unloaded through the model-management endpoints.
+        j["provider_managed"]=true;
+    }
 
     if(!m.perGpuVramMb.empty())
     {
@@ -920,6 +953,7 @@ nlohmann::json inferenceStatsToJson(const InferenceStats &s)
         {"prompt_tokens_per_second", s.promptTokensPerSecond},
         {"generation_tokens_per_second", s.generationTokensPerSecond},
         {"prompt_tokens", s.promptTokens},
+        {"cached_prompt_tokens", s.cachedPromptTokens},
         {"completion_tokens", s.completionTokens},
         {"latency_ms", s.latencyMs},
         {"total_time_ms", s.totalTimeMs},
@@ -940,15 +974,17 @@ nlohmann::json inferenceStatsToJson(const InferenceStats &s)
     };
 }
 
-/// llama-server's timings object of a finished job of a local model; draft_n
+/// llama-server's timings object of a finished job of a local model: prompt_n
+/// the prompt tokens processed, cache_n those cache_prompt reused; draft_n
 /// and draft_n_accepted when it speculated
 nlohmann::json jobTimingsJson(const InferenceJob &job)
 {
     const int predicted=job.completionTokens.load();
     nlohmann::json j={
-        {"prompt_n", job.promptTokens},
+        {"cache_n", job.cachedPromptTokens},
+        {"prompt_n", job.promptTokens-job.cachedPromptTokens},
         {"prompt_ms", job.promptTimeMs},
-        {"prompt_per_second", job.promptTimeMs>0.0?job.promptTokens/(job.promptTimeMs/1000.0):0.0},
+        {"prompt_per_second", InferenceStats::promptRate(job.promptTokens, job.cachedPromptTokens, job.promptTimeMs)},
         {"predicted_n", predicted},
         {"predicted_ms", job.generationTimeMs},
         {"predicted_per_second", job.generationTimeMs>0.0?predicted/(job.generationTimeMs/1000.0):0.0}
@@ -1010,6 +1046,7 @@ std::string errorCodeToString(ErrorCode code)
         case ErrorCode::ApiKeyNotFound:      return "api_key_not_found";
         case ErrorCode::ServerOverloaded:    return "server_overloaded";
         case ErrorCode::Cancelled:           return "cancelled";
+        case ErrorCode::ModelLocked:         return "model_locked";
         default:                             return "unknown_error";
     }
 }
@@ -1539,8 +1576,11 @@ void registerRoutes(httplib::Server &server)
     server.Post(R"(/api/models/([^/]+)/unload)", handleUnloadModel);
     server.Post(R"(/api/models/([^/]+)/pin)", handlePinModel);
     server.Post(R"(/api/models/([^/]+)/unpin)", handleUnpinModel);
+    server.Post(R"(/api/models/([^/]+)/lock)", handleLockModel);
+    server.Post(R"(/api/models/([^/]+)/unlock)", handleUnlockModel);
     server.Post(R"(/api/models/([^/]+)/download)", handleDownloadModel);
     server.Get(R"(/api/models/([^/]+)/download)", handleGetDownloadStatus);
+    server.Delete(R"(/api/models/([^/]+)/download)", handleCancelDownload);
     server.Get(R"(/api/models/([^/]+)/lora)", handleGetLora);
     server.Post(R"(/api/models/([^/]+)/lora)", handleSetLora);
 
@@ -1549,6 +1589,10 @@ void registerRoutes(httplib::Server &server)
     server.Put("/api/models/config", handleUpdateModelConfig);
     server.Get(R"(/api/models/config/([^/]+))", handleGetModelConfig);
     server.Delete(R"(/api/models/config/([^/]+))", handleDeleteModelConfig);
+
+    // Add models from Hugging Face
+    server.Get("/api/huggingface/inspect", handleInspectHuggingFace);
+    server.Post("/api/huggingface/add", handleAddHuggingFace);
 
     // Telemetry
     server.Get("/api/stats", handleGetStats);
@@ -1585,6 +1629,11 @@ void registerRoutes(httplib::Server &server)
     // Dashboard
     registerDashboardRoutes(server);
 
+    // The HTML pages the web dashboard replaced, kept for what it lacks so far
+    server.Get("/dashboard/classic", [](const httplib::Request &, httplib::Response &res) { res.set_content(DASHBOARD_HTML, "text/html"); });
+    server.Get("/dashboard/classic/config", [](const httplib::Request &, httplib::Response &res) { res.set_content(DASHBOARD_CONFIG_HTML, "text/html"); });
+    server.Get("/dashboard/classic/storage", [](const httplib::Request &, httplib::Response &res) { res.set_content(DASHBOARD_STORAGE_HTML, "text/html"); });
+
     spdlog::info("Registered all HTTP routes");
 }
 
@@ -1610,6 +1659,9 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
     try
     {
         arbiterRequest.model=requestJson.at("model");
+        spdlog::info("Chat completion from {} ({}): model='{}' stream={}",
+            req.remote_addr, req.get_header_value("User-Agent"), arbiterRequest.model,
+            requestJson.value("stream", false));
 
         // Parse "model:variant" syntax (e.g. "Qwen3.5-27B:Q4_K_M")
         // Strip the variant from the model name so the core API gets the bare
@@ -1775,6 +1827,16 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
         return;
     }
 
+    // Reject unknown models before streaming starts; once SSE headers are sent
+    // the client only sees a bare finish_reason "error" with no explanation.
+    if(!ModelManager::instance().getModelInfo(arbiterRequest.model))
+    {
+        spdlog::warn("Chat completion for unknown model '{}'", arbiterRequest.model);
+        res.status=404;
+        res.set_content(errorJson("Model '"+arbiterRequest.model+"' not found", "invalid_request_error", "model", "model_not_found").dump(), "application/json");
+        return;
+    }
+
     bool stream=requestJson.value("stream", false);
     std::string requestId=generateId("chatcmpl-");
     auto created=std::time(nullptr);
@@ -1792,9 +1854,32 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
 
     if(stream)
     {
+        // Submit before the event stream commits to a 200, so a request a
+        // locked model refuses gets its HTTP status
+        std::shared_ptr<InferenceJob> streamJob;
+        if(useScheduler)
+        {
+            streamJob=InferenceScheduler::instance().submit(arbiterRequest, true);
+            // the load happens before the job leaves tokenizing: wait at most
+            // that long, so the stream's first token is not held back
+            const std::chrono::steady_clock::time_point until=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+            while(!streamJob->complete.load()&&std::chrono::steady_clock::now()<until)
+            {
+                const InferenceStage stage=streamJob->stage.load();
+                if(stage!=InferenceStage::Queued&&stage!=InferenceStage::Tokenizing)
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            if(streamJob->complete.load()&&streamJob->result==ErrorCode::ModelLocked)
+            {
+                respondModelLocked(res, streamJob->errorDetail);
+                return;
+            }
+        }
+
         res.set_chunked_content_provider(
             "text/event-stream",
-            [arbiterRequest, requestId, created, includeUsage, responseModelId, harmonyMode, useScheduler](size_t, httplib::DataSink &sink)
+            [arbiterRequest, requestId, created, includeUsage, responseModelId, harmonyMode, useScheduler, streamJob](size_t, httplib::DataSink &sink)
             {
                 // Send initial chunk with role
                 nlohmann::json roleChunk={
@@ -1822,8 +1907,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
 
                 if(useScheduler)
                 {
-                    // Submit to the inference scheduler pipeline
-                    auto job=InferenceScheduler::instance().submit(arbiterRequest, true);
+                    std::shared_ptr<InferenceJob> job=streamJob;
 
                     // Read tokens from the channel, sending keepalive while queued
                     while(true)
@@ -1842,7 +1926,11 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                             // Timeout — send keepalive based on current stage
                             InferenceStage stage=job->stage.load();
                             std::string comment;
-                            if(stage==InferenceStage::Queued||stage==InferenceStage::Tokenizing)
+                            if(ComputeGate::instance().isClosed())
+                            {
+                                comment=": status: paused - "+ComputeGate::instance().reason()+"\n\n";
+                            }
+                            else if(stage==InferenceStage::Queued||stage==InferenceStage::Tokenizing)
                             {
                                 comment=": status: tokenizing prompt\n\n";
                             }
@@ -2083,6 +2171,12 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
             });
         }
 
+        if(job->complete.load()&&job->result==ErrorCode::ModelLocked)
+        {
+            respondModelLocked(res, job->errorDetail);
+            return;
+        }
+
         if(job->complete.load()&&job->result!=ErrorCode::Success)
         {
             ErrorCode err=job->result;
@@ -2297,6 +2391,11 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                 status=503;
                 errType="server_error";
             }
+            else if(err==ErrorCode::ModelLocked)
+            {
+                respondModelLocked(res, ModelRuntime::instance().getLastLoadError().summary);
+                return;
+            }
 
             res.status=status;
             res.set_content(errorJson("Completion failed: "+errCode, errType, "", errCode).dump(), "application/json");
@@ -2431,7 +2530,8 @@ void handleListModelsV1(const httplib::Request &, httplib::Response &res)
             {"permission", nlohmann::json::array()},
             {"context_length", contextLength},
             {"max_completion_tokens", info.maxOutputTokens},
-            {"input_modalities", modelInputModalities(info)}
+            {"input_modalities", modelInputModalities(info)},
+            {"capabilities", {{"vision", info.supportsImageInput()}}}
         };
         data.push_back(modelObj);
 
@@ -2507,7 +2607,8 @@ void handleGetModelV1(const httplib::Request &req, httplib::Response &res)
         {"permission", nlohmann::json::array()},
         {"context_length", contextLength},
         {"max_completion_tokens", info.maxOutputTokens},
-        {"input_modalities", modelInputModalities(info)}
+        {"input_modalities", modelInputModalities(info)},
+        {"capabilities", {{"vision", info.supportsImageInput()}}}
     };
 
     res.set_content(response.dump(), "application/json");
@@ -3032,6 +3133,21 @@ void handleImageGenerations(const httplib::Request &req, httplib::Response &res)
 
 // ========== Health ==========
 
+nlohmann::json computeGateToJson()
+{
+    ComputeGate &gate=ComputeGate::instance();
+    if(!gate.isClosed())
+        return {{"paused", false}};
+
+    std::chrono::system_clock::time_point since=gate.closedSince();
+    return {
+        {"paused", true},
+        {"reason", gate.reason()},
+        {"since", std::chrono::duration_cast<std::chrono::seconds>(since.time_since_epoch()).count()},
+        {"paused_seconds", std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now()-since).count()}
+    };
+}
+
 void handleHealth(const httplib::Request &, httplib::Response &res)
 {
     auto ver=arbiterAI::getVersion();
@@ -3039,6 +3155,13 @@ void handleHealth(const httplib::Request &, httplib::Response &res)
         {"status", "ok"},
         {"version", ver.toString()}
     };
+
+    nlohmann::json compute=computeGateToJson();
+    if(compute["paused"].get<bool>())
+    {
+        compute.erase("paused");
+        response["compute_paused"]=compute;
+    }
     res.set_content(response.dump(), "application/json");
 }
 
@@ -3052,6 +3175,8 @@ void handleGetVersion(const httplib::Request &, httplib::Response &res)
         {"major", ver.major},
         {"minor", ver.minor},
         {"patch", ver.patch},
+        {"build", ver.build},
+        {"buildTime", ver.buildTime},
         {"llamaCppBuild", ver.llamaCppBuild}
     };
     res.set_content(j.dump(), "application/json");
@@ -3355,6 +3480,8 @@ nlohmann::json loadedModelsSnapshot()
     {
         if(m.state != ModelState::Loaded && m.state != ModelState::Ready)
             continue;
+        if(m.providerManaged)
+            continue;
 
         models.push_back({
             {"model", m.modelName},
@@ -3362,7 +3489,8 @@ nlohmann::json loadedModelsSnapshot()
             {"context", m.contextSize},
             {"runtime_options", runtimeOptionsToJson(m.activeOptions)},
             {"devices", m.gpuIndices},
-            {"pinned", m.pinned}
+            {"pinned", m.pinned},
+            {"locked", m.locked}
         });
     }
     return models;
@@ -3377,6 +3505,7 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
         int contextSize=0;
         RuntimeOptions optionsOverride;
         std::vector<int> targetDevices;
+        std::optional<bool> locked;
 
         // Accept parameters from query string
         if(req.has_param("variant"))
@@ -3406,6 +3535,8 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
                         return;
                     }
                 }
+                if(body.contains("locked")&&body["locked"].is_boolean())
+                    locked=body["locked"].get<bool>();
                 if(body.contains("devices")&&body["devices"].is_array())
                 {
                     for(const auto &d:body["devices"])
@@ -3423,7 +3554,21 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
 
         spdlog::info("Load request: model='{}' variant='{}' context={} devices={}", modelName, variant, contextSize, targetDevices.size());
 
+        // a load call that names the lock is the explicit one that may reload a
+        // locked model; a failed one leaves the lock as it was
+        bool wasLocked=false;
+        if(locked.has_value())
+        {
+            std::optional<LoadedModel> before=ModelRuntime::instance().getModelState(modelName);
+            wasLocked=before.has_value()&&before->locked;
+            if(wasLocked)
+                ArbiterAI::instance().unlockModel(modelName);
+        }
+
         ErrorCode err=ArbiterAI::instance().loadModel(modelName, variant, contextSize, &optionsOverride, targetDevices);
+
+        if(locked.has_value()&&(err==ErrorCode::Success?locked.value():wasLocked))
+            ArbiterAI::instance().lockModel(modelName);
 
         if(err==ErrorCode::Success)
         {
@@ -3435,6 +3580,7 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
             {
                 response["context_size"]=state->contextSize;
                 response["max_context_size"]=state->maxContextSize;
+                response["locked"]=state->locked;
 
                 nlohmann::json activeOpts=runtimeOptionsToJson(state->activeOptions);
                 if(!activeOpts.empty())
@@ -3503,6 +3649,10 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
                 case ErrorCode::UnsupportedProvider:
                     reason="The provider for model '"+modelName+"' is not supported or not enabled in this build.";
                     break;
+                case ErrorCode::ServerOverloaded:
+                case ErrorCode::ModelLocked:
+                    reason=ModelRuntime::instance().getLastLoadError().summary;
+                    break;
                 default:
                     reason="Unexpected error loading model '"+modelName+"': "+errCode;
                     break;
@@ -3550,7 +3700,10 @@ void handleLoadModel(const httplib::Request &req, httplib::Response &res)
                     {"details", details}
                 }}
             };
-            res.status=400;
+            // Busy or locked: the request is valid, the model just can't be (re)loaded now.
+            if(err==ErrorCode::ModelLocked)
+                body["error"]["available_models"]=ModelRuntime::instance().getAvailableModels();
+            res.status=(err==ErrorCode::ServerOverloaded||err==ErrorCode::ModelLocked)?409:400;
             res.set_content(body.dump(), "application/json");
         }
     }
@@ -3623,6 +3776,12 @@ void handleUnloadModel(const httplib::Request &req, httplib::Response &res)
     {
         res.set_content(nlohmann::json{{"status", "unloaded"}, {"model", modelName}}.dump(), "application/json");
     }
+    else if(err==ErrorCode::ModelLocked)
+    {
+        res.status=409;
+        res.set_content(errorJson("Model '"+modelName+"' is locked; unlock it to unload it", "invalid_request_error", "model",
+            errorCodeToString(err)).dump(), "application/json");
+    }
     else
     {
         res.status=400;
@@ -3647,6 +3806,44 @@ void handlePinModel(const httplib::Request &req, httplib::Response &res)
     }
 }
 
+void handleLockModel(const httplib::Request &req, httplib::Response &res)
+{
+    std::string modelName=req.matches[1];
+
+    ErrorCode err=ArbiterAI::instance().lockModel(modelName);
+
+    if(err==ErrorCode::Success)
+    {
+        res.set_content(nlohmann::json{{"status", "locked"}, {"model", modelName}}.dump(), "application/json");
+    }
+    else
+    {
+        res.status=(err==ErrorCode::ModelNotFound)?404:400;
+        std::string message=(err==ErrorCode::ModelNotLoaded)
+            ?"Model '"+modelName+"' is not loaded; load it before locking it"
+            :"Failed to lock model: "+errorCodeToString(err);
+        res.set_content(errorJson(message, "invalid_request_error", "model", errorCodeToString(err)).dump(), "application/json");
+    }
+}
+
+void handleUnlockModel(const httplib::Request &req, httplib::Response &res)
+{
+    std::string modelName=req.matches[1];
+
+    ErrorCode err=ArbiterAI::instance().unlockModel(modelName);
+
+    if(err==ErrorCode::Success)
+    {
+        res.set_content(nlohmann::json{{"status", "unlocked"}, {"model", modelName}}.dump(), "application/json");
+    }
+    else
+    {
+        res.status=(err==ErrorCode::ModelNotFound)?404:400;
+        res.set_content(errorJson("Failed to unlock model: "+errorCodeToString(err), "invalid_request_error", "model",
+            errorCodeToString(err)).dump(), "application/json");
+    }
+}
+
 void handleUnpinModel(const httplib::Request &req, httplib::Response &res)
 {
     std::string modelName=req.matches[1];
@@ -3664,13 +3861,58 @@ void handleUnpinModel(const httplib::Request &req, httplib::Response &res)
     }
 }
 
+void handleCancelDownload(const httplib::Request &req, httplib::Response &res)
+{
+    std::string modelName=req.matches[1];
+
+    ErrorCode err=ArbiterAI::instance().cancelDownload(modelName);
+
+    if(err==ErrorCode::Success)
+    {
+        res.set_content(nlohmann::json{{"status", "cancelled"}, {"model", modelName}}.dump(),
+            "application/json");
+    }
+    else if(err==ErrorCode::ModelNotFound)
+    {
+        res.status=404;
+        res.set_content(errorJson("No active download for model '"+modelName+"'",
+            "not_found_error", "model", "no_active_download").dump(), "application/json");
+    }
+    else
+    {
+        res.status=400;
+        res.set_content(errorJson("Failed to cancel download: "+errorCodeToString(err),
+            "invalid_request_error", "model", errorCodeToString(err)).dump(), "application/json");
+    }
+}
+
 void handleDownloadModel(const httplib::Request &req, httplib::Response &res)
 {
     std::string modelName=req.matches[1];
 
+    // Variant may come as ?variant=... or in a JSON body; accept both so a
+    // body-style request doesn't silently download the auto-selected variant.
     std::string variant;
     if(req.has_param("variant"))
+    {
         variant=req.get_param_value("variant");
+    }
+    else if(!req.body.empty())
+    {
+        try
+        {
+            nlohmann::json body=nlohmann::json::parse(req.body);
+            if(body.is_object()&&body.contains("variant")&&body["variant"].is_string())
+                variant=body["variant"].get<std::string>();
+        }
+        catch(const std::exception &)
+        {
+            res.status=400;
+            res.set_content(errorJson("Invalid JSON body", "invalid_request_error", "", "invalid_json").dump(),
+                "application/json");
+            return;
+        }
+    }
 
     ErrorCode err=ArbiterAI::instance().downloadModel(modelName, variant);
 
@@ -3830,6 +4072,194 @@ void handleAddModelConfig(const httplib::Request &req, httplib::Response &res)
     res.set_content(nlohmann::json{{"added", added}}.dump(), "application/json");
 }
 
+// ========== Hugging Face ==========
+
+namespace
+{
+
+int sizeMb(int64_t bytes)
+{
+    return static_cast<int>((bytes+1024*1024-1)/(1024*1024));
+}
+
+/// The projector to offer by default: F16, then BF16, then Q8_0, else the first.
+std::string defaultProjector(const huggingface::RepoInfo &info)
+{
+    for(const char *preferred:{"F16", "BF16", "Q8_0"})
+    {
+        for(const huggingface::RepoFile &file:info.projectors)
+        {
+            if(huggingface::quantizationFromPath(file.path)==preferred)
+                return file.path;
+        }
+    }
+    return info.projectors.empty()?"":info.projectors.front().path;
+}
+
+void sendInspectError(httplib::Response &res, ErrorCode code, const std::string &message)
+{
+    res.status=(code==ErrorCode::NetworkError)?502:400;
+    res.set_content(errorJson(message, "invalid_request_error").dump(), "application/json");
+}
+
+} // namespace
+
+void handleInspectHuggingFace(const httplib::Request &req, httplib::Response &res)
+{
+    std::string reference=req.has_param("repo")?req.get_param_value("repo"):"";
+
+    huggingface::RepoInfo info;
+    std::string error;
+    ErrorCode code=huggingface::inspectRepo(reference, info, error);
+    if(code!=ErrorCode::Success)
+    {
+        sendInspectError(res, code, error);
+        return;
+    }
+
+    std::string projector=defaultProjector(info);
+
+    nlohmann::json variants=nlohmann::json::array();
+    for(const huggingface::GgufVariant &variant:info.variants)
+    {
+        variants.push_back({
+            {"quantization", variant.quantization},
+            {"size_mb", sizeMb(variant.totalBytes())},
+            {"files", variant.files.size()},
+            {"min_vram_mb", {
+                {"f16", huggingface::minimumVramMb(info, variant, projector, "f16")},
+                {"q8_0", huggingface::minimumVramMb(info, variant, projector, "q8_0")},
+                {"q4_0", huggingface::minimumVramMb(info, variant, projector, "q4_0")}
+            }}
+        });
+    }
+
+    nlohmann::json projectors=nlohmann::json::array();
+    for(const huggingface::RepoFile &file:info.projectors)
+        projectors.push_back({{"path", file.path}, {"size_mb", sizeMb(file.sizeBytes)}});
+
+    auto kvPer1k=[&info](double bytesPerElement)
+    {
+        return static_cast<int>(std::ceil(info.gguf.kvBytesPerToken(bytesPerElement)*1024/(1024.0*1024.0)));
+    };
+
+    nlohmann::json response={
+        {"repo", info.repo},
+        {"revision", info.revision},
+        {"gated", info.gated},
+        {"token_configured", !huggingface::accessToken().empty()},
+        {"architecture", info.architecture},
+        {"context_length", info.contextLength},
+        {"parameter_count", info.parameterCount},
+        {"suggested_name", info.suggestedName},
+        {"name_taken", ModelManager::instance().getModelInfo(info.suggestedName).has_value()},
+        {"kv_mb_per_1k", {{"f16", kvPer1k(2.0)}, {"q8_0", kvPer1k(34.0/32.0)}, {"q4_0", kvPer1k(18.0/32.0)}}},
+        {"variants", variants},
+        {"projectors", projectors},
+        {"default_projector", projector},
+        {"persisted", ModelManager::instance().hasInjectedConfigDir()||!g_overridePath.empty()}
+    };
+    res.set_content(response.dump(), "application/json");
+}
+
+void handleAddHuggingFace(const httplib::Request &req, httplib::Response &res)
+{
+    nlohmann::json body=nlohmann::json::parse(req.body, nullptr, false);
+    if(!body.is_object())
+    {
+        res.status=400;
+        res.set_content(errorJson("Invalid JSON body", "invalid_request_error").dump(), "application/json");
+        return;
+    }
+
+    huggingface::AddRequest request;
+    request.modelName=body.value("model", "");
+    request.projector=body.value("projector", "");
+    request.kvCacheType=body.value("kv_cache_type", "f16");
+    request.defaultContext=body.value("default_context", 0);
+    if(body.contains("quantizations")&&body["quantizations"].is_array())
+    {
+        for(const nlohmann::json &q:body["quantizations"])
+        {
+            if(q.is_string())
+                request.quantizations.push_back(q.get<std::string>());
+        }
+    }
+    bool replace=body.value("replace", false);
+    bool download=body.value("download", false);
+
+    // Re-read the repo here rather than trusting a file list from the page.
+    huggingface::RepoInfo info;
+    std::string error;
+    ErrorCode code=huggingface::inspectRepo(body.value("repo", ""), info, error);
+    if(code!=ErrorCode::Success)
+    {
+        sendInspectError(res, code, error);
+        return;
+    }
+
+    nlohmann::json modelJson;
+    if(!huggingface::buildModelConfig(info, request, modelJson, error))
+    {
+        res.status=400;
+        res.set_content(errorJson(error, "invalid_request_error").dump(), "application/json");
+        return;
+    }
+
+    ModelManager &mm=ModelManager::instance();
+    std::string name=modelJson["model"].get<std::string>();
+    bool exists=mm.getModelInfo(name).has_value();
+    if(exists&&!replace)
+    {
+        res.status=409;
+        res.set_content(errorJson("A model named '"+name+"' already exists. Choose another name or replace it.",
+            "invalid_request_error").dump(), "application/json");
+        return;
+    }
+
+    bool ok=exists?mm.updateModelFromJson(modelJson, error):mm.addModelFromJson(modelJson, error);
+    if(!ok)
+    {
+        res.status=400;
+        res.set_content(errorJson("The generated config was rejected: "+error, "invalid_request_error").dump(), "application/json");
+        return;
+    }
+    if(!g_overridePath.empty())
+        mm.saveOverrides(g_overridePath);
+
+    spdlog::info("[huggingface] {} model '{}' from {} ({} variant(s))", exists?"replaced":"added", name, info.repo,
+        request.quantizations.size());
+
+    nlohmann::json downloads=nlohmann::json::array();
+    if(download)
+    {
+        // A model downloads one variant at a time; the rest queue behind it.
+        bool started=false;
+        for(const std::string &quantization:request.quantizations)
+        {
+            ErrorCode dl=ArbiterAI::instance().downloadModel(name, quantization);
+            std::string status;
+            if(dl==ErrorCode::ModelDownloading)
+                status=started?"queued":"started";
+            else if(dl==ErrorCode::Success)
+                status="already_downloaded";
+            else
+                status=errorCodeToString(dl);
+            started|=(dl==ErrorCode::ModelDownloading);
+            downloads.push_back({{"variant", quantization}, {"status", status}});
+        }
+    }
+
+    res.status=exists?200:201;
+    res.set_content(nlohmann::json{
+        {"model", name},
+        {"replaced", exists},
+        {"persisted", mm.hasInjectedConfigDir()||!g_overridePath.empty()},
+        {"downloads", downloads},
+        {"config", modelJson}
+    }.dump(), "application/json");
+}
+
 void handleUpdateModelConfig(const httplib::Request &req, httplib::Response &res)
 {
     nlohmann::json requestJson;
@@ -3918,6 +4348,13 @@ void handleDeleteModelConfig(const httplib::Request &req, httplib::Response &res
 
     // Unload from ModelRuntime if loaded
     std::optional<LoadedModel> state=ModelRuntime::instance().getModelState(modelName);
+    if(state.has_value()&&state->locked)
+    {
+        res.status=409;
+        res.set_content(errorJson("Model '"+modelName+"' is locked; unlock it to remove its config", "invalid_request_error",
+            "model", "model_locked").dump(), "application/json");
+        return;
+    }
     if(state.has_value()&&state->state!=ModelState::Unloaded)
     {
         ArbiterAI::instance().unloadModel(modelName);
@@ -3959,6 +4396,7 @@ void handleGetStats(const httplib::Request &, httplib::Response &res)
         {"avg_prompt_tokens_per_second", snapshot.avgPromptTokensPerSecond},
         {"avg_generation_tokens_per_second", snapshot.avgGenerationTokensPerSecond},
         {"active_requests", snapshot.activeRequests},
+        {"compute", computeGateToJson()},
         {"modality", {
             {"requests_by_modality", snapshot.requestsByModality},
             {"images_generated", snapshot.imagesGenerated},
@@ -4359,6 +4797,13 @@ void handleDeleteModelFiles(const httplib::Request &req, httplib::Response &res)
     {
         if(variant.empty()||state->variant==variant)
         {
+            if(state->locked)
+            {
+                res.status=409;
+                res.set_content(errorJson("Model '"+modelName+"' is locked; unlock it to delete its files",
+                    "invalid_request_error", "model", "model_locked").dump(), "application/json");
+                return;
+            }
             ArbiterAI::instance().unloadModel(modelName);
         }
     }

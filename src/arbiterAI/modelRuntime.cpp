@@ -23,6 +23,16 @@
 namespace arbiterAI
 {
 
+/// The context checkpoints \p options ask a slot engine for.
+static CheckpointConfig checkpointConfig(const RuntimeOptions &options)
+{
+    CheckpointConfig config;
+    config.maxPerSlot=options.ctxCheckpoints.value_or(config.maxPerSlot);
+    config.minStep=options.checkpointMinStep.value_or(config.minStep);
+    config.swaFull=options.swaFull.value_or(llama_context_default_params().swa_full);
+    return config;
+}
+
 /// Re-resolves the live options (the registry's RuntimeOptionApply::Live) on
 /// a model that is already loaded: the model config merged with this load
 /// call's override.  Load-time options keep the values the model loaded with.
@@ -41,6 +51,7 @@ static void refreshInferenceOptions(const std::string &model, LoadedModel &entry
     if(runtimeOptionsToJson(updated)!=runtimeOptionsToJson(entry.activeOptions))
         spdlog::info("Model '{}': runtime_options are now {}", model, runtimeOptionsToJson(updated).dump());
     entry.activeOptions=updated;
+    entry.requestedOptions.takeLiveOptions(optionsOverride);
 }
 
 /// llama.cpp names each tensor a buffer override moved at debug level
@@ -75,6 +86,8 @@ void ModelRuntime::reset()
     std::lock_guard<std::mutex> lock(rt.m_mutex);
 
     rt.m_downloadThreads.clear();
+    rt.m_queuedDownloads.clear();
+    rt.m_activeVariantDownloads.clear();
     rt.m_activeDownloadCount=0;
     rt.m_maxConcurrentDownloads=2;
     rt.m_shuttingDown=false;
@@ -86,6 +99,7 @@ void ModelRuntime::reset()
     }
 
     rt.m_models.clear();
+    rt.m_vramReturnsUntil={};
     rt.m_activeInference.clear();
     while(!rt.m_pendingSwaps.empty())
     {
@@ -404,6 +418,37 @@ std::string ModelRuntime::getModelsDir() const
     return m_modelsDir;
 }
 
+bool ModelRuntime::loadRequestDiffers(const LoadedModel &entry, const std::string &variant, int contextSize,
+    const RuntimeOptions &optionsOverride, const std::vector<int> &targetDevices, bool applyToLoaded)
+{
+    if(!variant.empty()&&variant!=entry.variant)
+        return true;
+    // Compared with both the last request and the result, so a request the
+    // fit calculator clamped does not reload again on every repeat.
+    if(contextSize>0&&contextSize!=entry.requestedContextSize&&contextSize!=entry.contextSize)
+        return true;
+    // An empty override asks for the config's options only from an explicit
+    // load; before an inference it just means "as loaded". Live options are
+    // applied by refreshInferenceOptions, so they never need a reload.
+    if(applyToLoaded||!runtimeOptionsToJson(optionsOverride).empty())
+    {
+        RuntimeOptions requested=optionsOverride;
+        requested.takeLiveOptions(entry.requestedOptions);
+        if(runtimeOptionsToJson(requested)!=runtimeOptionsToJson(entry.requestedOptions))
+            return true;
+    }
+    if(!targetDevices.empty())
+    {
+        std::vector<int> requested=targetDevices;
+        std::vector<int> current=entry.gpuIndices;
+        std::sort(requested.begin(), requested.end());
+        std::sort(current.begin(), current.end());
+        if(requested!=current)
+            return true;
+    }
+    return false;
+}
+
 ErrorCode ModelRuntime::loadModel(
     const std::string &model,
     const std::string &variant,
@@ -412,8 +457,100 @@ ErrorCode ModelRuntime::loadModel(
     const std::vector<int> &targetDevices,
     bool applyToLoaded)
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
+    std::lock_guard<std::mutex> loadLock(m_loadMutex);
+    std::unique_lock<std::mutex> lock(m_mutex);
 
+    auto it=m_models.find(model);
+    bool resident=it!=m_models.end()&&!it->second.providerManaged
+        &&(it->second.state==ModelState::Loaded||it->second.state==ModelState::Ready);
+
+    if(!resident||!loadRequestDiffers(it->second, variant, contextSize, optionsOverride, targetDevices, applyToLoaded))
+        return loadModelLocked(lock, model, variant, contextSize, optionsOverride, targetDevices, applyToLoaded);
+
+    {
+        std::lock_guard<std::mutex> activeLock(m_activeInferenceMutex);
+        if(m_activeInference.count(model))
+        {
+            m_lastLoadError=LoadErrorDetail{};
+            m_lastLoadError.summary="Model '"+model+"' is running inference; it can be reloaded once the request finishes";
+            m_lastLoadError.recoverable=true;
+            spdlog::warn("Not reloading '{}' with new settings: inference in progress", model);
+            return ErrorCode::ServerOverloaded;
+        }
+    }
+
+    if(it->second.locked)
+    {
+        m_lastLoadError=LoadErrorDetail{};
+        m_lastLoadError.summary="Model '"+model+"' is locked; unlock it to reload it with new settings";
+        m_lastLoadError.recoverable=true;
+        spdlog::warn("Not reloading '{}' with new settings: it is locked", model);
+        return ErrorCode::ModelLocked;
+    }
+
+    LoadedModel &entry=it->second;
+    std::string previousVariant=entry.variant;
+    int previousContext=entry.requestedContextSize>0?entry.requestedContextSize:entry.contextSize;
+    RuntimeOptions previousOptions=entry.requestedOptions;
+    std::vector<int> previousDevices=entry.gpuIndices;
+    bool pinned=entry.pinned;
+
+    spdlog::info("Reloading model '{}' with new settings (variant '{}' -> '{}', context {} -> {})",
+        model, previousVariant, variant.empty()?previousVariant:variant, entry.contextSize,
+        contextSize>0?std::to_string(contextSize):"default");
+
+    // Free VRAM before the release, so the wait below can tell when the
+    // driver has actually handed the model's memory back.
+    std::map<int, int> expectFreeMb;
+    bool onGpu=!previousDevices.empty();
+    if(onGpu)
+    {
+        HardwareDetector::instance().refresh();
+        for(const GpuInfo &gpu:HardwareDetector::instance().getGpus())
+        {
+            if(std::find(previousDevices.begin(), previousDevices.end(), gpu.index)!=previousDevices.end())
+                expectFreeMb[gpu.index]=gpu.vramFreeMb+1024;
+        }
+    }
+
+    freeLlamaModel(entry);
+    entry.state=ModelState::Unloaded;
+    entry.vramUsageMb=0;
+    entry.ramUsageMb=0;
+    entry.perGpuVramMb.clear();
+    if(onGpu)
+        HardwareDetector::instance().refreshUntilVramSettles(std::chrono::seconds(15), expectFreeMb);
+
+    ErrorCode result=loadModelLocked(lock, model, variant, contextSize, optionsOverride, targetDevices);
+
+    if(result!=ErrorCode::Success&&result!=ErrorCode::ModelDownloading)
+    {
+        LoadErrorDetail failure=m_lastLoadError;
+        spdlog::warn("Reload of '{}' failed; restoring the previous settings", model);
+
+        if(onGpu)
+            HardwareDetector::instance().refreshUntilVramSettles(std::chrono::seconds(15));
+        if(loadModelLocked(lock, model, previousVariant, previousContext, previousOptions, previousDevices)!=ErrorCode::Success)
+            spdlog::error("Could not restore '{}' with its previous settings; it is unloaded", model);
+        m_lastLoadError=failure;
+    }
+
+    auto reloaded=m_models.find(model);
+    if(reloaded!=m_models.end())
+        reloaded->second.pinned=pinned;
+
+    return result;
+}
+
+ErrorCode ModelRuntime::loadModelLocked(
+    std::unique_lock<std::mutex> &lock,
+    const std::string &model,
+    const std::string &variant,
+    int contextSize,
+    const RuntimeOptions &optionsOverride,
+    const std::vector<int> &targetDevices,
+    bool applyToLoaded)
+{
     // Clear previous load error
     m_lastLoadError=LoadErrorDetail{};
 
@@ -428,7 +565,7 @@ ErrorCode ModelRuntime::loadModel(
                 refreshInferenceOptions(model, it->second, optionsOverride);
             return ErrorCode::Success;
         }
-        if(it->second.state==ModelState::Downloading)
+        if(it->second.state==ModelState::Downloading&&(variant.empty()||variant==it->second.variant))
         {
             return ErrorCode::ModelDownloading;
         }
@@ -455,7 +592,8 @@ ErrorCode ModelRuntime::loadModel(
                 std::unique_ptr<LlamaSpeculative> speculative=LlamaSpeculative::create(it->second.activeOptions,
                     it->second.llamaModel, llamaCtx, it->second.draftModel, speculativeError);
                 it->second.engine=std::make_shared<SlotEngine>(it->second.llamaModel, llamaCtx, m_inferenceMutex,
-                    std::move(speculative));
+                    std::move(speculative), checkpointConfig(it->second.activeOptions),
+                    it->second.activeOptions.prefillYield.value_or(0));
             }
             it->second.state=ModelState::Loaded;
             it->second.lastUsed=std::chrono::steady_clock::now();
@@ -505,7 +643,15 @@ ErrorCode ModelRuntime::loadModel(
     // Check hardware fit
     if(!modelInfo->variants.empty())
     {
-        SystemInfo hw=HardwareDetector::instance().getSystemInfo();
+        // Fit against VRAM the eviction below can reclaim; fitting against
+        // only what is free now falls back to CPU whenever another model holds
+        // the GPU, and never evicts it. The cached reading may be older than
+        // the models loaded since, and a load past the real free VRAM can
+        // lose the device.
+        HardwareDetector::instance().refresh();
+        for(const GpuInfo &gpu:HardwareDetector::instance().getGpus())
+            spdlog::info("Fit check of '{}': GPU {} has {} of {} MiB free", model, gpu.index, gpu.vramFreeMb, gpu.vramTotalMb);
+        SystemInfo hw=hardwareWithReclaimableVramLocked();
 
         // Find the selected variant
         const ModelVariant *selectedVar=nullptr;
@@ -520,12 +666,14 @@ ErrorCode ModelRuntime::loadModel(
 
         if(selectedVar)
         {
-            // options that keep weights off the GPU change what fits: once
-            // the files are on disk their tensor tables say by how much
+            // options that keep weights off the GPU, and the KV cache types,
+            // change what fits: once the files are on disk their tensor tables
+            // say by how much
             RuntimeOptions fitOptions=modelInfo->runtimeOptions;
             fitOptions.mergeFrom(optionsOverride);
             std::optional<WeightPlacement> placement;
-            if(fitOptions.movesWeightsOffGpu()||fitOptions.nGpuLayers.has_value())
+            if(fitOptions.movesWeightsOffGpu()||fitOptions.nGpuLayers.has_value()
+                ||fitOptions.kvCacheTypeK.has_value()||fitOptions.kvCacheTypeV.has_value())
             {
                 std::vector<std::string> paths;
                 for(const VariantDownload &file:selectedVar->getAllFiles())
@@ -577,6 +725,14 @@ ErrorCode ModelRuntime::loadModel(
 
             ModelFit fit=ModelFitCalculator::calculateModelFit(modelInfo.value(), *selectedVar, hw, fitOptions, placement,
                 draftVramMb, draftVramPer1k);
+            if(modelInfo->contextScaling.has_value()&&fit.vramPer1kContextMb!=modelInfo->contextScaling->vramPer1kContextMb)
+            {
+                spdlog::info("Fit check of '{}' variant '{}': {} MiB per 1K context tokens with KV cache k={} v={}"
+                    " (vram_per_1k_context_mb {} at f16, of which the attention layers' KV {:.1f})",
+                    model, selectedVariant, fit.vramPer1kContextMb, fitOptions.kvCacheTypeK.value_or("f16"),
+                    fitOptions.kvCacheTypeV.value_or("f16"), modelInfo->contextScaling->vramPer1kContextMb,
+                    placement->kvBytesPerTokenF16*1024.0/(1024.0*1024.0));
+            }
             if(fitOptions.movesWeightsOffGpu()||(placement.has_value()&&placement->layersOffGpu))
             {
                 spdlog::info("Fit check of '{}' variant '{}' with weights off the GPU ({}): needs {} MiB of VRAM and {} MiB of RAM for the moved weights: {}",
@@ -585,23 +741,66 @@ ErrorCode ModelRuntime::loadModel(
                     fit.minVramMb, fit.cpuWeightsMb, fit.canRun?"fits":"does not fit ("+fit.limitingFactor+")");
             }
 
-            // If caller specified target devices, override the auto-selected GPU indices
+            // Devices the caller names: the fit is theirs alone
+            bool forcedOntoDevices=false;
             if(!targetDevices.empty())
             {
-                fit.gpuIndices=targetDevices;
-                // Recalculate available VRAM for target devices only
-                int targetVram=ModelFitCalculator::sumFreeVram(hw, targetDevices);
-                if(targetVram>0)
+                SystemInfo targetHw=hw;
+                for(GpuInfo &gpu:targetHw.gpus)
                 {
-                    fit.canRun=true;
-                    fit.limitingFactor.clear();
-                    // Recalculate max context for the specified devices
-                    int targetTotalVram=ModelFitCalculator::sumTotalVram(hw, targetDevices);
-                    if(fit.maxContextSize<=0&&targetTotalVram>0)
+                    if(std::find(targetDevices.begin(), targetDevices.end(), gpu.index)==targetDevices.end())
                     {
-                        fit.maxContextSize=fit.maxContextSize;
+                        gpu.vramFreeMb=0;
+                        gpu.vramTotalMb=0;
                     }
                 }
+                ModelFit targetFit=ModelFitCalculator::calculateModelFit(modelInfo.value(), *selectedVar, targetHw, fitOptions,
+                    placement, draftVramMb, draftVramPer1k);
+                if(targetFit.canRun&&targetFit.maxContextSize>0)
+                {
+                    fit=targetFit;
+                }
+                else if(ModelFitCalculator::sumFreeVram(hw, targetDevices)>0)
+                {
+                    // asked for, the devices load it even when the estimate says
+                    // no, at the config's base context: an unresolved context
+                    // would be the model's training context, which a GPU the
+                    // estimate already rejects cannot hold
+                    fit.canRun=true;
+                    forcedOntoDevices=true;
+                    fit.limitingFactor.clear();
+                    fit.maxContextSize=modelInfo->contextScaling.has_value()
+                        ?modelInfo->contextScaling->baseContext:std::min(modelInfo->contextWindow, 4096);
+                    spdlog::warn("Model '{}' variant '{}' does not fit devices {} by the estimate; loading there as asked, "
+                        "at context {}", model, selectedVariant, nlohmann::json(targetDevices).dump(), fit.maxContextSize);
+                }
+                fit.gpuIndices=targetDevices;
+            }
+
+            const bool shortOfVram=!hw.gpus.empty()&&(!fit.canRun||fit.gpuIndices.empty()||forcedOntoDevices
+                ||(resolvedContext>0&&fit.maxContextSize<resolvedContext));
+            if(shortOfVram&&std::chrono::steady_clock::now()<m_vramReturnsUntil)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                return loadModelLocked(lock, model, variant, contextSize, optionsOverride, targetDevices, applyToLoaded);
+            }
+
+            std::vector<std::string> locks=lockedModelsLocked(model);
+            if(!locks.empty()&&lockBlocksLoad(fit, !hw.gpus.empty(), forcedOntoDevices, fitOptions))
+            {
+                std::string lockedNames;
+                for(const std::string &name:locks)
+                    lockedNames+=(lockedNames.empty()?"'":", '")+name+"'";
+                std::string available;
+                for(const std::string &name:availableModelsLocked())
+                    available+=(available.empty()?"":", ")+name;
+                m_lastLoadError.reason=LoadFailureReason::InsufficientVram;
+                m_lastLoadError.summary="Model '"+model+"' does not fit on the GPU beside the locked model"
+                    +(locks.size()>1?"s ":" ")+lockedNames+"; available models: "+(available.empty()?"none":available);
+                m_lastLoadError.suggestion="Use one of the available models, or unlock "+lockedNames+" to load this one.";
+                m_lastLoadError.recoverable=true;
+                spdlog::warn("{}", m_lastLoadError.summary);
+                return ErrorCode::ModelLocked;
             }
 
             if(!fit.canRun)
@@ -645,7 +844,10 @@ ErrorCode ModelRuntime::loadModel(
                         totalDownloadBytes+=draft->info.expectedDownloadBytes(draft->variant);
                     if(!StorageManager::instance().canDownload(totalDownloadBytes))
                     {
-                        StorageManager::instance().runCleanup();
+                        // m_mutex is held here, so pass the busy set directly:
+                        // the argument-less runCleanup() would call back into
+                        // ModelRuntime and re-enter this same mutex.
+                        StorageManager::instance().runCleanup(snapshotRuntimeStateLocked());
                         if(!StorageManager::instance().canDownload(totalDownloadBytes))
                         {
                             spdlog::error("Insufficient storage to download '{}' variant '{}' ({} MB)",
@@ -654,22 +856,14 @@ ErrorCode ModelRuntime::loadModel(
                         }
                     }
 
-                    // Mark as downloading and launch async background download
-                    LoadedModel &dlEntry=m_models[model];
-                    dlEntry.modelName=model;
-                    dlEntry.variant=selectedVariant;
-                    dlEntry.state=ModelState::Downloading;
-                    dlEntry.lastUsed=std::chrono::steady_clock::now();
-                    // names the draft model the download fetches too
-                    dlEntry.activeOptions=fitOptions;
+                    // Another variant of this model is downloading: queue this one behind it.
+                    if(m_activeVariantDownloads.count(model))
+                        return downloadModelLocked(model, selectedVariant);
 
                     spdlog::info("Model '{}' variant '{}' needs download — launching async download",
                         model, selectedVariant);
-
-                    m_downloadThreads.emplace_back(
-                        &ModelRuntime::runBackgroundDownload, this,
-                        model, selectedVariant, modelInfo.value(), draft);
-
+                    // the entry's options name the draft model the download fetches too
+                    launchDownloadLocked(model, selectedVariant, modelInfo.value(), fitOptions, draft);
                     return ErrorCode::ModelDownloading;
                 }
             }
@@ -678,6 +872,8 @@ ErrorCode ModelRuntime::loadModel(
             LoadedModel &entry=m_models[model];
             entry.modelName=model;
             entry.variant=selectedVariant;
+            entry.requestedContextSize=contextSize;
+            entry.requestedOptions=optionsOverride;
             entry.contextSize=useNativeContext?0:std::min(resolvedContext, fit.maxContextSize);
             entry.estimatedVramUsageMb=fit.estimatedVramUsageMb;
             entry.gpuIndices=fit.gpuIndices;
@@ -702,6 +898,16 @@ ErrorCode ModelRuntime::loadModel(
                 // Resolve runtime options: model config defaults + API override
                 RuntimeOptions resolvedOptions=modelInfo->runtimeOptions;
                 resolvedOptions.mergeFrom(optionsOverride);
+
+                // No GPU selected means the fit fell back to CPU. Without a
+                // device list llama.cpp would otherwise offload n_gpu_layers to
+                // every GPU, including ones another model has filled.
+                if(fit.gpuIndices.empty()&&!hw.gpus.empty())
+                {
+                    spdlog::warn("Model '{}' variant '{}' does not fit in available VRAM; loading on CPU only",
+                        model, selectedVariant);
+                    resolvedOptions.nGpuLayers=0;
+                }
                 entry.activeOptions=resolvedOptions;
 
                 // Resolve backend priority: model config > architecture rule > server default
@@ -709,12 +915,35 @@ ErrorCode ModelRuntime::loadModel(
 
                 std::string filePath=m_modelsDir+primaryFilename;
                 std::string mmprojPath=selectedVar->hasMmproj()?m_modelsDir+selectedVar->mmproj->filename:"";
-                ErrorCode loadResult=loadLlamaModel(model, filePath, entry.contextSize, entry.gpuIndices,
+                // Load without holding m_mutex: this takes minutes for a big
+                // model. Loading keeps the entry from being unloaded, evicted
+                // or turned into a download placeholder meanwhile.
+                entry.state=ModelState::Loading;
+                int loadContext=entry.contextSize;
+                std::vector<int> loadGpus=entry.gpuIndices;
+
+                lock.unlock();
+                ErrorCode loadResult=loadLlamaModel(model, filePath, loadContext, loadGpus,
                     fit.maxContextSize, resolvedOptions, effectiveBackendPriority, mmprojPath,
                     modelInfo->loraAdapters, draft.has_value()?&draft.value():nullptr);
+                lock.lock();
                 if(loadResult!=ErrorCode::Success)
                 {
-                    m_models.erase(model);
+                    // Another variant still downloading keeps the model's placeholder.
+                    auto active=m_activeVariantDownloads.find(model);
+                    if(active!=m_activeVariantDownloads.end())
+                    {
+                        LoadedModel placeholder;
+                        placeholder.modelName=model;
+                        placeholder.variant=active->second;
+                        placeholder.state=ModelState::Downloading;
+                        placeholder.lastUsed=std::chrono::steady_clock::now();
+                        m_models[model]=placeholder;
+                    }
+                    else
+                    {
+                        m_models.erase(model);
+                    }
                     return loadResult;
                 }
 
@@ -748,6 +977,8 @@ ErrorCode ModelRuntime::loadModel(
         entry.modelName=model;
         entry.state=ModelState::Loaded;
         entry.contextSize=resolvedContext;
+        entry.requestedContextSize=contextSize;
+        entry.requestedOptions=optionsOverride;
         entry.activeOptions=modelInfo->runtimeOptions;
         entry.activeOptions.mergeFrom(optionsOverride);
         entry.lastUsed=std::chrono::steady_clock::now();
@@ -761,19 +992,51 @@ ErrorCode ModelRuntime::downloadModel(
     const std::string &variant)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    return downloadModelLocked(model, variant);
+}
 
-    // Check if already downloading
-    auto it=m_models.find(model);
-    if(it!=m_models.end())
+void ModelRuntime::startQueuedDownloadLocked(const std::string &model)
+{
+    auto it=m_queuedDownloads.find(model);
+    if(it==m_queuedDownloads.end())
+        return;
+
+    while(!m_shuttingDown&&!it->second.empty())
     {
-        if(it->second.state==ModelState::Downloading)
+        std::string next=it->second.front();
+        it->second.pop_front();
+        if(downloadModelLocked(model, next)==ErrorCode::ModelDownloading)
+            break;
+    }
+    if(it->second.empty()||m_shuttingDown)
+        m_queuedDownloads.erase(it);
+}
+
+ErrorCode ModelRuntime::downloadModelLocked(
+    const std::string &model,
+    const std::string &variant)
+{
+    // One variant downloads at a time per model; queue a different one.
+    auto active=m_activeVariantDownloads.find(model);
+    if(active!=m_activeVariantDownloads.end())
+    {
+        if(!variant.empty()&&variant!=active->second)
         {
-            return ErrorCode::ModelDownloading;
+            std::deque<std::string> &queue=m_queuedDownloads[model];
+            if(std::find(queue.begin(), queue.end(), variant)==queue.end())
+            {
+                queue.push_back(variant);
+                spdlog::info("downloadModel: '{}' variant '{}' queued behind '{}'", model, variant, active->second);
+            }
         }
-        if(it->second.state==ModelState::Loaded||it->second.state==ModelState::Ready)
-        {
-            return ErrorCode::Success;
-        }
+        return ErrorCode::ModelDownloading;
+    }
+
+    auto it=m_models.find(model);
+    if(it!=m_models.end()&&(it->second.state==ModelState::Loaded||it->second.state==ModelState::Ready)
+        &&(variant.empty()||variant==it->second.variant))
+    {
+        return ErrorCode::Success;
     }
 
     // Look up model info from ModelManager
@@ -832,7 +1095,8 @@ ErrorCode ModelRuntime::downloadModel(
         totalDownloadBytes+=draft->info.expectedDownloadBytes(draft->variant);
     if(!StorageManager::instance().canDownload(totalDownloadBytes))
     {
-        StorageManager::instance().runCleanup();
+        // m_mutex is held here — see the note in loadModel().
+        StorageManager::instance().runCleanup(snapshotRuntimeStateLocked());
         if(!StorageManager::instance().canDownload(totalDownloadBytes))
         {
             spdlog::error("Insufficient storage to download '{}' variant '{}' ({} MB)",
@@ -841,21 +1105,29 @@ ErrorCode ModelRuntime::downloadModel(
         }
     }
 
-    // Mark as downloading and launch async background download
-    LoadedModel &dlEntry=m_models[model];
-    dlEntry.modelName=model;
-    dlEntry.variant=selectedVariant;
-    dlEntry.state=ModelState::Downloading;
-    dlEntry.lastUsed=std::chrono::steady_clock::now();
-
     spdlog::info("downloadModel: launching async download for '{}' variant '{}'",
         model, selectedVariant);
-
-    m_downloadThreads.emplace_back(
-        &ModelRuntime::runBackgroundDownload, this,
-        model, selectedVariant, modelInfo.value(), draft);
-
+    launchDownloadLocked(model, selectedVariant, modelInfo.value(), modelInfo->runtimeOptions, draft);
     return ErrorCode::ModelDownloading;
+}
+
+void ModelRuntime::launchDownloadLocked(const std::string &model, const std::string &variant, const ModelInfo &info,
+    const RuntimeOptions &options, std::optional<DraftModel> draft)
+{
+    m_activeVariantDownloads[model]=variant;
+
+    LoadedModel &entry=m_models[model];
+    if(entry.state!=ModelState::Loaded&&entry.state!=ModelState::Ready&&entry.state!=ModelState::Loading)
+    {
+        entry.modelName=model;
+        entry.variant=variant;
+        entry.state=ModelState::Downloading;
+        entry.lastUsed=std::chrono::steady_clock::now();
+        // names the draft model the download fetches too
+        entry.activeOptions=options;
+    }
+
+    m_downloadThreads.emplace_back(&ModelRuntime::runBackgroundDownload, this, model, variant, info, draft);
 }
 
 ErrorCode ModelRuntime::resolveDraftModel(const std::string &model, const RuntimeOptions &options,
@@ -1013,6 +1285,7 @@ void ModelRuntime::runBackgroundDownload(
 
         if(m_shuttingDown)
         {
+            m_activeVariantDownloads.erase(model);
             return;
         }
 
@@ -1034,9 +1307,13 @@ void ModelRuntime::runBackgroundDownload(
     {
         spdlog::error("runBackgroundDownload: variant '{}' not found for model '{}'", variant, model);
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_models.erase(model);
+        auto entry=m_models.find(model);
+        if(entry!=m_models.end()&&entry->second.state==ModelState::Downloading)
+            m_models.erase(entry);
+        m_activeVariantDownloads.erase(model);
         --m_activeDownloadCount;
         m_downloadCv.notify_one();
+        startQueuedDownloadLocked(model);
         return;
     }
 
@@ -1054,11 +1331,16 @@ void ModelRuntime::runBackgroundDownload(
 
     // Update model state under lock
     std::lock_guard<std::mutex> lock(m_mutex);
+    m_activeVariantDownloads.erase(model);
 
     if(!allDownloadsOk)
     {
-        m_models.erase(model);
+        // Only the download placeholder goes; a model loaded meanwhile stays.
+        auto entry=m_models.find(model);
+        if(entry!=m_models.end()&&entry->second.state==ModelState::Downloading)
+            m_models.erase(entry);
         spdlog::error("Download failed for model '{}' variant '{}'", model, variant);
+        startQueuedDownloadLocked(model);
         return;
     }
 
@@ -1074,6 +1356,8 @@ void ModelRuntime::runBackgroundDownload(
         it->second.state=ModelState::Unloaded;
         spdlog::info("Download complete for model '{}' variant '{}' — state is now Unloaded", model, variant);
     }
+
+    startQueuedDownloadLocked(model);
 }
 
 ErrorCode ModelRuntime::unloadModel(const std::string &model)
@@ -1088,9 +1372,31 @@ ErrorCode ModelRuntime::unloadModel(const std::string &model)
 
     LoadedModel &entry=it->second;
 
+    if(entry.state==ModelState::Loading)
+    {
+        spdlog::warn("Model '{}' is still loading and can't be unloaded yet", model);
+        return ErrorCode::ServerOverloaded;
+    }
+
+    if(entry.providerManaged)
+    {
+        // The model lives in its provider's cache, not here, so there is
+        // nothing for ModelRuntime to free.  Reporting success would claim the
+        // memory was released when it was not.
+        spdlog::warn("Model '{}' is held by the '{}' provider and cannot be unloaded through ModelRuntime",
+            model, entry.provider);
+        return ErrorCode::NotImplemented;
+    }
+
     if(entry.state==ModelState::Unloaded)
     {
         return ErrorCode::Success;
+    }
+
+    if(entry.locked)
+    {
+        spdlog::warn("Model '{}' is locked; unlock it to unload it", model);
+        return ErrorCode::ModelLocked;
     }
 
     if(entry.pinned)
@@ -1150,12 +1456,88 @@ ErrorCode ModelRuntime::unpinModel(const std::string &model)
     return ErrorCode::Success;
 }
 
+ErrorCode ModelRuntime::lockModel(const std::string &model)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it==m_models.end())
+        return ErrorCode::ModelNotFound;
+    if(it->second.state!=ModelState::Loaded&&it->second.state!=ModelState::Loading)
+        return ErrorCode::ModelNotLoaded;
+
+    it->second.locked=true;
+    spdlog::info("Model '{}' locked", model);
+    return ErrorCode::Success;
+}
+
+ErrorCode ModelRuntime::unlockModel(const std::string &model)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it==m_models.end())
+        return ErrorCode::ModelNotFound;
+
+    it->second.locked=false;
+    spdlog::info("Model '{}' unlocked", model);
+    return ErrorCode::Success;
+}
+
+std::vector<std::string> ModelRuntime::getAvailableModels() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return availableModelsLocked();
+}
+
+std::vector<std::string> ModelRuntime::availableModelsLocked() const
+{
+    std::vector<std::string> models;
+    for(const auto &pair:m_models)
+    {
+        if(pair.second.state==ModelState::Loaded)
+            models.push_back(pair.first);
+    }
+    return models;
+}
+
+std::vector<std::string> ModelRuntime::lockedModelsLocked(const std::string &except) const
+{
+    std::vector<std::string> models;
+    for(const auto &pair:m_models)
+    {
+        const ModelState state=pair.second.state;
+        if(pair.second.locked&&pair.first!=except
+            &&(state==ModelState::Loaded||state==ModelState::Loading||state==ModelState::Ready))
+            models.push_back(pair.first);
+    }
+    return models;
+}
+
+bool ModelRuntime::lockBlocksLoad(const ModelFit &fit, bool hasGpus, bool forcedOntoDevices, const RuntimeOptions &options)
+{
+    if(!fit.canRun||forcedOntoDevices)
+        return true;
+    const bool asksForGpu=options.nGpuLayers.value_or(-1)!=0;
+    return hasGpus&&asksForGpu&&fit.gpuIndices.empty();
+}
+
 ErrorCode ModelRuntime::swapModel(
     const std::string &newModel,
     const std::string &variant,
     int contextSize,
     const RuntimeOptions &optionsOverride)
 {
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::vector<std::string> locks=lockedModelsLocked(newModel);
+        if(!locks.empty())
+        {
+            spdlog::warn("Not swapping to '{}': '{}' is locked", newModel, locks.front());
+            return ErrorCode::ModelLocked;
+        }
+    }
+
     if(!m_activeInference.empty())
     {
         // Queue the swap for when inference completes
@@ -1246,6 +1628,45 @@ std::optional<LoadedModel> ModelRuntime::getModelState(const std::string &model)
     return std::nullopt;
 }
 
+RuntimeStateMap ModelRuntime::snapshotRuntimeStateLocked() const
+{
+    // NOTE: caller must hold m_mutex — deliberately does NOT lock.
+
+    RuntimeStateMap states;
+
+    for(const auto &pair:m_models)
+    {
+        const LoadedModel &m=pair.second;
+
+        RuntimeModelState rs;
+        rs.variant=m.variant;
+
+        switch(m.state)
+        {
+            case ModelState::Loaded:      rs.state="Loaded"; break;
+            case ModelState::Ready:       rs.state="Ready"; break;
+            case ModelState::Downloading: rs.state="Downloading"; break;
+            case ModelState::Unloading:   rs.state="Unloading"; break;
+            case ModelState::Loading:     rs.state="Loading"; break;
+            default:                      rs.state="Unloaded"; break;
+        }
+
+        rs.busy=(m.state==ModelState::Loaded||m.state==ModelState::Ready||m.state==ModelState::Loading
+            ||m.state==ModelState::Downloading);
+
+        states[pair.first]=rs;
+    }
+
+    // a draft model is in use while the model it drafts for is
+    for(const auto &pair:m_models)
+    {
+        if(states[pair.first].busy&&speculationUsesDraftModel(pair.second.activeOptions))
+            states[pair.second.activeOptions.specDraftModel.value_or("")].busy=true;
+    }
+
+    return states;
+}
+
 bool ModelRuntime::isDraftModelInUse(const std::string &model) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -1284,6 +1705,18 @@ std::vector<DownloadProgressSnapshot> ModelRuntime::getActiveDownloadSnapshots()
 std::optional<DownloadProgressSnapshot> ModelRuntime::getDownloadSnapshot(const std::string &modelName)
 {
     return m_downloader.getProgressSnapshot(modelName);
+}
+
+bool ModelRuntime::getDownloadFailure(const std::string &modelName, std::string &error)
+{
+    std::shared_ptr<ActiveDownload> state=m_downloader.getDownloadState(modelName);
+    if(!state||state->status!=DownloadStatus::Failed)
+    {
+        return false;
+    }
+
+    error=state->error;
+    return true;
 }
 
 void ModelRuntime::setReadyRamBudget(int mb)
@@ -1459,7 +1892,7 @@ void ModelRuntime::evictIfNeeded(int requiredVramMb, int gpuIndex)
         for(const auto &pair:m_models)
         {
             if(pair.second.state==ModelState::Loaded&&
-                !pair.second.pinned&&
+                !pair.second.pinned&&!pair.second.locked&&
                 !m_activeInference.count(pair.first))
             {
                 auto gpuIt=pair.second.perGpuVramMb.find(gpuIndex);
@@ -1530,7 +1963,7 @@ void ModelRuntime::evictIfNeeded(int requiredVramMb, int gpuIndex)
     for(const auto &pair:m_models)
     {
         if(pair.second.state==ModelState::Loaded&&
-            !pair.second.pinned&&
+            !pair.second.pinned&&!pair.second.locked&&
             !m_activeInference.count(pair.first))
         {
             candidates.push_back({pair.first, pair.second.estimatedVramUsageMb, pair.second.lastUsed});
@@ -1661,6 +2094,31 @@ int ModelRuntime::getEstimatedFreeVramMb(int gpuIndex) const
     int committed=getCommittedVramMb(gpuIndex);
 
     return std::max(0, totalVram-committed);
+}
+
+SystemInfo ModelRuntime::hardwareWithReclaimableVramLocked() const
+{
+    SystemInfo hw=HardwareDetector::instance().getSystemInfo();
+
+    std::lock_guard<std::mutex> activeLock(m_activeInferenceMutex);
+    for(const auto &pair:m_models)
+    {
+        const LoadedModel &entry=pair.second;
+        if(entry.state!=ModelState::Loaded||entry.pinned||entry.locked||m_activeInference.count(pair.first))
+            continue;
+
+        for(const auto &[gpuIndex, vramMb]:entry.perGpuVramMb)
+        {
+            if(gpuIndex<0||gpuIndex>=static_cast<int>(hw.gpus.size()))
+                continue;
+
+            GpuInfo &gpu=hw.gpus[gpuIndex];
+            gpu.vramFreeMb=std::min(gpu.vramTotalMb, gpu.vramFreeMb+vramMb);
+            if(gpu.unifiedMemory&&gpu.gpuAccessibleRamFreeMb>0)
+                gpu.gpuAccessibleRamFreeMb=std::min(gpu.gpuAccessibleRamMb, gpu.gpuAccessibleRamFreeMb+vramMb);
+        }
+    }
+    return hw;
 }
 
 std::string ModelRuntime::selectBestVariant(const ModelInfo &model) const
@@ -2010,6 +2468,8 @@ ErrorCode ModelRuntime::loadLlamaModel(
         // specific GPU(s) via mparams.devices — but NEVER include the CPU device,
         // which would cause llama.cpp to split tensors across GPU and CPU equally.
         std::vector<ggml_backend_dev_t> targetDevices;
+        std::string primaryDeviceName; // ggml device of the first target GPU, for the projector
+        std::vector<int> unresolvedGpus;
 
         SystemInfo hw=HardwareDetector::instance().getSystemInfo();
         bool isMultiGpuDiscrete=hw.gpus.size()>1;
@@ -2075,6 +2535,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
                 if(!hwGpu)
                 {
                     spdlog::warn("GPU index {} not found in hardware info for model '{}'", idx, model);
+                    unresolvedGpus.push_back(idx);
                     continue;
                 }
 
@@ -2166,6 +2627,8 @@ ErrorCode ModelRuntime::loadLlamaModel(
                 if(bestMatch)
                 {
                     targetDevices.push_back(bestMatch);
+                    if(primaryDeviceName.empty())
+                        primaryDeviceName=bestMatchName;
                     bool backendFallback=!expectedPrefix.empty()&&bestMatchName.find(expectedPrefix)==std::string::npos;
                     if(backendFallback)
                     {
@@ -2182,7 +2645,31 @@ ErrorCode ModelRuntime::loadLlamaModel(
                 {
                     spdlog::warn("GPU hw[{}] '{}' could not be matched to any ggml device for model '{}'",
                         idx, hwGpu->name, model);
+                    unresolvedGpus.push_back(idx);
                 }
+            }
+
+            // Loading anyway would let llama.cpp spread the model over every
+            // GPU, including ones reserved for other work.
+            if(!unresolvedGpus.empty())
+            {
+                endLlamaLogCapture();
+
+                std::string available;
+                for(const GpuInfo &gpu:hw.gpus)
+                    available+=(available.empty()?"":", ")+std::to_string(gpu.index)+" ("+gpu.name+")";
+
+                std::string missing;
+                for(int idx:unresolvedGpus)
+                    missing+=(missing.empty()?"":", ")+std::to_string(idx);
+
+                m_lastLoadError=LoadErrorDetail{};
+                m_lastLoadError.reason=LoadFailureReason::Unknown;
+                m_lastLoadError.summary="GPU "+missing+" requested for model '"+model+"' is not available. GPUs: "+available+".";
+                m_lastLoadError.suggestion="Pick the model's devices again on the Configuration page.";
+                m_lastLoadError.recoverable=true;
+                spdlog::error("{}", m_lastLoadError.summary);
+                return ErrorCode::ModelLoadError;
             }
 
             if(!targetDevices.empty())
@@ -2422,6 +2909,11 @@ ErrorCode ModelRuntime::loadLlamaModel(
             if(options.imageMaxTokens.has_value())
                 mtmdParams.image_max_tokens=options.imageMaxTokens.value();
 
+            // libmtmd puts the projector on the first GPU it finds unless told
+            // otherwise; keep it with the model
+            if(mtmdParams.use_gpu&&!primaryDeviceName.empty())
+                mtmdParams.device=ggml_backend_dev_by_name(primaryDeviceName.c_str());
+
             mtmdCtx=mtmd_init_from_file(mmprojPath.c_str(), llamaModel, mtmdParams);
             if(!mtmdCtx||!mtmd_support_vision(mtmdCtx))
             {
@@ -2445,7 +2937,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
                 return ErrorCode::ModelLoadError;
             }
             spdlog::info("Model '{}' projector loaded: {} (on {}, image tokens {}..{}, M-RoPE {})", model, mmprojPath,
-                mtmdParams.use_gpu?"the GPU":"the CPU",
+                mtmdParams.use_gpu?(primaryDeviceName.empty()?"the GPU":primaryDeviceName):"the CPU",
                 mtmdParams.image_min_tokens>0?std::to_string(mtmdParams.image_min_tokens):"the mmproj's",
                 mtmdParams.image_max_tokens>0?std::to_string(mtmdParams.image_max_tokens):"the mmproj's",
                 mtmd_decode_use_mrope(mtmdCtx)?"yes":"no");
@@ -2497,10 +2989,13 @@ ErrorCode ModelRuntime::loadLlamaModel(
             spdlog::info("Model '{}' LoRA adapters loaded: {}", model, list);
         }
 
+        // the caller released m_mutex for the load
+        std::lock_guard<std::mutex> resultLock(m_mutex);
         LoadedModel &entry=m_models[model];
         entry.llamaModel=llamaModel;
         entry.loraAdapters=std::move(loras);
-        entry.engine=std::make_shared<SlotEngine>(llamaModel, llamaCtx, m_inferenceMutex, std::move(speculative));
+        entry.engine=std::make_shared<SlotEngine>(llamaModel, llamaCtx, m_inferenceMutex, std::move(speculative),
+            checkpointConfig(options), options.prefillYield.value_or(0));
         entry.mtmdCtx=mtmdCtx;
         entry.draftModel=draftModel;
         entry.chatFormat=std::move(chatFormat);
@@ -2533,8 +3028,15 @@ ErrorCode ModelRuntime::loadLlamaModel(
     return ErrorCode::ModelLoadError;
 }
 
+void ModelRuntime::expectVramReturn()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_vramReturnsUntil=std::chrono::steady_clock::now()+VramReturnTime;
+}
+
 void ModelRuntime::freeLlamaModel(LoadedModel &entry)
 {
+    const bool onGpu=entry.llamaModel&&!entry.gpuIndices.empty();
     // first the engine, whose step may be evaluating an image with the
     // projector; a request may still hold it, but its context is freed here
     if(entry.engine)
@@ -2559,6 +3061,8 @@ void ModelRuntime::freeLlamaModel(LoadedModel &entry)
         llama_model_free(entry.llamaModel);
         entry.llamaModel=nullptr;
     }
+    if(onGpu)
+        m_vramReturnsUntil=std::chrono::steady_clock::now()+VramReturnTime;
 }
 
 void ModelRuntime::parseDeviceAllocations(LoadedModel &entry, const std::string &logOutput)
@@ -2724,6 +3228,71 @@ std::shared_ptr<SlotEngine> ModelRuntime::getSlotEngine(const std::string &model
         return it->second.engine;
     }
     return nullptr;
+}
+
+void ModelRuntime::registerProviderModel(const std::string &model,
+    const std::string &provider,
+    const std::string &mode,
+    int ramMb)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it!=m_models.end()&&!it->second.providerManaged)
+    {
+        // A ModelRuntime-managed entry owns this name; never shadow it.
+        return;
+    }
+
+    LoadedModel &entry=m_models[model];
+    entry.modelName=model;
+    entry.provider=provider;
+    entry.mode=mode;
+    entry.providerManaged=true;
+    entry.state=ModelState::Loaded;
+    entry.ramUsageMb=ramMb;
+    entry.lastUsed=std::chrono::steady_clock::now();
+
+    spdlog::info("Provider '{}' loaded model '{}' (mode={}{})",
+        provider, model, mode.empty()?"unknown":mode,
+        ramMb>0?fmt::format(", ~{}MB RAM", ramMb):"");
+}
+
+void ModelRuntime::unregisterProviderModel(const std::string &model)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it=m_models.find(model);
+    if(it==m_models.end()||!it->second.providerManaged)
+    {
+        return;
+    }
+
+    spdlog::info("Provider model '{}' released", model);
+    m_models.erase(it);
+}
+
+ErrorCode ModelRuntime::cancelDownload(const std::string &model)
+{
+    if(!m_downloader.cancelDownload(model))
+    {
+        return ErrorCode::ModelNotFound;
+    }
+
+    // The download thread removes the partial file and releases its slot as it
+    // unwinds; drop the placeholder entry so the model reads as Unloaded again.
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_queuedDownloads.erase(model);
+        auto it=m_models.find(model);
+        if(it!=m_models.end()&&it->second.state==ModelState::Downloading)
+        {
+            m_models.erase(it);
+        }
+    }
+
+    spdlog::info("Cancelled download for model '{}'", model);
+    return ErrorCode::Success;
 }
 
 mtmd_context *ModelRuntime::getMtmdContext(const std::string &model) const

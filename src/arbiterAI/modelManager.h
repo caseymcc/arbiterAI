@@ -154,6 +154,7 @@ struct ModelInfo
     nlohmann::json whisperOptions;              // Engine-specific whisper (STT) defaults (whisper_options)
     nlohmann::json sdOptions;                   // Engine-specific stable-diffusion (image) defaults (sd_options)
     nlohmann::json sherpaOptions;               // sherpa-onnx STT model spec (sherpa_options)
+    nlohmann::json onnxOptions;                 // ONNX Runtime GenAI settings incl. execution providers (onnx_options)
     std::vector<LoraAdapterConfig> loraAdapters; // LoRA adapters loaded with every variant (lora_adapters)
 
     /// Every file \p variant downloads: its own, then the LoRA adapters'.
@@ -216,6 +217,9 @@ public:
     /// the file is written; on delete the file is removed. Call loadInjectedConfigs()
     /// after initialize() to restore previously injected models.
     void setInjectedConfigDir(const std::filesystem::path &dir);
+
+    /// Whether added/updated models are persisted (an injected config dir is set).
+    bool hasInjectedConfigDir() const { return !m_injectedConfigDir.empty(); }
 
     /// Load all previously persisted injected model configs from the injected
     /// config directory. Models that already exist (from the config repo) are

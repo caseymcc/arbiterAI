@@ -7,6 +7,7 @@
 #include "arbiterAI/modelFitCalculator.h"
 #include "arbiterAI/telemetryCollector.h"
 #include "arbiterAI/storageManager.h"
+#include "arbiterAI/computeGate.h"
 #include "arbiterAI/providers/baseProvider.h"
 #include "arbiterAI/providers/openai.h"
 #include "arbiterAI/providers/anthropic.h"
@@ -38,6 +39,9 @@
 #ifdef ARBITERAI_ENABLE_SHERPA
 #include "arbiterAI/providers/sherpaOnnx.h"
 #endif
+#ifdef ARBITERAI_ENABLE_ONNX_GENAI
+#include "arbiterAI/providers/onnxGenai.h"
+#endif
 
 #include <memory>
 
@@ -45,17 +49,6 @@ namespace arbiterAI
 {
 
 // ========== Version ==========
-
-std::string VersionInfo::toString() const
-{
-    return std::to_string(major)+"."+std::to_string(minor)+"."+std::to_string(patch);
-}
-
-VersionInfo getVersion()
-{
-    return {ARBITERAI_VERSION_MAJOR, ARBITERAI_VERSION_MINOR, ARBITERAI_VERSION_PATCH,
-        "b" ARBITERAI_LLAMACPP_BUILD};
-}
 
 VersionInfo ArbiterAI::getVersion()
 {
@@ -191,6 +184,12 @@ std::unique_ptr<BaseProvider> createProvider(const std::string &provider)
         return std::make_unique<SherpaOnnx>();
     }
 #endif
+#ifdef ARBITERAI_ENABLE_ONNX_GENAI
+    else if(provider=="onnx-genai")
+    {
+        return std::make_unique<OnnxGenai>();
+    }
+#endif
     else if(provider=="openrouter")
     {
         return std::make_unique<OpenRouter_LLM>();
@@ -241,6 +240,20 @@ BaseProvider *getProvider(const std::string &providerName, const std::string &mo
     }
 
     return it->second.get();
+}
+
+// Providers that run on this machine's CPU/GPU, and so wait while the
+// ComputeGate is closed. Cloud providers are never held.
+bool isLocalProvider(const std::string &provider)
+{
+    return provider=="llama"||provider=="whisper"||provider=="stable-diffusion"||provider=="vibevoice"
+        ||provider=="orpheus"||provider=="sherpa-onnx"||provider=="onnx-genai";
+}
+
+void waitForCompute(const ModelInfo &modelInfo, const std::function<void()> &onWaiting=nullptr)
+{
+    if(isLocalProvider(modelInfo.provider))
+        ComputeGate::instance().waitOpen(nullptr, onWaiting);
 }
 }
 
@@ -293,6 +306,7 @@ ErrorCode ArbiterAI::completion(const CompletionRequest &request, CompletionResp
         return ErrorCode::UnsupportedProvider;
     }
 
+    waitForCompute(*modelInfo);
     auto result=provider->completion(request, *modelInfo, response);
 
     if(result==ErrorCode::Success)
@@ -337,6 +351,8 @@ ErrorCode ArbiterAI::streamingCompletion(const CompletionRequest &request,
     {
         return ErrorCode::UnsupportedProvider;
     }
+
+    waitForCompute(*modelInfo, waitCallback);
 
     if(waitCallback)
     {
@@ -436,6 +452,7 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
             continue;
         }
 
+        waitForCompute(*modelInfo);
         std::vector<CompletionResponse> providerResponses=provider->batchCompletion(modelRequests);
 
         // Place responses back in the correct positions and cache them
@@ -481,6 +498,7 @@ ErrorCode ArbiterAI::getEmbeddings(const EmbeddingRequest &request, EmbeddingRes
         return ErrorCode::UnsupportedProvider;
     }
 
+    waitForCompute(*modelInfo);
     return provider->getEmbeddings(request, response);
 }
 
@@ -502,6 +520,8 @@ ErrorCode ArbiterAI::transcribe(const AudioTranscriptionRequest &request, AudioT
     {
         return ErrorCode::UnsupportedProvider;
     }
+
+    waitForCompute(*modelInfo);
 
     auto start=std::chrono::steady_clock::now();
     ErrorCode result=provider->transcribe(request, *modelInfo, response);
@@ -547,6 +567,8 @@ ErrorCode ArbiterAI::embedAudio(const AudioEmbeddingRequest &request, AudioEmbed
         return ErrorCode::UnsupportedProvider;
     }
 
+    waitForCompute(*modelInfo);
+
     auto start=std::chrono::steady_clock::now();
     ErrorCode result=provider->embedAudio(request, *modelInfo, response);
     if(result==ErrorCode::Success)
@@ -582,6 +604,8 @@ ErrorCode ArbiterAI::classifyAudio(const AudioClassificationRequest &request, Au
         return ErrorCode::UnsupportedProvider;
     }
 
+    waitForCompute(*modelInfo);
+
     auto start=std::chrono::steady_clock::now();
     ErrorCode result=provider->classifyAudio(request, *modelInfo, response);
     if(result==ErrorCode::Success)
@@ -616,6 +640,8 @@ ErrorCode ArbiterAI::synthesizeSpeech(const SpeechRequest &request, SpeechRespon
     {
         return ErrorCode::UnsupportedProvider;
     }
+
+    waitForCompute(*modelInfo);
 
     auto start=std::chrono::steady_clock::now();
     ErrorCode result=provider->synthesizeSpeech(request, *modelInfo, response);
@@ -658,6 +684,8 @@ ErrorCode ArbiterAI::generateImage(const ImageGenerationRequest &request, ImageG
     {
         return ErrorCode::UnsupportedProvider;
     }
+
+    waitForCompute(*modelInfo);
 
     auto start=std::chrono::steady_clock::now();
     ErrorCode result=provider->generateImage(request, *modelInfo, response);
@@ -822,6 +850,11 @@ ErrorCode ArbiterAI::downloadModel(const std::string &model, const std::string &
     return ModelRuntime::instance().downloadModel(model, variant);
 }
 
+ErrorCode ArbiterAI::cancelDownload(const std::string &model)
+{
+    return ModelRuntime::instance().cancelDownload(model);
+}
+
 void ArbiterAI::setMaxConcurrentDownloads(int max)
 {
     ModelRuntime::instance().setMaxConcurrentDownloads(max);
@@ -847,6 +880,16 @@ ErrorCode ArbiterAI::unpinModel(const std::string &model)
     return ModelRuntime::instance().unpinModel(model);
 }
 
+ErrorCode ArbiterAI::lockModel(const std::string &model)
+{
+    return ModelRuntime::instance().lockModel(model);
+}
+
+ErrorCode ArbiterAI::unlockModel(const std::string &model)
+{
+    return ModelRuntime::instance().unlockModel(model);
+}
+
 std::vector<ModelFit> ArbiterAI::getLocalModelCapabilities()
 {
     return ModelRuntime::instance().getLocalModelCapabilities();
@@ -860,11 +903,14 @@ std::vector<LoadedModel> ArbiterAI::getLoadedModels()
 ErrorCode ArbiterAI::loadModel(const std::string &, const std::string &, int,
     const RuntimeOptions *, const std::vector<int> &) { return ErrorCode::NotImplemented; }
 ErrorCode ArbiterAI::downloadModel(const std::string &, const std::string &) { return ErrorCode::NotImplemented; }
+ErrorCode ArbiterAI::cancelDownload(const std::string &) { return ErrorCode::NotImplemented; }
 void ArbiterAI::setMaxConcurrentDownloads(int) {}
 int ArbiterAI::getMaxConcurrentDownloads() const { return 0; }
 ErrorCode ArbiterAI::unloadModel(const std::string &) { return ErrorCode::NotImplemented; }
 ErrorCode ArbiterAI::pinModel(const std::string &) { return ErrorCode::NotImplemented; }
 ErrorCode ArbiterAI::unpinModel(const std::string &) { return ErrorCode::NotImplemented; }
+ErrorCode ArbiterAI::lockModel(const std::string &) { return ErrorCode::NotImplemented; }
+ErrorCode ArbiterAI::unlockModel(const std::string &) { return ErrorCode::NotImplemented; }
 std::vector<ModelFit> ArbiterAI::getLocalModelCapabilities() { return {}; }
 std::vector<LoadedModel> ArbiterAI::getLoadedModels() { return {}; }
 #endif

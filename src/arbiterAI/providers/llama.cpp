@@ -330,6 +330,7 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     stats.model=request.model;
     stats.variant=state?state->variant:"";
     stats.promptTokens=promptTokens;
+    stats.cachedPromptTokens=call.m_lastCachedPromptTokens;
     stats.completionTokens=completionTokens;
     stats.totalTimeMs=totalTimeMs;
     stats.promptTimeMs=promptTimeMs;
@@ -337,7 +338,7 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     stats.draftTokens=call.m_lastDraftTokens;
     stats.draftAcceptedTokens=call.m_lastDraftAcceptedTokens;
     stats.tokensPerSecond=totalTimeMs>0.0?(completionTokens/(totalTimeMs/1000.0)):0.0;
-    stats.promptTokensPerSecond=promptTimeMs>0.0?(promptTokens/(promptTimeMs/1000.0)):0.0;
+    stats.promptTokensPerSecond=InferenceStats::promptRate(promptTokens, call.m_lastCachedPromptTokens, promptTimeMs);
     stats.generationTokensPerSecond=generationTimeMs>0.0?(completionTokens/(generationTimeMs/1000.0)):0.0;
     stats.timestamp=std::chrono::system_clock::now();
     TelemetryCollector::instance().recordInference(stats);
@@ -404,6 +405,7 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
         stats.model=request.model;
         stats.variant=state?state->variant:"";
         stats.promptTokens=promptTokens;
+        stats.cachedPromptTokens=call.m_lastCachedPromptTokens;
         stats.completionTokens=completionTokens;
         stats.totalTimeMs=totalTimeMs;
         stats.promptTimeMs=promptTimeMs;
@@ -411,7 +413,7 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
         stats.draftTokens=call.m_lastDraftTokens;
         stats.draftAcceptedTokens=call.m_lastDraftAcceptedTokens;
         stats.tokensPerSecond=totalTimeMs>0.0?(completionTokens/(totalTimeMs/1000.0)):0.0;
-        stats.promptTokensPerSecond=promptTimeMs>0.0?(promptTokens/(promptTimeMs/1000.0)):0.0;
+        stats.promptTokensPerSecond=InferenceStats::promptRate(promptTokens, call.m_lastCachedPromptTokens, promptTimeMs);
         stats.generationTokensPerSecond=generationTimeMs>0.0?(completionTokens/(generationTimeMs/1000.0)):0.0;
         stats.timestamp=std::chrono::system_clock::now();
         TelemetryCollector::instance().recordInference(stats);
@@ -769,9 +771,72 @@ ErrorCode Llama::runInference(SlotEngine &engine,
     return ErrorCode::Success;
 }
 
-ErrorCode Llama::renderPrompt(const CompletionRequest &request, const ModelInfo &modelInfo,
+std::string stripTokenStrings(const std::string &text,
+    const std::vector<std::string> &tokenStrings)
+{
+    std::string result=text;
+
+    for(const std::string &token:tokenStrings)
+    {
+        if(token.empty())
+            continue;
+
+        size_t pos=0;
+        while((pos=result.find(token, pos))!=std::string::npos)
+            result.erase(pos, token.size());
+    }
+    return result;
+}
+
+namespace
+{
+
+/// Text of every control token in a vocab.
+std::vector<std::string> controlTokenStrings(const llama_vocab *vocab)
+{
+    std::vector<std::string> strings;
+    int32_t count=llama_vocab_n_tokens(vocab);
+    for(int32_t token=0; token<count; ++token)
+    {
+        if((llama_vocab_get_attr(vocab, token)&LLAMA_TOKEN_ATTR_CONTROL)==0)
+            continue;
+
+        const char *text=llama_vocab_get_text(vocab, token);
+        if(text&&*text)
+            strings.push_back(text);
+    }
+    return strings;
+}
+
+/// Removes the model's control-token strings from the messages' text.
+void stripControlTokens(const std::string &modelName, std::vector<Message> &messages)
+{
+    llama_model *model=ModelRuntime::instance().getLlamaModel(modelName);
+    if(!model)
+        return;
+
+    std::vector<std::string> markers=controlTokenStrings(llama_model_get_vocab(model));
+    for(Message &message:messages)
+    {
+        message.content=stripTokenStrings(message.content, markers);
+        for(ContentPart &part:message.parts)
+        {
+            if(part.type=="text")
+                part.text=stripTokenStrings(part.text, markers);
+        }
+    }
+}
+
+} // namespace
+
+ErrorCode Llama::renderPrompt(const CompletionRequest &originalRequest, const ModelInfo &modelInfo,
     std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session)
 {
+    // the prompt is tokenized with special-token parsing: message text must
+    // not carry the model's control tokens
+    CompletionRequest request=originalRequest;
+    stripControlTokens(request.model, request.messages);
+
     bool harmonyMode=(modelInfo.apiFormat=="harmony");
 
     if(harmonyMode)
@@ -1159,7 +1224,7 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
 
     generation->promptTokens=&promptTokens;
     generation->multimodal=multimodal&&multimodal->valid()?multimodal:nullptr;
-    generation->cachePrompt=request.cache_prompt.value_or(false);
+    generation->cachePrompt=request.cache_prompt.value_or(true);
     generation->lora=loraSet(loras, loraScales);
     generation->draftMax=request.speculative_n_max.value_or(-1);
     generation->draftMin=request.speculative_n_min.value_or(0);
@@ -1216,6 +1281,7 @@ ErrorCode Llama::runInferenceWithTokens(SlotEngine &engine,
 
     ErrorCode code=engine.run(*generation, waitCallback, startTimeout);
     promptTokenCount=generation->promptCells;
+    m_lastCachedPromptTokens=generation->cachedCells;
     completionTokens=generation->completionTokens();
     promptTimeMs=generation->promptTimeMs;
     generationTimeMs=generation->generationTimeMs;
@@ -1309,6 +1375,7 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
         stats.model=request.model;
         stats.variant=state?state->variant:"";
         stats.promptTokens=promptTokens;
+        stats.cachedPromptTokens=call.m_lastCachedPromptTokens;
         stats.completionTokens=completionTokens;
         stats.totalTimeMs=totalTimeMs;
         stats.promptTimeMs=promptTimeMs;
@@ -1316,7 +1383,7 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
         stats.draftTokens=call.m_lastDraftTokens;
         stats.draftAcceptedTokens=call.m_lastDraftAcceptedTokens;
         stats.tokensPerSecond=totalTimeMs>0.0?(completionTokens/(totalTimeMs/1000.0)):0.0;
-        stats.promptTokensPerSecond=promptTimeMs>0.0?(promptTokens/(promptTimeMs/1000.0)):0.0;
+        stats.promptTokensPerSecond=InferenceStats::promptRate(promptTokens, call.m_lastCachedPromptTokens, promptTimeMs);
         stats.generationTokensPerSecond=generationTimeMs>0.0?(completionTokens/(generationTimeMs/1000.0)):0.0;
         stats.timestamp=std::chrono::system_clock::now();
         TelemetryCollector::instance().recordInference(stats);

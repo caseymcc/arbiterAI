@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 
 namespace arbiterAI
@@ -162,6 +163,16 @@ std::string formatFixed(double value, int decimals)
     char buffer[64];
     std::snprintf(buffer, sizeof(buffer), "%.*f", decimals, value);
     return buffer;
+}
+
+std::string formatElapsedMs(double ms)
+{
+    if(ms<1000.0)
+        return formatFixed(ms, 0)+"ms";
+    if(ms<60000.0)
+        return formatFixed(ms/1000.0, 1)+"s";
+    const long seconds=std::lround(ms/1000.0);
+    return std::to_string(seconds/60)+"m "+std::to_string(seconds%60)+"s";
 }
 
 std::string formatRate(double tokensPerSecond)

@@ -47,8 +47,12 @@ struct VersionInfo {
     int minor;
     int patch;
     std::string llamaCppBuild; ///< llama.cpp build number (e.g. "b8573")
+    /// Empty for a release build (clean, on its tag); otherwise
+    /// "<commits since tag>.<commit>[.dirty]", e.g. "22.9149379".
+    std::string build;
+    std::string buildTime;     ///< UTC, ISO 8601: when this build's identity last changed
 
-    /// Returns the version as "major.minor.patch".
+    /// "major.minor.patch", plus "+build" for builds after the release tag.
     std::string toString() const;
 };
 
@@ -93,7 +97,8 @@ enum class ErrorCode
     ModelDownloadFailed,
     InsufficientStorage,
     ServerOverloaded,
-    Cancelled
+    Cancelled,
+    ModelLocked
 };
 
 /**
@@ -107,7 +112,8 @@ enum class DownloadStatus
     Pending,        ///< Download is queued
     InProgress,     ///< Download is actively in progress
     Completed,      ///< Download completed successfully
-    Failed          ///< Download failed
+    Failed,         ///< Download failed
+    Cancelled       ///< Download was cancelled by the caller
 };
 
 /**
@@ -601,7 +607,7 @@ struct CompletionRequest
     std::optional<std::vector<std::string>> samplers;           ///< Order of the sampler chain, by llama-server's names
     std::optional<int> timeout_ms;                              ///< Per-request HTTP timeout in milliseconds (0 or absent = 300s default)
     std::optional<int> low_speed_time_s;                        ///< Low-speed abort threshold in seconds (0 = disabled, absent = 60s default)
-    std::optional<bool> cache_prompt;                           ///< llama.cpp server extension: reuse the KV cache for the common prompt prefix. Only sent when set — OpenAI itself rejects unknown arguments.
+    std::optional<bool> cache_prompt;                           ///< llama.cpp server extension: reuse the KV cache for the common prompt prefix. On for local models unless false. Only sent to a server when set — OpenAI itself rejects unknown arguments.
     std::optional<std::vector<LoraRequest>> lora;               ///< Local models: the LoRA adapters' scales for this request; adapters it leaves out get 0. Unset: the model's current scales.
     std::optional<int> speculative_n_max;                       ///< "speculative.n_max": the most tokens a draft holds (local models that speculate; at most the load-time n_max)
     std::optional<int> speculative_n_min;                       ///< "speculative.n_min": a shorter draft is not checked
@@ -1256,6 +1262,13 @@ public:
     ErrorCode downloadModel(const std::string &model, const std::string &variant="");
 
     /**
+     * @brief Cancel an in-flight model download
+     * @param model Model name
+     * @return Success if a download was cancelled, ModelNotFound if none was active
+     */
+    ErrorCode cancelDownload(const std::string &model);
+
+    /**
      * @brief Set the maximum number of concurrent model downloads
      * @param max Maximum concurrent downloads (minimum 1, default 2)
      */
@@ -1287,6 +1300,23 @@ public:
      * @return ErrorCode indicating success or failure
      */
     ErrorCode unpinModel(const std::string &model);
+
+    /**
+     * @brief Lock a loaded model: it is not unloaded, evicted, swapped out or
+     * reloaded with new settings until unlocked, and a model that does not fit
+     * on the GPU beside it fails to load (ModelLocked) instead of falling back
+     * to the CPU
+     * @param model Model name
+     * @return ErrorCode indicating success or failure
+     */
+    ErrorCode lockModel(const std::string &model);
+
+    /**
+     * @brief Unlock a locked model
+     * @param model Model name
+     * @return ErrorCode indicating success or failure
+     */
+    ErrorCode unlockModel(const std::string &model);
 
     /**
      * @brief Get hardware fit capabilities for all local models

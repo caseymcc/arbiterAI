@@ -33,6 +33,8 @@ struct StartupModel {
     nlohmann::json runtimeOptions=nlohmann::json::object();
     std::vector<int> devices;
     std::string apiFormat;
+    /// locked once loaded: the server keeps it loaded until it is unlocked
+    bool locked=false;
     /// the model's lora_adapters, from its startup option; saved to the
     /// model config (not the startup entry) once edited
     nlohmann::json loraAdapters=nlohmann::json::array();
@@ -95,6 +97,7 @@ public:
     void setContextSize(size_t index, int contextSize);
     void setDevice(size_t index, int gpu, bool on);
     void setApiFormat(size_t index, const std::string &format);
+    void setLocked(size_t index, bool locked);
     /// \p option a catalog option; \p value "" (default: the key is removed) or
     /// the value as text, stored as the catalog's type. \return why \p value
     /// is not valid ("a whole number"), empty when it was stored
@@ -125,6 +128,7 @@ public:
         gweni::controls::Label *fit=nullptr;
         std::vector<gweni::controls::CheckBoxWithLabel *> devices;
         gweni::controls::Label *noDevices=nullptr;
+        gweni::controls::CheckBoxWithLabel *locked=nullptr;
         gweni::controls::ComboBox *apiFormat=nullptr;
         /// the runtime option rows by option name: a combo for booleans, value
         /// lists and presets, a text box for the rest

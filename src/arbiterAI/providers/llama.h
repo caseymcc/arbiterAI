@@ -31,6 +31,13 @@ struct ChatParseResult;
 int kvPrefixReuseLength(const std::vector<int32_t> &cachedTokens,
     const std::vector<int32_t> &promptTokens);
 
+/// Remove every occurrence of the given literal strings from text.
+/// Keeps control-token markup out of message content: the rendered prompt is
+/// tokenized with special-token parsing, so a control token inside user text
+/// would otherwise be tokenized as the real thing and forge turn boundaries.
+std::string stripTokenStrings(const std::string &text,
+    const std::vector<std::string> &tokenStrings);
+
 /// A KV record entry range [first, second) that holds one image.
 using ImageSpan=std::pair<int, int>;
 
@@ -214,6 +221,7 @@ private:
     // speculative decoding of the last generation: tokens drafted and kept
     int m_lastDraftTokens=0;
     int m_lastDraftAcceptedTokens=0;
+    int m_lastCachedPromptTokens=0;
 };
 
 } // namespace arbiterAI

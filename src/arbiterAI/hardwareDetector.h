@@ -5,6 +5,7 @@
 #include <vector>
 #include <map>
 #include <mutex>
+#include <chrono>
 
 namespace arbiterAI
 {
@@ -53,6 +54,16 @@ public:
 
     /// Refresh all hardware info (call periodically or on demand)
     void refresh();
+
+    /// Refresh until every GPU's free VRAM stops changing.  Memory freed by a
+    /// model (or by a process that just exited) is returned by the driver over
+    /// a second or more, and a reading taken meanwhile under-reports free VRAM,
+    /// which makes the fit check clamp the next load's context.
+    /// @param timeout     Give up and keep the last reading after this long.
+    /// @param atLeastFreeMb  GPU index → free VRAM the reading must reach
+    ///        before it counts as settled (e.g. after freeing a known model).
+    void refreshUntilVramSettles(std::chrono::milliseconds timeout,
+        const std::map<int, int> &atLeastFreeMb={});
 
     /// Get a snapshot of all system hardware info
     SystemInfo getSystemInfo() const;
@@ -138,6 +149,7 @@ private:
     void *m_vkGetPhysicalDeviceProperties=nullptr;
     void *m_vkGetPhysicalDeviceMemoryProperties=nullptr;
     void *m_vkGetPhysicalDeviceMemoryProperties2=nullptr;
+    void *m_vkGetPhysicalDeviceProperties2=nullptr;
     void *m_vkEnumerateDeviceExtensionProperties=nullptr;
 
     // CPU utilization tracking (for delta calculation)

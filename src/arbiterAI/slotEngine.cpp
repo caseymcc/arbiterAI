@@ -1,4 +1,5 @@
 #include "arbiterAI/slotEngine.h"
+#include "arbiterAI/computeGate.h"
 #include "arbiterAI/llamaSampler.h"
 #include "arbiterAI/llamaSpeculative.h"
 #include "arbiterAI/providers/llama.h"
@@ -23,14 +24,34 @@ double msSince(std::chrono::steady_clock::time_point start)
 
 } // namespace
 
+std::vector<bool> yieldingPrompts(const std::vector<int> &remaining, bool generating)
+{
+    constexpr int farLess=4;
+    std::vector<bool> yielding(remaining.size(), false);
+    if(remaining.empty())
+        return yielding;
+    const int shortest=*std::min_element(remaining.begin(), remaining.end());
+    for(size_t i=0; i<remaining.size(); ++i)
+        yielding[i]=remaining[i]>=LongPromptTokens&&(generating||remaining[i]/farLess>=shortest);
+    return yielding;
+}
+
 SlotEngine::SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock,
-    std::unique_ptr<LlamaSpeculative> speculative):
+    std::unique_ptr<LlamaSpeculative> speculative, const CheckpointConfig &checkpoints, int prefillYield):
     m_model(model),
     m_ctx(ctx),
     m_speculative(std::move(speculative)),
     m_batch(llama_batch_ext_init(ctx)),
+    m_prefillYield(std::clamp(prefillYield, 0, 90)),
+    m_checkpointConfig(checkpoints),
     m_gpuLock(gpuLock)
 {
+    const bool recurrent=llama_model_is_recurrent(model)||llama_model_is_hybrid(model);
+    const int nSwa=checkpoints.swaFull?0:std::max(0, llama_model_n_swa(model));
+    m_swaReuse=recurrent?0:nSwa;
+    m_limitedRollback=recurrent||nSwa>0;
+    m_checkpointing=m_limitedRollback&&checkpoints.maxPerSlot>0;
+    m_checkpointConfig.minStep=std::max(1, checkpoints.minStep);
     m_slots.resize(std::max<uint32_t>(1, llama_n_seq_max(ctx)));
     m_slotContext=static_cast<int>(llama_n_ctx(ctx)/m_slots.size());
     for(size_t i=0; i<m_slots.size(); ++i)
@@ -42,6 +63,17 @@ SlotEngine::SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex 
 SlotEngine::~SlotEngine()
 {
     stop();
+}
+
+std::vector<int> SlotEngine::checkpointCells(int slot) const
+{
+    std::vector<int> cells;
+    if(slot<0||slot>=slotCount())
+        return cells;
+    std::lock_guard<std::mutex> lock(m_recordMutex);
+    for(const Checkpoint &checkpoint:m_slots[slot].checkpoints)
+        cells.push_back(checkpoint.cells);
+    return cells;
 }
 
 std::vector<int32_t> SlotEngine::kvRecord(int slot) const
@@ -263,6 +295,17 @@ void SlotEngine::workerLoop()
         for(const std::shared_ptr<SlotJob> &job:aborted)
             finishQueued(job, ErrorCode::Cancelled);
 
+        // quiet mode: running slots pause between steps with their KV intact
+        if(!ComputeGate::instance().waitOpen([this]() { return m_stopping.load(); }))
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for(std::shared_ptr<SlotJob> &job:starting)
+                m_queue.push_front(std::move(job));
+            if(task)
+                m_tasks.push_front(std::move(task));
+            continue;
+        }
+
         std::lock_guard<std::timed_mutex> gpu(m_gpuLock);
         if(task)
         {
@@ -387,9 +430,28 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
     if(speculating&&!slot.draftInSync)
         reused=0;
 
-    if(reused>0&&removeCells(slot.id, reused, -1))
+    const int sharedCells=reused;
+    bool kept=false;
+    bool restored=false;
+    if(reused>0)
     {
-        if(multimodal)
+        if(!m_limitedRollback||multimodal||rollbackReaches(slot.id, reused))
+            kept=removeCells(slot.id, reused, -1);
+        else if(m_checkpointing)
+        {
+            reused=restoreCheckpoint(slot, reused);
+            kept=restored=reused>0;
+        }
+    }
+
+    if(kept)
+    {
+        if(restored)
+        {
+            spdlog::info("[llama] cache_prompt: restored the context checkpoint at {} cells; reusing {} of {} prompt tokens on slot {} ({} shared)",
+                reused, reused, prompt.size(), slot.id, sharedCells);
+        }
+        else if(multimodal)
         {
             const std::vector<ImageSpan> &spans=job.multimodal->imageSpans();
             size_t imagesReused=std::count_if(spans.begin(), spans.end(),
@@ -404,7 +466,10 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
     }
     else
     {
-        if(reused>0)
+        if(sharedCells>0&&m_checkpointing&&!multimodal)
+            spdlog::info("[llama] cache_prompt: no context checkpoint within the {} shared cells on slot {} — full prefill",
+                sharedCells, slot.id);
+        else if(sharedCells>0)
             spdlog::warn("[llama] cache_prompt: partial KV erase unsupported — full prefill");
         else if(multimodal&&job.cachePrompt)
             spdlog::info("[llama] cache_prompt: no KV prefix to reuse for this multimodal prompt");
@@ -420,6 +485,7 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
 
     // an error or a cancel leaves the record empty: the next request on the
     // slot starts from clean cells
+    dropCheckpoints(slot, kept?sharedCells:0);
     {
         std::lock_guard<std::mutex> lock(m_recordMutex);
         slot.record.clear();
@@ -458,8 +524,13 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
     slot.draftIndices.clear();
     slot.startTime=std::chrono::steady_clock::now();
     slot.lastUsed=slot.startTime;
+    slot.jobSerial=++m_jobSerial;
+    slot.checkpointAt.clear();
+    if(job.cachePrompt&&!multimodal)
+        planCheckpoints(slot, static_cast<int>(prompt.size()));
 
     job.promptCells=static_cast<int>(prompt.size());
+    job.cachedCells=reused;
     job.stopped=false;
     job.promptTimeMs=0.0;
     job.generationTimeMs=0.0;
@@ -535,6 +606,10 @@ int SlotEngine::addPrefill(Slot &slot, int budget)
         nTokens=static_cast<int>(job.promptTokens->size());
     }
 
+    // a checkpoint holds the state after exactly its cells
+    if(!multimodal&&!slot.checkpointAt.empty())
+        budget=std::min(budget, slot.checkpointAt.front()-slot.nPast);
+
     int added=0;
     while(added<budget&&slot.chunkPos<nTokens)
     {
@@ -587,6 +662,146 @@ void SlotEngine::clearCells()
         m_speculative->clearCells();
 }
 
+bool SlotEngine::rollbackReaches(int slot, int cells) const
+{
+    const llama_pos posMin=llama_memory_seq_pos_min(llama_get_memory(m_ctx), slot);
+    const int threshold=std::max(0, m_swaReuse>0?cells-m_swaReuse+2:cells);
+    return posMin<threshold;
+}
+
+int SlotEngine::restoreCheckpoint(Slot &slot, int cells)
+{
+    const int threshold=std::max(0, m_swaReuse>0?cells-m_swaReuse+2:cells);
+    for(auto it=slot.checkpoints.rbegin(); it!=slot.checkpoints.rend(); ++it)
+    {
+        const Checkpoint &checkpoint=*it;
+        if(checkpoint.posMax>cells||(checkpoint.posMin>=threshold&&checkpoint.posMin!=0))
+            continue;
+        const int keep=std::min(cells, std::max(checkpoint.posMin+1, checkpoint.posMax));
+        if(keep<=0)
+            return 0;
+        if(llama_state_seq_set_data_ext(m_ctx, checkpoint.context.data(), checkpoint.context.size(), slot.id,
+            LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)==0)
+        {
+            spdlog::warn("[llama] slot {}: the context checkpoint at {} cells did not restore", slot.id, checkpoint.cells);
+            return 0;
+        }
+        if(m_speculative&&!m_speculative->loadState(slot.id, checkpoint.draftContext, checkpoint.drafter))
+        {
+            spdlog::warn("[llama] slot {}: the draft context's checkpoint at {} cells did not restore", slot.id, checkpoint.cells);
+            return 0;
+        }
+        if(!removeCells(slot.id, keep, -1))
+            return 0;
+        return keep;
+    }
+    return 0;
+}
+
+void SlotEngine::dropCheckpoints(Slot &slot, int cells)
+{
+    std::lock_guard<std::mutex> lock(m_recordMutex);
+    slot.checkpoints.erase(std::remove_if(slot.checkpoints.begin(), slot.checkpoints.end(),
+        [cells](const Checkpoint &checkpoint) { return checkpoint.cells>cells; }), slot.checkpoints.end());
+}
+
+void SlotEngine::planCheckpoints(Slot &slot, int promptCells)
+{
+    if(!m_checkpointing)
+        return;
+    const int start=slot.nPast;
+    const int ubatch=static_cast<int>(llama_n_ubatch(m_ctx));
+    const int nearEnd=promptCells-4-ubatch;
+    const int last=slot.checkpoints.empty()?0:slot.checkpoints.back().cells;
+    for(int pos=std::max(last, start)+m_checkpointConfig.minStep; pos<nearEnd; pos+=m_checkpointConfig.minStep)
+        slot.checkpointAt.push_back(pos);
+    for(int pos:{nearEnd, promptCells-4})
+    {
+        if(pos>start&&(slot.checkpointAt.empty()||pos>slot.checkpointAt.back()))
+            slot.checkpointAt.push_back(pos);
+    }
+}
+
+void SlotEngine::saveCheckpoint(Slot &slot)
+{
+    llama_memory_t memory=llama_get_memory(m_ctx);
+    Checkpoint checkpoint;
+    checkpoint.cells=slot.nPast;
+    checkpoint.posMin=llama_memory_seq_pos_min(memory, slot.id);
+    checkpoint.posMax=llama_memory_seq_pos_max(memory, slot.id);
+    checkpoint.jobSerial=slot.jobSerial;
+    if(checkpoint.posMin<0)
+        return;
+    checkpoint.context.resize(llama_state_seq_get_size_ext(m_ctx, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    const size_t written=llama_state_seq_get_data_ext(m_ctx, checkpoint.context.data(), checkpoint.context.size(),
+        slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    if(written==0)
+    {
+        spdlog::warn("[llama] slot {}: could not save a context checkpoint at {} cells", slot.id, checkpoint.cells);
+        return;
+    }
+    checkpoint.context.resize(written);
+    if(slot.speculating)
+        m_speculative->saveState(slot.id, checkpoint.draftContext, checkpoint.drafter);
+
+    std::lock_guard<std::mutex> lock(m_recordMutex);
+    std::vector<Checkpoint> &list=slot.checkpoints;
+    list.erase(std::remove_if(list.begin(), list.end(),
+        [&checkpoint](const Checkpoint &other) { return other.cells==checkpoint.cells; }), list.end());
+    // when full, those close behind an older one go first, then the oldest;
+    // never this job's
+    for(size_t i=1; i<list.size()&&static_cast<int>(list.size())>=m_checkpointConfig.maxPerSlot;)
+    {
+        if(list[i].jobSerial!=slot.jobSerial&&list[i].cells-list[i-1].cells<m_checkpointConfig.minStep)
+            list.erase(list.begin()+i);
+        else
+            ++i;
+    }
+    while(!list.empty()&&static_cast<int>(list.size())>=m_checkpointConfig.maxPerSlot)
+        list.erase(list.begin());
+    list.push_back(std::move(checkpoint));
+    size_t bytes=0;
+    for(const Checkpoint &kept:list)
+        bytes+=kept.bytes();
+    spdlog::debug("[llama] slot {}: context checkpoint at {} cells ({:.1f} MiB; {} kept, {:.1f} MiB)", slot.id,
+        list.back().cells, list.back().bytes()/1048576.0, list.size(), bytes/1048576.0);
+}
+
+int SlotEngine::yieldShare(const LoraSet &lora)
+{
+    std::vector<Slot *> prefilling;
+    std::vector<int> remaining;
+    bool generating=false;
+    for(Slot &slot:m_slots)
+    {
+        slot.yielding=false;
+        if(slot.state==SlotState::Idle||slot.job->lora!=lora)
+            continue;
+        generating=generating||(slot.state==SlotState::Generating&&slot.hasPending);
+        if(slot.state!=SlotState::Prefill||prefillDone(slot))
+            continue;
+        prefilling.push_back(&slot);
+        remaining.push_back(slot.job->promptCells-slot.nPast);
+    }
+
+    int count=0;
+    if(m_prefillYield>0)
+    {
+        const std::vector<bool> yielding=yieldingPrompts(remaining, generating);
+        for(size_t i=0; i<prefilling.size(); ++i)
+        {
+            prefilling[i]->yielding=yielding[i];
+            count+=yielding[i]?1:0;
+        }
+    }
+    if(count==0)
+    {
+        m_yieldedMs=0.0;
+        return -1;
+    }
+    return m_yieldedMs>0.0?0:std::max(1, YieldingPieceTokens/count);
+}
+
 void SlotEngine::step()
 {
     const int nBatch=static_cast<int>(llama_n_batch(m_ctx));
@@ -629,7 +844,10 @@ void SlotEngine::step()
             sample(slot, -1);
     }
 
-    if(m_speculative)
+    const int share=yieldShare(lora);
+    const bool generate=share<=0;
+    const std::chrono::steady_clock::time_point stepStart=std::chrono::steady_clock::now();
+    if(m_speculative&&generate)
         draftSlots(nBatch);
 
     llama_batch_ext_clear(m_batch);
@@ -648,7 +866,7 @@ void SlotEngine::step()
     {
         for(Slot &slot:m_slots)
         {
-            if(slot.speculating!=speculating||slot.state!=SlotState::Generating||!slot.hasPending||budget<=0||slot.job->lora!=lora)
+            if(!generate||slot.speculating!=speculating||slot.state!=SlotState::Generating||!slot.hasPending||budget<=0||slot.job->lora!=lora)
                 continue;
             if(static_cast<int>(slot.promptRecord.size()+slot.generatedInKv.size())>=m_slotContext)
             {
@@ -697,7 +915,10 @@ void SlotEngine::step()
                 continue;
             slot.outputIndex=-1;
             // image streams still get a token when speculative prefill comes first
-            int added=addPrefill(slot, budget-(speculating?reservedGenerating:0));
+            if(share>=0&&slot.yielding!=(share>0))
+                continue;
+            int room=budget-(speculating?reservedGenerating:0);
+            int added=addPrefill(slot, share>0?std::min(room, share):room);
             if(added>0)
             {
                 budget-=added;
@@ -747,6 +968,13 @@ void SlotEngine::step()
         }
     }
 
+    if(share>=0)
+    {
+        llama_synchronize(m_ctx);
+        const double ms=msSince(stepStart);
+        m_yieldedMs+=share>0?ms*m_prefillYield/(100-m_prefillYield):-ms;
+    }
+
     for(Slot *slot:decoded)
     {
         if(slot->state==SlotState::Idle)
@@ -772,6 +1000,11 @@ void SlotEngine::step()
             beginGeneration(*slot);
             if(slot->state==SlotState::Generating)
                 sample(*slot, index);
+        }
+        else if(!slot->checkpointAt.empty()&&slot->nPast==slot->checkpointAt.front())
+        {
+            slot->checkpointAt.erase(slot->checkpointAt.begin());
+            saveCheckpoint(*slot);
         }
     }
 }
@@ -955,6 +1188,7 @@ ErrorCode SlotEngine::embedNow(const std::vector<int32_t> &tokens, std::vector<f
             slot.record.clear();
             slot.recordPromptCells=0;
             slot.draftInSync=true;
+            slot.checkpoints.clear();
         }
     }
     clearCells();

@@ -36,6 +36,7 @@ struct InferenceStats {
     double promptTokensPerSecond=0.0;     // prompt processing speed (tokens in / sec)
     double generationTokensPerSecond=0.0; // generation speed (tokens out / sec)
     int promptTokens=0;
+    int cachedPromptTokens=0;   // of promptTokens, those cache_prompt reused: not processed
     int completionTokens=0;
     // Non-token modality counters (0 for chat/embedding).
     int imagesGenerated=0;      // image: number of images produced
@@ -46,13 +47,20 @@ struct InferenceStats {
     double realtimeFactor=0.0;  // transcription: audioSeconds / wall-time (x realtime)
     double stepsPerSecond=0.0;  // image: total diffusion steps / wall-time
     double cost=0.0;            // estimated cost for this request
-    double latencyMs=0.0;      // time to first token
-    double totalTimeMs=0.0;    // total request time
+    double latencyMs=0.0;      // from the request until it got a slot: queue, tokenizing, model load
+    double totalTimeMs=0.0;    // from then until the end: prompt and generation
     double promptTimeMs=0.0;   // time spent processing prompt
     double generationTimeMs=0.0; // time spent generating tokens
     int draftTokens=0;          // speculative decoding: tokens drafted
     int draftAcceptedTokens=0;  // speculative decoding: drafted tokens the model kept
     std::chrono::system_clock::time_point timestamp;
+
+    /// The prompt processing speed: the tokens processed, not those
+    /// cache_prompt reused, over the prompt time.
+    static double promptRate(int promptTokens, int cachedTokens, double promptTimeMs)
+    {
+        return promptTimeMs>0.0?(promptTokens-cachedTokens)/(promptTimeMs/1000.0):0.0;
+    }
 };
 
 struct SwapEvent {

@@ -58,7 +58,7 @@ TEST(LlamaParamsTest, ModelParamsCarryEveryModelOption)
     EXPECT_FLOAT_EQ(model.tensor_split[1], 1.0f);
 
     const std::string described=describeModelParams(model);
-    EXPECT_NE(described.find("ngl=12, load_mode=mlock, split_mode=none, main_gpu=1, tensor_split=[3,1], tensor_overrides=[]"), std::string::npos)<<described;
+    EXPECT_NE(described.find("ngl=12, load_mode=mlock, lazy_mode=auto, split_mode=none, main_gpu=1, tensor_split=[3,1], tensor_overrides=[]"), std::string::npos)<<described;
 }
 
 TEST(LlamaParamsTest, LoadModeNamesAreUpstreams)
@@ -81,6 +81,27 @@ TEST(LlamaParamsTest, LoadModeNamesAreUpstreams)
     alias.noMmap=true;
     LlamaModelStorage split;
     EXPECT_EQ(buildModelParams(alias, split).load_mode, LLAMA_LOAD_MODE_NONE);
+}
+
+TEST(LlamaParamsTest, LazyModeNamesAreUpstreams)
+{
+    const std::pair<const char *, llama_lazy_mode> modes[]={{"auto", LLAMA_LAZY_MODE_AUTO}, {"on", LLAMA_LAZY_MODE_ON},
+        {"off", LLAMA_LAZY_MODE_OFF}};
+    const RuntimeOptionSpec *spec=findRuntimeOption("lazy_mode");
+    ASSERT_NE(spec, nullptr);
+    ASSERT_EQ(spec->validValues.size(), std::size(modes));
+    for(const auto &[name, mode]:modes)
+    {
+        RuntimeOptions options;
+        options.lazyMode=name;
+        LlamaModelStorage storage;
+        llama_model_params model=buildModelParams(options, storage);
+        EXPECT_EQ(model.lazy_mode, mode)<<name;
+        EXPECT_NE(describeModelParams(model).find(std::string("lazy_mode=")+name), std::string::npos)<<describeModelParams(model);
+    }
+
+    LlamaModelStorage storage;
+    EXPECT_EQ(buildModelParams(RuntimeOptions(), storage).lazy_mode, llama_model_default_params().lazy_mode);
 }
 
 TEST(LlamaParamsTest, ContextParamsCarryEveryContextOption)
@@ -299,6 +320,73 @@ WeightPlacement placementOf(const std::string &file, const RuntimeOptions &optio
 }
 
 } // namespace
+
+// llama.cpp loads every input-layer embedding on the CPU: Qwen4's engram
+// (per_layer_token_embd) is the largest tensor of the model and never VRAM
+TEST(WeightPlacementTest, PerLayerEmbeddingTablesStayOnTheCpu)
+{
+    const std::filesystem::path file=std::filesystem::temp_directory_path()/"arbiterai_ple_placement.gguf";
+    struct Cleanup {
+        std::filesystem::path file;
+        ~Cleanup() { std::filesystem::remove(file); }
+    } cleanup{file};
+
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> tensors(
+        ggml_init({4*ggml_tensor_overhead(), nullptr, true}), ggml_free);
+    ASSERT_NE(tensors, nullptr);
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(gguf_init_empty(), gguf_free);
+    gguf_set_val_str(metadata.get(), "general.architecture", "qwen4exp");
+    gguf_set_val_u32(metadata.get(), "qwen4exp.block_count", 1);
+    // 1 MiB each
+    for(const char *name:{"token_embd.weight", "per_layer_token_embd.weight", "blk.0.attn_q.weight", "output.weight"})
+    {
+        ggml_tensor *tensor=ggml_new_tensor_2d(tensors.get(), GGML_TYPE_F32, 1024, 256);
+        ggml_set_name(tensor, name);
+        gguf_add_tensor(metadata.get(), tensor);
+    }
+    ASSERT_TRUE(gguf_write_to_file(metadata.get(), file.string().c_str(), true));
+
+    WeightPlacement placement=placementOf(file.string(), RuntimeOptions());
+    EXPECT_DOUBLE_EQ(placement.cpuBytes/MiB, 2.0);
+    EXPECT_DOUBLE_EQ(placement.gpuBytes/MiB, 2.0);
+    EXPECT_FALSE(placement.layersOffGpu);
+}
+
+// what a token takes in the KV cache: the widths of the attn_k and attn_v
+// projections, at the cache's types (q8_0: 34 bytes per 32, q4_0: 18 per 32)
+TEST(WeightPlacementTest, KvWidthsComeFromTheKAndVProjections)
+{
+    const std::filesystem::path file=std::filesystem::temp_directory_path()/"arbiterai_kv_placement.gguf";
+    struct Cleanup {
+        std::filesystem::path file;
+        ~Cleanup() { std::filesystem::remove(file); }
+    } cleanup{file};
+
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> tensors(
+        ggml_init({8*ggml_tensor_overhead(), nullptr, true}), ggml_free);
+    ASSERT_NE(tensors, nullptr);
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(gguf_init_empty(), gguf_free);
+    gguf_set_val_str(metadata.get(), "general.architecture", "qwen4exp");
+    gguf_set_val_u32(metadata.get(), "qwen4exp.block_count", 2);
+    const std::pair<const char *, int> shapes[]={{"blk.0.attn_k.weight", 512}, {"blk.0.attn_v.weight", 256},
+        {"blk.0.attn_q.weight", 2048}, {"blk.0.indexer.k_proj.weight", 128}, {"blk.1.attn_k.weight", 512},
+        {"blk.1.ssm_out.weight", 64}};
+    for(const std::pair<const char *, int> &shape:shapes)
+    {
+        ggml_tensor *tensor=ggml_new_tensor_2d(tensors.get(), GGML_TYPE_F32, 64, shape.second);
+        ggml_set_name(tensor, shape.first);
+        gguf_add_tensor(metadata.get(), tensor);
+    }
+    ASSERT_TRUE(gguf_write_to_file(metadata.get(), file.string().c_str(), true));
+
+    EXPECT_DOUBLE_EQ(placementOf(file.string(), RuntimeOptions()).kvBytesPerToken, (512+256+512)*2.0);
+    RuntimeOptions quantized;
+    quantized.kvCacheTypeK="q8_0";
+    quantized.kvCacheTypeV="q4_0";
+    WeightPlacement placement=placementOf(file.string(), quantized);
+    EXPECT_DOUBLE_EQ(placement.kvBytesPerTokenF16, (512+256+512)*2.0);
+    EXPECT_DOUBLE_EQ(placement.kvBytesPerToken, (512+512)*34.0/32.0+256*18.0/32.0);
+}
 
 // stories15M_MOE (MOE_MODEL_PATH): llama.cpp put 27.53 MiB of it on the GPU,
 // 11.40 MiB with cpu_moe (LlamaMoeOverrideTest's load log)

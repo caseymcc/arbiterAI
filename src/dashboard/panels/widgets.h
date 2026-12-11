@@ -72,6 +72,9 @@ std::string formatBytes(double bytes);
 std::string formatThousands(long long value);
 /// "%.Nf"
 std::string formatFixed(double value, int decimals);
+
+/// "350ms", "27.1s" or "2m 5s".
+std::string formatElapsedMs(double ms);
 /// A path segment percent-encoded (encodeURIComponent).
 std::string urlEncode(const std::string &text);
 

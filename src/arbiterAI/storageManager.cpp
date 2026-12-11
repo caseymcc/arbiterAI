@@ -1,6 +1,7 @@
 #include "arbiterAI/storageManager.h"
 #ifdef ARBITERAI_ENABLE_LLAMA
 #include "arbiterAI/modelRuntime.h"
+#include "arbiterAI/llamaSpeculative.h"
 #endif
 
 #include <spdlog/spdlog.h>
@@ -13,6 +14,29 @@ namespace arbiterAI
 
 namespace
 {
+
+#ifdef ARBITERAI_ENABLE_LLAMA
+/// Map a ModelRuntime state onto the plain snapshot record StorageManager uses.
+RuntimeModelState modelStateToRuntimeState(const std::string &variant, ModelState state)
+{
+    RuntimeModelState out;
+    out.variant=variant;
+
+    switch(state)
+    {
+        case ModelState::Loaded:      out.state="Loaded"; break;
+        case ModelState::Ready:       out.state="Ready"; break;
+        case ModelState::Downloading: out.state="Downloading"; break;
+        case ModelState::Unloading:   out.state="Unloading"; break;
+        case ModelState::Loading:     out.state="Loading"; break;
+        default:                      out.state="Unloaded"; break;
+    }
+
+    out.busy=(state==ModelState::Loaded||state==ModelState::Ready
+        ||state==ModelState::Downloading);
+    return out;
+}
+#endif
 
 std::string timePointToIso(const std::chrono::system_clock::time_point &tp)
 {
@@ -177,6 +201,9 @@ bool StorageManager::canDownload(int64_t fileSizeBytes) const
 
 std::vector<DownloadedModelFile> StorageManager::getDownloadedModels() const
 {
+    // Snapshot before locking — never hold m_mutex across a ModelRuntime call.
+    RuntimeStateMap runtimeStates=snapshotRuntimeState();
+
     std::lock_guard<std::mutex> lock(m_mutex);
 
     std::vector<DownloadedModelFile> result;
@@ -184,7 +211,7 @@ std::vector<DownloadedModelFile> StorageManager::getDownloadedModels() const
 
     for(const ModelFileEntry &entry:m_entries)
     {
-        result.push_back(entryToPublic(entry));
+        result.push_back(entryToPublic(entry, runtimeStates));
     }
 
     return result;
@@ -415,6 +442,9 @@ bool StorageManager::setProtected(const std::string &modelName, const std::strin
 
 std::vector<DownloadedModelFile> StorageManager::getModelStats(const std::string &modelName) const
 {
+    // Snapshot before locking — never hold m_mutex across a ModelRuntime call.
+    RuntimeStateMap runtimeStates=snapshotRuntimeState();
+
     std::lock_guard<std::mutex> lock(m_mutex);
 
     std::vector<DownloadedModelFile> result;
@@ -422,7 +452,7 @@ std::vector<DownloadedModelFile> StorageManager::getModelStats(const std::string
     {
         if(entry.modelName==modelName)
         {
-            result.push_back(entryToPublic(entry));
+            result.push_back(entryToPublic(entry, runtimeStates));
         }
     }
     return result;
@@ -431,6 +461,9 @@ std::vector<DownloadedModelFile> StorageManager::getModelStats(const std::string
 std::optional<DownloadedModelFile> StorageManager::getVariantStats(
     const std::string &modelName, const std::string &variant) const
 {
+    // Snapshot before locking — never hold m_mutex across a ModelRuntime call.
+    RuntimeStateMap runtimeStates=snapshotRuntimeState();
+
     std::lock_guard<std::mutex> lock(m_mutex);
 
     const ModelFileEntry *entry=findEntry(modelName, variant);
@@ -438,7 +471,7 @@ std::optional<DownloadedModelFile> StorageManager::getVariantStats(
     {
         return std::nullopt;
     }
-    return entryToPublic(*entry);
+    return entryToPublic(*entry, runtimeStates);
 }
 
 bool StorageManager::isGuarded(const std::string &modelName, const std::string &variant) const
@@ -579,13 +612,45 @@ CleanupPolicy StorageManager::getCleanupPolicy() const
     return m_cleanupPolicy;
 }
 
+RuntimeStateMap StorageManager::snapshotRuntimeState()
+{
+    RuntimeStateMap states;
+
+#ifdef ARBITERAI_ENABLE_LLAMA
+    // Takes ModelRuntime's lock and releases it before we take ours, so the two
+    // mutexes are never held simultaneously by this path.
+    std::vector<LoadedModel> models=ModelRuntime::instance().getModelStates();
+    for(const LoadedModel &m:models)
+    {
+        states[m.modelName]=modelStateToRuntimeState(m.variant, m.state);
+    }
+    // a draft model is in use while the model it drafts for is
+    for(const LoadedModel &m:models)
+    {
+        if(states[m.modelName].busy&&speculationUsesDraftModel(m.activeOptions))
+            states[m.activeOptions.specDraftModel.value_or("")].busy=true;
+    }
+#endif
+
+    return states;
+}
+
 std::vector<CleanupCandidate> StorageManager::previewCleanup() const
 {
+    // Snapshot before locking — never hold m_mutex across a ModelRuntime call.
+    RuntimeStateMap runtimeStates=snapshotRuntimeState();
+
     std::lock_guard<std::mutex> lock(m_mutex);
-    return collectCleanupCandidates();
+    return collectCleanupCandidates(runtimeStates);
 }
 
 int64_t StorageManager::runCleanup()
+{
+    // Snapshot before locking — never hold m_mutex across a ModelRuntime call.
+    return runCleanup(snapshotRuntimeState());
+}
+
+int64_t StorageManager::runCleanup(const RuntimeStateMap &runtimeStates)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
 
@@ -594,7 +659,7 @@ int64_t StorageManager::runCleanup()
         return 0;
     }
 
-    std::vector<CleanupCandidate> candidates=collectCleanupCandidates();
+    std::vector<CleanupCandidate> candidates=collectCleanupCandidates(runtimeStates);
 
     if(candidates.empty())
     {
@@ -827,7 +892,8 @@ void StorageManager::saveUsageData() const
     }
 }
 
-std::vector<CleanupCandidate> StorageManager::collectCleanupCandidates() const
+std::vector<CleanupCandidate> StorageManager::collectCleanupCandidates(
+    const RuntimeStateMap &runtimeStates) const
 {
     // NOTE: caller must hold m_mutex
 
@@ -841,22 +907,15 @@ std::vector<CleanupCandidate> StorageManager::collectCleanupCandidates() const
         if(m_cleanupPolicy.respectHotReady&&entry.hotReady) continue;
         if(m_cleanupPolicy.respectProtected&&entry.isProtected) continue;
 
-        // Skip entries that are currently Loaded, Ready, or Downloading in ModelRuntime
-        // Note: we don't hold ModelRuntime's lock here, so this is a best-effort check
-#ifdef ARBITERAI_ENABLE_LLAMA
-        std::optional<LoadedModel> runtimeState=ModelRuntime::instance().getModelState(entry.modelName);
-        if(runtimeState.has_value())
+        // Skip entries that are currently Loaded, Ready, or Downloading in
+        // ModelRuntime.  The snapshot is supplied by the caller rather than
+        // queried here: this runs under m_mutex, and calling into ModelRuntime
+        // from under that lock deadlocks when the caller is ModelRuntime itself.
+        auto runtimeIt=runtimeStates.find(entry.modelName);
+        if(runtimeIt!=runtimeStates.end()&&runtimeIt->second.busy)
         {
-            ModelState state=runtimeState->state;
-            if(state==ModelState::Loaded||state==ModelState::Ready||state==ModelState::Downloading)
-            {
-                continue;
-            }
-        }
-        // a draft model is in use while the model it drafts for is
-        if(ModelRuntime::instance().isDraftModelInUse(entry.modelName))
             continue;
-#endif
+        }
 
         // Check staleness
         auto age=std::chrono::duration_cast<std::chrono::hours>(now-entry.lastUsedAt);
@@ -885,7 +944,8 @@ std::vector<CleanupCandidate> StorageManager::collectCleanupCandidates() const
     return candidates;
 }
 
-DownloadedModelFile StorageManager::entryToPublic(const ModelFileEntry &entry) const
+DownloadedModelFile StorageManager::entryToPublic(const ModelFileEntry &entry,
+    const RuntimeStateMap &runtimeStates) const
 {
     DownloadedModelFile f;
     f.modelName=entry.modelName;
@@ -900,22 +960,15 @@ DownloadedModelFile StorageManager::entryToPublic(const ModelFileEntry &entry) c
     f.hotReady=entry.hotReady;
     f.isProtected=entry.isProtected;
 
-    // Cross-reference runtime state
-#ifdef ARBITERAI_ENABLE_LLAMA
-    std::optional<LoadedModel> runtimeState=ModelRuntime::instance().getModelState(entry.modelName);
-    if(runtimeState.has_value()&&runtimeState->variant==entry.variant)
+    // Cross-reference runtime state from the caller's snapshot — querying
+    // ModelRuntime here would take its lock while m_mutex is held, inverting
+    // the order used by ModelRuntime::loadModel and deadlocking the server.
+    auto runtimeIt=runtimeStates.find(entry.modelName);
+    if(runtimeIt!=runtimeStates.end()&&runtimeIt->second.variant==entry.variant)
     {
-        switch(runtimeState->state)
-        {
-            case ModelState::Loaded:      f.runtimeState="Loaded"; break;
-            case ModelState::Ready:       f.runtimeState="Ready"; break;
-            case ModelState::Downloading: f.runtimeState="Downloading"; break;
-            case ModelState::Unloading:   f.runtimeState="Unloading"; break;
-            default:                      f.runtimeState="Unloaded"; break;
-        }
+        f.runtimeState=runtimeIt->second.state;
     }
     else
-#endif
     {
         f.runtimeState="Unloaded";
     }

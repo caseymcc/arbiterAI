@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include <thread>
+#include <atomic>
 
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/chatClient.h"
@@ -383,7 +385,7 @@ TEST_F(LlamaLoadOptionsTest, EveryLoadOptionShowsInRuntimeOptionsAndTheLoadLog)
     EXPECT_EQ(runtimeOptionsToJson(state->activeOptions), runtimeOptionsToJson(options));
 
     // our load line
-    EXPECT_EQ(log.count("ngl=99, load_mode=mmap, split_mode=none, main_gpu=0, tensor_split=[1], tensor_overrides=[], n_ctx=4096, n_batch=1024, "
+    EXPECT_EQ(log.count("ngl=99, load_mode=mmap, lazy_mode=auto, split_mode=none, main_gpu=0, tensor_split=[1], tensor_overrides=[], n_ctx=4096, n_batch=1024, "
         "n_ubatch=256, n_threads=3, n_threads_batch=5, flash_attn=enabled, type_k=q8_0, type_v=q8_0, swa_full=true, kv_offload=false"), 1u);
     EXPECT_EQ(log.count("runtime_options="+runtimeOptionsToJson(options).dump()), 1u);
     // llama.cpp's own
@@ -622,6 +624,7 @@ protected:
         request.temperature=0.0;
         request.messages={{"user", "Once upon a time"}};
         request.lora=std::move(lora);
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 
@@ -1098,6 +1101,28 @@ TEST_F(LlamaConfigInjectionTest, InjectWithoutVariantsFails)
 
 // ── cache_prompt prefix reuse ────────────────────────────────────────────
 
+TEST(YieldingPrompts, ALongPromptAloneDoesNotYield)
+{
+    EXPECT_TRUE(yieldingPrompts({}, true).empty());
+    EXPECT_EQ(yieldingPrompts({100000}, false), std::vector<bool>({false}));
+}
+
+TEST(YieldingPrompts, ALongPromptYieldsToAGeneratingSlot)
+{
+    EXPECT_EQ(yieldingPrompts({100000}, true), std::vector<bool>({true}));
+    // what is left of it counts
+    EXPECT_EQ(yieldingPrompts({2048}, true), std::vector<bool>({true}));
+    EXPECT_EQ(yieldingPrompts({2047}, true), std::vector<bool>({false}));
+}
+
+TEST(YieldingPrompts, ALongPromptYieldsToAMuchShorterOne)
+{
+    EXPECT_EQ(yieldingPrompts({100000, 500}, false), std::vector<bool>({true, false}));
+    EXPECT_EQ(yieldingPrompts({100000, 25000}, false), std::vector<bool>({true, false}));
+    // prompts of similar length do not slow each other down
+    EXPECT_EQ(yieldingPrompts({100000, 60000}, false), std::vector<bool>({false, false}));
+}
+
 TEST(KvPrefixReuse, EmptyCacheReusesNothing)
 {
     EXPECT_EQ(kvPrefixReuseLength({}, {1, 2, 3}), 0);
@@ -1139,6 +1164,282 @@ TEST(KvPrefixReuse, KvCacheTokensRequiresLoadedModel)
 {
     ModelRuntime::reset();
     EXPECT_EQ(ModelRuntime::instance().kvCacheTokens("not-loaded"), std::nullopt);
+}
+
+// ─── Control-token stripping ─────────────────────────────────────────────
+
+TEST(StripTokenStrings, RemovesEveryOccurrence)
+{
+    EXPECT_EQ(stripTokenStrings("a<|im_end|>b<|im_end|>c", {"<|im_end|>"}), "abc");
+}
+
+TEST(StripTokenStrings, LeavesInnocentTextAlone)
+{
+    const std::string text="a < b and c |> d, im_end is fine";
+    EXPECT_EQ(stripTokenStrings(text, {"<|im_end|>", "<|im_start|>"}), text);
+}
+
+TEST(StripTokenStrings, HandlesMultipleTokensAndEmptyInputs)
+{
+    EXPECT_EQ(stripTokenStrings("<|im_start|>user<|im_end|>", {"<|im_start|>", "<|im_end|>"}), "user");
+    EXPECT_EQ(stripTokenStrings("unchanged", {}), "unchanged");
+    EXPECT_EQ(stripTokenStrings("", {"<|im_end|>"}), "");
+    // An empty token string must not spin forever.
+    EXPECT_EQ(stripTokenStrings("text", {""}), "text");
+}
+
+TEST(StripTokenStrings, RemovesAdjacentAndNestedOccurrences)
+{
+    // Deleting the outer pair must not leave a re-formed marker behind unnoticed;
+    // document whatever the pass actually does.
+    EXPECT_EQ(stripTokenStrings("<|a|><|a|>", {"<|a|>"}), "");
+    EXPECT_EQ(stripTokenStrings("xx<|a|>yy", {"<|a|>"}), "xxyy");
+}
+
+// ─── Vision-language model tests ─────────────────────────────────────────
+//
+// These exercise the libmtmd path end to end (projector load → mtmd_tokenize →
+// chunked prefill → generation).  They need both GGUF files staged in /models;
+// fetch them with:
+//   huggingface-cli download Qwen/Qwen3-VL-2B-Instruct-GGUF \
+//       Qwen3VL-2B-Instruct-Q4_K_M.gguf mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf \
+//       --local-dir model_cache
+
+static const std::string VISION_MODEL_NAME="injected-qwen3vl-test";
+static const std::string VISION_MODEL_FILE="Qwen3VL-2B-Instruct-Q4_K_M.gguf";
+static const std::string VISION_MMPROJ_FILE="mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf";
+
+class VisionModelLoadTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        ModelRuntime::reset();
+        TelemetryCollector::reset();
+
+        ArbiterAI::instance().initialize({"tests/config"});
+
+        if(!std::filesystem::exists("/models/"+VISION_MODEL_FILE))
+        {
+            GTEST_SKIP() << "Vision model file not found at /models/" << VISION_MODEL_FILE;
+        }
+        if(!std::filesystem::exists("/models/"+VISION_MMPROJ_FILE))
+        {
+            GTEST_SKIP() << "Projector file not found at /models/" << VISION_MMPROJ_FILE;
+        }
+
+        // other suites leave their own models dir set
+        ModelRuntime::instance().setModelsDir("/models/");
+
+        std::string error;
+        ASSERT_TRUE(ModelManager::instance().addModelFromJson(buildVisionModelJson(), error))<<error;
+    }
+
+    void TearDown() override
+    {
+        ModelRuntime::instance().unloadModel(VISION_MODEL_NAME);
+        ModelRuntime::reset();
+        TelemetryCollector::reset();
+    }
+
+    nlohmann::json buildVisionModelJson() const
+    {
+        return nlohmann::json{
+            {"model", VISION_MODEL_NAME},
+            {"provider", "llama"},
+            {"ranking", 1},
+            {"version", "1.1.0"},
+            {"input_modalities", nlohmann::json::array({"text", "image"})},
+            {"context_window", 8192},
+            {"max_tokens", 2048},
+            {"max_output_tokens", 256},
+            {"hardware_requirements", {
+                {"min_system_ram_mb", 4096},
+                {"parameter_count", "2B"}
+            }},
+            {"context_scaling", {
+                {"base_context", 4096},
+                {"max_context", 32768},
+                {"vram_per_1k_context_mb", 32}
+            }},
+            {"variants", nlohmann::json::array({
+                {
+                    {"quantization", "Q4_K_M"},
+                    {"file_size_mb", 1056},
+                    {"min_vram_mb", 2048},
+                    {"recommended_vram_mb", 3072},
+                    {"download", {
+                        {"url", ""},
+                        {"sha256", ""},
+                        {"filename", VISION_MODEL_FILE}
+                    }},
+                    {"mmproj", {
+                        {"url", ""},
+                        {"sha256", ""},
+                        {"filename", VISION_MMPROJ_FILE},
+                        {"file_size_mb", 425}
+                    }}
+                }
+            })}
+        };
+    }
+
+    /// A 448x448 image split into a red left half and a blue right half, PNG-encoded.
+    static std::vector<uint8_t> makeTestImagePng()
+    {
+        static const std::string kPngBase64=
+            "iVBORw0KGgoAAAANSUhEUgAAAcAAAAHACAIAAAC6Ry8kAAAGyElEQVR42u3UMQ0AAAzDsPInvZHo0cOSEeRILoFZGjBNAwwU"
+            "DBQDBQMFA8VAwUAxUDBQMFAMFAwUAwUDBQPFQMFAMVAwUDBQDBQMFAMFAwUDxUDBQDFQMFAwUAwUDBQMFAMFA8VAwUDBQDFQ"
+            "MFAMFAwUDBQDBQPFQMFAwUAxUDBQDBQMFAwUAwUDxUDBQMFAMVAwUNAAAwUDxUDBQMFAMVAwUAwUDBQMFAMFA8VAwUDBQDFQ"
+            "MFAMFAwUDBQDBQPFQMFAwUAxUDBQDBQMFAwUAwUDBQPFQMFAMVAwUDBQDBQMFAMFAwUDxUDBQDFQMFAwUAwUDBQDBQMFA8VA"
+            "wUAxUDBQMFAMFAwUBMBAwUAxUDBQMFAMFAwUAwUDBQPFQMFAMVAwUDBQDBQMFAMFAwUDxUDBQDFQMFAwUAwUDBQDBQMFA8VA"
+            "wUDBQDFQMFAMFAwUDBQDBQPFQMFAwUAxUDBQDBQMFAwUAwUDxUDBQMFAMVAwUAwUDBQMFAMFAwUDxUDBQDFQMFAwUAwUDBQD"
+            "BQMFA8VAwUAxUDBQMFAMFAwUAwUDBQPFQMFAMVAwUDBQDBQMFAMFAwUDxUDBQMFAMVAwUAwUDBQMFAMFA8VAwUDBQDFQMFAM"
+            "FAwUDBQDBQPFQMFAwUAxUDBQDBQMFAwUAwUDBQPFQMFAMVAwUDBQDBQMFAMFAwUDxUDBQDFQMFAwUAwUDBQDBQMFA8VAwUAx"
+            "UDBQMFAMFAwUAwUDBQPFQMFAwUAxUDBQDBQMFAwUAwUDxUDBQMFAMVAwUAwUDBQMFAMFA8VAwUDBQDFQMFAMFAwUDBQDBQMF"
+            "A8VAwUAxUDBQMFAMFAwUAwUDBQPFQMFAMVAwUDBQDBQMFAMFAwUDxUDBQDFQMFAwUAwUDBQD1QADBQPFQMFAwUAxUDBQDBQM"
+            "FAwUAwUDxUDBQMFAMVAwUAwUDBQMFAMFA8VAwUDBQDFQMFAMFAwUDBQDBQMFA8VAwUAxUDBQMFAMFAwUAwUDBQPFQMFAMVAw"
+            "UDBQDBQMFAMFAwUDxUDBQDFQMFAwUAwUDBQD1QADBQPFQMFAwUAxUDBQDBQMFAwUAwUDxUDBQMFAMVAwUAwUDBQMFAMFA8VA"
+            "wUDBQDFQMFAMFAwUDBQDBQMFA8VAwUAxUDBQMFAMFAwUAwUDBQPFQMFAMVAwUDBQDBQMFAMFAwUDxUDBQDFQMFAwUAwUDBQD"
+            "1QADBQPFQMFAwUAxUDBQDBQMFAwUAwUDxUDBQMFAMVAwUAwUDBQMFAMFA8VAwUDBQDFQMFAMFAwUDBQDBQMFA8VAwUAxUDBQ"
+            "MFAMFAwUAwUDBQPFQMFAMVAwUDBQDBQMFAMFAwUDxUDBQDFQMFAwUAwUDBQ0wEDBQDFQMFAwUAwUDBQDBQMFA8VAwUAxUDBQ"
+            "MFAMFAwUAwUDBQPFQMFAMVAwUDBQDBQMFAMFAwUDxUDBQMFAMVAwUAwUDBQMFAMFA8VAwUDBQDFQMFAMFAwUDBQDBQPFQMFA"
+            "wUAxUDBQDBQMFAwUAwUDBQ0wUDBQDBQMFAwUAwUDxUDBQMFAMVAwUAwUDBQMFAMFA8VAwUDBQDFQMFAMFAwUDBQDBQPFQMFA"
+            "wUAxUDBQMFAMFAwUAwUDBQPFQMFAMVAwUDBQDBQMFAMFAwUDxUDBQDFQMFAwUAwUDBQDBQMFA8VAwUBBAAwUDBQDBQMFA8VA"
+            "wUAxUDBQMFAMFAwUAwUDBQPFQMFAMVAwUDBQDBQMFAMFAwUDxUDBQDFQMFAwUAwUDBQMFAMFA8VAwUDBQDFQMFAMFAwUDBQD"
+            "BQPFQMFAwUAxUDBQDBQMFAwUAwUDxUDBQMFAMVAwUDBQDBQMFAMFAwUDxUDBQDFQMFAwUAwUDBQDBQMFA8VAwUAxUDBQMFAM"
+            "FAwUAwUDBQPFQMFAMVAwUDBQDBQMFAwUAwUDxUDBQMFAMVAwUAwUDBQMFAMFA8VAwUDBQDFQMFAMFAwUDBQDBQPFQMFAwUAx"
+            "UDBQMFAMFAwUAwUDBQPFQMFAMVAwUDBQDBQMFAMFAwUDxUDBQDFQMFAwUAwUDBQDBQMFA8VAwUAxUDBQMFAMFAwUDBQDBQPF"
+            "QMFAwUAxUDBQDBQMFAwUAwUDxUDBQMFAMVAwUAwUDBQMFAMFA8VAwUDBQDFQMFAwUAwUDBQDBQMFA8VAwUAxUDBQMFAMFAwU"
+            "AwUDBQPFQMFAMVAwUDBQDBQMFAMFAwUDxUDBQDFQDTBQMFAMFAwUDBQDBQPFQMFAwUAxUDBQDBQMFAwUAwUDxUDBQMFAMVAw"
+            "UAwUDBQMFAMFA8VAwUDBQDFQMFAwUAwUDBQDBQMFA8VAwUAxUDBQMFAMFHoeCa0dxJXzMXgAAAAASUVORK5CYII=";
+
+        std::vector<uint8_t> png;
+        base64Decode(kPngBase64, png);
+        return png;
+    }
+};
+
+TEST_F(VisionModelLoadTest, StatusStaysResponsiveWhileLoading)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+    std::atomic<bool> done{false};
+    ErrorCode result=ErrorCode::GenerationError;
+
+    std::thread loader([&]()
+    {
+        result=rt.loadModel(VISION_MODEL_NAME, "Q4_K_M", 4096);
+        done=true;
+    });
+
+    // The weights load without the runtime lock held: status queries answer
+    // promptly and show the model as Loading instead of blocking until done.
+    bool sawLoading=false;
+    double slowestMs=0.0;
+    while(!done)
+    {
+        auto start=std::chrono::steady_clock::now();
+        std::vector<LoadedModel> states=rt.getModelStates();
+        double ms=std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count();
+        slowestMs=std::max(slowestMs, ms);
+
+        for(const LoadedModel &state:states)
+        {
+            if(state.modelName==VISION_MODEL_NAME&&state.state==ModelState::Loading)
+                sawLoading=true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    loader.join();
+
+    ASSERT_EQ(result, ErrorCode::Success);
+    EXPECT_TRUE(sawLoading);
+    EXPECT_LT(slowestMs, 500.0);
+
+    std::optional<LoadedModel> state=rt.getModelState(VISION_MODEL_NAME);
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->state, ModelState::Loaded);
+    EXPECT_NE(rt.getSlotEngine(VISION_MODEL_NAME), nullptr);
+    EXPECT_NE(state->mtmdCtx, nullptr);
+}
+
+TEST_F(VisionModelLoadTest, ProjectorLoadsWithModel)
+{
+    ErrorCode loadResult=ModelRuntime::instance().loadModel(VISION_MODEL_NAME, "Q4_K_M", 8192);
+    ASSERT_EQ(loadResult, ErrorCode::Success);
+
+    std::optional<LoadedModel> state=ModelRuntime::instance().getModelState(VISION_MODEL_NAME);
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->state, ModelState::Loaded);
+    EXPECT_NE(state->llamaModel, nullptr);
+    EXPECT_NE(ModelRuntime::instance().getSlotEngine(VISION_MODEL_NAME), nullptr);
+    EXPECT_NE(state->mtmdCtx, nullptr)<<"multimodal projector was not loaded";
+    EXPECT_NE(ModelRuntime::instance().getMtmdContext(VISION_MODEL_NAME), nullptr);
+}
+
+TEST_F(VisionModelLoadTest, DescribesAnImage)
+{
+    ASSERT_EQ(ModelRuntime::instance().loadModel(VISION_MODEL_NAME, "Q4_K_M", 8192), ErrorCode::Success);
+
+    std::vector<uint8_t> png=makeTestImagePng();
+    ASSERT_FALSE(png.empty());
+
+    ContentPart textPart;
+    textPart.type="text";
+    textPart.text="What colors are in this image? Answer in a few words.";
+
+    ContentPart imagePart;
+    imagePart.type="image";
+    imagePart.mimeType="image/png";
+    imagePart.imageData=png;
+
+    Message message;
+    message.role="user";
+    message.content=textPart.text;
+    message.parts={textPart, imagePart};
+
+    CompletionRequest request;
+    request.model=VISION_MODEL_NAME;
+    request.max_tokens=48;
+    request.temperature=0.0;
+    request.messages={message};
+
+    Llama provider;
+    CompletionResponse response;
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(VISION_MODEL_NAME);
+    ASSERT_TRUE(info.has_value());
+
+    ErrorCode result=provider.completion(request, *info, response);
+    ASSERT_EQ(result, ErrorCode::Success)<<provider.lastErrorDetail();
+
+    EXPECT_FALSE(response.text.empty());
+    // The image expands to far more tokens than the short text prompt.
+    EXPECT_GT(response.usage.prompt_tokens, 100);
+
+    // The image is half red, half blue — a model that actually saw it says so.
+    std::string lower=response.text;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    EXPECT_NE(lower.find("red"), std::string::npos)<<"response: "<<response.text;
+    EXPECT_NE(lower.find("blue"), std::string::npos)<<"response: "<<response.text;
+}
+
+TEST_F(VisionModelLoadTest, TextOnlyRequestStillWorks)
+{
+    ASSERT_EQ(ModelRuntime::instance().loadModel(VISION_MODEL_NAME, "Q4_K_M", 8192), ErrorCode::Success);
+
+    CompletionRequest request;
+    request.model=VISION_MODEL_NAME;
+    request.max_tokens=32;
+    request.temperature=0.0;
+    request.messages={{"user", "What is 2+2? Answer with just the number."}};
+
+    Llama provider;
+    CompletionResponse response;
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(VISION_MODEL_NAME);
+    ASSERT_TRUE(info.has_value());
+
+    ASSERT_EQ(provider.completion(request, *info, response), ErrorCode::Success)
+        <<provider.lastErrorDetail();
+    EXPECT_FALSE(response.text.empty());
 }
 
 // ─── reasoning_budget on real models ─────────────────────────────────────
@@ -1190,6 +1491,7 @@ protected:
         request.max_tokens=400;
         request.temperature=0.0;
         request.messages={{"user", BUDGET_PROMPT}};
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 
@@ -1448,6 +1750,7 @@ protected:
     {
         CompletionRequest request=LlamaReasoningBudgetTest::request(THINK_MODEL_NAME);
         request.max_tokens=2048;
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 
@@ -1561,6 +1864,7 @@ protected:
         request.tools=std::vector<ToolDefinition>{cityTool("get_weather", "Get the current weather of a city"),
             cityTool("get_traffic", "Get the current road traffic of a city")};
         request.tool_choice=toolChoice;
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 
@@ -1762,6 +2066,7 @@ protected:
     {
         CompletionRequest request=thinkRequest();
         request.messages={{"user", prompt}};
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 
@@ -1913,6 +2218,7 @@ protected:
         request.temperature=0.0;
         request.messages={{"user", WEATHER_PROMPT}};
         request.tools=std::vector<ToolDefinition>{cityTool("get_weather", "Get the current weather of a city")};
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 };
@@ -2067,6 +2373,7 @@ protected:
         request.temperature=temperature;
         request.seed=seed;
         request.messages={{"user", SAMPLING_PROMPT}};
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 
@@ -2190,6 +2497,7 @@ protected:
         CompletionRequest request=samplingRequest(0.0, 1);
         request.max_tokens=200;
         request.messages={{"user", REPETITION_PROMPT}};
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 
@@ -2801,6 +3109,77 @@ TEST_F(LlamaParallelSlotsTest, AFollowUpTurnReusesItsSlotsPrefix)
     }
 }
 
+// as llama-server: a request that does not name cache_prompt reuses, one that
+// says false does not
+TEST_F(LlamaParallelSlotsTest, CachePromptIsOnUnlessTheRequestSaysFalse)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+
+    CompletionRequest request=repeatRequest("4817");
+    request.cache_prompt.reset();
+    CompletionResponse reply;
+    ASSERT_EQ(ArbiterAI::instance().completion(request, reply), ErrorCode::Success);
+    {
+        LogCapture log;
+        ASSERT_EQ(ArbiterAI::instance().completion(request, reply), ErrorCode::Success);
+        EXPECT_NE(log.text().find("cache_prompt: reusing"), std::string::npos)<<log.text();
+        EXPECT_NE(reply.text.find("4817"), std::string::npos)<<reply.text;
+    }
+
+    request.cache_prompt=false;
+    LogCapture log;
+    ASSERT_EQ(ArbiterAI::instance().completion(request, reply), ErrorCode::Success);
+    EXPECT_EQ(log.text().find("reusing"), std::string::npos)<<log.text();
+    EXPECT_NE(reply.text.find("4817"), std::string::npos)<<reply.text;
+}
+
+// prefill_yield: the generating slot goes on between the pieces of a long
+// prompt, and neither reply suffers
+TEST_F(LlamaParallelSlotsTest, ALongPromptTakesTurnsWithAGeneratingSlot)
+{
+    const std::string Hybrid="yield-hybrid-test";
+    if(!useModel("MTP_MODEL_PATH", Hybrid))
+        GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing";
+
+    for(bool speculate:{false, true})
+    {
+        SCOPED_TRACE(speculate?"mtp":"no speculation");
+        ModelRuntime::instance().unloadModel(Hybrid);
+        RuntimeOptions options;
+        options.specTypes=speculate?std::vector<std::string>{"mtp"}:std::vector<std::string>{"none"};
+        options.nParallel=2;
+        options.prefillYield=50;
+        ASSERT_EQ(ArbiterAI::instance().loadModel(Hybrid, "test", 8192, &options), ErrorCode::Success);
+
+        CompletionRequest story=longRequest(4000);
+        story.model=Hybrid;
+        std::shared_ptr<InferenceJob> generating=submitStreaming(story);
+        ASSERT_TRUE(waitFor([&generating]() { return generating->completionTokens.load()>5; }, std::chrono::seconds(60)));
+
+        std::string notes;
+        for(int i=0; i<260; ++i)
+            notes+="Note "+std::to_string(i)+": the lamp was checked and found clean. ";
+        CompletionRequest question=LlamaReasoningBudgetTest::request(Hybrid);
+        question.max_tokens=40;
+        question.messages={{"user", "The secret number is 4817. "+notes+"What is the secret number? Answer with the number only."}};
+        const int before=generating->completionTokens.load();
+        std::shared_ptr<InferenceJob> asked=submitStreaming(question);
+        ASSERT_TRUE(waitFor([&asked]() { return asked->completionTokens.load()>0||asked->complete.load(); }, std::chrono::seconds(180)));
+        const int during=generating->completionTokens.load()-before;
+        std::cout<<during<<" deltas while "<<asked->tokens.size()<<" prompt tokens were decoded"<<std::endl;
+        EXPECT_GE(asked->tokens.size(), 2500u);
+        EXPECT_GT(during, 15)<<"one or two a step without prefill_yield";
+
+        EXPECT_TRUE(waitForJob(asked, std::chrono::seconds(60)));
+        EXPECT_NE(asked->resultText.find("4817"), std::string::npos)<<asked->resultText;
+        EXPECT_FALSE(generating->complete.load());
+        InferenceScheduler::instance().cancel(generating->id);
+        EXPECT_TRUE(waitForJob(generating, std::chrono::seconds(30)));
+    }
+}
+
 // #916: a model unloaded to Ready and loaded again gets a new context, and
 // its slots start without a record of the old one's cells
 TEST_F(LlamaParallelSlotsTest, AReloadedModelStartsFromEmptySlots)
@@ -3084,6 +3463,7 @@ protected:
         request.max_tokens=200;
         request.messages={{"user", "Rename the variable `total` to `paid_total` in this Python function and reply "
             "with the whole function only:\n```python\n"+SPECULATIVE_CODE+"```"}};
+        request.cache_prompt=false; // the tests compare replies word for word
         return request;
     }
 
@@ -3472,6 +3852,136 @@ TEST_F(LlamaSpeculativeTest, BenchGenerationSpeedWithAndWithoutSpeculation)
     }
     if(measured==0)
         GTEST_SKIP()<<"no setup of SPECULATIVE_BENCH='"<<only<<"' has its model";
+}
+
+TEST_F(LlamaSpeculativeTest, TheMtpCacheTakesTheModelsCacheTypes)
+{
+    if(!useModels({{"MTP_MODEL_PATH", DraftTarget}}))
+        GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing";
+
+    auto loadLog=[this](const std::optional<std::string> &draftK)
+    {
+        ModelRuntime::instance().unloadModel(DraftTarget);
+        RuntimeOptions options;
+        options.specTypes=std::vector<std::string>{"mtp"};
+        options.kvCacheTypeK="q8_0";
+        options.kvCacheTypeV="q8_0";
+        options.specCacheTypeK=draftK;
+        LogCapture log;
+        EXPECT_EQ(ArbiterAI::instance().loadModel(DraftTarget, "test", 4096, &options), ErrorCode::Success);
+        return log.text();
+    };
+
+    std::string inherited=loadLog(std::nullopt);
+    EXPECT_NE(inherited.find("K (q8_0)"), std::string::npos)<<inherited;
+    EXPECT_EQ(inherited.find("K (f16)"), std::string::npos)<<inherited;
+
+    std::string explicitType=loadLog(std::string("f16"));
+    EXPECT_NE(explicitType.find("K (f16)"), std::string::npos)<<explicitType;
+    ModelRuntime::instance().unloadModel(DraftTarget);
+}
+
+// ─── context checkpoints ────────────────────────────────────────────────
+// A hybrid model's recurrent state cannot drop the end of a sequence: a
+// follow-up turn that shares only part of the slot's cells resumes from the
+// checkpoint its first turn saved 4 tokens before the prompt's end, and
+// writes what a full prefill writes.
+
+class LlamaCheckpointTest : public LlamaSpeculativeTest {
+protected:
+    static constexpr const char *Hybrid="checkpoint-hybrid-test";
+
+    ErrorCode loadHybrid(bool speculate, std::optional<int> checkpoints=std::nullopt)
+    {
+        ModelRuntime::instance().unloadModel(Hybrid);
+        RuntimeOptions options;
+        options.specTypes=speculate?std::vector<std::string>{"mtp"}:std::vector<std::string>{"none"};
+        options.ctxCheckpoints=checkpoints;
+        return ArbiterAI::instance().loadModel(Hybrid, "test", 4096, &options);
+    }
+
+    CompletionRequest turn(const std::vector<Message> &messages) const
+    {
+        CompletionRequest request=LlamaReasoningBudgetTest::request(Hybrid);
+        request.max_tokens=40;
+        request.cache_prompt=true;
+        request.messages=messages;
+        return request;
+    }
+
+    std::vector<Message> firstTurn() const
+    {
+        return {{"user", "Here is a Python function:\n```python\n"+SPECULATIVE_CODE+"```\nWhat does it return? One sentence."}};
+    }
+};
+
+TEST_F(LlamaCheckpointTest, AFollowUpTurnResumesFromACheckpoint)
+{
+    if(!useModels({{"MTP_MODEL_PATH", Hybrid}}))
+        GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing";
+
+    for(bool speculate:{false, true})
+    {
+        SCOPED_TRACE(speculate?"mtp":"no speculation");
+        ASSERT_EQ(loadHybrid(speculate), ErrorCode::Success);
+        std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(Hybrid);
+        ASSERT_NE(engine, nullptr);
+        EXPECT_TRUE(engine->checkpointing());
+
+        CompletionResponse first;
+        ASSERT_EQ(ArbiterAI::instance().completion(turn(firstTurn()), first), ErrorCode::Success);
+        std::vector<int> cells=engine->checkpointCells(0);
+        ASSERT_FALSE(cells.empty());
+        EXPECT_EQ(cells.back(), first.usage.prompt_tokens-4);
+
+        std::vector<Message> messages=firstTurn();
+        messages.push_back({"assistant", first.text});
+        messages.push_back({"user", "Now rename `count` to `paid_count`. Just say which lines change."});
+
+        LogCapture log;
+        CompletionResponse resumed;
+        ASSERT_EQ(ArbiterAI::instance().completion(turn(messages), resumed), ErrorCode::Success);
+        EXPECT_NE(log.text().find("cache_prompt: restored the context checkpoint at "+std::to_string(cells.back())+" cells"),
+            std::string::npos)<<log.text();
+        EXPECT_EQ(log.text().find("full prefill"), std::string::npos)<<log.text();
+        // the reused cells count in the request's prompt, not in its prompt speed
+        std::vector<InferenceStats> history=TelemetryCollector::instance().getHistory(std::chrono::minutes(5));
+        ASSERT_FALSE(history.empty());
+        EXPECT_EQ(history.back().promptTokens, resumed.usage.prompt_tokens);
+        EXPECT_EQ(history.back().cachedPromptTokens, cells.back());
+        EXPECT_DOUBLE_EQ(history.back().promptTokensPerSecond, InferenceStats::promptRate(history.back().promptTokens,
+            cells.back(), history.back().promptTimeMs));
+
+        ASSERT_EQ(loadHybrid(speculate), ErrorCode::Success);
+        CompletionResponse fresh;
+        ASSERT_EQ(ArbiterAI::instance().completion(turn(messages), fresh), ErrorCode::Success);
+        EXPECT_EQ(resumed.text, fresh.text);
+    }
+    ModelRuntime::instance().unloadModel(Hybrid);
+}
+
+TEST_F(LlamaCheckpointTest, WithoutCheckpointsAFollowUpTurnPrefillsAgain)
+{
+    if(!useModels({{"MTP_MODEL_PATH", Hybrid}}))
+        GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing";
+
+    ASSERT_EQ(loadHybrid(false, 0), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(Hybrid);
+    ASSERT_NE(engine, nullptr);
+    EXPECT_FALSE(engine->checkpointing());
+
+    CompletionResponse first;
+    ASSERT_EQ(ArbiterAI::instance().completion(turn(firstTurn()), first), ErrorCode::Success);
+    EXPECT_TRUE(engine->checkpointCells(0).empty());
+
+    std::vector<Message> messages=firstTurn();
+    messages.push_back({"assistant", first.text});
+    messages.push_back({"user", "Thanks."});
+    LogCapture log;
+    CompletionResponse second;
+    ASSERT_EQ(ArbiterAI::instance().completion(turn(messages), second), ErrorCode::Success);
+    EXPECT_NE(log.text().find("full prefill"), std::string::npos)<<log.text();
+    ModelRuntime::instance().unloadModel(Hybrid);
 }
 
 } // namespace arbiterAI

@@ -1,6 +1,7 @@
 #include "arbiterAI/modelFitCalculator.h"
 
 #include <algorithm>
+#include <cmath>
 #include <spdlog/spdlog.h>
 
 namespace arbiterAI
@@ -60,6 +61,18 @@ std::vector<int> ModelFitCalculator::allGpuIndices(const SystemInfo &hw)
         indices.push_back(i);
     }
     return indices;
+}
+
+int ModelFitCalculator::contextVramPer1k(int configuredMb, const std::optional<WeightPlacement> &placement)
+{
+    if(configuredMb<=0||!placement.has_value()||placement->kvBytesPerTokenF16<=0.0)
+        return configuredMb;
+    constexpr double MiB=1024.0*1024.0;
+    const double kvF16Mb=placement->kvBytesPerTokenF16*1024.0/MiB;
+    if(kvF16Mb>configuredMb)
+        return configuredMb;
+    const double kvMb=placement->kvBytesPerToken*1024.0/MiB;
+    return std::max(1, static_cast<int>(std::ceil(configuredMb-kvF16Mb+kvMb)));
 }
 
 int ModelFitCalculator::estimateMaxContext(
@@ -163,7 +176,8 @@ ModelFit ModelFitCalculator::calculateModelFit(
     // min_vram_mb holds one request's KV at the base context; each further
     // slot of n_parallel holds as much
     const int slots=std::max(1, options.nParallel.value_or(1));
-    const int vramPer1k=model.contextScaling.has_value()?model.contextScaling->vramPer1kContextMb:0;
+    const int vramPer1k=contextVramPer1k(model.contextScaling.has_value()?model.contextScaling->vramPer1kContextMb:0, placement);
+    fit.vramPer1kContextMb=vramPer1k;
     if(minVramMb>0&&slots>1&&vramPer1k>0)
     {
         minVramMb+=(slots-1)*(model.contextScaling->baseContext/1024)*vramPer1k;
@@ -259,7 +273,7 @@ ModelFit ModelFitCalculator::calculateModelFit(
     if(model.contextScaling.has_value())
     {
         ContextScaling scaling=model.contextScaling.value();
-        scaling.vramPer1kContextMb+=companionVramPer1kContextMb;
+        scaling.vramPer1kContextMb=vramPer1k+companionVramPer1kContextMb;
         fit.maxContextSize=estimateMaxContext(
             availableVram, minVramMb, scaling, slots);
     }

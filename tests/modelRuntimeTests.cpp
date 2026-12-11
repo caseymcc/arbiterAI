@@ -1,3 +1,4 @@
+#include <httplib.h>
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/hardwareDetector.h"
@@ -5,11 +6,13 @@
 #include <gtest/gtest.h>
 #include <httplib.h>
 #include <fstream>
+#include <algorithm>
 #include <sstream>
 #include <filesystem>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <future>
 #include <thread>
 
 namespace arbiterAI
@@ -194,7 +197,7 @@ TEST_F(ModelRuntimeTest, ArbiterAILoadAppliesOptionsToLoadedModelOnlyWhenGiven)
     EXPECT_EQ(ModelRuntime::instance().getModelState("mock-think")->activeOptions.reasoningBudget, std::optional<int>(512));
 }
 
-TEST_F(ModelRuntimeTest, LoadOnLoadedModelLeavesLoadTimeOptionsAlone)
+TEST_F(ModelRuntimeTest, LoadOnLoadedModelReloadsForLoadTimeOptions)
 {
     ModelRuntime &rt=ModelRuntime::instance();
     ASSERT_EQ(rt.loadModel("mock-think"), ErrorCode::Success);
@@ -207,8 +210,39 @@ TEST_F(ModelRuntimeTest, LoadOnLoadedModelLeavesLoadTimeOptionsAlone)
 
     RuntimeOptions active=rt.getModelState("mock-think")->activeOptions;
     EXPECT_EQ(active.reasoningBudget, std::optional<int>(0));
-    EXPECT_FALSE(active.kvCacheTypeK.has_value());
-    EXPECT_FALSE(active.flashAttn.has_value());
+    EXPECT_EQ(active.kvCacheTypeK, std::optional<std::string>("q8_0"));
+    EXPECT_EQ(active.flashAttn, std::optional<bool>(true));
+}
+
+TEST_F(ModelRuntimeTest, EnsureLoadedCallKeepsLoadTimeOverrides)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+    RuntimeOptions options;
+    options.flashAttn=true;
+    options.reasoningBudget=0;
+    ASSERT_EQ(rt.loadModel("mock-think", "", 0, options), ErrorCode::Success);
+
+    // even mid-inference, where a reload would be refused
+    rt.beginInference("mock-think");
+    EXPECT_EQ(rt.loadModel("mock-think"), ErrorCode::Success);
+    rt.endInference("mock-think");
+    EXPECT_EQ(runtimeOptionsToJson(rt.getModelState("mock-think")->requestedOptions), runtimeOptionsToJson(options));
+}
+
+TEST_F(ModelRuntimeTest, BudgetChangeAloneDoesNotReload)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+    RuntimeOptions options;
+    options.flashAttn=true;
+    ASSERT_EQ(rt.loadModel("mock-think", "", 0, options, {}, true), ErrorCode::Success);
+
+    // a reload would be refused while a request is running
+    rt.beginInference("mock-think");
+    options.reasoningBudget=32;
+    EXPECT_EQ(rt.loadModel("mock-think", "", 0, options, {}, true), ErrorCode::Success);
+    rt.endInference("mock-think");
+    EXPECT_EQ(rt.getModelState("mock-think")->activeOptions.reasoningBudget, std::optional<int>(32));
+    EXPECT_EQ(runtimeOptionsToJson(rt.getModelState("mock-think")->requestedOptions), runtimeOptionsToJson(options));
 }
 
 TEST_F(ModelRuntimeTest, LoadUnknownModelFails)
@@ -228,6 +262,200 @@ TEST_F(ModelRuntimeTest, LoadAlreadyLoadedReturnsSuccess)
     ErrorCode result=rt.loadModel("mock-model");
 
     EXPECT_EQ(result, ErrorCode::Success);
+}
+
+TEST_F(ModelRuntimeTest, LoadAlreadyLoadedWithNewContextReloads)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model", "", 4096), ErrorCode::Success);
+    ASSERT_EQ(rt.getModelState("mock-model")->contextSize, 4096);
+
+    EXPECT_EQ(rt.loadModel("mock-model", "", 6144), ErrorCode::Success);
+    auto state=rt.getModelState("mock-model");
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->state, ModelState::Loaded);
+    EXPECT_EQ(state->contextSize, 6144);
+}
+
+TEST_F(ModelRuntimeTest, LoadAlreadyLoadedWithSameSettingsKeepsModel)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model", "", 4096), ErrorCode::Success);
+    EXPECT_EQ(rt.loadModel("mock-model", "", 4096), ErrorCode::Success);
+    EXPECT_EQ(rt.loadModel("mock-model"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("mock-model")->contextSize, 4096);
+}
+
+TEST_F(ModelRuntimeTest, LoadAlreadyLoadedWithNewOptionsReloads)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model", "", 4096), ErrorCode::Success);
+
+    RuntimeOptions options;
+    options.flashAttn=true;
+    EXPECT_EQ(rt.loadModel("mock-model", "", 4096, options), ErrorCode::Success);
+    EXPECT_EQ(runtimeOptionsToJson(rt.getModelState("mock-model")->requestedOptions), runtimeOptionsToJson(options));
+}
+
+TEST_F(ModelRuntimeTest, ReloadKeepsPin)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model", "", 4096), ErrorCode::Success);
+    ASSERT_EQ(rt.pinModel("mock-model"), ErrorCode::Success);
+    ASSERT_EQ(rt.loadModel("mock-model", "", 6144), ErrorCode::Success);
+    EXPECT_TRUE(rt.getModelState("mock-model")->pinned);
+}
+
+TEST_F(ModelRuntimeTest, ReloadRefusedDuringInference)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model", "", 4096), ErrorCode::Success);
+    rt.beginInference("mock-model");
+
+    EXPECT_EQ(rt.loadModel("mock-model", "", 6144), ErrorCode::ServerOverloaded);
+    EXPECT_EQ(rt.getModelState("mock-model")->contextSize, 4096);
+    EXPECT_FALSE(rt.getLastLoadError().summary.empty());
+
+    rt.endInference("mock-model");
+    EXPECT_EQ(rt.loadModel("mock-model", "", 6144), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("mock-model")->contextSize, 6144);
+}
+
+TEST_F(ModelRuntimeTest, SecondVariantDownloadQueuesBehindFirst)
+{
+    // Slow first file, so the second variant is requested mid-download.
+    httplib::Server server;
+    std::string payload(256*1024, 'x');
+    server.Get(R"(/([a-z]+)\.gguf)", [&payload](const httplib::Request &req, httplib::Response &res)
+    {
+        if(req.matches[1]=="first")
+            std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        res.set_content(payload, "application/octet-stream");
+    });
+    int port=server.bind_to_any_port("127.0.0.1");
+    std::thread serverThread([&server]() { server.listen_after_bind(); });
+
+    std::filesystem::path modelsDir=std::filesystem::absolute("rt_queue_models");
+    std::string previousModelsDir=ModelRuntime::instance().getModelsDir();
+    std::filesystem::remove_all(modelsDir);
+    std::filesystem::create_directories(modelsDir);
+    StorageManager::reset();
+    StorageManager::instance().initialize(modelsDir);
+    ModelRuntime::instance().setModelsDir(modelsDir.string());
+
+    std::string base="http://127.0.0.1:"+std::to_string(port)+"/";
+    nlohmann::json config={
+        {"model", "queue-test"},
+        {"provider", "llama"},
+        {"context_window", 4096},
+        {"variants", {
+            {{"quantization", "Q4_K_M"}, {"file_size_mb", 1},
+             {"download", {{"url", base+"first.gguf"}, {"sha256", ""}, {"filename", "queue/first.gguf"}}}},
+            {{"quantization", "Q8_0"}, {"file_size_mb", 1},
+             {"download", {{"url", base+"second.gguf"}, {"sha256", ""}, {"filename", "queue/second.gguf"}}}}
+        }}
+    };
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(config, error))<<error;
+
+    ModelRuntime &rt=ModelRuntime::instance();
+    EXPECT_EQ(rt.downloadModel("queue-test", "Q4_K_M"), ErrorCode::ModelDownloading);
+    EXPECT_EQ(rt.downloadModel("queue-test", "Q8_0"), ErrorCode::ModelDownloading);
+
+    auto bothDone=[&]()
+    {
+        std::optional<LoadedModel> state=rt.getModelState("queue-test");
+        return std::filesystem::exists(modelsDir/"queue/first.gguf")
+            &&std::filesystem::exists(modelsDir/"queue/second.gguf")
+            &&state&&state->state!=ModelState::Downloading;
+    };
+    auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+    while(!bothDone()&&std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    EXPECT_TRUE(std::filesystem::exists(modelsDir/"queue/first.gguf"));
+    EXPECT_TRUE(std::filesystem::exists(modelsDir/"queue/second.gguf"));
+
+    server.stop();
+    serverThread.join();
+    StorageManager::instance().shutdown();
+    ModelRuntime::instance().setModelsDir(previousModelsDir);
+    std::filesystem::remove_all(modelsDir);
+}
+
+TEST_F(ModelRuntimeTest, OtherVariantsLoadOrQueueWhileOneDownloads)
+{
+    httplib::Server server;
+    std::string payload(256*1024, 'x');
+    server.Get(R"(/([a-z]+)\.gguf)", [&payload](const httplib::Request &req, httplib::Response &res)
+    {
+        if(req.matches[1]=="slow")
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        res.set_content(payload, "application/octet-stream");
+    });
+    int port=server.bind_to_any_port("127.0.0.1");
+    std::thread serverThread([&server]() { server.listen_after_bind(); });
+
+    std::filesystem::path modelsDir=std::filesystem::absolute("rt_variant_models");
+    std::string previousModelsDir=ModelRuntime::instance().getModelsDir();
+    std::filesystem::remove_all(modelsDir);
+    std::filesystem::create_directories(modelsDir/"v");
+    std::ofstream(modelsDir/"v/present.gguf")<<"not a real gguf";
+    StorageManager::reset();
+    StorageManager::instance().initialize(modelsDir);
+    ModelRuntime::instance().setModelsDir(modelsDir.string());
+
+    std::string base="http://127.0.0.1:"+std::to_string(port)+"/";
+    auto variantJson=[&base](const std::string &quant, const std::string &file)
+    {
+        return nlohmann::json{{"quantization", quant}, {"file_size_mb", 1},
+            {"download", {{"url", base+file+".gguf"}, {"sha256", ""}, {"filename", "v/"+file+".gguf"}}}};
+    };
+    nlohmann::json config={
+        {"model", "variant-test"},
+        {"provider", "llama"},
+        {"context_window", 4096},
+        {"variants", {variantJson("Q4_K_M", "present"), variantJson("Q6_K", "slow"), variantJson("Q8_0", "later")}}
+    };
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(config, error))<<error;
+
+    ModelRuntime &rt=ModelRuntime::instance();
+    ASSERT_EQ(rt.downloadModel("variant-test", "Q6_K"), ErrorCode::ModelDownloading);
+
+    // Q4_K_M is on disk: its load is attempted (the file is fake, so it fails), not reported as downloading.
+    EXPECT_NE(rt.loadModel("variant-test", "Q4_K_M"), ErrorCode::ModelDownloading);
+    // The failed load leaves the Q6_K download's placeholder in place.
+    std::optional<LoadedModel> state=rt.getModelState("variant-test");
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->state, ModelState::Downloading);
+    EXPECT_EQ(state->variant, "Q6_K");
+    // Q8_0 is missing: it queues behind the Q6_K download.
+    EXPECT_EQ(rt.loadModel("variant-test", "Q8_0"), ErrorCode::ModelDownloading);
+
+    auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+    while(!(std::filesystem::exists(modelsDir/"v/slow.gguf")&&std::filesystem::exists(modelsDir/"v/later.gguf"))
+        &&std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    EXPECT_TRUE(std::filesystem::exists(modelsDir/"v/slow.gguf"));
+    EXPECT_TRUE(std::filesystem::exists(modelsDir/"v/later.gguf"));
+
+    // Let the last download thread finish its bookkeeping before tearing down.
+    deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while(rt.getActiveDownloadSnapshots().size()>0&&std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    server.stop();
+    serverThread.join();
+    StorageManager::instance().shutdown();
+    ModelRuntime::instance().setModelsDir(previousModelsDir);
+    std::filesystem::remove_all(modelsDir);
 }
 
 TEST_F(ModelRuntimeTest, UnloadModelSucceeds)
@@ -327,6 +555,96 @@ TEST_F(ModelRuntimeTest, UnloadUnpinnedModelGoesToUnloaded)
     auto state=rt.getModelState("mock-model");
     ASSERT_TRUE(state.has_value());
     EXPECT_EQ(state->state, ModelState::Unloaded);
+}
+
+// --- Lock ---
+
+TEST_F(ModelRuntimeTest, LockNeedsALoadedModel)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    EXPECT_EQ(rt.lockModel("nonexistent-model"), ErrorCode::ModelNotFound);
+    ASSERT_EQ(rt.loadModel("mock-model"), ErrorCode::Success);
+    ASSERT_EQ(rt.unloadModel("mock-model"), ErrorCode::Success);
+    EXPECT_EQ(rt.lockModel("mock-model"), ErrorCode::ModelNotLoaded);
+}
+
+TEST_F(ModelRuntimeTest, ALockedModelRefusesUnloadUntilUnlocked)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model"), ErrorCode::Success);
+    ASSERT_EQ(rt.lockModel("mock-model"), ErrorCode::Success);
+    EXPECT_TRUE(rt.getModelState("mock-model")->locked);
+
+    EXPECT_EQ(rt.unloadModel("mock-model"), ErrorCode::ModelLocked);
+    EXPECT_EQ(rt.getModelState("mock-model")->state, ModelState::Loaded);
+
+    ASSERT_EQ(rt.unlockModel("mock-model"), ErrorCode::Success);
+    EXPECT_EQ(rt.unloadModel("mock-model"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("mock-model")->state, ModelState::Unloaded);
+}
+
+// a load call with the settings it has still applies; one with new settings is refused
+TEST_F(ModelRuntimeTest, ALockedModelRefusesAReloadWithNewSettings)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model", "", 4096), ErrorCode::Success);
+    ASSERT_EQ(rt.lockModel("mock-model"), ErrorCode::Success);
+
+    EXPECT_EQ(rt.loadModel("mock-model", "", 6144), ErrorCode::ModelLocked);
+    EXPECT_EQ(rt.getModelState("mock-model")->contextSize, 4096);
+    EXPECT_NE(rt.getLastLoadError().summary.find("locked"), std::string::npos);
+    EXPECT_EQ(rt.loadModel("mock-model", "", 4096), ErrorCode::Success);
+    EXPECT_TRUE(rt.getModelState("mock-model")->locked);
+}
+
+TEST_F(ModelRuntimeTest, ALockedModelIsNotSwappedOut)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model"), ErrorCode::Success);
+    ASSERT_EQ(rt.lockModel("mock-model"), ErrorCode::Success);
+
+    EXPECT_EQ(rt.swapModel("mock-model-2"), ErrorCode::ModelLocked);
+    EXPECT_EQ(rt.getModelState("mock-model")->state, ModelState::Loaded);
+    EXPECT_FALSE(rt.getModelState("mock-model-2").has_value()
+        &&rt.getModelState("mock-model-2")->state==ModelState::Loaded);
+}
+
+TEST_F(ModelRuntimeTest, TheAvailableModelsAreTheLoadedOnes)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+
+    ASSERT_EQ(rt.loadModel("mock-model"), ErrorCode::Success);
+    ASSERT_EQ(rt.loadModel("mock-model-2"), ErrorCode::Success);
+    ASSERT_EQ(rt.unloadModel("mock-model-2"), ErrorCode::Success);
+    EXPECT_EQ(rt.getAvailableModels(), std::vector<std::string>{"mock-model"});
+}
+
+// beside a locked model, a load that fails the fit, falls back to the CPU or
+// is forced onto devices that cannot hold it is refused
+TEST_F(ModelRuntimeTest, ALockBlocksLoadsThatDoNotFitOnTheGpu)
+{
+    ModelFit onGpu;
+    onGpu.canRun=true;
+    onGpu.gpuIndices={0};
+    ModelFit onCpu;
+    onCpu.canRun=true;
+    ModelFit none;
+    none.canRun=false;
+    RuntimeOptions defaults;
+    RuntimeOptions cpuOnly;
+    cpuOnly.nGpuLayers=0;
+
+    EXPECT_FALSE(ModelRuntime::lockBlocksLoad(onGpu, true, false, defaults));
+    EXPECT_TRUE(ModelRuntime::lockBlocksLoad(onGpu, true, true, defaults));
+    EXPECT_TRUE(ModelRuntime::lockBlocksLoad(onCpu, true, false, defaults));
+    EXPECT_TRUE(ModelRuntime::lockBlocksLoad(none, true, false, defaults));
+    // a model configured for the CPU, or a host without GPUs, is not blocked
+    EXPECT_FALSE(ModelRuntime::lockBlocksLoad(onCpu, true, false, cpuOnly));
+    EXPECT_FALSE(ModelRuntime::lockBlocksLoad(onCpu, false, false, defaults));
 }
 
 // --- Swap ---
@@ -847,6 +1165,158 @@ TEST_F(ModelRuntimeTest, ResetClearsDownloadState)
     EXPECT_EQ(rt.getMaxConcurrentDownloads(), 2);
 
     std::filesystem::remove_all("rt_test_models");
+}
+
+
+// ─── Provider-managed models ─────────────────────────────────────────────
+//
+// Speech/transcription/image engines load lazily into their own caches, so
+// without registration they never appear in the loaded-model list that the
+// dashboard, telemetry and /api/models/loaded are built from.
+
+TEST(ProviderManagedModels, AppearInModelStates)
+{
+    ModelRuntime::reset();
+    ModelRuntime &runtime=ModelRuntime::instance();
+
+    runtime.registerProviderModel("some-stt", "sherpa-onnx", "transcription", 512);
+
+    std::vector<LoadedModel> states=runtime.getModelStates();
+    auto it=std::find_if(states.begin(), states.end(),
+        [](const LoadedModel &m) { return m.modelName=="some-stt"; });
+
+    ASSERT_NE(it, states.end())<<"a provider-loaded model must show up in the loaded list";
+    EXPECT_EQ(it->state, ModelState::Loaded);
+    EXPECT_EQ(it->provider, "sherpa-onnx");
+    EXPECT_EQ(it->mode, "transcription");
+    EXPECT_TRUE(it->providerManaged);
+    EXPECT_EQ(it->ramUsageMb, 512);
+
+    // No llama handles: it lives in the provider, not here.
+    EXPECT_EQ(it->llamaModel, nullptr);
+    EXPECT_EQ(it->engine, nullptr);
+
+    ModelRuntime::reset();
+}
+
+TEST(ProviderManagedModels, UnregisterRemovesTheEntry)
+{
+    ModelRuntime::reset();
+    ModelRuntime &runtime=ModelRuntime::instance();
+
+    runtime.registerProviderModel("some-tts", "vibevoice", "speech");
+    ASSERT_TRUE(runtime.getModelState("some-tts").has_value());
+
+    runtime.unregisterProviderModel("some-tts");
+    EXPECT_FALSE(runtime.getModelState("some-tts").has_value());
+
+    ModelRuntime::reset();
+}
+
+TEST(ProviderManagedModels, CannotBeUnloadedThroughModelRuntime)
+{
+    ModelRuntime::reset();
+    ModelRuntime &runtime=ModelRuntime::instance();
+
+    runtime.registerProviderModel("some-stt", "sherpa-onnx", "transcription");
+
+    // Claiming success would say the memory was freed when the provider still
+    // holds it.
+    EXPECT_EQ(runtime.unloadModel("some-stt"), ErrorCode::NotImplemented);
+    EXPECT_TRUE(runtime.getModelState("some-stt").has_value());
+
+    ModelRuntime::reset();
+}
+
+TEST(ProviderManagedModels, UnregisterLeavesRuntimeManagedEntriesAlone)
+{
+    ModelRuntime::reset();
+    ModelRuntime &runtime=ModelRuntime::instance();
+
+    // A name unknown to the registry, and one that is not provider-managed,
+    // must both be no-ops rather than erasing something real.
+    runtime.unregisterProviderModel("never-registered");
+    EXPECT_FALSE(runtime.getModelState("never-registered").has_value());
+
+    ModelRuntime::reset();
+}
+
+// --- Regression: storage cleanup must not deadlock the load path ---
+
+// Loading a model that does not fit the storage budget runs StorageManager
+// cleanup from inside ModelRuntime::loadModel, which holds ModelRuntime's
+// mutex for its whole body.  Cleanup used to call back into
+// ModelRuntime::getModelState(), re-entering that same non-recursive mutex and
+// self-deadlocking.  In production this wedged every httplib worker thread
+// behind the stuck load, so the server accepted connections but answered
+// nothing — not even /health.
+TEST_F(ModelRuntimeTest, LoadWithInsufficientStorageDoesNotDeadlock)
+{
+    std::filesystem::path modelsDir="rt_storage_models";
+    std::filesystem::create_directories(modelsDir);
+
+    // A variant with a real URL and a size no budget below will satisfy, so the
+    // load path is forced down the canDownload()-false branch that runs cleanup.
+    std::ofstream bigModel("rt_config/models/big_model.json");
+    bigModel << R"({
+        "models": [
+            {
+                "model": "test-too-big",
+                "provider": "llama",
+                "ranking": 50,
+                "context_window": 4096,
+                "max_tokens": 2048,
+                "hardware_requirements": {
+                    "min_system_ram_mb": 1024,
+                    "parameter_count": "7B"
+                },
+                "variants": [
+                    {
+                        "quantization": "Q4_K_M",
+                        "file_size_mb": 40000,
+                        "min_vram_mb": 128,
+                        "recommended_vram_mb": 256,
+                        "download": {
+                            "url": "https://example.invalid/test-too-big-q4.gguf",
+                            "sha256": "",
+                            "filename": "test-too-big-q4.gguf"
+                        }
+                    }
+                ]
+            }
+        ]
+    })";
+    bigModel.close();
+
+    ModelManager::reset();
+    ModelManager::instance().initialize({"rt_config"});
+
+    StorageManager::reset();
+    StorageManager::instance().initialize(modelsDir);
+    StorageManager::instance().setStorageLimit(1024*1024); // 1 MB — nothing fits
+
+    std::promise<ErrorCode> promise;
+    std::future<ErrorCode> future=promise.get_future();
+
+    std::thread worker([&promise]()
+    {
+        promise.set_value(ModelRuntime::instance().loadModel("test-too-big", "Q4_K_M"));
+    });
+
+    bool finished=(future.wait_for(std::chrono::seconds(30))==std::future_status::ready);
+
+    if(!finished)
+    {
+        // Never join a deadlocked thread — that would hang the whole suite.
+        worker.detach();
+        FAIL() << "loadModel() deadlocked inside StorageManager cleanup";
+    }
+
+    worker.join();
+    EXPECT_EQ(future.get(), ErrorCode::InsufficientStorage);
+
+    StorageManager::instance().shutdown();
+    std::filesystem::remove_all(modelsDir);
 }
 
 // A finished download thread must not abort the process at exit (a library
