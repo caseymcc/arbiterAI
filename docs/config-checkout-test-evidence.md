@@ -976,3 +976,97 @@ files**, including index, HEAD, refs, reflogs and FETCH_HEAD state. The main
 worktree contains only the intended documentation changes. No submodule
 update/reset/checkout, index repair or cleanup was run before or after tests.
 The originally clean pinned source remains clean at the same pin.
+
+## Review revision: inherited Git environment containment
+
+The review of `408524e` found that `git -C` does not override inherited
+`GIT_DIR`/`GIT_WORK_TREE`. The fixture helper now unsets all repository-local
+variables listed by `git rev-parse --local-env-vars`, plus `GIT_NAMESPACE`,
+inside each Git subprocess shell. This covers init/config/add/commit/tag,
+cloning, submodule setup and worktree setup without changing the test process
+environment. Production code is unchanged in this revision.
+
+The new sentinel regression creates an owned repository with a committed file,
+staged edits and further dirty edits. It snapshots every file, including all
+Git metadata. Child test processes inherit three combinations: `GIT_DIR` alone;
+`GIT_DIR` and `GIT_WORK_TREE`; and repository/index/object/config/namespace
+overrides together. Each child runs the real standalone A/B/version/repair
+case and all eight submodule/worktree cases. Each must succeed and leave the
+sentinel HEAD, index, configuration, object database, refs and working files
+byte-for-byte unchanged. No process targets the actual source submodule.
+
+### Observed test-first falsification
+
+The new test ran before changing the fixture helper. Both build commands
+(`./build.sh`, before and after the fix) exited 0.
+
+```text
+test: ConfigDownloaderTest.InheritedGitEnvironmentCannotModifyCallerRepository
+break: none; tests/configDownloaderTests.cpp:83-85 at 408524e still inherited Git selection variables.
+       To replay on the fixed revision, remove only the "unset ...; " prefix
+       from ConfigDownloaderTest::git (lines 86-90), retaining the Git command.
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ConfigDownloaderTest.InheritedGitEnvironmentCannotModifyCallerRepository
+failed with: tests/configDownloaderTests.cpp:404 (now :411):
+  Value of: snapshotFiles(sentinel)==before
+    Actual: false
+  Expected: true
+  Caller HEAD/index/config/objects/refs or working files changed
+  (observed for inherited environments 0, 1 and 2)
+also failed: none in the parent containing-file run (18 tests, 17 passed, 1 failed).
+```
+
+Containing-file command, run with the unchanged helper:
+
+```sh
+./build/linux_x64_debug/arbiterai_tests --gtest_filter='ConfigDownloaderTest.*:RemoteConfigTest.*:OwnedLayouts/*'
+```
+
+The parent regression reached its behavioral snapshot assertion after successful
+parent fixture setup. The child exit assertion also observed `256` instead of
+`0`. Child fixture failures alone are **not** the falsification: the independent
+parent assertion proved actual caller-state corruption. For completeness, the
+unsanitized child runs failed these nine selectors (the same nine in each child):
+
+- `ConfigDownloaderTest.StandaloneCacheClonesUpdatesAndSelectsVersions`
+- `OwnedLayouts/ConfigDownloaderGitfileTest.InitializePreservesCheckoutWithoutFetching/Submodule`
+- `OwnedLayouts/ConfigDownloaderGitfileTest.InitializePreservesCheckoutWithoutFetching/LinkedWorktree`
+- `OwnedLayouts/ConfigDownloaderGitfileTest.RefreshRechecksConvertedCheckoutWithoutFetching/Submodule`
+- `OwnedLayouts/ConfigDownloaderGitfileTest.RefreshRechecksConvertedCheckoutWithoutFetching/LinkedWorktree`
+- `OwnedLayouts/ConfigDownloaderGitfileTest.RefreshRechecksConvertedCheckoutBeforeInterval/Submodule`
+- `OwnedLayouts/ConfigDownloaderGitfileTest.RefreshRechecksConvertedCheckoutBeforeInterval/LinkedWorktree`
+- `OwnedLayouts/ConfigDownloaderGitfileTest.GitfileWithoutConfigsRemainsReadOnly/Submodule`
+- `OwnedLayouts/ConfigDownloaderGitfileTest.GitfileWithoutConfigsRemainsReadOnly/LinkedWorktree`
+
+After adding the subprocess guard, the named regression passes: all 27 child
+test executions succeed and all three sentinel snapshots match. Baseline and
+restored XML/logs are retained with the revision evidence.
+
+### Restored offline validation
+
+```sh
+./build.sh
+./build/linux_x64_debug/arbiterai_tests --gtest_filter=ConfigDownloaderTest.InheritedGitEnvironmentCannotModifyCallerRepository
+mm run --lock gpu -- /mm/task/step5/offline ./build/linux_x64_debug/arbiterai_tests --gtest_filter='ConfigDownloaderTest.*:RemoteConfigTest.*:OwnedLayouts/*:ModelManager*:ConfigIsolationTest.*' --gtest_output=xml:/mm/task/revision/focused.xml
+mm run --lock gpu -- /mm/task/step5/offline ./build/linux_x64_debug/arbiterai_tests --gtest_output=xml:/mm/task/revision/full.xml
+mm run --lock gpu -- /mm/task/step5/offline python3 /mm/task/revision/server-harness.py
+```
+
+Build and named regression pass. Offline focused validation passes **55/55**;
+the offline full suite passes **793 cases: 657 passed, 136 skipped, 0 failures**.
+This includes the explicit relative/absolute path cases. The same ptrace launcher
+described above blocks external egress in every child, allowing local transport
+and loopback. The host reports the requested GPU lock unmanaged; optional
+inference model tests skip. The bounded server harness passes both cases.
+
+The log audit again attributes all 277 manager source diagnostics to owned
+temporary paths, the two enabled-source diagnostics to the local positive case,
+and all 11 top-level downloader clone/fetch diagnostics to local fixtures.
+The sentinel regression additionally asserts successful execution of its 27
+local child cases; their output is captured inside its owned temporary root.
+Six unrelated existing external server connection attempts were blocked.
+
+Before/after inspection used the explicit Git directories documented above with
+`GIT_OPTIONAL_LOCKS=0`. Actual submodule HEAD and index gitlink remain
+`9542a16cf4e251558ca4fd61a720f7c359893be6`, status remains empty, and all 11
+working-file/28 Git-metadata hashes match. No source checkout cleanup was used.
+Only this evidence document and the fixture test file changed in this revision.

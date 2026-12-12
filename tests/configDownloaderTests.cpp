@@ -11,6 +11,7 @@
 #include <iterator>
 #include <map>
 #include <random>
+#include <vector>
 
 namespace arbiterAI
 {
@@ -80,7 +81,13 @@ protected:
 
     int git(const std::filesystem::path &directory, const std::string &arguments)
     {
-        std::string command="git -c commit.gpgsign=false -c core.hooksPath=/dev/null -C "+
+        // git -C does not override inherited repository, index, object or config selection.
+        // Unset in the subprocess shell so callers (and concurrent tests) keep their environment.
+        std::string command="unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE "
+            "GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE "
+            "GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_IMPLICIT_WORK_TREE "
+            "GIT_GRAFT_FILE GIT_NO_REPLACE_OBJECTS GIT_REPLACE_REF_BASE GIT_PREFIX GIT_SHALLOW_FILE; "
+            "git -c commit.gpgsign=false -c core.hooksPath=/dev/null -C "+
             shellQuote(directory.string())+" "+arguments;
         return std::system(command.c_str());
     }
@@ -354,6 +361,56 @@ TEST_F(ConfigDownloaderTest, OpenCachedDisablesRefreshAfterEarlierSynchronizatio
     EXPECT_EQ(downloader.openCached(absent), ConfigDownloadStatus::NotInitialized);
     EXPECT_EQ(downloader.refresh(), ConfigDownloadStatus::NotInitialized);
     EXPECT_FALSE(std::filesystem::exists(absent));
+}
+
+TEST_F(ConfigDownloaderTest, InheritedGitEnvironmentCannotModifyCallerRepository)
+{
+    const std::filesystem::path sentinel=m_root/"sentinel";
+    std::filesystem::create_directory(sentinel);
+    ASSERT_EQ(git(sentinel, "init -q --initial-branch=main"), 0);
+    ASSERT_EQ(git(sentinel, "config user.name 'Sentinel Owner'"), 0);
+    ASSERT_EQ(git(sentinel, "config user.email sentinel@example.invalid"), 0);
+    ASSERT_NO_FATAL_FAILURE(writeFile(sentinel/"sentinel.txt", "caller data\n"));
+    ASSERT_EQ(git(sentinel, "add sentinel.txt"), 0);
+    ASSERT_EQ(git(sentinel, "commit -q -m sentinel"), 0);
+    // Include staged and unstaged caller edits as well as HEAD, refs and config.
+    ASSERT_NO_FATAL_FAILURE(writeFile(sentinel/"sentinel.txt", "staged caller data\n"));
+    ASSERT_EQ(git(sentinel, "add sentinel.txt"), 0);
+    ASSERT_NO_FATAL_FAILURE(writeFile(sentinel/"sentinel.txt", "dirty caller data\n"));
+    const FileSnapshot before=snapshotFiles(sentinel);
+    const std::string gitDirectory=shellQuote((sentinel/".git").string());
+    const std::string workTree=shellQuote(sentinel.string());
+    const std::vector<std::string> environments={
+        "GIT_DIR="+gitDirectory,
+        "GIT_DIR="+gitDirectory+" GIT_WORK_TREE="+workTree,
+        "GIT_DIR="+gitDirectory+" GIT_WORK_TREE="+workTree+
+            " GIT_COMMON_DIR="+gitDirectory+
+            " GIT_INDEX_FILE="+shellQuote((sentinel/".git/index").string())+
+            " GIT_OBJECT_DIRECTORY="+shellQuote((sentinel/".git/objects").string())+
+            " GIT_ALTERNATE_OBJECT_DIRECTORIES="+shellQuote((sentinel/".git/objects").string())+
+            " GIT_CONFIG="+shellQuote((sentinel/".git/config").string())+
+            " GIT_NAMESPACE=caller GIT_PREFIX=caller/ GIT_IMPLICIT_WORK_TREE=0"+
+            " GIT_GRAFT_FILE="+shellQuote((sentinel/".git/info/grafts").string())+
+            " GIT_SHALLOW_FILE="+shellQuote((sentinel/".git/shallow").string())+
+            " GIT_NO_REPLACE_OBJECTS=1 GIT_REPLACE_REF_BASE=refs/caller/"+
+            " GIT_CONFIG_PARAMETERS="+shellQuote("'user.name=Injected Owner'")+
+            " GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.email"+
+            " GIT_CONFIG_VALUE_0=injected@example.invalid"
+    };
+    const std::string executable=shellQuote(::testing::internal::GetArgvs().at(0));
+    for(size_t index=0; index<environments.size(); ++index)
+    {
+        SCOPED_TRACE("inherited environment "+std::to_string(index));
+        const std::filesystem::path output=m_root/("child-"+std::to_string(index)+".log");
+        // Run the real fixture setup, standalone A/B sync, and both gitfile layouts.
+        // Only the child inherits these variables; the parent never changes its environment.
+        const std::string command=environments[index]+" "+executable+
+            " --gtest_filter='ConfigDownloaderTest.StandaloneCacheClonesUpdatesAndSelectsVersions:OwnedLayouts/*'"+
+            " --gtest_output= >"+shellQuote(output.string())+" 2>"+shellQuote(output.string()+".stderr");
+        EXPECT_EQ(std::system(command.c_str()), 0)<<readFile(output)<<readFile(output.string()+".stderr");
+        EXPECT_TRUE(snapshotFiles(sentinel)==before)
+            <<"Caller HEAD/index/config/objects/refs or working files changed";
+    }
 }
 
 class ConfigDownloaderGitfileTest : public ConfigDownloaderTest,
