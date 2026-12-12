@@ -232,3 +232,241 @@ TEST_F(DashboardTest, AVersionThatIsNotAnObjectIsIgnored)
     EXPECT_EQ(m_app->version(), "");
     EXPECT_TRUE(m_app->connected());
 }
+
+class DashboardPollingTest: public DashboardTest, public ::testing::WithParamInterface<Tab>
+{
+};
+
+TEST_P(DashboardPollingTest, RequestsOnlyTheVisiblePanelsOnLinksEntriesAndPolls)
+{
+    const std::vector<std::string> paths={
+        "/api/stats", "/api/hardware", "/api/stats/history?minutes=5", "/api/stats/swaps",
+        "/api/scheduler/jobs", "/api/downloads", "/api/storage", "/api/storage/models",
+        "/api/storage/cleanup/preview", "/api/server/config", "/api/runtime-options",
+        "/api/server/startup-options?accelerator=vulkan", "/api/server/startup-options?accelerator=cuda"};
+    auto expected=[&](Tab tab, bool entry)
+    {
+        return std::vector<size_t>{
+            entry?0u:1u, tab==Tab::Overview || (tab==Tab::Config && entry)?1u:0u,
+            tab==Tab::Overview?1u:0u, tab==Tab::Overview?1u:0u, tab==Tab::Overview?1u:0u,
+            tab!=Tab::Config?1u:0u, tab==Tab::Storage?1u:0u, tab==Tab::Storage?1u:0u,
+            tab==Tab::Storage?1u:0u, 0, 0, 0, 0};
+    };
+    start(arbiterAI::dashboard::pathForTab(GetParam()));
+    std::vector<size_t> initial=expected(GetParam(), false);
+    if(GetParam()==Tab::Config)
+    {
+        initial[1]=1;
+        for(size_t i=9; i<paths.size(); ++i)
+            initial[i]=1;
+    }
+    for(size_t i=0; i<paths.size(); ++i)
+        EXPECT_EQ(m_data.count(paths[i]), initial[i])<<"initial "<<paths[i];
+
+    auto check=[&](Tab tab, bool entry, const std::function<void()> &action)
+    {
+        std::vector<size_t> before;
+        for(const std::string &path:paths)
+            before.push_back(m_data.count(path));
+        action();
+        const std::vector<size_t> delta=expected(tab, entry);
+        for(size_t i=0; i<paths.size(); ++i)
+            EXPECT_EQ(m_data.count(paths[i])-before[i], delta[i])<<static_cast<int>(tab)<<" "<<paths[i];
+    };
+    // Warm all panels, checking each steady-state interval separately.
+    for(Tab tab:{GetParam(), Tab::Overview, Tab::Storage, Tab::Config})
+    {
+        m_app->selectTab(tab);
+        frames(2);
+        for(int poll=0; poll<2; ++poll)
+            check(tab, false, [this]() { frames(120); });
+    }
+    check(Tab::Overview, true, [this]() { m_app->navigate("/dashboard"); });
+    check(Tab::Storage, true, [this]() { m_app->selectTab(Tab::Storage); });
+    check(Tab::Config, true, [this]() { m_app->navigate("/dashboard/config"); });
+    const size_t requests=m_data.requests().size();
+    m_app->navigate("/dashboard/config");
+    EXPECT_EQ(m_data.requests().size(), requests);
+}
+
+INSTANTIATE_TEST_SUITE_P(DirectLinks, DashboardPollingTest, ::testing::Values(
+    Tab::Overview, Tab::Storage, Tab::Config),
+    ([](const ::testing::TestParamInfo<Tab> &info)
+    {
+        return std::vector<std::string>{"Overview", "Storage", "Config"}[static_cast<int>(info.param)];
+    }));
+
+TEST_F(DashboardTest, CrossTabOverridesRefreshHardwareAndPreserveConfigEdits)
+{
+    m_data.setJson("/api/hardware/vram-override", nlohmann::json::object(), "POST");
+    m_data.setJson("/api/hardware/vram-override/0", nlohmann::json::object(), "DELETE");
+    m_data.setJson("/api/models/config", nlohmann::json::object(), "PUT");
+    m_data.setJson("/api/server/config", nlohmann::json::object(), "PUT");
+    m_data.setJson("/api/models/gpt-oss-120b/load", nlohmann::json::object(), "POST");
+    start("/dashboard/config");
+    auto &config=m_app->config();
+    config.saveAndLoad(0);
+    config.setContextSize(0, 8192);
+    config.setRuntimeOption(0, "kv_cache_type_k", "f16");
+    config.setDevice(0, 1, true);
+    config.setApiFormat(0, "chatml");
+    config.setLocked(0, true);
+    config.addLoraAdapter(0);
+    config.setLoraField(0, config.models()[0].loraAdapters.size()-1, "filename", "edited.gguf");
+    const nlohmann::json edited=config.configBody();
+    const nlohmann::json adapters=config.models()[0].loraAdapters;
+    const uint64_t id=config.models()[0].id;
+    const std::string status=config.entries()[0].status->getText();
+    const std::string oldFit=config.entries()[0].fit->getText();
+    m_app->selectTab(Tab::Overview);
+    nlohmann::json hardware=loadFixture("hardware.json");
+    hardware["gpus"][0]["vram_total_mb"]=65536;
+    hardware["gpus"][0]["vram_free_mb"]=60000;
+    hardware["gpus"][0]["vram_overridden"]=true;
+    m_data.setJson("/api/hardware", hardware);
+    m_app->overview().setVramOverride(0, "65536");
+    const size_t before=m_data.count("/api/hardware");
+    m_app->navigate("/dashboard/config");
+    frames(2);
+    config.scroll()->scrollToBottom();
+    frames(4);
+    shot("cross-tab-override");
+    EXPECT_EQ(m_data.count("/api/hardware"), before+1);
+    EXPECT_EQ(config.gpuRows()[0].name->getText(), "AMD Radeon Graphics (RADV GFX1151) (Vulkan)  [overridden]");
+    EXPECT_EQ(config.gpuRows()[0].memory->getText(), "VRAM: 64.0 GB total  -  Free: 58.6 GB");
+    EXPECT_FALSE(config.gpuRows()[0].clearButton->hidden());
+    EXPECT_NE(config.entries()[0].devices[0]->label()->getText().find("64.0 GB"), std::string::npos);
+    EXPECT_NE(config.entries()[0].fit->getText(), oldFit);
+    EXPECT_EQ(config.configBody(), edited);
+    EXPECT_EQ(config.models()[0].loraAdapters, adapters);
+    EXPECT_TRUE(config.models()[0].loraEdited);
+    EXPECT_EQ(config.models()[0].id, id);
+    EXPECT_EQ(config.entries()[0].status->getText(), status);
+    EXPECT_FALSE(config.entries()[0].save->isDisabled());
+    gweni::controls::HorizontalSlider *slider=config.entries()[0].context;
+    frames(240);
+    EXPECT_EQ(config.entries()[0].context, slider);
+    EXPECT_EQ(m_data.count("/api/hardware"), before+1);
+
+    // Clear in Overview also propagates, and every real Config entry refreshes.
+    m_app->selectTab(Tab::Overview);
+    m_data.setJson("/api/hardware", loadFixture("hardware.json"));
+    m_app->overview().clearVramOverride(0);
+    m_app->selectTab(Tab::Config);
+    EXPECT_TRUE(config.gpuRows()[0].clearButton->hidden());
+    m_app->selectTab(Tab::Storage);
+    const size_t reentry=m_data.count("/api/hardware");
+    m_app->selectTab(Tab::Config);
+    EXPECT_EQ(m_data.count("/api/hardware"), reentry+1);
+    for(const std::string &path:{"/api/server/config", "/api/runtime-options",
+        "/api/server/startup-options?accelerator=vulkan", "/api/server/startup-options?accelerator=cuda"})
+        EXPECT_EQ(m_data.count(path), 1u)<<path;
+}
+
+TEST_F(DashboardTest, LocalOverrideRefreshRetriesFailuresAndClampsOnlyTheRealLimit)
+{
+    m_data.setJson("/api/hardware/vram-override", nlohmann::json::object(), "POST");
+    m_data.setJson("/api/hardware/vram-override/0", nlohmann::json::object(), "DELETE");
+    start("/dashboard/config");
+    auto &config=m_app->config();
+    const std::string oldMemory=config.gpuRows()[0].memory->getText();
+    config.setContextSize(0, 131072);
+    const nlohmann::json edited=config.configBody();
+    const size_t hardware=m_data.count("/api/hardware");
+    m_data.setFailure("/api/hardware", 503, "refresh unavailable");
+    config.vram().set(0, "70000");
+    EXPECT_FALSE(config.loaded());
+    EXPECT_EQ(config.gpuRows()[0].memory->getText(), oldMemory);
+    EXPECT_EQ(config.configBody(), edited);
+    frames(240);
+    EXPECT_EQ(m_data.count("/api/hardware"), hardware+3);
+    nlohmann::json refreshed=loadFixture("hardware.json");
+    refreshed["gpus"][0]["vram_total_mb"]=70000;
+    refreshed["gpus"][0]["vram_overridden"]=true;
+    m_data.setJson("/api/hardware", refreshed);
+    frames(120);
+    EXPECT_TRUE(config.loaded());
+    EXPECT_FALSE(config.gpuRows()[0].clearButton->hidden());
+    EXPECT_EQ(config.models()[0].contextSize, 38912);
+    gweni::controls::HorizontalSlider *slider=config.entries()[0].context;
+    frames(240);
+    EXPECT_EQ(m_data.count("/api/hardware"), hardware+4);
+    EXPECT_EQ(config.entries()[0].context, slider);
+    m_data.setJson("/api/hardware", loadFixture("hardware.json"));
+    config.vram().clear(0);
+    EXPECT_EQ(m_data.count("/api/hardware"), hardware+5);
+    EXPECT_TRUE(config.gpuRows()[0].clearButton->hidden());
+    m_app->navigate("/dashboard");
+    EXPECT_NE(m_app->overview().gpus()[0].memory->getText().find("120.0 GB"), std::string::npos);
+    for(const std::string &path:{"/api/server/config", "/api/runtime-options",
+        "/api/server/startup-options?accelerator=vulkan", "/api/server/startup-options?accelerator=cuda"})
+        EXPECT_EQ(m_data.count(path), 1u)<<path;
+}
+
+TEST_F(DashboardTest, OverviewMutationInvalidatesAnOlderHeldConfigRefresh)
+{
+    m_data.setJson("/api/hardware/vram-override", nlohmann::json::object(), "POST");
+    start("/dashboard/config");
+    m_app->selectTab(Tab::Storage);
+    m_data.hold(true);
+    m_app->selectTab(Tab::Config);
+    ASSERT_EQ(m_data.heldCount(), 1u);
+    m_data.hold(false);
+    m_app->selectTab(Tab::Overview);
+    nlohmann::json hardware=loadFixture("hardware.json");
+    hardware["gpus"][0]["vram_overridden"]=true;
+    hardware["gpus"][0]["vram_total_mb"]=65536;
+    m_data.setJson("/api/hardware", hardware);
+    m_app->overview().setVramOverride(0, "65536");
+    const size_t before=m_data.count("/api/hardware");
+    m_app->selectTab(Tab::Config);
+    EXPECT_FALSE(m_app->config().loaded());
+    EXPECT_EQ(m_data.count("/api/hardware"), before);
+    m_data.answerHeld(0);
+    EXPECT_EQ(m_data.count("/api/hardware"), before+1);
+    EXPECT_TRUE(m_app->config().loaded());
+    EXPECT_FALSE(m_app->config().gpuRows()[0].clearButton->hidden());
+}
+
+TEST_F(DashboardTest, FailedConfigEntryRefreshRetainsControlsAndRetriesWithoutDuplicates)
+{
+    start("/dashboard/config");
+    auto &config=m_app->config();
+    config.setContextSize(0, 8192);
+    const nlohmann::json edited=config.configBody();
+    const std::string memory=config.gpuRows()[0].memory->getText();
+    gweni::controls::HorizontalSlider *slider=config.entries()[0].context;
+    m_app->selectTab(Tab::Storage);
+    m_data.setFailure("/api/hardware", 503, "not ready");
+    const size_t hardware=m_data.count("/api/hardware");
+    m_app->navigate("/dashboard/config");
+    EXPECT_FALSE(config.loaded());
+    EXPECT_EQ(m_data.count("/api/hardware"), hardware+1);
+    frames(240);
+    EXPECT_EQ(m_data.count("/api/hardware"), hardware+3);
+    EXPECT_EQ(config.entries()[0].context, slider);
+    EXPECT_EQ(config.gpuRows()[0].memory->getText(), memory);
+    EXPECT_EQ(config.configBody(), edited);
+
+    m_data.hold(true);
+    config.load(); // the failed snapshot is held while the tab keeps polling
+    m_data.hold(false);
+    const size_t heldHardware=m_data.count("/api/hardware");
+    frames(240);
+    config.load();
+    EXPECT_EQ(m_data.count("/api/hardware"), heldHardware);
+    ASSERT_EQ(m_data.heldCount(), 1u);
+    m_data.setJson("/api/hardware", loadFixture("hardware.json"));
+    m_data.answerHeld(0);
+    EXPECT_FALSE(config.loaded()); // held replies are snapshots, still a failure
+    EXPECT_EQ(config.entries()[0].context, slider);
+    frames(120);
+    EXPECT_TRUE(config.loaded());
+    EXPECT_EQ(config.configBody(), edited);
+    EXPECT_EQ(m_data.count("/api/hardware"), heldHardware+1);
+    slider=config.entries()[0].context;
+    frames(240);
+    EXPECT_EQ(m_data.count("/api/hardware"), heldHardware+1);
+    EXPECT_EQ(config.entries()[0].context, slider);
+    EXPECT_EQ(m_data.count("/api/server/config"), 1u);
+}

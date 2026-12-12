@@ -153,3 +153,182 @@ retained for any clean-source capture; ordinary 1280x800 baseline fixture
 captures are already under `/mm/task/shots/before`. Small-context,
 held-first-stats, and cross-tab override scenes still need their matching
 captures before the corresponding steps change their behavior.
+
+## Step 2: hardware refreshes and visible-panel polling
+
+Baseline for this step: `c9b72b4` (step 1). The first seven cases below
+were written before production changes and each failed individually against
+that implementation. Build command is the same native target as above.
+Raw output: `/mm/task/evidence/step2/red-{0..7}.log`.
+
+After the individual runs, the unchanged-production binary ran:
+
+```sh
+./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='DashboardTest.*:DirectLinks/DashboardPollingTest.*:ConfigInitializationTest.*:ConfigTest.*:EachAuxiliary/ConfigAuxiliaryTest.*' --shots /mm/task/shots/step2-before
+```
+
+102 tests ran; exactly the seven selectors in set **H** failed:
+
+1. `DirectLinks/DashboardPollingTest.RequestsOnlyTheVisiblePanelsOnLinksEntriesAndPolls/Overview`
+2. `DirectLinks/DashboardPollingTest.RequestsOnlyTheVisiblePanelsOnLinksEntriesAndPolls/Storage`
+3. `DirectLinks/DashboardPollingTest.RequestsOnlyTheVisiblePanelsOnLinksEntriesAndPolls/Config`
+4. `DashboardTest.CrossTabOverridesRefreshHardwareAndPreserveConfigEdits`
+5. `DashboardTest.LocalOverrideRefreshRetriesFailuresAndClampsOnlyTheRealLimit`
+6. `DashboardTest.OverviewMutationInvalidatesAnOlderHeldConfigRefresh`
+7. `ConfigInitializationTest.MutationDuringInitialHardwareWaitCoalescesAndDiscardsTheOldReply`
+
+“H excluding this test” below names the other six failures measured in that
+containing-suite run.
+
+```text
+test:        DirectLinks/DashboardPollingTest.RequestsOnlyTheVisiblePanelsOnLinksEntriesAndPolls/Overview
+break:       none; original step-1 production code
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='DirectLinks/DashboardPollingTest.RequestsOnlyTheVisiblePanelsOnLinksEntriesAndPolls/Overview' --shots /mm/task/shots/step2-before
+failed with: appTests.cpp:274 expected hardware/history/swaps/jobs request deltas 0 on Storage, got 1 each; steady Config also fetched Overview endpoints; returning to Overview expected immediate deltas 1, got 0
+also failed: H excluding this test
+```
+
+```text
+test:        DirectLinks/DashboardPollingTest.RequestsOnlyTheVisiblePanelsOnLinksEntriesAndPolls/Storage
+break:       none; original step-1 production code
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='DirectLinks/DashboardPollingTest.RequestsOnlyTheVisiblePanelsOnLinksEntriesAndPolls/Storage' --shots /mm/task/shots/step2-before
+failed with: appTests.cpp:264 expected initial hardware/history/swaps/jobs counts 0 on direct Storage link, got 1 each; :274 expected steady Storage hardware delta 0, got 1
+also failed: H excluding this test
+```
+
+```text
+test:        DirectLinks/DashboardPollingTest.RequestsOnlyTheVisiblePanelsOnLinksEntriesAndPolls/Config
+break:       none; original step-1 production code
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='DirectLinks/DashboardPollingTest.RequestsOnlyTheVisiblePanelsOnLinksEntriesAndPolls/Config' --shots /mm/task/shots/step2-before
+failed with: appTests.cpp:264 expected initial hardware count 1, got 2; expected history/swaps/jobs/downloads counts 0, got 1 each; steady Config also fetched all those endpoints
+also failed: H excluding this test
+```
+
+```text
+test:        DashboardTest.CrossTabOverridesRefreshHardwareAndPreserveConfigEdits
+break:       none; original step-1 production code
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='DashboardTest.CrossTabOverridesRefreshHardwareAndPreserveConfigEdits' --shots /mm/task/shots/step2-before
+failed with: appTests.cpp:334 expected hardware count 4 on Config entry, got 3; :336 expected "VRAM: 64.0 GB total  -  Free: 58.6 GB", got "VRAM: 120.0 GB total  -  Free: 87.2 GB"; :337 expected Clear visible, got hidden; :339 fit text unchanged at 144.0 GB; :360 expected hardware count 7 on another entry, got 6
+also failed: H excluding this test
+```
+
+```text
+test:        DashboardTest.LocalOverrideRefreshRetriesFailuresAndClampsOnlyTheRealLimit
+break:       none; original step-1 production code
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='DashboardTest.LocalOverrideRefreshRetriesFailuresAndClampsOnlyTheRealLimit' --shots /mm/task/shots/step2-before
+failed with: appTests.cpp:378 expected loaded() false after failed local refresh, got true; :389 expected Clear visible after recovery, got hidden; :390 expected clamped context 38912 after successful 70000 MB refresh, got 131072; :393 expected hardware count 6 after steady polls, got 8
+also failed: H excluding this test
+```
+
+The initial local-override test also had an overly strict text-position
+assertion for Overview memory. Corrected it to require `"120.0 GB"` anywhere
+in the label (the actual label includes used memory before the total).
+The failures recorded above concern the refresh behavior and are independent
+of that assertion.
+
+```text
+test:        DashboardTest.OverviewMutationInvalidatesAnOlderHeldConfigRefresh
+break:       none; original step-1 production code
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='DashboardTest.OverviewMutationInvalidatesAnOlderHeldConfigRefresh' --shots /mm/task/shots/step2-before
+failed with: appTests.cpp:413 expected one held Config-entry hardware refresh, got 0
+also failed: H excluding this test
+```
+
+```text
+test:        ConfigInitializationTest.MutationDuringInitialHardwareWaitCoalescesAndDiscardsTheOldReply
+break:       none; original step-1 production code
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='ConfigInitializationTest.MutationDuringInitialHardwareWaitCoalescesAndDiscardsTheOldReply' --shots /mm/task/shots/step2-before
+failed with: configTests.cpp:231 expected hardware count 1 while initial hardware waits, got 2; :232 expected one held request, got 2; :236 expected loaded() false after obsolete reply, got true; :237 expected GPU rows still empty, got populated
+also failed: H excluding this test
+```
+
+The initial mutation test used an 8192-token edit that the refreshed 64 GB
+device legitimately clamps to 4096. Changed that edit to 4096 so its final
+preservation assertion respects the real-device clamp. The duplicate/stale
+reply failures above are unchanged; the separate local-override test checks
+that a refreshed smaller limit does clamp.
+
+### Additional failed-entry test: reversible falsification
+
+`DashboardTest.FailedConfigEntryRefreshRetainsControlsAndRetriesWithoutDuplicates`
+was added after the lifecycle implementation. It passed the focused run, then
+was falsified by removing only the tab-entry refresh, keeping `load()` intact:
+
+```text
+test:        DashboardTest.FailedConfigEntryRefreshRetainsControlsAndRetriesWithoutDuplicates
+break:       src/dashboard/app/dashboardApp.cpp:192, DashboardApp::tabChanged(): m_config->refreshHardware(); -> m_config->load();
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='DashboardTest.FailedConfigEntryRefreshRetainsControlsAndRetriesWithoutDuplicates' --shots /mm/task/shots/entry-break
+failed with: appTests.cpp:443 expected loaded() false, got true; :444 expected hardware count 2 on entry, got 1; :446 expected hardware count 4 after two failed polls, got 1; :458 expected one held retry, got 0
+also failed: DashboardTest.CrossTabOverridesRefreshHardwareAndPreserveConfigEdits; DashboardTest.OverviewMutationInvalidatesAnOlderHeldConfigRefresh; DirectLinks/DashboardPollingTest.RequestsOnlyTheVisiblePanelsOnLinksEntriesAndPolls/Overview; DirectLinks/DashboardPollingTest.RequestsOnlyTheVisiblePanelsOnLinksEntriesAndPolls/Storage; DirectLinks/DashboardPollingTest.RequestsOnlyTheVisiblePanelsOnLinksEntriesAndPolls/Config
+```
+
+The containing-suite command, using the same broken binary, is:
+
+```sh
+./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='DashboardTest.*:DirectLinks/DashboardPollingTest.*' --shots /mm/task/shots/entry-break
+```
+
+Raw logs: `/mm/task/evidence/step2/entry-break-{0,1}.log`.
+Restored `dashboardApp.cpp` byte-for-byte from its pre-break copy; verified the
+broken text was exactly the expected one-line replacement before restoring.
+The containing suite ran 52 tests; exactly these six failed, including the
+new failed-entry selector. All other tests passed with this narrow break.
+
+### Matching visual evidence
+
+The same test, `DashboardTest.CrossTabOverridesRefreshHardwareAndPreserveConfigEdits`,
+captures `/mm/task/shots/step2-before/cross-tab-override.png` on the unchanged
+step-1 implementation and `/mm/task/shots/step2-after/cross-tab-override.png`
+on the fix. Both use the 1280x800 headless fixture canvas, identical model
+edits, an Overview override to 65536 MB, browser navigation back to Config,
+two layout frames and a bottom scroll followed by four frames.
+
+Both PNGs were opened and inspected. Before shows stale AMD memory at 120.0 GB
+and 87.2 GB free, with no override marker or Clear button. After shows 64.0 GB,
+58.6 GB free, `[overridden]` and Clear. The NVIDIA row and surrounding layout
+match.
+
+The required image-review consultation was attempted with both images:
+
+```sh
+mm codex-ask "Compare these matched 1280x800 dashboard fixture screenshots, Before first and After second. Both follow the same successful Overview override of GPU0 from 122880 MB to 65536 MB, then browser navigation back to Config and scrolling to the bottom. Expected fix: the AMD GPU0 row in Config updates from 120.0 GB / 87.2 GB free with no marker to 64.0 GB / 58.6 GB free, adds [overridden] and shows Clear. NVIDIA GPU1 and the surrounding layout should be the same. Verify the captures show that specific fix and are readable, matched and not blank. Reply PASS or FAIL with a concise explanation." -i /mm/task/shots/step2-before/cross-tab-override.png -i /mm/task/shots/step2-after/cross-tab-override.png
+```
+
+It exited 2 **before consultation** because `git add -A` hit the inaccessible
+`arbiterAI_config` metadata path under
+`/home/caseymcc/.local/share/mastermind-native/worker-local/home/mastermind`.
+This is the existing master-mind issue #1050; added the new evidence there
+and sent `mm ask` for the supported image-review route. No review verdict
+was obtained, no guard was bypassed and no submodule metadata was changed.
+Step 5 must retry the independent image review once the tooling works.
+
+### Step 2 validation after restoration
+
+```sh
+cmake --build build/linux_x64_debug/dashboard/native --target dashboard_tests -j 4
+./build/linux_x64_debug/dashboard/native/dashboard_tests --shots /mm/task/shots/step2-after
+# 145 tests from 12 suites passed; exit 0.
+```
+
+The focused eight-case run also passed before falsification. Final full output:
+`/mm/task/evidence/step2/dashboard-green.log`. `cmp` confirmed the app source
+still matches its pre-break copy after the final run; `git diff --check`
+passed. No deliberate break remains.
+
+Config initialization, tab entries and local overrides now use the guarded
+hardware request state. Successful Overview actions invalidate older Config
+hardware snapshots. Failures retain the prior controls and retry only while
+Config is visible; success stops retries. Successful startup config, catalog
+and accelerator options are not fetched again. Tests retain edited startup
+entries, runtime values, device selections, API format, locks, LoRA edits and
+save status, and separately verify the existing smaller-device clamp.
+
+The polling matrix checks all thirteen relevant paths at first load, over two
+successive intervals on each tab, on browser and button entries, and on
+same-tab navigation. Global stats continue on every tab, Overview's hardware,
+history, swaps and jobs stay on Overview, downloads stay on Overview/Storage,
+and Storage's three data paths stay on Storage. The full suite also preserves
+the existing version, log, update and restart tests.
+
+The project-wide `./build.sh` and `arbiterai_tests` validation remain step 5,
+as specified by the one-step-per-run task plan.

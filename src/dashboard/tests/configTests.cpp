@@ -211,6 +211,44 @@ TEST_F(ConfigInitializationTest, HeldRequestsCompleteIndependentlyWithVulkanPrec
         EXPECT_EQ(m_data.count(path), 1u)<<path;
 }
 
+TEST_F(ConfigInitializationTest, MutationDuringInitialHardwareWaitCoalescesAndDiscardsTheOldReply)
+{
+    m_data.setJson("/api/hardware/vram-override", nlohmann::json::object(), "POST");
+    m_data.hold(true);
+    openPanel();
+    m_data.answerHeld(0); // catalog
+    m_data.answerHeld(0); // config
+    m_data.answerHeld(1); // Vulkan
+    m_data.answerHeld(1); // CUDA; only the original hardware reply remains
+    m_panel->setContextSize(0, 4096);
+    const nlohmann::json edited=m_panel->configBody();
+    m_panel->vram().set(0, "65536");
+    nlohmann::json hardware=loadFixture("hardware.json");
+    hardware["gpus"][0]["vram_total_mb"]=65536;
+    hardware["gpus"][0]["vram_overridden"]=true;
+    m_data.setJson("/api/hardware", hardware);
+    m_data.answerHeld(1); // successful mutation while the old hardware waits
+    EXPECT_EQ(m_data.count("/api/hardware"), 1u);
+    EXPECT_EQ(m_data.heldCount(), 1u);
+    m_panel->load();
+    EXPECT_EQ(m_data.count("/api/hardware"), 1u);
+    m_data.answerHeld(0); // obsolete snapshot must not render or complete
+    EXPECT_FALSE(m_panel->loaded());
+    EXPECT_TRUE(m_panel->gpuRows().empty());
+    EXPECT_EQ(m_data.count("/api/hardware"), 2u);
+    ASSERT_EQ(m_data.heldCount(), 1u);
+    m_panel->load();
+    EXPECT_EQ(m_data.count("/api/hardware"), 2u);
+    m_data.answerHeld(0);
+    EXPECT_TRUE(m_panel->loaded());
+    ASSERT_EQ(m_panel->gpuRows().size(), 2u);
+    EXPECT_FALSE(m_panel->gpuRows()[0].clearButton->hidden());
+    EXPECT_EQ(m_panel->configBody(), edited);
+    m_panel->load();
+    for(const std::string &path:m_paths)
+        EXPECT_EQ(m_data.count(path), path=="/api/hardware"?2u:1u)<<path;
+}
+
 TEST(ConfigFit, LikelyAtEightyFivePercentTightAtAllOfTheVram)
 {
     const nlohmann::json option={{"base_memory_mb", 65536}, {"base_context_size", 4096}, {"memory_per_1k_context_mb", 128}};

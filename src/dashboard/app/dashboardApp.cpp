@@ -139,7 +139,11 @@ DashboardApp::DashboardApp(gweni::controls::Canvas *canvas, DataSource &data, co
         page->setPadding(gweni::Padding(8, 8, 8, 8));
         m_tabButtons[i]=m_tabs->addPage(TabNames[i], page);
     }
-    m_overview=std::make_unique<OverviewPanel>(tabButton(Tab::Overview)->getPage(), m_data, [this]() { poll(); });
+    m_overview=std::make_unique<OverviewPanel>(tabButton(Tab::Overview)->getPage(), m_data, [this]()
+    {
+        m_config->invalidateHardware();
+        poll();
+    });
     m_storage=std::make_unique<StoragePanel>(tabButton(Tab::Storage)->getPage(), m_data, [this]() { pollStorage(); }, std::move(now));
     m_config=std::make_unique<ConfigPanel>(tabButton(Tab::Config)->getPage(), m_data);
 
@@ -180,12 +184,14 @@ void DashboardApp::tabChanged()
     const Tab tab=currentTab();
     if(!m_navigating && m_pushPath)
         m_pushPath(pathForTab(tab));
-    // the Storage tab polls only while it shows: fill it now
-    if(tab==Tab::Storage)
+    if(tab==Tab::Overview)
+        pollOverview();
+    else if(tab==Tab::Storage)
         pollStorage();
-    // Config retries unfinished initialization without replacing successful data
-    if(tab==Tab::Config && !m_config->loaded())
-        m_config->load();
+    else if(tab==Tab::Config)
+        m_config->refreshHardware();
+    if(tab!=Tab::Config)
+        pollDownloads();
 }
 
 Tab DashboardApp::currentTab() const
@@ -237,6 +243,20 @@ void DashboardApp::poll()
         setConnected(true);
         m_overview->updateStats(response.json);
     });
+    if(currentTab()==Tab::Overview)
+        pollOverview();
+    if(currentTab()!=Tab::Config)
+        pollDownloads();
+    if(currentTab()==Tab::Storage)
+        pollStorage();
+    // each unfinished Config request retries independently while the tab shows
+    if(currentTab()==Tab::Config && !m_config->loaded())
+        m_config->load();
+    m_logPanel->poll();
+}
+
+void DashboardApp::pollOverview()
+{
     m_data.getJson("/api/hardware", [this](const Response &response)
     {
         if(response.ok)
@@ -257,18 +277,16 @@ void DashboardApp::poll()
         if(response.ok)
             m_overview->updateJobs(response.json);
     });
+}
+
+void DashboardApp::pollDownloads()
+{
     m_data.getJson("/api/downloads", [this](const Response &response)
     {
         const nlohmann::json downloads=response.ok?response.json:nlohmann::json::object();
         m_overview->updateDownloads(downloads);
         m_storage->updateDownloads(downloads);
     });
-    if(currentTab()==Tab::Storage)
-        pollStorage();
-    // each unfinished Config request retries independently while the tab shows
-    if(currentTab()==Tab::Config && !m_config->loaded())
-        m_config->load();
-    m_logPanel->poll();
 }
 
 void DashboardApp::pollStorage()

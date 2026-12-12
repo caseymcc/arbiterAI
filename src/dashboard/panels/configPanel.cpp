@@ -320,11 +320,8 @@ ConfigPanel::ConfigPanel(gweni::controls::Base *page, DataSource &data):
     m_page(page),
     m_vram(page, data, [this]()
     {
-        m_data.getJson("/api/hardware", [this](const Response &response)
-        {
-            if(response.ok)
-                updateHardware(response.json);
-        });
+        invalidateHardware();
+        loadHardware();
     })
 {
     m_scroll=page->newChild<gweni::controls::ScrollControl>();
@@ -417,16 +414,7 @@ void ConfigPanel::load()
             updateConfig(response.json);
         });
     }
-    if(!m_hardwareRequest.complete && !m_hardwareRequest.inFlight)
-    {
-        m_hardwareRequest.inFlight=true;
-        m_data.getJson("/api/hardware", [this](const Response &response)
-        {
-            m_hardwareRequest.inFlight=false;
-            if(response.ok)
-                updateHardware(response.json);
-        });
-    }
+    loadHardware();
     for(const char *accelerator:{"vulkan", "cuda"})
     {
         RequestState &request=m_optionRequests.at(accelerator);
@@ -446,6 +434,37 @@ void ConfigPanel::load()
             }
         });
     }
+}
+
+void ConfigPanel::refreshHardware()
+{
+    m_hardwareRequest.complete=false;
+    load();
+}
+
+void ConfigPanel::invalidateHardware()
+{
+    ++m_hardwareRevision;
+    m_hardwareRequest.complete=false;
+}
+
+void ConfigPanel::loadHardware()
+{
+    if(m_hardwareRequest.complete || m_hardwareRequest.inFlight)
+        return;
+    m_hardwareRequest.inFlight=true;
+    const uint64_t revision=m_hardwareRevision;
+    m_data.getJson("/api/hardware", [this, revision](const Response &response)
+    {
+        m_hardwareRequest.inFlight=false;
+        if(revision!=m_hardwareRevision)
+        {
+            loadHardware();
+            return;
+        }
+        if(response.ok)
+            updateHardware(response.json);
+    });
 }
 
 void ConfigPanel::updateConfig(const nlohmann::json &config)

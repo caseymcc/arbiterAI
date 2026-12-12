@@ -72,8 +72,12 @@ public:
     /// /api/server/config, /api/hardware, the vulkan and cuda startup options
     /// and /api/runtime-options; only unfinished requests not already in flight
     void load();
-    /// all five initialization requests have completed
+    /// all five requests have completed, including any required hardware refresh
     bool loaded() const;
+    /// a Config entry asks for current hardware, coalescing an outstanding fetch
+    void refreshHardware();
+    /// a successful mutation makes pre-mutation hardware replies obsolete
+    void invalidateHardware();
     /// startup entries can be edited before auxiliary data finishes loading
     bool configReady() const { return m_configRequest.complete; }
 
@@ -163,6 +167,7 @@ public:
     gweni::controls::ScrollControl *scroll() const { return m_scroll; }
 
 private:
+    void loadHardware();
     const nlohmann::json *findOption(const std::string &model, const std::string &variant) const;
     const nlohmann::json *findCatalogOption(const std::string &name) const;
     /// the row of catalog \p option for entry \p index; \return its height
@@ -224,6 +229,7 @@ private:
     RequestState m_configRequest;
     RequestState m_catalogRequest;
     RequestState m_hardwareRequest;
+    uint64_t m_hardwareRevision=0;
     std::map<std::string, RequestState> m_optionRequests={{"vulkan", {}}, {"cuda", {}}};
     nlohmann::json m_gpus=nlohmann::json::array();
     std::vector<GpuRow> m_gpuRows;

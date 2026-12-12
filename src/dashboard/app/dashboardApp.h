@@ -90,6 +90,8 @@ private:
     void tabChanged();
     void setConnected(bool connected, const std::string &error=std::string());
     void pollUpdate();
+    void pollOverview();
+    void pollDownloads();
 
     DataSource &m_data;
     std::function<void(const std::string &path)> m_pushPath;
