@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <thread>
 #include <chrono>
+#include <nlohmann/json.hpp>
 
 namespace arbiterAI
 {
@@ -28,10 +29,27 @@ protected:
     void createDummyGguf(const std::string &filename, int64_t sizeBytes)
     {
         std::filesystem::path path=m_testDir/filename;
+        std::filesystem::create_directories(path.parent_path());
         std::ofstream out(path, std::ios::binary);
         std::string data(static_cast<size_t>(sizeBytes), '\0');
         out.write(data.data(), sizeBytes);
         out.close();
+    }
+
+    nlohmann::json persistedModels()
+    {
+        std::ifstream file(m_testDir/"model_usage.json");
+        nlohmann::json data;
+        file>>data;
+        return data.at("models");
+    }
+
+    void enableImmediateCleanup()
+    {
+        CleanupPolicy policy;
+        policy.maxAge=std::chrono::hours{0};
+        policy.targetFreePercent=0.0;
+        StorageManager::instance().setCleanupPolicy(policy);
     }
 
     std::filesystem::path m_testDir;
@@ -573,17 +591,31 @@ TEST_F(StorageManagerTest, DeletingAVariantKeepsTheAdapterAnotherVariantShares)
 
     createDummyGguf("q4.gguf", 1024);
     createDummyGguf("q8.gguf", 2048);
-    createDummyGguf("adapter.gguf", 512);
-    StorageManager::instance().registerDownload("test-model", "Q4_K_M", "q4.gguf", 1536, {"adapter.gguf"});
-    StorageManager::instance().registerDownload("test-model", "Q8_0", "q8.gguf", 2560, {"adapter.gguf"});
+    createDummyGguf("mmproj.gguf", 512);
+    createDummyGguf("adapter.gguf", 256);
+    StorageManager::instance().registerDownload("test-model", "Q4_K_M", "q4.gguf", 1792,
+        {"mmproj.gguf", "adapter.gguf"});
+    StorageManager::instance().registerDownload("test-model", "Q8_0", "q8.gguf", 2816,
+        {"mmproj.gguf", "adapter.gguf"});
 
     int64_t freed=0;
     ASSERT_TRUE(StorageManager::instance().deleteModelFile("test-model", "Q4_K_M", freed));
+    EXPECT_EQ(freed, 1024);
     EXPECT_FALSE(std::filesystem::exists(m_testDir/"q4.gguf"));
+    EXPECT_TRUE(std::filesystem::exists(m_testDir/"q8.gguf"));
+    EXPECT_TRUE(std::filesystem::exists(m_testDir/"mmproj.gguf"));
     EXPECT_TRUE(std::filesystem::exists(m_testDir/"adapter.gguf"));
+    std::optional<DownloadedModelFile> survivor=StorageManager::instance().getVariantStats("test-model", "Q8_0");
+    ASSERT_TRUE(survivor.has_value());
+    EXPECT_EQ(survivor->filename, "q8.gguf");
+    EXPECT_EQ(survivor->fileSizeBytes, 2816);
+    EXPECT_EQ(survivor->additionalFiles, (std::vector<std::string>{"mmproj.gguf", "adapter.gguf"}));
 
     // the last variant that lists it takes it along
     ASSERT_TRUE(StorageManager::instance().deleteModelFile("test-model", "Q8_0", freed));
+    EXPECT_EQ(freed, 2816);
+    EXPECT_FALSE(std::filesystem::exists(m_testDir/"q8.gguf"));
+    EXPECT_FALSE(std::filesystem::exists(m_testDir/"mmproj.gguf"));
     EXPECT_FALSE(std::filesystem::exists(m_testDir/"adapter.gguf"));
 
     createDummyGguf("q4.gguf", 1024);
@@ -592,7 +624,226 @@ TEST_F(StorageManagerTest, DeletingAVariantKeepsTheAdapterAnotherVariantShares)
     StorageManager::instance().registerDownload("test-model", "Q4_K_M", "q4.gguf", 1536, {"adapter.gguf"});
     StorageManager::instance().registerDownload("test-model", "Q8_0", "q8.gguf", 2560, {"adapter.gguf"});
     ASSERT_TRUE(StorageManager::instance().deleteModelFile("test-model", "", freed));
+    EXPECT_EQ(freed, 3584);
     EXPECT_FALSE(std::filesystem::exists(m_testDir/"adapter.gguf"));
+}
+
+TEST_F(StorageManagerTest, NormalizedSharingAcrossPrimaryAndAdditionalRoles)
+{
+    StorageManager::instance().initialize(m_testDir);
+
+    for(bool deletingPrimary:{false, true})
+    {
+        for(bool survivingPrimary:{false, true})
+        {
+            SCOPED_TRACE(::testing::Message()<<"deletingPrimary="<<deletingPrimary
+                <<", survivingPrimary="<<survivingPrimary);
+            std::string prefix=std::to_string(deletingPrimary)+std::to_string(survivingPrimary);
+            std::string shared="Q4_K_M/"+prefix+"-shared.gguf";
+            std::string privateA=prefix+"-a.gguf";
+            std::string privateB=prefix+"-b.gguf";
+            createDummyGguf(shared, 512);
+            createDummyGguf(privateA, 128);
+            createDummyGguf(privateB, 256);
+            StorageManager::instance().registerDownload("deleting", prefix,
+                deletingPrimary ? shared : privateA, 640,
+                {shared, "./"+shared, privateA});
+            StorageManager::instance().registerDownload("surviving", prefix,
+                survivingPrimary ? "./"+shared : privateB, 768,
+                {privateB, "./"+shared});
+            StorageManager::instance().setProtected("surviving", prefix, true);
+
+            int64_t freed=-1;
+            EXPECT_TRUE(StorageManager::instance().deleteModelFile("deleting", prefix, freed));
+            EXPECT_EQ(freed, 128);
+            EXPECT_TRUE(std::filesystem::exists(m_testDir/shared));
+            EXPECT_FALSE(std::filesystem::exists(m_testDir/privateA));
+            EXPECT_TRUE(std::filesystem::exists(m_testDir/privateB));
+            EXPECT_TRUE(StorageManager::instance().getVariantStats("surviving", prefix).has_value());
+
+            StorageManager::instance().setProtected("surviving", prefix, false);
+            EXPECT_TRUE(StorageManager::instance().deleteModelFile("surviving", prefix, freed));
+            EXPECT_EQ(freed, 768);
+            EXPECT_FALSE(std::filesystem::exists(m_testDir/shared));
+            EXPECT_FALSE(std::filesystem::exists(m_testDir/privateB));
+        }
+    }
+}
+
+TEST_F(StorageManagerTest, DeleteAllVariantsCountsInternalSharingAndKeepsOtherModels)
+{
+    StorageManager::instance().initialize(m_testDir);
+    createDummyGguf("q4.gguf", 1024);
+    createDummyGguf("q8.gguf", 2048);
+    createDummyGguf("internal.gguf", 512);
+    createDummyGguf("external.gguf", 256);
+    createDummyGguf("other.gguf", 128);
+    StorageManager::instance().registerDownload("target", "Q4_K_M", "q4.gguf", 1792,
+        {"internal.gguf", "./internal.gguf", "external.gguf"});
+    StorageManager::instance().registerDownload("target", "Q8_0", "q8.gguf", 2816,
+        {"./internal.gguf", "external.gguf"});
+    StorageManager::instance().registerDownload("other", "Q4_K_M", "other.gguf", 384,
+        {"./external.gguf"});
+    StorageManager::instance().setHotReady("other", "Q4_K_M", true);
+
+    int64_t freed=-1;
+    EXPECT_TRUE(StorageManager::instance().deleteModelFile("target", "", freed));
+    EXPECT_EQ(freed, 3584);
+    EXPECT_FALSE(std::filesystem::exists(m_testDir/"q4.gguf"));
+    EXPECT_FALSE(std::filesystem::exists(m_testDir/"q8.gguf"));
+    EXPECT_FALSE(std::filesystem::exists(m_testDir/"internal.gguf"));
+    EXPECT_TRUE(std::filesystem::exists(m_testDir/"external.gguf"));
+    EXPECT_TRUE(std::filesystem::exists(m_testDir/"other.gguf"));
+    EXPECT_TRUE(StorageManager::instance().getModelStats("target").empty());
+    EXPECT_TRUE(StorageManager::instance().getVariantStats("other", "Q4_K_M").has_value());
+}
+
+TEST_F(StorageManagerTest, CleanupRemovesNestedShardsProjectorAndAdapter)
+{
+    StorageManager::instance().initialize(m_testDir);
+    enableImmediateCleanup();
+    createDummyGguf("part-1.gguf", 1024);
+    createDummyGguf("Q4_K_M/part-2.gguf", 2048);
+    createDummyGguf("Q4_K_M/mmproj.gguf", 512);
+    createDummyGguf("Q4_K_M/adapter.gguf", 256);
+    StorageManager::instance().registerDownload("stale", "Q4_K_M", "part-1.gguf", 9999,
+        {"Q4_K_M/part-2.gguf", "./Q4_K_M/part-2.gguf",
+            "Q4_K_M/mmproj.gguf", "Q4_K_M/adapter.gguf"});
+
+    EXPECT_EQ(StorageManager::instance().runCleanup(), 3840);
+    EXPECT_FALSE(std::filesystem::exists(m_testDir/"part-1.gguf"));
+    EXPECT_FALSE(std::filesystem::exists(m_testDir/"Q4_K_M/part-2.gguf"));
+    EXPECT_FALSE(std::filesystem::exists(m_testDir/"Q4_K_M/mmproj.gguf"));
+    EXPECT_FALSE(std::filesystem::exists(m_testDir/"Q4_K_M/adapter.gguf"));
+    EXPECT_FALSE(StorageManager::instance().getVariantStats("stale", "Q4_K_M").has_value());
+}
+
+TEST_F(StorageManagerTest, CleanupRetainsFilesOwnedByNonCandidatesUntilFinalOwner)
+{
+    StorageManager::instance().initialize(m_testDir);
+    enableImmediateCleanup();
+    createDummyGguf("shared.gguf", 512);
+    createDummyGguf("stale-private.gguf", 64);
+    StorageManager::instance().registerDownload("stale", "Q4_K_M", "shared.gguf", 576,
+        {"stale-private.gguf"});
+    for(const std::string &name:{"protected", "hot", "busy"})
+    {
+        createDummyGguf(name+".gguf", 128);
+        StorageManager::instance().registerDownload(name, "Q4_K_M", name+".gguf", 640,
+            {"./shared.gguf"});
+    }
+    StorageManager::instance().setProtected("protected", "Q4_K_M", true);
+    StorageManager::instance().setHotReady("hot", "Q4_K_M", true);
+    RuntimeStateMap states{{"busy", {"Q4_K_M", "Loaded", true}}};
+
+    EXPECT_EQ(StorageManager::instance().runCleanup(states), 64);
+    EXPECT_TRUE(std::filesystem::exists(m_testDir/"shared.gguf"));
+    EXPECT_FALSE(std::filesystem::exists(m_testDir/"stale-private.gguf"));
+    EXPECT_FALSE(StorageManager::instance().getVariantStats("stale", "Q4_K_M").has_value());
+    for(const std::string &name:{"protected", "hot", "busy"})
+    {
+        EXPECT_TRUE(std::filesystem::exists(m_testDir/(name+".gguf")));
+        EXPECT_TRUE(StorageManager::instance().getVariantStats(name, "Q4_K_M").has_value());
+    }
+
+    StorageManager::instance().setProtected("protected", "Q4_K_M", false);
+    EXPECT_EQ(StorageManager::instance().runCleanup(states), 128);
+    EXPECT_TRUE(std::filesystem::exists(m_testDir/"shared.gguf"));
+    StorageManager::instance().setHotReady("hot", "Q4_K_M", false);
+    EXPECT_EQ(StorageManager::instance().runCleanup(states), 128);
+    EXPECT_TRUE(std::filesystem::exists(m_testDir/"shared.gguf"));
+    EXPECT_EQ(StorageManager::instance().runCleanup(RuntimeStateMap{}), 640);
+    EXPECT_FALSE(std::filesystem::exists(m_testDir/"shared.gguf"));
+    EXPECT_TRUE(StorageManager::instance().getDownloadedModels().empty());
+}
+
+TEST_F(StorageManagerTest, UniquePhysicalUsageControlsQuota)
+{
+    StorageManager::instance().initialize(m_testDir);
+    createDummyGguf("q4.gguf", 1024);
+    createDummyGguf("q8.gguf", 2048);
+    createDummyGguf("Q4_K_M/mmproj.gguf", 512);
+    createDummyGguf("adapter.gguf", 256);
+    StorageManager::instance().registerDownload("test-model", "Q4_K_M", "q4.gguf", 1792,
+        {"Q4_K_M/mmproj.gguf", "./Q4_K_M/mmproj.gguf", "adapter.gguf", "./q4.gguf"});
+    StorageManager::instance().registerDownload("test-model", "Q8_0", "q8.gguf", 2816,
+        {"./Q4_K_M/mmproj.gguf", "adapter.gguf"});
+    StorageManager::instance().setStorageLimit(4096);
+
+    StorageInfo info=StorageManager::instance().getStorageInfo();
+    EXPECT_EQ(info.usedByModelsBytes, 3840);
+    EXPECT_EQ(info.modelCount, 2);
+    EXPECT_EQ(info.availableForModelsBytes, 256);
+    EXPECT_TRUE(StorageManager::instance().canDownload(256));
+    EXPECT_FALSE(StorageManager::instance().canDownload(257));
+    EXPECT_EQ(StorageManager::instance().getVariantStats("test-model", "Q4_K_M")->fileSizeBytes, 1792);
+    EXPECT_EQ(StorageManager::instance().getVariantStats("test-model", "Q8_0")->fileSizeBytes, 2816);
+}
+
+TEST_F(StorageManagerTest, DeletionCountsOnlySuccessfulPhysicalRemovals)
+{
+    StorageManager::instance().initialize(m_testDir);
+    createDummyGguf("primary.gguf", 100);
+    createDummyGguf("extra.gguf", 200);
+    createDummyGguf("not-a-file/child", 300);
+    StorageManager::instance().registerDownload("test-model", "Q4_K_M", "primary.gguf", 9999,
+        {"extra.gguf", "./extra.gguf", "missing.gguf", "not-a-file"});
+
+    EXPECT_EQ(StorageManager::instance().getStorageInfo().usedByModelsBytes, 300);
+    int64_t freed=-1;
+    StorageManager::instance().deleteModelFile("test-model", "Q4_K_M", freed);
+    EXPECT_EQ(freed, 300);
+    EXPECT_FALSE(std::filesystem::exists(m_testDir/"primary.gguf"));
+    EXPECT_FALSE(std::filesystem::exists(m_testDir/"extra.gguf"));
+    EXPECT_TRUE(std::filesystem::exists(m_testDir/"not-a-file/child"));
+}
+
+TEST_F(StorageManagerTest, ZeroByteManualDeletionSucceedsAndPersists)
+{
+    StorageManager::instance().initialize(m_testDir);
+    createDummyGguf("owner.gguf", 128);
+    createDummyGguf("shared.gguf", 512);
+    StorageManager::instance().registerDownload("owner", "Q4_K_M", "owner.gguf", 640,
+        {"shared.gguf"});
+    StorageManager::instance().registerDownload("target", "Q4_K_M", "missing.gguf", 0,
+        {"shared.gguf"});
+    StorageManager::instance().flush();
+
+    int64_t freed=-1;
+    EXPECT_TRUE(StorageManager::instance().deleteModelFile("target", "Q4_K_M", freed));
+    EXPECT_EQ(freed, 0);
+    EXPECT_TRUE(std::filesystem::exists(m_testDir/"shared.gguf"));
+    EXPECT_FALSE(StorageManager::instance().getVariantStats("target", "Q4_K_M").has_value());
+    EXPECT_EQ(persistedModels().size(), 1u);
+    StorageManager::instance().flush();
+    StorageManager::reset();
+    StorageManager::instance().initialize(m_testDir);
+    EXPECT_FALSE(StorageManager::instance().getVariantStats("target", "Q4_K_M").has_value());
+    EXPECT_TRUE(StorageManager::instance().getVariantStats("owner", "Q4_K_M").has_value());
+}
+
+TEST_F(StorageManagerTest, ZeroByteCleanupPersistsEntryRemoval)
+{
+    StorageManager::instance().initialize(m_testDir);
+    enableImmediateCleanup();
+    createDummyGguf("owner.gguf", 128);
+    createDummyGguf("shared.gguf", 512);
+    StorageManager::instance().registerDownload("owner", "Q4_K_M", "owner.gguf", 640,
+        {"shared.gguf"});
+    StorageManager::instance().setProtected("owner", "Q4_K_M", true);
+    StorageManager::instance().registerDownload("target", "Q4_K_M", "missing.gguf", 0,
+        {"shared.gguf"});
+    StorageManager::instance().flush();
+
+    EXPECT_EQ(StorageManager::instance().runCleanup(RuntimeStateMap{}), 0);
+    EXPECT_TRUE(std::filesystem::exists(m_testDir/"shared.gguf"));
+    EXPECT_FALSE(StorageManager::instance().getVariantStats("target", "Q4_K_M").has_value());
+    EXPECT_EQ(persistedModels().size(), 1u);
+    StorageManager::instance().flush();
+    StorageManager::reset();
+    StorageManager::instance().initialize(m_testDir);
+    EXPECT_FALSE(StorageManager::instance().getVariantStats("target", "Q4_K_M").has_value());
+    EXPECT_TRUE(StorageManager::instance().getVariantStats("owner", "Q4_K_M").has_value());
 }
 
 } // namespace arbiterAI
