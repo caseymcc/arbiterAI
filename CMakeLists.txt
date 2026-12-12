@@ -384,6 +384,7 @@ endif()
         tests/modelDownloaderTests.cpp
         tests/configDownloaderTests.cpp
         tests/arbiterAITests.cpp
+        tests/clientInstanceTests.cpp
         tests/chatClientTests.cpp
         tests/providerTests.cpp
         tests/mockProviderTests.cpp

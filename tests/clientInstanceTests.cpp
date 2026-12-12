@@ -1,0 +1,232 @@
+#include "httpTestServer.h"
+
+#include "arbiterAI/arbiterAI.h"
+#include "arbiterAI/modelManager.h"
+#include "arbiterAI/providers/baseProvider.h"
+#include "arbiterAI/providers/openai.h"
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <string>
+
+namespace arbiterAI
+{
+namespace
+{
+
+class RejectingProvider:public BaseProvider {
+public:
+    explicit RejectingProvider(int &calls):BaseProvider("openai"), m_calls(calls) {}
+
+    ErrorCode completion(const CompletionRequest &, const ModelInfo &, CompletionResponse &) override
+    {
+        ++m_calls;
+        return ErrorCode::InvalidRequest;
+    }
+
+    ErrorCode streamingCompletion(const CompletionRequest &,
+        std::function<void(const std::string &)>) override
+    {
+        ++m_calls;
+        return ErrorCode::InvalidRequest;
+    }
+
+    ErrorCode getEmbeddings(const EmbeddingRequest &, EmbeddingResponse &) override
+    {
+        ++m_calls;
+        return ErrorCode::InvalidRequest;
+    }
+
+private:
+    int &m_calls;
+};
+
+class ClientInstanceTest:public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        ArbiterAI &singleton=ArbiterAI::instance();
+        m_savedInitialized=singleton.initialized;
+        m_savedProviders=std::move(singleton.providers);
+        m_savedConnections=std::move(singleton.connectionModels);
+        singleton.providers.clear();
+        singleton.connectionModels.clear();
+        singleton.initialized=false;
+        singleton.providers["openai"]=rejectingProvider();
+
+        ModelManager::reset();
+        ModelManager::instance().setConfigSync(false);
+        m_previousCwd=std::filesystem::current_path();
+        m_tempDir=std::filesystem::temp_directory_path()/
+            ("arbiterClientInstance_"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        ASSERT_TRUE(std::filesystem::create_directory(m_tempDir));
+        std::filesystem::current_path(m_tempDir);
+        ASSERT_TRUE(m_server.start())<<"Loopback fixture did not become ready";
+
+        ModelInfo info;
+        info.model=tests::HttpTestServer::model;
+        info.provider="openai";
+        info.contextWindow=4096;
+        info.maxTokens=64;
+        ASSERT_FALSE(info.apiBase.has_value());
+        ModelManager::instance().addModel(info);
+
+        m_client.providers["openai"]=httpProvider();
+        m_client.initialized=true;
+    }
+
+    void TearDown() override
+    {
+        m_server.stop();
+        std::filesystem::current_path(m_previousCwd);
+        if(!m_tempDir.empty())
+            std::filesystem::remove_all(m_tempDir);
+        ModelManager::reset();
+
+        ArbiterAI &singleton=ArbiterAI::instance();
+        singleton.providers=std::move(m_savedProviders);
+        singleton.connectionModels=std::move(m_savedConnections);
+        singleton.initialized=m_savedInitialized;
+    }
+
+    std::unique_ptr<BaseProvider> rejectingProvider()
+    {
+        return std::make_unique<RejectingProvider>(m_wrongProviderCalls);
+    }
+
+    std::unique_ptr<OpenAI> httpProvider()
+    {
+        std::unique_ptr<OpenAI> provider=std::make_unique<OpenAI>();
+        provider->setApiUrl(m_server.url()+"/v1");
+        provider->setApiKey("fixture-key");
+        provider->initialize(ModelManager::instance().getModels("openai"));
+        return provider;
+    }
+
+    CompletionRequest request() const
+    {
+        CompletionRequest request;
+        request.model=tests::HttpTestServer::model;
+        request.messages={{"system", "Be precise."}, {"user", "Say hello."}};
+        request.max_tokens=32;
+        request.timeout_ms=2000;
+        return request;
+    }
+
+    void expectRequest(bool streaming)
+    {
+        std::vector<tests::HttpTestRequest> requests=m_server.requests();
+        ASSERT_EQ(requests.size(), 1u);
+        EXPECT_EQ(requests[0].method, "POST");
+        EXPECT_EQ(requests[0].path, "/v1/chat/completions");
+        EXPECT_EQ(requests[0].host, m_server.host());
+        EXPECT_EQ(requests[0].authorization, "Bearer fixture-key");
+        EXPECT_EQ(requests[0].body.at("model"), tests::HttpTestServer::model);
+        EXPECT_EQ(requests[0].body.at("messages"), nlohmann::json(request().messages));
+        EXPECT_EQ(requests[0].body.at("stream"), streaming);
+        EXPECT_FALSE(ModelManager::instance().getModelInfo(tests::HttpTestServer::model)->apiBase.has_value());
+    }
+
+    tests::HttpTestServer m_server;
+    int m_wrongProviderCalls=0;
+    ArbiterAI m_client;
+    bool m_savedInitialized=false;
+    std::map<std::string, std::unique_ptr<BaseProvider>> m_savedProviders;
+    std::map<std::string, std::string> m_savedConnections;
+    std::filesystem::path m_previousCwd;
+    std::filesystem::path m_tempDir;
+};
+
+TEST_F(ClientInstanceTest, CompletionUsesConstructedClientWithSingletonUninitialized)
+{
+    CompletionResponse response;
+    ErrorCode result=m_client.completion(request(), response);
+
+    ASSERT_EQ(result, ErrorCode::Success)<<"Constructed client must use its own initialized flag; HTTP requests: "
+        <<m_server.requests().size();
+    EXPECT_FALSE(ArbiterAI::instance().initialized);
+    EXPECT_EQ(response.text, tests::HttpTestServer::completionText);
+    EXPECT_EQ(response.model, tests::HttpTestServer::model);
+    EXPECT_EQ(response.usage.prompt_tokens, 7);
+    EXPECT_EQ(response.usage.completion_tokens, 3);
+    EXPECT_EQ(response.usage.total_tokens, 10);
+    EXPECT_EQ(m_wrongProviderCalls, 0);
+    expectRequest(false);
+}
+
+TEST_F(ClientInstanceTest, StreamingUsesConstructedClientWithSingletonUninitialized)
+{
+    std::vector<std::string> chunks;
+    ErrorCode result=m_client.streamingCompletion(request(),
+        [&chunks](const std::string &chunk) { chunks.push_back(chunk); });
+
+    ASSERT_EQ(result, ErrorCode::Success)<<"Constructed stream must use its own initialized flag; HTTP requests: "
+        <<m_server.requests().size();
+    EXPECT_FALSE(ArbiterAI::instance().initialized);
+    EXPECT_EQ(chunks, (std::vector<std::string>{"Hello ", "from ", "loopback."}));
+    EXPECT_EQ(m_wrongProviderCalls, 0);
+    expectRequest(true);
+}
+
+TEST_F(ClientInstanceTest, InitializeMarksOnlyConstructedClient)
+{
+    std::filesystem::create_directories(m_tempDir/"models");
+    std::ofstream(m_tempDir/"models"/"fixture.json")<<nlohmann::json{
+        {"models", {{{"model", tests::HttpTestServer::model}, {"provider", "openai"}}}}
+    };
+    std::ofstream(m_tempDir/"connections.json")<<nlohmann::json{
+        {"connections", {{{"name", "fixture-connection"}, {"provider", "openai"},
+            {"api_url", m_server.url()+"/v1"}, {"api_key", "fixture-key"},
+            {"models", {tests::HttpTestServer::model}}}}}
+    };
+    ArbiterAI client;
+
+    ASSERT_EQ(client.initialize({m_tempDir}), ErrorCode::Success);
+    EXPECT_TRUE(client.initialized);
+    EXPECT_FALSE(ArbiterAI::instance().initialized);
+    EXPECT_EQ(client.connectionModels.at(tests::HttpTestServer::model), "fixture-connection");
+    EXPECT_EQ(client.providers.count("fixture-connection"), 1u);
+    EXPECT_TRUE(m_server.requests().empty());
+    EXPECT_FALSE(std::filesystem::exists(m_tempDir/"arbiterAI_config"));
+}
+
+TEST_F(ClientInstanceTest, ProviderIsIndependentOfInitializedSingleton)
+{
+    ArbiterAI::instance().initialized=true;
+    CompletionResponse response;
+
+    ErrorCode result=m_client.completion(request(), response);
+
+    EXPECT_EQ(m_wrongProviderCalls, 0)<<"Singleton provider must never receive this request";
+    ASSERT_EQ(result, ErrorCode::Success);
+    EXPECT_EQ(response.text, tests::HttpTestServer::completionText);
+    expectRequest(false);
+}
+
+TEST_F(ClientInstanceTest, NamedConnectionIsIndependentOfInitializedSingleton)
+{
+    ArbiterAI &singleton=ArbiterAI::instance();
+    singleton.initialized=true;
+    singleton.connectionModels[tests::HttpTestServer::model]="singleton-connection";
+    singleton.providers["singleton-connection"]=rejectingProvider();
+    singleton.providers["client-connection"]=rejectingProvider();
+    m_client.connectionModels[tests::HttpTestServer::model]="client-connection";
+    m_client.providers["client-connection"]=httpProvider();
+    m_client.providers["openai"]=rejectingProvider();
+    m_client.providers["singleton-connection"]=rejectingProvider();
+    CompletionResponse response;
+
+    ErrorCode result=m_client.completion(request(), response);
+
+    EXPECT_EQ(m_wrongProviderCalls, 0)<<"Neither singleton routing nor a default provider is valid";
+    ASSERT_EQ(result, ErrorCode::Success);
+    EXPECT_EQ(response.text, tests::HttpTestServer::completionText);
+    expectRequest(false);
+}
+
+} // namespace
+} // namespace arbiterAI
