@@ -7,21 +7,18 @@
 
 #include <cpr/cpr.h>
 #include <nlohmann/json.hpp>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
 namespace arbiterAI
 {
 
-// Remote arbiterAI server endpoint
-static const std::string SERVER_URL="http://192.168.2.114:8080";
-static const std::string SERVER_API_URL=SERVER_URL+"/v1";
-
 // Helper: check whether the remote server is reachable.
-static bool isServerReachable()
+static bool isServerReachable(const std::string &serverUrl)
 {
     auto response=cpr::Get(
-        cpr::Url{SERVER_URL+"/health"},
+        cpr::Url{serverUrl+"/health"},
         cpr::Timeout{3000});
 
     if(response.error || response.status_code!=200)
@@ -38,36 +35,12 @@ static bool isServerReachable()
     }
 }
 
-// Helper: query /v1/models on the remote server and return the first model id.
-static std::string getFirstAvailableModel()
-{
-    auto response=cpr::Get(
-        cpr::Url{SERVER_API_URL+"/models"},
-        cpr::Timeout{5000});
-
-    if(response.error || response.status_code!=200)
-        return "";
-
-    try
-    {
-        auto j=nlohmann::json::parse(response.text);
-        if(j.contains("data") && j["data"].is_array() && !j["data"].empty())
-        {
-            return j["data"][0].value("id", "");
-        }
-    }
-    catch(...)
-    {
-    }
-    return "";
-}
-
 // Helper: find a model that is currently loaded and ready for inference
 // on the remote server.  Returns empty string if none.
-static std::string getLoadedModel()
+static std::string getLoadedModel(const std::string &serverUrl)
 {
     auto response=cpr::Get(
-        cpr::Url{SERVER_URL+"/api/models/loaded"},
+        cpr::Url{serverUrl+"/api/models/loaded"},
         cpr::Timeout{5000});
 
     if(response.error || response.status_code!=200)
@@ -98,34 +71,41 @@ class ServerConnectTest : public ::testing::Test {
 protected:
     void SetUp() override
     {
-        if(!isServerReachable())
+        const char *configuredUrl=std::getenv("ARBITERAI_TEST_SERVER_URL");
+        if(!configuredUrl || !*configuredUrl)
         {
-            GTEST_SKIP()<<"arbiterAI server not reachable at "<<SERVER_URL;
+            GTEST_SKIP()<<"Set ARBITERAI_TEST_SERVER_URL to opt into live-server checks";
+        }
+        m_serverUrl=configuredUrl;
+        while(!m_serverUrl.empty() && m_serverUrl.back()=='/')
+            m_serverUrl.pop_back();
+        if(!isServerReachable(m_serverUrl))
+        {
+            GTEST_SKIP()<<"Requested arbiterAI server not reachable or unhealthy at "<<m_serverUrl;
         }
     }
+
+    std::string m_serverUrl;
 };
 
-// Fixture for tests that require a model loaded and ready on the server.
-class ServerCompletionTest : public ::testing::Test {
+// These tests require a loaded model on the explicitly requested server.
+class ServerCompletionTest : public ServerConnectTest {
 protected:
     void SetUp() override
     {
-        if(!isServerReachable())
-        {
-            GTEST_SKIP()<<"arbiterAI server not reachable at "<<SERVER_URL;
-        }
+        ServerConnectTest::SetUp();
+        if(IsSkipped())
+            return;
 
-        m_remoteModel=getLoadedModel();
+        m_remoteModel=getLoadedModel(m_serverUrl);
         if(m_remoteModel.empty())
         {
-            GTEST_SKIP()<<"No model currently loaded on remote server";
+            GTEST_SKIP()<<"No loaded model found at "<<m_serverUrl<<"/api/models/loaded";
         }
 
-        // Reset library state for a clean test
         ModelManager::reset();
-
-        // Register the remote model in the local ModelManager so the library
-        // can route requests through the OpenAI provider.
+        m_librarySetup=true;
+        ModelManager::instance().setConfigSync(false);
         ModelInfo info;
         info.model=m_remoteModel;
         info.provider="openai";
@@ -133,45 +113,23 @@ protected:
         info.maxTokens=4096;
         ModelManager::instance().addModel(info);
 
-        // Wire the OpenAI provider, pointed at the remote arbiterAI server,
-        // into the singleton: completion() and getProvider() read its state.
-        m_ai=&ArbiterAI::instance();
-        m_wasInitialized=m_ai->initialized;
-
-        auto it=m_ai->providers.find("openai");
-        if(it!=m_ai->providers.end())
-        {
-            m_savedProvider=std::move(it->second);
-            m_ai->providers.erase(it);
-        }
-
         auto provider=std::make_unique<OpenAI>();
-        provider->setApiUrl(SERVER_API_URL);
+        provider->setApiUrl(m_serverUrl+"/v1");
         provider->setApiKey("not-needed");
         provider->initialize(ModelManager::instance().getModels("openai"));
-        m_ai->providers["openai"]=std::move(provider);
-        m_ai->initialized=true;
+        m_ai.providers["openai"]=std::move(provider);
+        m_ai.initialized=true;
     }
 
     void TearDown() override
     {
-        if(m_ai)
-        {
-            m_ai->providers.erase("openai");
-            if(m_savedProvider)
-            {
-                m_ai->providers["openai"]=std::move(m_savedProvider);
-            }
-            m_ai->initialized=m_wasInitialized;
-            m_ai=nullptr;
-        }
-        ModelManager::reset();
+        if(m_librarySetup)
+            ModelManager::reset();
     }
 
     std::string m_remoteModel;
-    ArbiterAI *m_ai=nullptr;
-    std::unique_ptr<BaseProvider> m_savedProvider;
-    bool m_wasInitialized=false;
+    ArbiterAI m_ai;
+    bool m_librarySetup=false;
 };
 
 // ── Health ────────────────────────────────────────────────────
@@ -179,7 +137,7 @@ protected:
 TEST_F(ServerConnectTest, HealthEndpointReturnsOk)
 {
     auto response=cpr::Get(
-        cpr::Url{SERVER_URL+"/health"},
+        cpr::Url{m_serverUrl+"/health"},
         cpr::Timeout{5000});
 
     ASSERT_EQ(response.status_code, 200);
@@ -194,7 +152,7 @@ TEST_F(ServerConnectTest, HealthEndpointReturnsOk)
 TEST_F(ServerConnectTest, ListModelsReturnsNonEmpty)
 {
     auto response=cpr::Get(
-        cpr::Url{SERVER_API_URL+"/models"},
+        cpr::Url{m_serverUrl+"/v1/models"},
         cpr::Timeout{5000});
 
     ASSERT_EQ(response.status_code, 200);
@@ -222,9 +180,10 @@ TEST_F(ServerCompletionTest, CompletionThroughLibrary)
     request.max_tokens=32;
     request.temperature=0.0;
     request.api_key="not-needed";
+    request.timeout_ms=10000;
 
     CompletionResponse response;
-    ErrorCode result=m_ai->completion(request, response);
+    ErrorCode result=m_ai.completion(request, response);
 
     ASSERT_EQ(result, ErrorCode::Success)
         <<"Completion failed for model: "<<m_remoteModel;
@@ -245,6 +204,7 @@ TEST_F(ServerCompletionTest, StreamingCompletionThroughLibrary)
     request.max_tokens=64;
     request.temperature=0.0;
     request.api_key="not-needed";
+    request.timeout_ms=10000;
 
     std::string accumulated;
     int chunkCount=0;
@@ -255,7 +215,7 @@ TEST_F(ServerCompletionTest, StreamingCompletionThroughLibrary)
         chunkCount++;
     };
 
-    ErrorCode result=m_ai->streamingCompletion(request, callback);
+    ErrorCode result=m_ai.streamingCompletion(request, callback);
 
     ASSERT_EQ(result, ErrorCode::Success)
         <<"Streaming completion failed for model: "<<m_remoteModel;
@@ -276,13 +236,14 @@ TEST_F(ServerCompletionTest, ChatClientSessionCompletion)
     config.temperature=0.0;
     config.apiKey="not-needed";
 
-    auto client=m_ai->createChatClient(config);
+    auto client=m_ai.createChatClient(config);
     ASSERT_NE(client, nullptr)
         <<"Failed to create ChatClient for model: "<<m_remoteModel;
 
     CompletionRequest request;
     request.messages={{"user", "What is 2 + 2? Answer with just the number."}};
     request.max_tokens=16;
+    request.timeout_ms=10000;
     request.temperature=0.0;
 
     CompletionResponse response;
@@ -313,13 +274,14 @@ TEST_F(ServerCompletionTest, MultiTurnConversation)
     config.temperature=0.0;
     config.apiKey="not-needed";
 
-    auto client=m_ai->createChatClient(config);
+    auto client=m_ai.createChatClient(config);
     ASSERT_NE(client, nullptr);
 
     // Turn 1
     CompletionRequest req1;
     req1.messages={{"user", "Remember the number 42."}};
     req1.max_tokens=64;
+    req1.timeout_ms=10000;
     req1.temperature=0.0;
 
     CompletionResponse resp1;
@@ -330,6 +292,7 @@ TEST_F(ServerCompletionTest, MultiTurnConversation)
     CompletionRequest req2;
     req2.messages={{"user", "What number did I ask you to remember?"}};
     req2.max_tokens=32;
+    req2.timeout_ms=10000;
     req2.temperature=0.0;
 
     CompletionResponse resp2;

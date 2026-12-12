@@ -414,8 +414,32 @@ See also [`examples/mock_models.json`](../examples/mock_models.json) for a ready
 From inside the Docker container:
 
 ```bash
-./build/linux_x64_debug/arbiterai_tests
+./build.sh
+env -u ARBITERAI_TEST_SERVER_URL ./build/linux_x64_debug/arbiterai_tests
 ```
+
+The default gate runs connection, OpenAI model discovery, completion, streaming and
+ChatClient conversation tests against an in-process HTTP fixture on an OS-assigned
+loopback port. These client tests need no API key, downloaded model, config sync
+or external server. The fixture returns fixed responses; it does not run inference.
+
+The six `ServerConnectTest.*` and `ServerCompletionTest.*` checks exercise a real
+server only when `ARBITERAI_TEST_SERVER_URL` is set to a nonempty base URL.
+An unset or empty value skips them before any request or library setup.
+To explicitly check a running server:
+
+```bash
+ARBITERAI_TEST_SERVER_URL=http://127.0.0.1:8080 \
+  ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='ServerConnectTest.*:ServerCompletionTest.*'
+```
+
+A trailing slash on the base URL is accepted; the tests append `/health`,
+`/v1/models`, `/api/models/loaded` and `/v1/chat/completions`.
+Completion checks need a model already loaded on that server. An unavailable or
+unhealthy server, or no loaded model, is reported as a skip with the requested URL.
+Requests have finite timeouts; server availability, model output and latency are
+outside the default merge gate.
 
 ## Further Reading
 
