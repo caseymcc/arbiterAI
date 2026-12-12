@@ -894,4 +894,87 @@ TEST_F(StorageManagerTest, CleanupFailureCountsRemovedFilesAndRetainsEntryForRet
     EXPECT_TRUE(persistedModels().empty());
 }
 
+TEST_F(StorageManagerTest, SharedPrimaryOwnersSurviveReload)
+{
+    StorageManager::instance().initialize(m_testDir);
+    createDummyGguf("shared.gguf", 512);
+    StorageManager::instance().registerDownload("target", "Q4_K_M", "shared.gguf", 512);
+    StorageManager::instance().registerDownload("target", "Q8_0", "shared.gguf", 512);
+    StorageManager::instance().setHotReady("target", "Q8_0", true);
+    StorageManager::instance().registerDownload("guarded", "Q4_K_M", "shared.gguf", 512);
+    StorageManager::instance().setProtected("guarded", "Q4_K_M", true);
+    StorageManager::instance().flush();
+
+    StorageManager::reset();
+    StorageManager::instance().initialize(m_testDir);
+    EXPECT_EQ(StorageManager::instance().getStorageInfo().modelCount, 3);
+    EXPECT_EQ(StorageManager::instance().getStorageInfo().usedByModelsBytes, 512);
+    EXPECT_TRUE(StorageManager::instance().isGuarded("target", "Q8_0"));
+    EXPECT_TRUE(StorageManager::instance().isGuarded("guarded", "Q4_K_M"));
+
+    int64_t freed=-1;
+    EXPECT_TRUE(StorageManager::instance().deleteModelFile("target", "Q4_K_M", freed));
+    EXPECT_EQ(freed, 0);
+    EXPECT_TRUE(std::filesystem::exists(m_testDir/"shared.gguf"));
+    EXPECT_EQ(persistedModels().size(), 2u);
+    EXPECT_FALSE(StorageManager::instance().deleteModelFile("target", "", freed));
+    EXPECT_EQ(freed, 0);
+    EXPECT_TRUE(StorageManager::instance().setHotReady("target", "Q8_0", false));
+    EXPECT_TRUE(StorageManager::instance().deleteModelFile("target", "Q8_0", freed));
+    EXPECT_EQ(freed, 0);
+    EXPECT_TRUE(std::filesystem::exists(m_testDir/"shared.gguf"));
+    EXPECT_TRUE(StorageManager::instance().isGuarded("guarded", "Q4_K_M"));
+    EXPECT_EQ(persistedModels().size(), 1u);
+
+    EXPECT_TRUE(StorageManager::instance().setProtected("guarded", "Q4_K_M", false));
+    EXPECT_TRUE(StorageManager::instance().deleteModelFile("guarded", "Q4_K_M", freed));
+    EXPECT_EQ(freed, 512);
+    EXPECT_FALSE(std::filesystem::exists(m_testDir/"shared.gguf"));
+    EXPECT_TRUE(persistedModels().empty());
+}
+
+TEST_F(StorageManagerTest, NormalizedTrackedFilesAreNotRediscoveredOnReload)
+{
+    for(bool sharedIsPrimary:{true, false})
+    {
+        SCOPED_TRACE(::testing::Message()<<"sharedIsPrimary="<<sharedIsPrimary);
+        StorageManager::reset();
+        std::filesystem::remove_all(m_testDir);
+        std::filesystem::create_directories(m_testDir);
+        StorageManager::instance().initialize(m_testDir);
+        createDummyGguf("shared.gguf", 512);
+        int64_t expectedBytes=512;
+        if(sharedIsPrimary)
+        {
+            StorageManager::instance().registerDownload("target", "Q4_K_M", "./shared.gguf", 512);
+        }
+        else
+        {
+            createDummyGguf("private.gguf", 128);
+            expectedBytes+=128;
+            StorageManager::instance().registerDownload("target", "Q4_K_M", "private.gguf", 640,
+                {"./shared.gguf"});
+        }
+        StorageManager::instance().flush();
+
+        StorageManager::reset();
+        StorageManager::instance().initialize(m_testDir);
+        EXPECT_EQ(StorageManager::instance().getStorageInfo().modelCount, 1);
+        EXPECT_EQ(StorageManager::instance().getStorageInfo().usedByModelsBytes, expectedBytes);
+        EXPECT_FALSE(StorageManager::instance().getVariantStats("shared", "default").has_value());
+        EXPECT_TRUE(StorageManager::instance().getVariantStats("target", "Q4_K_M").has_value());
+
+        int64_t freed=-1;
+        EXPECT_TRUE(StorageManager::instance().deleteModelFile("target", "Q4_K_M", freed));
+        EXPECT_EQ(freed, expectedBytes);
+        EXPECT_FALSE(std::filesystem::exists(m_testDir/"shared.gguf"));
+        EXPECT_FALSE(std::filesystem::exists(m_testDir/"private.gguf"));
+        EXPECT_EQ(StorageManager::instance().getStorageInfo().usedByModelsBytes, 0);
+        EXPECT_TRUE(persistedModels().empty());
+        StorageManager::reset();
+        StorageManager::instance().initialize(m_testDir);
+        EXPECT_EQ(StorageManager::instance().getStorageInfo().modelCount, 0);
+    }
+}
+
 } // namespace arbiterAI

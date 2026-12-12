@@ -463,17 +463,13 @@ void StorageManager::scanModelsDirectory()
         }
 
         // Check if already tracked (as primary or additional file)
+        std::filesystem::path filePath=dirEntry.path().lexically_normal();
         bool found=false;
         for(const ModelFileEntry &entry:m_entries)
         {
-            if(entry.filename==filename)
+            for(const std::filesystem::path &path:entryFilePaths(entry))
             {
-                found=true;
-                break;
-            }
-            for(const std::string &extra:entry.additionalFiles)
-            {
-                if(extra==filename)
+                if(path==filePath)
                 {
                     found=true;
                     break;
@@ -801,20 +797,10 @@ void StorageManager::loadUsageData()
                     continue;
                 }
 
-                // Deduplicate: skip if we already have an entry with the same filename
-                bool duplicate=false;
-                for(const ModelFileEntry &existing:m_entries)
+                if(findEntry(entry.modelName, entry.variant))
                 {
-                    if(existing.filename==entry.filename)
-                    {
-                        duplicate=true;
-                        break;
-                    }
-                }
-
-                if(duplicate)
-                {
-                    spdlog::warn("StorageManager: skipping duplicate entry for file: {}", entry.filename);
+                    spdlog::warn("StorageManager: skipping duplicate entry for {} variant {}",
+                        entry.modelName, entry.variant);
                     continue;
                 }
 
