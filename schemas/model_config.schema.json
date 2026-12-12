@@ -371,11 +371,13 @@
               },
               "image_max_tokens": {
                 "description": "Vision models with dynamic resolution: the most tokens an image is encoded to (--image-max-tokens); caps the prompt cost of large images. Unset: the mmproj's own.",
+                "maximum": 2147483647,
                 "minimum": 1,
                 "type": "integer"
               },
               "image_min_tokens": {
                 "description": "Vision models with dynamic resolution: the fewest tokens an image is encoded to (--image-min-tokens). More is more accurate (Qwen-VL wants 1024 for grounding and OCR) and costs more prompt. Unset: the mmproj's own.",
+                "maximum": 2147483647,
                 "minimum": 1,
                 "type": "integer"
               },
@@ -423,12 +425,14 @@
               "ctx_checkpoints": {
                 "default": 32,
                 "description": "Hybrid and recurrent models (Qwen3.5 and later, Mamba, LFM2): the most context checkpoints a slot keeps (--ctx-checkpoints). Their memory cannot drop the end of a sequence, so a cache_prompt request that shares only part of the slot's cells would decode its whole prompt again; a checkpoint is the state the memory cannot roll back, saved during the prompt (in RAM, about one recurrent state each), and the request resumes from the last one inside the shared prefix. 0: off.",
+                "maximum": 2147483647,
                 "minimum": 0,
                 "type": "integer"
               },
               "checkpoint_min_step": {
                 "default": 8192,
                 "description": "The fewest prompt tokens between two checkpoints in the middle of a prompt (--checkpoint-min-step); every prompt also gets one n_ubatch + 4 and one 4 tokens before its end, where the next turn of a conversation resumes.",
+                "maximum": 2147483647,
                 "minimum": 1,
                 "type": "integer"
               },
@@ -460,6 +464,7 @@
               "main_gpu": {
                 "default": 0,
                 "description": "The GPU, among those the model loads on, for the whole model with split_mode none, or for intermediate results and KV with row (-mg).",
+                "maximum": 2147483647,
                 "minimum": 0,
                 "type": "integer"
               },
@@ -471,40 +476,47 @@
               "n_batch": {
                 "default": 2048,
                 "description": "Logical maximum batch size (-b): the most prompt tokens submitted in one decode call.",
+                "maximum": 2147483647,
                 "minimum": 1,
                 "type": "integer"
               },
               "n_cpu_moe": {
                 "default": 0,
-                "description": "Keep the Mixture of Experts weights of the first N layers in the CPU (--n-cpu-moe). cpu_moe covers them all.",
+                "description": "Keep the Mixture of Experts weights of the first N layers in the CPU (--n-cpu-moe), at most 256. cpu_moe covers them all regardless of layer count.",
+                "maximum": 256,
                 "minimum": 0,
                 "type": "integer"
               },
               "n_gpu_layers": {
                 "default": 99,
                 "description": "Number of layers to offload to GPU (-ngl). 99 offloads all layers.",
+                "maximum": 2147483647,
                 "minimum": 0,
                 "type": "integer"
               },
               "n_parallel": {
                 "default": 1,
                 "description": "How many requests the model serves at once (-np), each on a slot of its own; more wait for a free slot. The context size stays the context of one request: the KV cache is the context size times n_parallel, and the fit check counts it.",
+                "maximum": 2147483647,
                 "minimum": 1,
                 "type": "integer"
               },
               "n_threads": {
-                "description": "CPU threads for generation (-t). Unset: all CPU cores.",
+                "description": "CPU threads for generation (-t), at most 512 (ggml's supported thread limit). Unset: all CPU cores.",
+                "maximum": 512,
                 "minimum": 1,
                 "type": "integer"
               },
               "n_threads_batch": {
-                "description": "CPU threads for prompt and batch processing (-tb). Unset: all CPU cores.",
+                "description": "CPU threads for prompt and batch processing (-tb), at most 512 (ggml's supported thread limit). Unset: all CPU cores.",
+                "maximum": 512,
                 "minimum": 1,
                 "type": "integer"
               },
               "n_ubatch": {
                 "default": 512,
                 "description": "Physical maximum batch size (-ub): the most tokens computed at once. Larger uses more compute buffer memory.",
+                "maximum": 2147483647,
                 "minimum": 1,
                 "type": "integer"
               },
@@ -523,6 +535,7 @@
               },
               "reasoning_budget": {
                 "description": "Token budget for the reasoning block of local models whose chat template has one, e.g. <think> (a no-op for other models and for api_format harmony). Unset or -1: unlimited; 0: thinking off, the block is closed as soon as it opens; N: the block is closed after N tokens. Applies live on a load call to a loaded model.",
+                "maximum": 2147483647,
                 "minimum": -1,
                 "type": "integer"
               },
@@ -533,6 +546,7 @@
                   "dry_allowed_length": {
                     "default": 2,
                     "description": "DRY: repeats up to this length are not penalized.",
+                    "maximum": 2147483647,
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -551,6 +565,7 @@
                   "dry_penalty_last_n": {
                     "default": 64,
                     "description": "DRY: how many of the last tokens are scanned for repeats; 0 is off, -1 the model's training context.",
+                    "maximum": 2147483647,
                     "minimum": -1,
                     "type": "integer"
                   },
@@ -588,6 +603,7 @@
                   "min_keep": {
                     "default": 0,
                     "description": "The fewest tokens each sampler keeps; 0 is off.",
+                    "maximum": 2147483647,
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -627,6 +643,7 @@
                   "repeat_last_n": {
                     "default": 64,
                     "description": "How many of the last tokens the repetition penalties look at; 0 is off, -1 the model's training context. Unset: the GGUF's general.sampling value, else the default.",
+                    "maximum": 2147483647,
                     "minimum": -1,
                     "type": "integer"
                   },
@@ -674,6 +691,7 @@
                   "top_k": {
                     "default": 40,
                     "description": "Keep the K most likely tokens; 0 keeps them all. Unset: the GGUF's general.sampling value, else the default.",
+                    "maximum": 2147483647,
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -755,6 +773,7 @@
                   },
                   "draft_n_gpu_layers": {
                     "description": "draft: the layers of the draft model offloaded to the GPU (-ngld). Unset: the model's n_gpu_layers.",
+                    "maximum": 2147483647,
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -765,12 +784,14 @@
                   "n_max": {
                     "default": 3,
                     "description": "The most tokens drafted in one step (--spec-draft-n-max). draft and mtp only: the n-gram types draft as much as their match holds.",
+                    "maximum": 2147483647,
                     "minimum": 0,
                     "type": "integer"
                   },
                   "n_min": {
                     "default": 0,
                     "description": "A shorter draft is not checked (--spec-draft-n-min). draft and mtp only: the n-gram types draft as much as their match holds.",
+                    "maximum": 2147483647,
                     "minimum": 0,
                     "type": "integer"
                   },

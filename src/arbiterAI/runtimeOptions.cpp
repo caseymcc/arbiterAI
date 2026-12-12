@@ -1,6 +1,8 @@
 #include "arbiterAI/runtimeOptions.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <type_traits>
@@ -43,10 +45,12 @@ std::vector<RuntimeOptionSpec> buildRegistry()
         "Logical maximum batch size (-b): the most prompt tokens submitted in one decode call."});
     specs.push_back({"n_ubatch", "Micro-batch Size", &RuntimeOptions::nUbatch, RuntimeOptionApply::LoadTime, 512, {}, 1, {},
         "Physical maximum batch size (-ub): the most tokens computed at once. Larger uses more compute buffer memory."});
-    specs.push_back({"n_threads", "Threads", &RuntimeOptions::nThreads, RuntimeOptionApply::LoadTime, nullptr, {}, 1, {},
-        "CPU threads for generation (-t). Unset: all CPU cores."});
-    specs.push_back({"n_threads_batch", "Batch Threads", &RuntimeOptions::nThreadsBatch, RuntimeOptionApply::LoadTime, nullptr, {}, 1, {},
-        "CPU threads for prompt and batch processing (-tb). Unset: all CPU cores."});
+    // b12977's ggml_threadpool_new_impl allocates/starts the requested workers
+    // without a cap. Use ggml.h's GGML_MAX_N_THREADS, also for OpenMP builds.
+    specs.push_back({"n_threads", "Threads", &RuntimeOptions::nThreads, RuntimeOptionApply::LoadTime, nullptr, {}, 1, 512,
+        "CPU threads for generation (-t), at most 512 (ggml's supported thread limit). Unset: all CPU cores."});
+    specs.push_back({"n_threads_batch", "Batch Threads", &RuntimeOptions::nThreadsBatch, RuntimeOptionApply::LoadTime, nullptr, {}, 1, 512,
+        "CPU threads for prompt and batch processing (-tb), at most 512 (ggml's supported thread limit). Unset: all CPU cores."});
     specs.push_back({"load_mode", "Load Mode", &RuntimeOptions::loadMode, RuntimeOptionApply::LoadTime, nullptr,
         {"auto", "none", "mmap", "mlock", "mmap_mlock", "direct_io"}, {}, {},
         "How the model file is loaded (--load-mode): auto (mmap unless a device lacks it), none, mmap, mlock (keep in RAM), mmap_mlock, direct_io. Unset: auto, except that a unified-memory GPU uses none."});
@@ -64,8 +68,8 @@ std::vector<RuntimeOptionSpec> buildRegistry()
         "The GPU, among those the model loads on, for the whole model with split_mode none, or for intermediate results and KV with row (-mg)."});
     specs.push_back({"cpu_moe", "MoE Experts on CPU", &RuntimeOptions::cpuMoe, RuntimeOptionApply::LoadTime, false, {}, {}, {},
         "Keep the Mixture of Experts weights of every layer in the CPU (--cpu-moe). Applied after override_tensor."});
-    specs.push_back({"n_cpu_moe", "MoE Layers on CPU", &RuntimeOptions::nCpuMoe, RuntimeOptionApply::LoadTime, 0, {}, 0, {},
-        "Keep the Mixture of Experts weights of the first N layers in the CPU (--n-cpu-moe). cpu_moe covers them all."});
+    specs.push_back({"n_cpu_moe", "MoE Layers on CPU", &RuntimeOptions::nCpuMoe, RuntimeOptionApply::LoadTime, 0, {}, 0, 256,
+        "Keep the Mixture of Experts weights of the first N layers in the CPU (--n-cpu-moe), at most 256. cpu_moe covers them all regardless of layer count."});
     specs.push_back({"chat_template", "Chat Template", &RuntimeOptions::chatTemplate, RuntimeOptionApply::LoadTime, nullptr, {}, {}, {},
         "A jinja chat template that replaces the GGUF's (--chat-template), for a model whose own is missing or wrong. Unset: the GGUF's tokenizer.chat_template, else ChatML. The template renders the prompt and decides how reasoning and tool calls are parsed from the reply."});
 
@@ -181,6 +185,16 @@ std::vector<RuntimeOptionSpec> buildRegistry()
     speculative({"p_min", "Min Draft Probability", &RuntimeOptions::specPMin, {}, 0.0, {}, 0, 1,
         "Drafting stops at a token the drafter is less sure of (--spec-draft-p-min)."+draftOnly});
 
+    for(RuntimeOptionSpec &spec:specs)
+    {
+        if(std::holds_alternative<std::optional<int> RuntimeOptions::*>(spec.field))
+        {
+            spec.minimum=std::max(spec.minimum.value_or(std::numeric_limits<int>::min()),
+                static_cast<double>(std::numeric_limits<int>::min()));
+            spec.maximum=std::min(spec.maximum.value_or(std::numeric_limits<int>::max()),
+                static_cast<double>(std::numeric_limits<int>::max()));
+        }
+    }
     return specs;
 }
 
@@ -227,17 +241,34 @@ bool parseOption(const RuntimeOptionSpec &spec, const nlohmann::json &value, Run
             return false;
         }
 
-        T parsed=value.get<T>();
-
-        if constexpr(std::is_same_v<T, int>||std::is_same_v<T, double>)
+        if constexpr(std::is_same_v<T, int>)
         {
-            if((spec.minimum.has_value()&&parsed<spec.minimum.value())||(spec.maximum.has_value()&&parsed>spec.maximum.value()))
+            // Check signedness before conversion: get<int>() narrows silently,
+            // and even get<int64_t>() can wrap an unsigned JSON integer.
+            const bool nativeRange=value.is_number_unsigned()?
+                value.get<nlohmann::json::number_unsigned_t>()<=static_cast<uint64_t>(std::numeric_limits<int>::max()):
+                value.get<nlohmann::json::number_integer_t>()>=std::numeric_limits<int>::min()
+                    &&value.get<nlohmann::json::number_integer_t>()<=std::numeric_limits<int>::max();
+            if(!nativeRange)
             {
                 error="runtime option '"+spec.name+"' is out of range";
                 return false;
             }
         }
-        else if constexpr(std::is_same_v<T, std::vector<double>>)
+
+        if constexpr(std::is_same_v<T, int>||std::is_same_v<T, double>)
+        {
+            const double number=value.get<double>();
+            if((spec.minimum.has_value()&&number<spec.minimum.value())||(spec.maximum.has_value()&&number>spec.maximum.value()))
+            {
+                error="runtime option '"+spec.name+"' is out of range";
+                return false;
+            }
+        }
+
+        T parsed=value.get<T>();
+
+        if constexpr(std::is_same_v<T, std::vector<double>>)
         {
             for(double item:parsed)
             {

@@ -2,8 +2,10 @@
 #include "arbiterAI/runtimeOptions.h"
 #include "arbiterAI/modelManager.h"
 #include <gtest/gtest.h>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <string>
 
@@ -162,6 +164,133 @@ TEST_F(RuntimeOptionsRegistryTest, ValidOptionsSurviveAnInvalidNeighbour)
     EXPECT_FALSE(parseRuntimeOptions({{"flash_attn", false}, {"unlisted_option", 1}}, opts, errors));
     ASSERT_EQ(errors.size(), 1u);
     EXPECT_EQ(opts.flashAttn, std::optional<bool>(false));
+}
+
+TEST_F(RuntimeOptionsRegistryTest, EveryIntegerRejectsOverflowBeforeAssignment)
+{
+    const std::vector<nlohmann::json> overflow={
+        int64_t(std::numeric_limits<int>::max())+1,
+        int64_t(std::numeric_limits<int>::min())-1,
+        uint64_t(4294967296),
+        std::numeric_limits<uint64_t>::max()
+    };
+    const nlohmann::json initial=sampleOptions();
+    for(const RuntimeOptionSpec &spec:runtimeOptionRegistry())
+    {
+        if(spec.typeName()!="integer")
+            continue;
+        for(const nlohmann::json &value:overflow)
+        {
+            SCOPED_TRACE(spec.group+"."+spec.name+"="+value.dump());
+            RuntimeOptions opts;
+            std::vector<std::string> errors;
+            ASSERT_TRUE(parseRuntimeOptions(initial, opts, errors));
+            nlohmann::json input={{"flash_attn", false}};
+            (spec.group.empty()?input:input[spec.group])[spec.name]=value;
+            EXPECT_FALSE(parseRuntimeOptions(input, opts, errors));
+            EXPECT_EQ(errors, std::vector<std::string>({"runtime option '"+spec.name+"' is out of range"}));
+            nlohmann::json expected=initial;
+            expected["flash_attn"]=false;
+            EXPECT_EQ(runtimeOptionsToJson(opts), expected);
+
+            RuntimeOptions unset;
+            errors.clear();
+            EXPECT_FALSE(parseRuntimeOptions(input, unset, errors));
+            EXPECT_EQ(runtimeOptionsToJson(unset), nlohmann::json({{"flash_attn", false}}));
+        }
+        for(const nlohmann::json &value:{nlohmann::json(1.0), nlohmann::json("1"), nlohmann::json(true)})
+        {
+            RuntimeOptions opts;
+            std::vector<std::string> errors;
+            nlohmann::json input;
+            (spec.group.empty()?input:input[spec.group])[spec.name]=value;
+            EXPECT_FALSE(parseRuntimeOptions(input, opts, errors));
+            EXPECT_EQ(errors, std::vector<std::string>({"runtime option '"+spec.name+"' must be of type integer"}));
+            EXPECT_EQ(runtimeOptionsToJson(opts), nlohmann::json::object());
+        }
+    }
+}
+
+TEST_F(RuntimeOptionsRegistryTest, SharedFieldValidatorRejectsIntegerOverflow)
+{
+    for(const RuntimeOptionSpec &spec:runtimeOptionRegistry())
+    {
+        if(spec.typeName()!="integer"||spec.group.empty())
+            continue;
+        for(const nlohmann::json &value:std::vector<nlohmann::json>{
+            int64_t(std::numeric_limits<int>::max())+1,
+            int64_t(std::numeric_limits<int>::min())-1,
+            uint64_t(4294967296), std::numeric_limits<uint64_t>::max()})
+        {
+            SCOPED_TRACE(spec.group+"."+spec.name+"="+value.dump());
+            std::vector<std::string> errors;
+            EXPECT_FALSE(checkSamplingFields({{spec.name, value}}, errors, spec.group));
+            EXPECT_EQ(errors, std::vector<std::string>({"runtime option '"+spec.name+"' is out of range"}));
+        }
+    }
+}
+
+TEST_F(RuntimeOptionsRegistryTest, IntegerBoundsAreAdvertisedAndInclusive)
+{
+    for(const RuntimeOptionSpec &spec:runtimeOptionRegistry())
+    {
+        if(spec.typeName()!="integer")
+            continue;
+        SCOPED_TRACE(spec.group+"."+spec.name);
+        const int maximum=spec.name=="n_cpu_moe"?256:
+            (spec.name=="n_threads"||spec.name=="n_threads_batch"?512:
+                (spec.name=="mirostat"?2:(spec.name=="prefill_yield"?90:std::numeric_limits<int>::max())));
+        EXPECT_EQ(spec.maximum, std::optional<double>(maximum));
+        ASSERT_TRUE(spec.minimum.has_value());
+        for(const nlohmann::json &value:std::vector<nlohmann::json>{
+            static_cast<int>(spec.minimum.value()), maximum, uint64_t(maximum)})
+        {
+            nlohmann::json input=nlohmann::json::object();
+            (spec.group.empty()?input:input[spec.group])[spec.name]=value;
+            RuntimeOptions opts;
+            std::vector<std::string> errors;
+            EXPECT_TRUE(parseRuntimeOptions(input, opts, errors));
+            EXPECT_TRUE(errors.empty());
+            EXPECT_EQ(runtimeOptionsToJson(opts), input);
+            if(!spec.group.empty())
+                EXPECT_TRUE(checkSamplingFields(input[spec.group], errors, spec.group));
+        }
+        for(int64_t value:{int64_t(spec.minimum.value())-1, int64_t(maximum)+1})
+        {
+            nlohmann::json input=nlohmann::json::object();
+            (spec.group.empty()?input:input[spec.group])[spec.name]=value;
+            RuntimeOptions opts;
+            std::vector<std::string> errors;
+            EXPECT_FALSE(parseRuntimeOptions(input, opts, errors));
+            EXPECT_EQ(errors, std::vector<std::string>({"runtime option '"+spec.name+"' is out of range"}));
+            EXPECT_EQ(runtimeOptionsToJson(opts), nlohmann::json::object());
+        }
+    }
+    RuntimeOptions opts;
+    std::vector<std::string> errors;
+    EXPECT_FALSE(parseRuntimeOptions({{"n_cpu_moe", std::numeric_limits<int>::max()}}, opts, errors));
+    EXPECT_EQ(errors, std::vector<std::string>({"runtime option 'n_cpu_moe' is out of range"}));
+    EXPECT_FALSE(opts.nCpuMoe.has_value());
+}
+
+TEST_F(RuntimeOptionsRegistryTest, ModelConfigsRefuseIntegerOverflowWithDiagnostics)
+{
+    for(const nlohmann::json &runtime:std::vector<nlohmann::json>{
+        {{"n_cpu_moe", 257}}, {{"n_threads", 513}}, {{"n_threads_batch", 513}},
+        {{"n_batch", uint64_t(4294967296)}},
+        {{"sampling", {{"top_k", int64_t(std::numeric_limits<int>::max())+1}}}},
+        {{"speculative", {{"n_max", std::numeric_limits<uint64_t>::max()}}}}})
+    {
+        SCOPED_TRACE(runtime.dump());
+        const nlohmann::json model={{"model", "invalid-integer"}, {"provider", "mock"}, {"runtime_options", runtime}};
+        std::string error;
+        EXPECT_FALSE(ModelManager::validateConfig({{"models", nlohmann::json::array({model})}}, error));
+        EXPECT_NE(error.find("runtime_options"), std::string::npos)<<error;
+        EXPECT_FALSE(ModelManager::instance().addModelFromJson(model, error));
+        EXPECT_NE(error.find("runtime_options"), std::string::npos)<<error;
+        EXPECT_FALSE(ModelManager::instance().getModelInfo("invalid-integer").has_value());
+        ModelManager::instance().removeModel("invalid-integer");
+    }
 }
 
 TEST_F(RuntimeOptionsRegistryTest, NoMmapIsAnAliasOfLoadModeAndLoadModeWins)
