@@ -520,6 +520,11 @@ layout of `ggml_tensor`.
 VibeVoice ([`vcpkg/custom_ports/vibevoice-cpp`](../vcpkg/custom_ports/vibevoice-cpp)) is pinned to a commit and built
 against this ggml (`VIBEVOICE_USE_SYSTEM_GGML`). Our changes for the ggml 1.x API are `.patch` files in the port.
 
+Overlay port edits, including added or removed files and ports, automatically trigger CMake configuration
+and vcpkg installation on the next `./build.sh` in an already configured tree. This covers the main
+overlays and both dashboard sub-builds; `--rebuild-cmake` is unnecessary for port edits. Existing trees
+first acquire this tracking through the normal regeneration triggered by the changed `CMakeLists.txt` files.
+
 whisper.cpp ([`vcpkg/custom_ports/whisper-cpp`](../vcpkg/custom_ports/whisper-cpp), off by default:
 `ARBITERAI_ENABLE_WHISPER`) is pinned to master commit **1978877** (2026-12-01, whisper 1.9.6-dev; no release is on
 ggml 1.2 yet). It is built against this ggml through upstream's `WHISPER_USE_SYSTEM_GGML`, so it compiles against the

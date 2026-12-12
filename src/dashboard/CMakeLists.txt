@@ -5,6 +5,10 @@ cmake_minimum_required(VERSION 3.21)
 # for x64-linux (dashboard_tests, the panels rendered headless from fixtures).
 project(arbiterAI-dashboard LANGUAGES CXX)
 
+# This overlay is supplied by vcpkg-configuration.json in both sub-builds.
+file(GLOB_RECURSE _overlay_files CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/ports/*")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_overlay_files})
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 

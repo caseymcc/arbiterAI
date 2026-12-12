@@ -32,6 +32,12 @@ list(REMOVE_DUPLICATES VCPKG_MANIFEST_FEATURES)
 
 project(arbiterAI VERSION 0.1.17 LANGUAGES C CXX)
 
+# Track content edits as well as added/removed files in every supplied overlay.
+foreach(_overlay IN LISTS VCPKG_OVERLAY_PORTS)
+    file(GLOB_RECURSE _overlay_files CONFIGURE_DEPENDS "${_overlay}/*")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_overlay_files})
+endforeach()
+
 # Read llama-cpp build number from our custom vcpkg port
 if(ARBITERAI_ENABLE_LLAMA)
     file(READ "${CMAKE_CURRENT_SOURCE_DIR}/vcpkg/custom_ports/llama-cpp/vcpkg.json" LLAMA_PORT_JSON)
