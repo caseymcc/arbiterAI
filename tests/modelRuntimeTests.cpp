@@ -186,6 +186,90 @@ TEST_F(ModelRuntimeTest, EnsureLoadedCallKeepsTheLoadOverride)
     EXPECT_EQ(rt.getModelState("mock-think")->activeOptions.reasoningBudget, std::optional<int>(0));
 }
 
+TEST_F(ModelRuntimeTest, UnloadThenEnsureLoadedReplaysRequestedContext)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+    ASSERT_EQ(rt.loadModel("mock-model", "", 1024), ErrorCode::Success);
+    ASSERT_EQ(rt.getModelState("mock-model")->contextSize, 1024);
+    ASSERT_FALSE(rt.getModelState("mock-model")->pinned);
+    ASSERT_EQ(rt.unloadModel("mock-model"), ErrorCode::Success);
+    ASSERT_EQ(rt.getModelState("mock-model")->state, ModelState::Unloaded);
+
+    ASSERT_EQ(rt.loadModel("mock-model"), ErrorCode::Success);
+    std::optional<LoadedModel> state=rt.getModelState("mock-model");
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->state, ModelState::Loaded);
+    EXPECT_EQ(state->requestedContextSize, 1024);
+    EXPECT_EQ(state->contextSize, 1024);
+}
+
+TEST_F(ModelRuntimeTest, UnloadThenEnsureLoadedReplaysRuntimeOverrides)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+    RuntimeOptions options;
+    options.kvCacheTypeK="q8_0";
+    options.flashAttn=true;
+    options.reasoningBudget=64;
+    ASSERT_EQ(rt.loadModel("mock-think", "", 0, options), ErrorCode::Success);
+    ASSERT_FALSE(rt.getModelState("mock-think")->pinned);
+    ASSERT_EQ(rt.unloadModel("mock-think"), ErrorCode::Success);
+    ASSERT_EQ(rt.getModelState("mock-think")->state, ModelState::Unloaded);
+
+    ASSERT_EQ(rt.loadModel("mock-think"), ErrorCode::Success);
+    std::optional<LoadedModel> state=rt.getModelState("mock-think");
+    ASSERT_TRUE(state.has_value());
+    RuntimeOptions expected=ModelManager::instance().getModelInfo("mock-think")->runtimeOptions;
+    expected.mergeFrom(options);
+    EXPECT_EQ(runtimeOptionsToJson(state->requestedOptions), runtimeOptionsToJson(options));
+    EXPECT_EQ(runtimeOptionsToJson(state->activeOptions), runtimeOptionsToJson(expected));
+}
+
+TEST_F(ModelRuntimeTest, LiveReasoningBudgetSurvivesUnloadThenEnsureLoaded)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+    ASSERT_EQ(rt.loadModel("mock-think"), ErrorCode::Success);
+    RuntimeOptions options;
+    options.reasoningBudget=64;
+
+    rt.beginInference("mock-think");
+    ErrorCode result=rt.loadModel("mock-think", "", 0, options, {}, true);
+    rt.endInference("mock-think");
+    ASSERT_EQ(result, ErrorCode::Success);
+    ASSERT_EQ(rt.getModelState("mock-think")->activeOptions.reasoningBudget.value_or(-1), 64);
+    ASSERT_EQ(rt.unloadModel("mock-think"), ErrorCode::Success);
+
+    ASSERT_EQ(rt.loadModel("mock-think"), ErrorCode::Success);
+    std::optional<LoadedModel> state=rt.getModelState("mock-think");
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->requestedOptions.reasoningBudget.value_or(-1), 64);
+    EXPECT_EQ(state->activeOptions.reasoningBudget.value_or(-1), 64);
+}
+
+TEST_F(ModelRuntimeTest, LiveSamplingSurvivesUnloadThenEnsureLoaded)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+    ASSERT_EQ(rt.loadModel("mock-think"), ErrorCode::Success);
+    RuntimeOptions options;
+    options.temperature=0.25;
+    options.topK=7;
+
+    rt.beginInference("mock-think");
+    ErrorCode result=rt.loadModel("mock-think", "", 0, options, {}, true);
+    rt.endInference("mock-think");
+    ASSERT_EQ(result, ErrorCode::Success);
+    ASSERT_EQ(rt.getModelState("mock-think")->activeOptions.temperature.value_or(-1), 0.25);
+    ASSERT_EQ(rt.getModelState("mock-think")->activeOptions.topK.value_or(-1), 7);
+    ASSERT_EQ(rt.unloadModel("mock-think"), ErrorCode::Success);
+
+    ASSERT_EQ(rt.loadModel("mock-think"), ErrorCode::Success);
+    std::optional<LoadedModel> state=rt.getModelState("mock-think");
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->requestedOptions.temperature.value_or(-1), 0.25);
+    EXPECT_EQ(state->activeOptions.temperature.value_or(-1), 0.25);
+    EXPECT_EQ(state->requestedOptions.topK.value_or(-1), 7);
+    EXPECT_EQ(state->activeOptions.topK.value_or(-1), 7);
+}
+
 TEST_F(ModelRuntimeTest, ArbiterAILoadAppliesOptionsToLoadedModelOnlyWhenGiven)
 {
     ArbiterAI &ai=ArbiterAI::instance();
