@@ -2,6 +2,9 @@
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/runtimeOptions.h"
 #include <gtest/gtest.h>
+#include <spdlog/spdlog.h>
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -16,6 +19,36 @@ nlohmann::json envelope(const nlohmann::json &model)
 {
     return {{"schema_version", "1.1.0"}, {"models", nlohmann::json::array({model})}};
 }
+
+class ConfigLogCapture {
+public:
+    ConfigLogCapture():m_sink(std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(1000))
+    {
+        m_sink->set_level(spdlog::level::warn);
+        m_sink->set_pattern("%v");
+        spdlog::default_logger()->sinks().push_back(m_sink);
+    }
+
+    ~ConfigLogCapture()
+    {
+        std::vector<spdlog::sink_ptr> &sinks=spdlog::default_logger()->sinks();
+        sinks.erase(std::remove(sinks.begin(), sinks.end(), m_sink), sinks.end());
+    }
+
+    std::vector<std::string> forFile(const std::filesystem::path &path) const
+    {
+        std::vector<std::string> result;
+        for(const std::string &line:m_sink->last_formatted())
+        {
+            if(line.find(path.string())!=std::string::npos)
+                result.push_back(line);
+        }
+        return result;
+    }
+
+private:
+    std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> m_sink;
+};
 
 } // namespace
 
@@ -101,6 +134,83 @@ TEST_F(ModelConfigEnforcementTest, InvalidEntryIsSkippedAtStartupLoad)
     EXPECT_TRUE(ModelManager::instance().initialize({test::configPath("schema_enforce_cfg")}));
     EXPECT_TRUE(ModelManager::instance().getModelInfo("good-model").has_value());
     EXPECT_FALSE(ModelManager::instance().getModelInfo("bad-model").has_value());
+}
+
+TEST_F(ModelConfigEnforcementTest, MalformedEntriesWarnOnceAndPreservePrefixAndSuffix)
+{
+    std::filesystem::path path=test::configPath("schema_enforce_cfg/models/models.json");
+    nlohmann::json models=nlohmann::json::array({
+        {{"model", "before"}, {"provider", "mock"}},
+        "a string",
+        {{"model", 5}, {"provider", "mock"}},
+        {{"model", "good"}, {"provider", "mock"}},
+        {{"model", "after"}, {"provider", "mock"}}
+    });
+    std::ofstream(path)<<nlohmann::json({{"schema_version", "1.1.0"}, {"models", models}});
+    ConfigLogCapture logs;
+
+    EXPECT_TRUE(ModelManager::instance().initialize({test::configPath("schema_enforce_cfg")}));
+    for(const std::string &name:{"before", "good", "after"})
+    {
+        EXPECT_TRUE(ModelManager::instance().getModelInfo(name).has_value())<<name;
+        EXPECT_EQ(ModelManager::instance().getProvider(name), std::optional<std::string>("mock"));
+    }
+    EXPECT_EQ(ModelManager::instance().getModelsByRanking().size(), 3u);
+    std::vector<std::string> warnings=logs.forFile(path);
+    ASSERT_EQ(warnings.size(), 2u);
+    for(size_t i=0; i<warnings.size(); ++i)
+    {
+        std::string error;
+        ASSERT_FALSE(ModelManager::validateConfig(envelope(models[i+1]), error));
+        EXPECT_EQ(warnings[i], "Skipping model '?' in "+path.string()+
+            ": it does not match the schema: "+error+"\n");
+    }
+}
+
+TEST_F(ModelConfigEnforcementTest, InvalidFilesWarnWithReasonsAndOtherFilesStillLoad)
+{
+    struct InvalidFile {
+        std::string contents;
+        std::string reason;
+    };
+    const std::vector<InvalidFile> cases={
+        {"{ invalid json", "parse_error"},
+        {"[]", "the root must be an object"},
+        {"{}", "the root has no models list"},
+        {R"({"models":{}})", "models must be an array"},
+        {R"({"schema_version":5,"models":[]})", "type_error"}
+    };
+    std::filesystem::path path=test::configPath("schema_enforce_cfg/models/invalid.json");
+    for(const InvalidFile &invalid:cases)
+    {
+        SCOPED_TRACE(invalid.contents);
+        std::ofstream(path)<<invalid.contents;
+        ConfigLogCapture logs;
+        EXPECT_TRUE(ModelManager::instance().initialize({test::configPath("schema_enforce_cfg")}));
+        EXPECT_TRUE(ModelManager::instance().getModelInfo("good-model").has_value());
+        std::vector<std::string> warnings=logs.forFile(path);
+        EXPECT_EQ(warnings.size(), 1u);
+        if(warnings.size()!=1)
+            continue;
+        EXPECT_EQ(warnings.front().find("Cannot load model config "+path.string()+": "), 0u);
+        EXPECT_NE(warnings.front().find(invalid.reason), std::string::npos)<<warnings.front();
+    }
+}
+
+TEST_F(ModelConfigEnforcementTest, UnreadableFileWarnsAndOtherFilesStillLoad)
+{
+    std::filesystem::path path=test::configPath("schema_enforce_cfg/models/unreadable.json");
+    std::error_code error;
+    std::filesystem::create_symlink(path.parent_path()/"absent-target", path, error);
+    if(error)
+        GTEST_SKIP()<<"Creating an unreadable config symlink is unavailable: "<<error.message();
+    ConfigLogCapture logs;
+
+    EXPECT_TRUE(ModelManager::instance().initialize({test::configPath("schema_enforce_cfg")}));
+    EXPECT_TRUE(ModelManager::instance().getModelInfo("good-model").has_value());
+    std::vector<std::string> warnings=logs.forFile(path);
+    ASSERT_EQ(warnings.size(), 1u);
+    EXPECT_EQ(warnings.front(), "Cannot load model config "+path.string()+": cannot open file for reading\n");
 }
 
 TEST_F(ModelConfigEnforcementTest, AddModelFromJsonRefusesSchemaViolation)

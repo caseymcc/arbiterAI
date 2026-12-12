@@ -331,3 +331,92 @@ as `$MM_TASK_DIR/step2/targeted-final.{xml,log}`. No deliberate break remains.
 The full library/dashboard runs, bounded HTTP invalid-load/follow-up check and
 UI evidence remain scheduled for step 5. Step 3 is next; this run changed only
 step 2's GGUF/MoE contract and supporting regressions/evidence.
+
+# Model config entry isolation and file diagnostics evidence
+
+Task #1056, step 3, December 12, 2026.
+
+`loadModelFile` now reads a rejected entry's name only from an object with a
+string `model` field. Other shapes use `?`, so warning formatting cannot abandon
+the remaining entries. Each rejection still uses the existing embedded schema
+and includes its full schema reason and filename. Model merging is unchanged.
+
+Failed opens, invalid JSON, non-object roots, missing `models`, and non-array
+`models` now produce file warnings. The outer exception handler includes
+`e.what()` instead of silently returning false. Existing boolean return
+conventions remain: file errors return false, while schema-invalid entries are
+skipped independently. Other config files continue loading.
+
+## Test-first failures
+
+All three new tests were compiled against the unchanged `51e4459` loader and
+observed failing individually, then together as `ModelConfigEnforcementTest.*`.
+The suite ran five tests: these three failed and the two existing tests passed.
+The file-diagnostic test uses non-fatal warning-count assertions so all five
+invalid inputs run even when no warning is emitted. Its individual and suite
+runs were repeated against the unchanged loader after that harness adjustment.
+These are behavioral assertion failures, not compilation or setup failures.
+
+```text
+test: ModelConfigEnforcementTest.MalformedEntriesWarnOnceAndPreservePrefixAndSuffix
+break: none (test first); modelManager.cpp:676 uses modelJson.value("model", "?") while warning about schema-invalid entries
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelConfigEnforcementTest.MalformedEntriesWarnOnceAndPreservePrefixAndSuffix'
+failed with: expected initialization true, got false; expected good/after and their mock providers, got absent/nullopt;
+             expected 3 surviving models, got 1 (before); expected 2 warnings naming this file, got 0
+also failed: InvalidFilesWarnWithReasonsAndOtherFilesStillLoad, UnreadableFileWarnsAndOtherFilesStillLoad
+```
+
+The passing test asserts exactly one `Skipping model '?'` warning per invalid
+entry (a string and an object with numeric `model`), with the exact filename and
+schema validation reason. It verifies both model info and provider lookup for
+`before`, `good`, and `after`, and verifies that only those three models survive.
+
+```text
+test: ModelConfigEnforcementTest.InvalidFilesWarnWithReasonsAndOtherFilesStillLoad
+break: none (test first); modelManager.cpp:663-665 returns false silently for bad envelopes, and :746-748 catches exceptions silently
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelConfigEnforcementTest.InvalidFilesWarnWithReasonsAndOtherFilesStillLoad'
+failed with: each of invalid JSON, array root, absent models, object-valued models, and numeric schema_version
+             expected 1 warning naming invalid.json, got 0 (five assertion failures)
+also failed: MalformedEntriesWarnOnceAndPreservePrefixAndSuffix, UnreadableFileWarnsAndOtherFilesStillLoad
+```
+
+The passing test verifies a filename-prefixed warning with `parse_error`, the
+specific envelope reason, or `type_error` as appropriate. Each iteration also
+asserts that the valid model from a separate config file loads successfully.
+The numeric `schema_version` case exercises the named outer exception handler.
+
+```text
+test: ModelConfigEnforcementTest.UnreadableFileWarnsAndOtherFilesStillLoad
+break: none (test first); modelManager.cpp:660 attempts parsing without checking that the file opened, then silently catches the exception
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelConfigEnforcementTest.UnreadableFileWarnsAndOtherFilesStillLoad'
+failed with: expected 1 warning naming unreadable.json, got 0
+also failed: MalformedEntriesWarnOnceAndPreservePrefixAndSuffix, InvalidFilesWarnWithReasonsAndOtherFilesStillLoad
+```
+
+This fixture uses a dangling `.json` symlink so failed-open coverage works even
+when the container runs as root; changing permission bits would not reliably
+make a file unreadable. It skips only if the host cannot create a symlink. It ran
+without skipping here and asserts the exact `cannot open file for reading`
+warning and survival of the valid model in another file. All captures are scoped
+spdlog warning sinks, removed at destruction, and filtered by the specific file.
+
+Raw individual/suite failures are under `$MM_TASK_DIR/step3/baseline-*.log` and
+`baseline-all-cases-*.log`. No deliberate break remains.
+
+## Validation after implementation
+
+```sh
+mm run --lock builder -- ./build.sh
+./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelConfigSchemaTest.*:ModelConfigEnforcementTest.*:ModelManager*'
+```
+
+The normal build passed, including the native dashboard target, proxy, CLI and
+server. All 45 targeted tests passed across five suites, without skips, including
+the default-config/schema compatibility coverage. Output and XML are saved as
+`$MM_TASK_DIR/step3/targeted-final.{log,xml}`. This host does not manage the
+`builder` lock; `mm run` reported that and proceeded as its project skill allows
+for CPU builds.
+
+The full library/dashboard runs and final HTTP/UI evidence remain scheduled for
+step 5. Step 4 (bundled examples) is next; this run changes only step 3 and its
+supporting tests and evidence.

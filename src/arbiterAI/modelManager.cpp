@@ -657,10 +657,26 @@ bool ModelManager::loadModelFile(const std::filesystem::path &filePath)
     try
     {
         std::ifstream file(filePath);
+        if(!file.is_open())
+        {
+            spdlog::warn("Cannot load model config {}: cannot open file for reading", filePath.string());
+            return false;
+        }
         nlohmann::json config=nlohmann::json::parse(file);
 
-        if(!config.contains("models")||!config["models"].is_array())
+        if(!config.is_object())
         {
+            spdlog::warn("Cannot load model config {}: the root must be an object", filePath.string());
+            return false;
+        }
+        if(!config.contains("models"))
+        {
+            spdlog::warn("Cannot load model config {}: the root has no models list", filePath.string());
+            return false;
+        }
+        if(!config["models"].is_array())
+        {
+            spdlog::warn("Cannot load model config {}: models must be an array", filePath.string());
             return false;
         }
 
@@ -672,8 +688,11 @@ bool ModelManager::loadModelFile(const std::filesystem::path &filePath)
             nlohmann::json envelope={{"schema_version", schemaVersion}, {"models", nlohmann::json::array({modelJson})}};
             if(!validateConfig(envelope, schemaError))
             {
+                std::string name="?";
+                if(modelJson.is_object()&&modelJson.contains("model")&&modelJson["model"].is_string())
+                    name=modelJson["model"].get<std::string>();
                 spdlog::warn("Skipping model '{}' in {}: it does not match the schema: {}",
-                    modelJson.value("model", std::string("?")), filePath.string(), schemaError);
+                    name, filePath.string(), schemaError);
                 continue;
             }
 
@@ -743,8 +762,9 @@ bool ModelManager::loadModelFile(const std::filesystem::path &filePath)
 
         return true;
     }
-    catch(const std::exception &)
+    catch(const std::exception &e)
     {
+        spdlog::warn("Cannot load model config {}: {}", filePath.string(), e.what());
         return false;
     }
 }
