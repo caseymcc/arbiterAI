@@ -382,6 +382,7 @@ endif()
         tests/main.cpp
         tests/configTestSupport.cpp
         tests/configIsolationTests.cpp
+        tests/modelConfigHandlerTests.cpp
         tests/modelManagerTests.cpp
         tests/modelConfigSchemaTests.cpp
         tests/modelDownloaderTests.cpp

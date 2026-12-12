@@ -102,15 +102,11 @@ public:
      * @param downloadUrl URL to download from
      * @param filePath Local path to save the file
      * @param fileHash Expected SHA256 hash (optional)
-     * @param minClientVersion Minimum client version requirement
-     * @param maxClientVersion Maximum client version requirement
      * @return Future that resolves to true on success
      */
     std::future<bool> downloadModel(const std::string &downloadUrl, 
                                      const std::string &filePath, 
-                                     const std::optional<std::string> &fileHash, 
-                                     const std::optional<std::string> &minClientVersion = std::nullopt, 
-                                     const std::optional<std::string> &maxClientVersion = std::nullopt);
+                                     const std::optional<std::string> &fileHash);
 
     /**
      * @brief Download a model with progress tracking

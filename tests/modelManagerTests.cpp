@@ -277,6 +277,110 @@ TEST_F(ModelManagerCompatibilityTest, ProductionDefaultUsesDeclaredProjectVersio
     EXPECT_LT(announcement, skipped);
 }
 
+static std::string readConfigBytes(const std::filesystem::path &path)
+{
+    std::ifstream file(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+}
+
+TEST_F(ModelManagerCompatibilityTest, JsonAddRejectsBeforeRegistrationOrPersistence)
+{
+    ModelManager &manager=ModelManager::instance();
+    ASSERT_TRUE(manager.initialize({test::emptyLocalConfig()}));
+    const std::filesystem::path dir=test::configTestRoot()/"injected";
+    manager.setInjectedConfigDir(dir);
+    for(const nlohmann::json &range:{nlohmann::json{{"min_client_version", "0.1.18"}},
+        nlohmann::json{{"max_client_version", "0.1.16"}}})
+    {
+        std::string error;
+        EXPECT_FALSE(manager.addModelFromJson(model("rejected", range), error));
+        EXPECT_NE(error.find("model 'rejected'"), std::string::npos);
+        EXPECT_NE(error.find(range.contains("min_client_version")?"[0.1.18, unbounded]":"[unbounded, 0.1.16]"), std::string::npos);
+        EXPECT_NE(error.find("client version 0.1.17"), std::string::npos);
+        EXPECT_FALSE(manager.getModelInfo("rejected"));
+        EXPECT_FALSE(manager.getProvider("rejected"));
+        EXPECT_TRUE(manager.getModelsByRanking().empty());
+        EXPECT_TRUE(std::filesystem::is_empty(dir));
+        manager.removeModel("rejected");
+    }
+    std::string error;
+    EXPECT_TRUE(manager.addModelFromJson(model("accepted", {{"min_client_version", "0.1.17"}, {"max_client_version", "0.1.17"}}), error))<<error;
+}
+
+TEST_F(ModelManagerCompatibilityTest, JsonUpdateRejectsBeforeMergeRegistrationOrPersistence)
+{
+    ModelManager &manager=ModelManager::instance();
+    ASSERT_TRUE(manager.initialize({test::emptyLocalConfig()}));
+    const std::filesystem::path dir=test::configTestRoot()/"injected";
+    manager.setInjectedConfigDir(dir);
+    nlohmann::json original=model("existing", {{"min_client_version", "0.1.10"}, {"max_client_version", "0.1.20"}});
+    original["api_format"]="harmony";
+    original["runtime_options"]={{"n_batch", 128}};
+    original["backend_priority"]={"vulkan"};
+    original["ranking"]=80;
+    std::string error;
+    ASSERT_TRUE(manager.addModelFromJson(original, error))<<error;
+    const nlohmann::json before=ModelManager::modelInfoToJson(*manager.getModelInfo("existing"));
+    const std::string bytes=readConfigBytes(dir/"existing.json");
+    for(const std::string &name:{"existing", "absent"})
+    {
+        for(const nlohmann::json &range:{nlohmann::json{{"min_client_version", "0.1.18"}},
+            nlohmann::json{{"max_client_version", "0.1.16"}}})
+        {
+            nlohmann::json replacement=model(name, range);
+            replacement["provider"]="openai";
+            replacement["api_format"]="";
+            replacement["runtime_options"]={{"n_batch", 512}};
+            EXPECT_FALSE(manager.updateModelFromJson(replacement, error));
+            EXPECT_NE(error.find("model '"+name+"'"), std::string::npos);
+            EXPECT_NE(error.find(range.contains("min_client_version")?"[0.1.18, unbounded]":"[unbounded, 0.1.16]"), std::string::npos);
+            EXPECT_NE(error.find("client version 0.1.17"), std::string::npos);
+            EXPECT_EQ(ModelManager::modelInfoToJson(*manager.getModelInfo("existing")), before);
+            EXPECT_EQ(manager.getProvider("existing"), std::optional<std::string>("mock"));
+            EXPECT_EQ(readConfigBytes(dir/"existing.json"), bytes);
+            EXPECT_FALSE(manager.getModelInfo("absent"));
+            EXPECT_FALSE(manager.getProvider("absent"));
+            EXPECT_FALSE(std::filesystem::exists(dir/"absent.json"));
+            EXPECT_EQ(manager.getModelsByRanking().size(), 1u);
+        }
+    }
+}
+
+TEST_F(ModelManagerCompatibilityTest, InjectedRestoreSurvivesDowngradeAndUpgrade)
+{
+    const std::filesystem::path dir=test::configTestRoot()/"injected";
+    ModelManager &manager=ModelManager::instance();
+    ASSERT_TRUE(manager.initialize({test::emptyLocalConfig()}));
+    manager.setInjectedConfigDir(dir);
+    std::string error;
+    ASSERT_TRUE(manager.addModelFromJson(model("persisted", {{"min_client_version", "0.1.17"}}), error))<<error;
+    const std::string bytes=readConfigBytes(dir/"persisted.json");
+    ModelManager::setDefaultClientVersion("0.1.16");
+    ModelManager::reset();
+    ModelManager &downgraded=ModelManager::instance();
+    ASSERT_TRUE(downgraded.initialize({test::emptyLocalConfig()}));
+    downgraded.setInjectedConfigDir(dir);
+    EXPECT_EQ(downgraded.loadInjectedConfigs(), 0);
+    EXPECT_FALSE(downgraded.getModelInfo("persisted"));
+    EXPECT_FALSE(downgraded.getProvider("persisted"));
+    EXPECT_EQ(readConfigBytes(dir/"persisted.json"), bytes);
+    std::vector<std::string> lines=m_sink->last_formatted();
+    EXPECT_EQ(std::count_if(lines.begin(), lines.end(), [](const std::string &line)
+    {
+        return line.find("warning: Failed to restore injected config 'persisted'")!=std::string::npos&&
+            line.find("[0.1.17, unbounded]")!=std::string::npos&&line.find("client version 0.1.16")!=std::string::npos;
+    }), 1);
+    ModelManager::setDefaultClientVersion("0.1.17");
+    ModelManager::reset();
+    ModelManager &upgraded=ModelManager::instance();
+    ASSERT_TRUE(upgraded.initialize({test::emptyLocalConfig()}));
+    upgraded.setInjectedConfigDir(dir);
+    EXPECT_EQ(upgraded.loadInjectedConfigs(), 1);
+    ASSERT_TRUE(upgraded.getModelInfo("persisted"));
+    EXPECT_EQ(upgraded.getProvider("persisted"), std::optional<std::string>("mock"));
+    EXPECT_EQ(readConfigBytes(dir/"persisted.json"), bytes);
+}
+
 class ModelManagerTest : public ::testing::Test
 {
 protected:
@@ -639,6 +743,7 @@ TEST_F(ModelManagerConfigInjectionTest, AddModelFromJson_ValidModel)
 
 TEST_F(ModelManagerConfigInjectionTest, DefaultContextIsReadWrittenAndMerged)
 {
+    ModelManager::instance().setClientVersion("0.1.17");
     nlohmann::json modelJson={{"model", "default-context"}, {"provider", "mock"}, {"default_context", 65536}};
     std::string error;
     ASSERT_TRUE(ModelManager::instance().addModelFromJson(modelJson, error))<<error;

@@ -95,3 +95,82 @@ test: `ModelManagerCompatibilityTest.SelectedDefaultSurvivesResetAndInstanceOver
 - `git diff --ignore-submodules --check`: passed.
 
 JSON add/update, injected restore, handler contracts, downloader API cleanup, release-mode default verification, and the requested final whole-binary run belong to the next task steps. This report claims only the file-loading boundary and debug default checks completed in step 1.
+
+## Step 2: JSON injection, restore and handler contracts
+
+Starting commit `1920059`, 2026-12-12. New fixtures use owned `configTestSupport` directories with config sync disabled, no API keys and no inference. Every compatibility case explicitly selects `0.1.17`; downgrade/upgrade selects `0.1.16`/`0.1.17`. Default changes are restored in teardown. The existing `DefaultContextIsReadWrittenAndMerged` test now selects its instance version explicitly; its assertions are unchanged, and it is also falsified below. Handler tests invoke the real exported handlers directly without starting an HTTP server. `routes.cpp` was already in the test target; CMake only adds the new test source.
+
+All builds used `mm run --lock build -- ./build.sh`; `build` is unmanaged on this host, and the project skill explicitly requires no lock for CPU builds/tests. No GPU was used. Baseline logs are `$MM_TASK_DIR/step2-before-<test>.log`, `step2-before-manager-suite.log` and `step2-before-handler-suite.log`. Each listed single-test command returned 1, and its suite command also returned 1 with assertion failures. The corrected baseline tests ran to completion; an earlier draft's secondary JSON exception is excluded from the evidence.
+
+Before implementing the JSON gates, all five new rejection/restore tests failed against the unchanged production behavior. The baseline manager suite (`./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelManagerCompatibilityTest.*'`) ran 12 tests: 9 passed and the three new tests failed. The baseline handler suite (`./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelConfigHandlerTest.*'`) ran 3 tests: the two rejection/rollback tests failed, and range round-trip passed.
+
+### Pre-fix assertion failures
+
+test: `ModelManagerCompatibilityTest.JsonAddRejectsBeforeRegistrationOrPersistence`
+
+- break: `1920059:src/arbiterAI/modelManager.cpp:954`: after parsing, add proceeds without a compatibility check. Replay by removing the new `checkCompatibility(info, error)` guard at `src/arbiterAI/modelManager.cpp:955-956`. The baseline also lacks the corresponding update guard at final lines 1009-1010.
+- command: `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelManagerCompatibilityTest.JsonAddRejectsBeforeRegistrationOrPersistence'`.
+- failed with: `addModelFromJson` expected false, actual true for each out-of-range side; provider/model presence expected false, actual true; empty persistence directory expected true, actual false; range/client error substrings absent.
+- also failed (baseline manager suite): `JsonUpdateRejectsBeforeMergeRegistrationOrPersistence`, `InjectedRestoreSurvivesDowngradeAndUpgrade`.
+
+test: `ModelManagerCompatibilityTest.JsonUpdateRejectsBeforeMergeRegistrationOrPersistence`
+
+- break: `1920059:src/arbiterAI/modelManager.cpp:1005`: update proceeds from parsing to merging/insertion without checking compatibility. Replay by removing the new update guard at `src/arbiterAI/modelManager.cpp:1009-1010` (baseline also lacks the add guard).
+- command: `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelManagerCompatibilityTest.JsonUpdateRejectsBeforeMergeRegistrationOrPersistence'`.
+- failed with: `updateModelFromJson` expected false, actual true; serialized provider expected `mock`, actual `openai`; `api_format: harmony` disappeared, runtime `n_batch` expected 128, actual 512, range changed, and persisted bytes differed. An absent target also appeared in model/provider lookup and on disk.
+- also failed (baseline manager suite): `JsonAddRejectsBeforeRegistrationOrPersistence`, `InjectedRestoreSurvivesDowngradeAndUpgrade`.
+
+test: `ModelManagerCompatibilityTest.InjectedRestoreSurvivesDowngradeAndUpgrade`
+
+- break: same absent add guard at `1920059:src/arbiterAI/modelManager.cpp:954` (replay: remove final lines 955-956); restore delegates to add. Baseline also lacks the update guard.
+- command: `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelManagerCompatibilityTest.InjectedRestoreSurvivesDowngradeAndUpgrade'`.
+- failed with: downgrade restore count expected 0, actual 1; model/provider lookup expected absent, actual present; matching `Failed to restore injected config` warning count expected 1, actual 0. File-byte and later compatible-upgrade assertions also ran.
+- also failed (baseline manager suite): `JsonAddRejectsBeforeRegistrationOrPersistence`, `JsonUpdateRejectsBeforeMergeRegistrationOrPersistence`.
+
+test: `ModelConfigHandlerTest.SinglePostAndPutRefuseInvalidRanges`
+
+- break: absent add/update guards at `1920059:src/arbiterAI/modelManager.cpp:954/1005` (replay: remove final lines 955-956 and 1009-1010). Schema validation is left enabled.
+- command: `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelConfigHandlerTest.SinglePostAndPutRefuseInvalidRanges'`.
+- failed with: POST status expected 400, actual 201; PUT status expected 400, actual 200; model/range/client error substrings absent; model registered and persistence directory nonempty. Both min/max and a schema-accepted 100-digit numeric min were exercised. Malformed min/max HTTP 400 assertions ran in the same test.
+- also failed (baseline handler suite): `PostRollsBackEarlierAdditionsWhilePutKeepsEarlierUpdates`.
+
+test: `ModelConfigHandlerTest.PostRollsBackEarlierAdditionsWhilePutKeepsEarlierUpdates`
+
+- break: same absent JSON gates at `1920059:src/arbiterAI/modelManager.cpp:954/1005` (replay: remove final guard lines 955-956 and 1009-1010).
+- command: `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelConfigHandlerTest.PostRollsBackEarlierAdditionsWhilePutKeepsEarlierUpdates'`.
+- failed with: POST expected 400, actual 201; first and later models unexpectedly present, persistence directory nonempty. PUT expected 400, actual 200; later model/file unexpectedly present. The earlier PUT update remained applied as intended.
+- also failed (baseline handler suite): `SinglePostAndPutRefuseInvalidRanges`.
+
+### Narrow mutations of preserved existing behavior
+
+Each mutation starts from the fixed source. The source is copied before mutation, restored from that exact copy afterward and checked with `cmp`. These mutations are never committed.
+
+test: `ModelConfigHandlerTest.GetAndPersistenceRoundTripMergedRanges`
+
+- break: `src/arbiterAI/modelManager.cpp:938`: omit only `existing.minClientVersion=source.minClientVersion;` inside `mergeModelInfo`'s compatibility block; keep all other merging and validation intact.
+- command: `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelConfigHandlerTest.GetAndPersistenceRoundTripMergedRanges'`.
+- failed with: GET compatibility expected `{"min_client_version":"0.1.17"}`, actual `{"min_client_version":"0.1.10"}`; max-only replacement retained the old minimum; empty block expected no compatibility, actual compatibility present.
+- also failed: none, measured by `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelConfigHandlerTest.*'` (1 failed, 2 passed).
+
+test: `ModelManagerConfigInjectionTest.DefaultContextIsReadWrittenAndMerged` (existing test changed only to select compatibility client version explicitly)
+
+- break: same one-line omission at `src/arbiterAI/modelManager.cpp:938`.
+- command: `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelManagerConfigInjectionTest.DefaultContextIsReadWrittenAndMerged'`.
+- failed with: `updated->minClientVersion` expected `"0.1.0"`, actual `nullopt`.
+- also failed: none, measured by `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelManagerConfigInjectionTest.*'` (1 failed, 19 passed).
+
+The two removed downloader tests, `ModelDownloaderTest.DownloadModelFailsWithTooLowClientVersion` and `DownloadModelFailsWithTooHighClientVersion`, are retired rather than retained/changed tests. Their ignored parameters never enforced compatibility; hash failure could produce their false results. The manager tests above now cover the actual policy boundary.
+
+test: `ModelConfigHandlerTest.PostRollsBackEarlierAdditionsWhilePutKeepsEarlierUpdates` (additional rollback-specific falsification)
+
+- break: `src/server/routes.cpp:4040`: omit only `mm.removeModel(name);` from the failed POST's loop over prior additions. Leave both compatibility gates and all PUT behavior intact.
+- command: `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelConfigHandlerTest.PostRollsBackEarlierAdditionsWhilePutKeepsEarlierUpdates'`.
+- failed with: first model/provider expected absent, actual present; empty injected directory expected true, actual false. The status remained 400 and later entry stayed excluded, isolating rollback.
+- also failed: none, measured by `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelConfigHandlerTest.*'` (1 failed, 2 passed).
+
+### Restored verification
+
+- `mm run --lock build -- ./build.sh`: passed before mutations and again after restoring both source files. Only existing executable-stack linker warnings were emitted. Both `cmp` checks confirmed byte-for-byte source restoration.
+- `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelManager*:ModelConfig*:ModelDownloaderTest.*:ModelConfigHandlerTest.*'`: 67 tests from 8 suites passed (0 failed) after restoration. A previous fixed-source focused run also passed all 67.
+- `git diff --check --ignore-submodules`: passed. `routes.cpp` has no final diff; existing handler status, POST rollback and PUT partial-batch behavior remain unchanged.
+- Full test binary and debug/release default checks remain scheduled for step 3, along with shipping/development policy documentation. No public catalog submodule or product-version changes were made.

@@ -138,28 +138,6 @@ TEST_F(ModelDownloaderTest, DownloadModelWithInvalidUrl)
     EXPECT_FALSE(result.get());
 }
 
-TEST_F(ModelDownloaderTest, DownloadModelFailsWithTooLowClientVersion)
-{
-    ModelDownloader downloader;
-    std::string url = "http://localhost:1234/dummy_model.bin";
-    std::string filePath = "/tmp/downloaded_model.bin";
-    std::string hash = "a7e7a3e3e7b3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3";
-
-    std::future<bool> result = downloader.downloadModel(url, filePath, hash, "2.0.0", "3.0.0");
-    EXPECT_FALSE(result.get());
-}
-
-TEST_F(ModelDownloaderTest, DownloadModelFailsWithTooHighClientVersion)
-{
-    ModelDownloader downloader;
-    std::string url = "http://localhost:1234/dummy_model.bin";
-    std::string filePath = "/tmp/downloaded_model.bin";
-    std::string hash = "a7e7a3e3e7b3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3";
-
-    std::future<bool> result = downloader.downloadModel(url, filePath, hash, "0.5.0", "0.9.0");
-    EXPECT_FALSE(result.get());
-}
-
 TEST(FileVerifierTest, HashesFilesLargerThanOneChunk)
 {
     // 20 MB spans several of the verifier's 8 MB reads.

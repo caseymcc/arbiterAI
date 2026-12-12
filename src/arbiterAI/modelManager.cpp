@@ -952,6 +952,9 @@ bool ModelManager::addModelFromJson(const nlohmann::json &modelJson, std::string
         return false;
     }
 
+    if(!checkCompatibility(info, error))
+        return false;
+
     // Parse optional fields that parseModelInfo doesn't cover
     if(modelJson.contains("mode"))
         info.mode=modelJson["mode"].get<std::string>();
@@ -1002,6 +1005,9 @@ bool ModelManager::updateModelFromJson(const nlohmann::json &modelJson, std::str
         error="Failed to parse model info";
         return false;
     }
+
+    if(!checkCompatibility(info, error))
+        return false;
 
     // Parse optional fields that parseModelInfo doesn't cover
     if(modelJson.contains("mode"))

@@ -38,7 +38,7 @@ ModelDownloader::ModelDownloader(std::shared_ptr<IFileVerifier> fileVerifier) : 
     spdlog::debug("Initialized cache directory at: {}", m_cacheDir.string());
 }
 
-std::future<bool> ModelDownloader::downloadModel(const std::string &downloadUrl, const std::string &filePathStr, const std::optional<std::string> &fileHash, const std::optional<std::string> &minVersion, const std::optional<std::string> &maxVersion)
+std::future<bool> ModelDownloader::downloadModel(const std::string &downloadUrl, const std::string &filePathStr, const std::optional<std::string> &fileHash)
 {
     // Delegate to downloadModelWithProgress with no callback or tracking name
     return downloadModelWithProgress(downloadUrl, filePathStr, fileHash, nullptr, "", "");
