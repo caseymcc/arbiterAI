@@ -147,6 +147,7 @@ find_package(httplib CONFIG REQUIRED)
 set(arbiterai_src
     ./src/arbiterAI/arbiterAI.h
     ./src/arbiterAI/arbiterAI.cpp
+    ./src/arbiterAI/imageParts.cpp
     ./src/arbiterAI/base64.h
     ./src/arbiterAI/base64.cpp
     ./src/arbiterAI/chatClient.h
@@ -408,6 +409,7 @@ endif()
         tests/autoUpdateTests.cpp
         tests/processEndTests.cpp
         tests/contentPartsTests.cpp
+        tests/imagePartsTests.cpp
         tests/chatRequestTests.cpp
         src/server/drainController.cpp
         src/server/chatRequest.cpp

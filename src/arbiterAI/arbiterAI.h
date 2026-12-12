@@ -12,6 +12,7 @@
 #ifndef _arbiterAI_arbiterAI_h_
 #define _arbiterAI_arbiterAI_h_
 
+#include <cstdint>
 #include <string>
 #include <memory>
 #include <vector>
@@ -302,8 +303,11 @@ inline std::string contentToString(const nlohmann::json &contentJson)
     return {};
 }
 
-/// Maximum decoded size accepted for a single inline image.
+/// Maximum encoded image file bytes after base64 decoding (not bitmap bytes).
 constexpr size_t kMaxImagePartBytes=20*1024*1024;
+constexpr size_t kMaxImageParts=32;
+constexpr uint32_t kMaxImageSide=8192;
+constexpr uint64_t kMaxImagePixels=uint64_t(kMaxImageSide)*kMaxImageSide;
 
 /// Parse an OpenAI `content` array into typed parts.
 /// Handles both content-part spellings for images:
@@ -460,6 +464,14 @@ inline bool hasImageContent(const std::vector<Message> &messages)
     }
     return false;
 }
+
+/// Validate local image input across the complete request, including history.
+/// Checks encoded PNG/JPEG headers only; success does not guarantee bitmap decoding.
+/// On failure, error identifies images by their 1-based order across all messages.
+/// ErrorCode-only facade callers can call this directly for the detailed diagnostic.
+/// Text-only input succeeds even without llama support; image metadata validation
+/// requires a build with ARBITERAI_ENABLE_LLAMA.
+bool checkImageParts(const std::vector<Message> &messages, std::string &error);
 
 inline void to_json(nlohmann::json &j, const Message &m)
 {
