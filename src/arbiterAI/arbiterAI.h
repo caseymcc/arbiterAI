@@ -469,6 +469,8 @@ inline bool hasImageContent(const std::vector<Message> &messages)
 /// Checks encoded PNG/JPEG headers only; success does not guarantee bitmap decoding.
 /// On failure, error identifies images by their 1-based order across all messages.
 /// ErrorCode-only facade callers can call this directly for the detailed diagnostic.
+/// Local llama completion APIs return InvalidRequest on failure, including for
+/// hand-built parts and ChatClient history; cloud requests are not validated here.
 /// Text-only input succeeds even without llama support; image metadata validation
 /// requires a build with ARBITERAI_ENABLE_LLAMA.
 bool checkImageParts(const std::vector<Message> &messages, std::string &error);

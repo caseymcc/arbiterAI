@@ -73,14 +73,21 @@ ErrorCode ChatClient::completion(const CompletionRequest& request, CompletionRes
 {
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    // Images only go to a model whose config lists "image" in input_modalities
-    if (hasImageContent(request.messages) && !m_modelInfo.supportsImageInput())
+    // Validate the complete local conversation before a cache or provider sees it.
+    CompletionRequest fullRequest = buildRequest(request);
+    std::string imageError;
+    if(m_modelInfo.provider=="llama" && !checkImageParts(fullRequest.messages, imageError))
     {
         return ErrorCode::InvalidRequest;
     }
 
-    // Build the full request with session context
-    CompletionRequest fullRequest = buildRequest(request);
+    // Local history must obey the model's input modalities too.
+    const std::vector<Message> &imageMessages=m_modelInfo.provider=="llama"
+        ?fullRequest.messages:request.messages;
+    if (hasImageContent(imageMessages) && !m_modelInfo.supportsImageInput())
+    {
+        return ErrorCode::InvalidRequest;
+    }
 
     // Check cache first if enabled
     if (m_cache)
@@ -140,14 +147,19 @@ ErrorCode ChatClient::streamingCompletion(const CompletionRequest& request, Stre
 {
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    // Images only go to a model whose config lists "image" in input_modalities
-    if (hasImageContent(request.messages) && !m_modelInfo.supportsImageInput())
+    CompletionRequest fullRequest = buildRequest(request);
+    std::string imageError;
+    if(m_modelInfo.provider=="llama" && !checkImageParts(fullRequest.messages, imageError))
     {
         return ErrorCode::InvalidRequest;
     }
 
-    // Build the full request with session context
-    CompletionRequest fullRequest = buildRequest(request);
+    const std::vector<Message> &imageMessages=m_modelInfo.provider=="llama"
+        ?fullRequest.messages:request.messages;
+    if (hasImageContent(imageMessages) && !m_modelInfo.supportsImageInput())
+    {
+        return ErrorCode::InvalidRequest;
+    }
 
     // Accumulate the full response for history
     std::string fullResponse;

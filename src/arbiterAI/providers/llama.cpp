@@ -259,10 +259,33 @@ Llama::~Llama()
 {
 }
 
+std::string Llama::lastErrorDetail() const
+{
+    std::lock_guard<std::mutex> lock(m_errorMutex);
+    return m_lastErrorDetail;
+}
+
+void Llama::setLastErrorDetail(std::string detail)
+{
+    std::lock_guard<std::mutex> lock(m_errorMutex);
+    m_lastErrorDetail=std::move(detail);
+}
+
+bool Llama::validateImageParts(const std::vector<Message> &messages)
+{
+    std::string detail;
+    bool valid=checkImageParts(messages, detail);
+    setLastErrorDetail(std::move(detail));
+    return valid;
+}
+
 ErrorCode Llama::completion(const CompletionRequest &request,
     const ModelInfo &model,
     CompletionResponse &response)
 {
+    if(!validateImageParts(request.messages))
+        return ErrorCode::InvalidRequest;
+
     ModelRuntime &runtime=ModelRuntime::instance();
 
     // Ensure model is loaded
@@ -303,6 +326,7 @@ ErrorCode Llama::completion(const CompletionRequest &request,
 
     if(code!=ErrorCode::Success)
     {
+        setLastErrorDetail(call.lastErrorDetail());
         spdlog::error("[llama] inference failed for model '{}' after {:.1f}ms (error={})",
             request.model, totalTimeMs, static_cast<int>(code));
         return code;
@@ -349,6 +373,9 @@ ErrorCode Llama::completion(const CompletionRequest &request,
 ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     std::function<void(const std::string &)> callback)
 {
+    if(!validateImageParts(request.messages))
+        return ErrorCode::InvalidRequest;
+
     ModelRuntime &runtime=ModelRuntime::instance();
 
     ErrorCode loadResult=runtime.loadModel(request.model);
@@ -390,6 +417,7 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
 
     if(code!=ErrorCode::Success)
     {
+        setLastErrorDetail(call.lastErrorDetail());
         spdlog::error("[llama] streaming inference failed for model '{}' after {:.1f}ms (error={})",
             request.model, totalTimeMs, static_cast<int>(code));
         return code;
@@ -848,7 +876,7 @@ ErrorCode Llama::renderPrompt(const CompletionRequest &originalRequest, const Mo
         std::shared_ptr<ChatFormat> format=ModelRuntime::instance().getChatFormat(request.model);
         if(!format)
         {
-            m_lastErrorDetail="the model has no chat template loaded";
+            setLastErrorDetail("the model has no chat template loaded");
             return ErrorCode::ModelNotLoaded;
         }
 
@@ -859,7 +887,7 @@ ErrorCode Llama::renderPrompt(const CompletionRequest &originalRequest, const Mo
         std::string fieldError;
         if(!toolChoiceOf(request, inputs.toolChoice, fieldError)||!jsonSchemaOf(request, inputs.jsonSchema, fieldError))
         {
-            m_lastErrorDetail=fieldError;
+            setLastErrorDetail(fieldError);
             return ErrorCode::InvalidRequest;
         }
         inputs.stop=request.stop.value_or(std::vector<std::string>());
@@ -879,7 +907,7 @@ ErrorCode Llama::renderPrompt(const CompletionRequest &originalRequest, const Mo
         }
         if(!started)
         {
-            m_lastErrorDetail=error;
+            setLastErrorDetail(error);
             return ErrorCode::InvalidRequest;
         }
         formattedPrompt=started->prompt();
@@ -917,7 +945,7 @@ ErrorCode Llama::tokenizePrompt(llama_model *model,
         if(nTokens<0)
         {
             spdlog::error("Failed to tokenize prompt");
-            m_lastErrorDetail="failed to tokenize the formatted prompt";
+            setLastErrorDetail("failed to tokenize the formatted prompt");
             return ErrorCode::GenerationError;
         }
     }
@@ -1008,10 +1036,13 @@ ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmd
     MultimodalPrompt &prompt, std::string &formattedPrompt,
     std::shared_ptr<ChatSession> *session)
 {
+    if(!validateImageParts(request.messages))
+        return ErrorCode::InvalidRequest;
+
     (void)model;
     if(!mtmdCtx)
     {
-        m_lastErrorDetail="model '"+modelInfo.model+"' has no projector (mmproj) loaded, so it cannot read images";
+        setLastErrorDetail("model '"+modelInfo.model+"' has no projector (mmproj) loaded, so it cannot read images");
         return ErrorCode::InvalidRequest;
     }
 
@@ -1083,8 +1114,8 @@ ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmd
             if(decoded.bitmap)
                 mtmd_bitmap_free(decoded.bitmap);
             freeBitmaps();
-            m_lastErrorDetail="could not decode an image ("+image->mimeType+", "
-                +std::to_string(image->imageData.size())+" bytes): send a PNG or JPEG";
+            setLastErrorDetail("could not decode an image ("+image->mimeType+", "
+                +std::to_string(image->imageData.size())+" bytes): send a PNG or JPEG");
             return ErrorCode::InvalidRequest;
         }
         bitmaps.push_back(decoded.bitmap);
@@ -1104,10 +1135,10 @@ ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmd
     if(tokenized!=0)
     {
         mtmd_input_chunks_free(chunks);
-        m_lastErrorDetail=tokenized==1
+        setLastErrorDetail(tokenized==1
             ?"the prompt's image markers do not match its "+std::to_string(images.size())+" images"
-            :"the projector could not preprocess an image";
-        spdlog::error("[llama] mtmd_tokenize failed (result={}): {}", tokenized, m_lastErrorDetail);
+            :"the projector could not preprocess an image");
+        spdlog::error("[llama] mtmd_tokenize failed (result={}): {}", tokenized, lastErrorDetail());
         return tokenized==1?ErrorCode::GenerationError:ErrorCode::InvalidRequest;
     }
 
@@ -1178,8 +1209,12 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     std::vector<float> loraScales;
     if(request.lora.has_value())
     {
-        if(!resolveLoraScales(loras, request.lora.value(), loraScales, m_lastErrorDetail))
+        std::string detail;
+        if(!resolveLoraScales(loras, request.lora.value(), loraScales, detail))
+        {
+            setLastErrorDetail(detail);
             return ErrorCode::InvalidRequest;
+        }
     }
     else
     {
@@ -1191,7 +1226,7 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
         ModelRuntime::instance().getActiveOptions(request.model), session, reasoningBudget);
     if(!sampler->valid())
     {
-        m_lastErrorDetail=sampler->error();
+        setLastErrorDetail(sampler->error());
         return ErrorCode::InvalidRequest;
     }
 
@@ -1289,7 +1324,7 @@ ErrorCode Llama::runInferenceWithTokens(SlotEngine &engine,
     m_lastDraftAcceptedTokens=generation->acceptedTokens;
     if(code!=ErrorCode::Success)
     {
-        m_lastErrorDetail=generation->errorDetail;
+        setLastErrorDetail(generation->errorDetail);
         return code;
     }
 
@@ -1302,6 +1337,9 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     std::function<void(const std::string &)> callback,
     std::function<void()> waitCallback)
 {
+    if(!validateImageParts(request.messages))
+        return ErrorCode::InvalidRequest;
+
     ModelRuntime &runtime=ModelRuntime::instance();
 
     ErrorCode loadResult=runtime.loadModel(request.model);
@@ -1339,6 +1377,7 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
         :call.tokenizePrompt(engine->model(), request, *modelInfo, reasoningBudget, tokensList, formattedPrompt, &session);
     if(tokenizeResult!=ErrorCode::Success)
     {
+        setLastErrorDetail(call.lastErrorDetail());
         return tokenizeResult;
     }
     const std::vector<int32_t> &tokens=multimodal.valid()?multimodal.textTokens():tokensList;
@@ -1360,6 +1399,7 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
 
     if(code!=ErrorCode::Success)
     {
+        setLastErrorDetail(call.lastErrorDetail());
         spdlog::error("[llama] streaming inference failed for model '{}' after {:.1f}ms (error={})",
             request.model, totalTimeMs, static_cast<int>(code));
         return code;

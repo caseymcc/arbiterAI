@@ -7,6 +7,7 @@
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/providers/llama.h"
+#include "imageHeaderFixtures.h"
 
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/ringbuffer_sink.h>
@@ -26,6 +27,69 @@
 
 namespace arbiterAI
 {
+
+namespace
+{
+
+CompletionRequest invalidImageRequest()
+{
+    CompletionRequest request;
+    request.model="image-validation-unregistered-model";
+    request.messages={imageFixtures::message({imageFixtures::png(8193, 1)})};
+    return request;
+}
+
+const char *kSideLimitDetail="Image #1 dimensions 8193×1 exceed the 8192 pixel limit per side";
+
+} // namespace
+
+TEST(LlamaImageValidation, CompletionRejectsBeforeLoading)
+{
+    Llama provider;
+    CompletionResponse response;
+    EXPECT_EQ(provider.completion(invalidImageRequest(), ModelInfo{}, response), ErrorCode::InvalidRequest);
+    EXPECT_EQ(provider.lastErrorDetail(), kSideLimitDetail);
+}
+
+TEST(LlamaImageValidation, StreamingRejectsBeforeLoading)
+{
+    Llama provider;
+    int callbacks=0;
+    EXPECT_EQ(provider.streamingCompletion(invalidImageRequest(),
+        [&callbacks](const std::string &) { ++callbacks; }), ErrorCode::InvalidRequest);
+    EXPECT_EQ(provider.lastErrorDetail(), kSideLimitDetail);
+    EXPECT_EQ(callbacks, 0);
+}
+
+TEST(LlamaImageValidation, StreamingWithWaitRejectsBeforeLoading)
+{
+    Llama provider;
+    int callbacks=0;
+    int waits=0;
+    EXPECT_EQ(provider.streamingCompletion(invalidImageRequest(),
+        [&callbacks](const std::string &) { ++callbacks; }, [&waits]() { ++waits; }), ErrorCode::InvalidRequest);
+    EXPECT_EQ(provider.lastErrorDetail(), kSideLimitDetail);
+    EXPECT_EQ(callbacks, 0);
+    EXPECT_EQ(waits, 0);
+}
+
+TEST(LlamaImageValidation, TokenizerRejectsBeforeLookingForAProjector)
+{
+    CompletionRequest request=invalidImageRequest();
+    std::string detail;
+    ASSERT_FALSE(checkImageParts(request.messages, detail));
+    ASSERT_EQ(detail, kSideLimitDetail);
+
+    Llama provider;
+    ModelInfo info;
+    MultimodalPrompt prompt;
+    std::string formattedPrompt;
+    EXPECT_EQ(provider.tokenizeMultimodalPrompt(nullptr, nullptr, request, info, std::nullopt,
+        prompt, formattedPrompt), ErrorCode::InvalidRequest);
+    EXPECT_EQ(provider.lastErrorDetail(), detail);
+    EXPECT_TRUE(formattedPrompt.empty());
+    EXPECT_FALSE(prompt.valid());
+}
 
 // The real-model tests take their GGUFs from environment variables and skip
 // when one is unset or its file is missing:
