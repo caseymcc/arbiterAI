@@ -370,6 +370,7 @@ enum class DownloadStatus {
 | `inputModalities` | `std::vector<std::string>` | empty | Accepted input types (`"text"`, `"image"`); empty = text only. `supportsImageInput()` tests for `"image"` |
 | `configVersion` | `std::string` | `"1.1.0"` | Schema version |
 | `minSchemaVersion` | `std::string` | `"1.0.0"` | Minimum compatible version |
+| `minClientVersion` / `maxClientVersion` | `std::optional<std::string>` | absent | Inclusive client-version bounds from `compatibility.min_client_version` / `max_client_version` |
 | `ranking` | `int` | `50` | Priority ranking (0-100) |
 | `apiBase` | `std::optional<std::string>` | | Custom API endpoint |
 | `filePath` | `std::optional<std::string>` | | Local model file path |
@@ -382,6 +383,67 @@ enum class DownloadStatus {
 | `pricing` | `Pricing` | | Token costs |
 | `inputModalities` | `std::vector<std::string>` | empty (text) | `input_modalities`; `supportsImageInput()` when it has `"image"` |
 | `variants[].mmproj` | `std::optional<VariantDownload>` | | The variant's projector (`mmproj`), with `mmprojFileSizeMb`; `getDownloadFiles()` lists it after the model's files (`getAllFiles()`) |
+
+#### Catalog compatibility (upcoming 0.1.18)
+
+JSON model entries may declare an inclusive client-version range:
+
+```json
+{
+  "model": "example",
+  "provider": "mock",
+  "compatibility": {
+    "min_client_version": "0.1.18",
+    "max_client_version": "0.2.10"
+  }
+}
+```
+
+Either bound may be omitted for an unbounded side. An absent `compatibility` object permits the entry.
+Bounds must be strings matching `^\d+\.\d+\.\d+$`; `v0.1.18`, `0.1` and suffixes are invalid.
+Components compare numerically without fixed-width integer overflow. This schema correction keeps
+`MODEL_CONFIG_SCHEMA_VERSION` at 1.2.0; it does not add schema-version gating.
+
+`loadModelFile`, `addModelFromJson` and `updateModelFromJson` validate each entry, parse it, and check
+compatibility before any merge, registration or persistence. File loading skips each incompatible entry
+with one warning and continues, so a rejected later override cannot change an earlier model or provider.
+Malformed bounds fail validation for that entry and do not stop later valid entries. JSON add/update
+returns false with a model/range/client error before changing state or writing a file.
+The REST handlers return HTTP 400; multi-model POST rolls back earlier additions and persisted files,
+while PUT keeps its existing partial-batch updates.
+
+`loadInjectedConfigs()` uses the JSON add gate. On a downgrade, an incompatible persisted entry stays on
+disk unchanged, is not registered, and logs `Failed to restore injected config` with the compatibility
+reason. A compatible upgrade can restore it from that same file. Accepted overrides containing
+`compatibility` replace both stored optionals (an omitted side is cleared); overrides without the object
+preserve them. `modelInfoToJson`, persisted JSON and `GET /api/models/config/:name` expose the applicable
+range. `parseModelInfo` remains a parser; programmatic `addModel(ModelInfo)` does not apply this JSON policy.
+`ModelDownloader` downloads and verifies files; it does not enforce client versions.
+
+Both release and development builds use the numeric `ARBITERAI_VERSION_STRING` generated from CMake's
+`PROJECT_VERSION`, currently 0.1.17. Development builds do not assume next-patch capabilities: an entry
+requiring 0.1.18 stays excluded until the declared project version advances. Build identity, commit
+counts, llama.cpp build numbers and `getVersion().toString()` suffixes are unrelated to this comparison.
+Initialization announces the compared version once before catalog loading. For example, with the
+declared version still 0.1.17:
+
+```text
+Config compatibility: client version 0.1.17
+Skipping model 'example': required client version range [0.1.18, 0.2.10], client version 0.1.17 (file /configs/models/example.json)
+```
+
+JSON rejection has the same reason without the file wrapper. Unbounded sides are printed explicitly,
+such as `[0.1.18, unbounded]` or `[unbounded, 0.1.16]`.
+
+Tests select versions explicitly with `ModelManager::setClientVersion` for the current instance, or
+`setDefaultClientVersion` for new instances across `reset()`. Restore the static default with
+`std::nullopt` in teardown to return to the generated production version, and use isolated local fixtures
+with config sync off.
+
+Enforcement ships in the upcoming 0.1.18 release, not 0.1.17. Servers through 0.1.17 ignore these ranges
+and still require entries safe for their behavior. Publish new gated config only after its reader code
+and this enforcement are on main, respecting the declared-version development policy above. A new
+compatibility block cannot protect older released servers.
 
 **`DownloadMetadata`:**
 

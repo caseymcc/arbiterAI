@@ -174,3 +174,88 @@ test: `ModelConfigHandlerTest.PostRollsBackEarlierAdditionsWhilePutKeepsEarlierU
 - `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelManager*:ModelConfig*:ModelDownloaderTest.*:ModelConfigHandlerTest.*'`: 67 tests from 8 suites passed (0 failed) after restoration. A previous fixed-source focused run also passed all 67.
 - `git diff --check --ignore-submodules`: passed. `routes.cpp` has no final diff; existing handler status, POST rollback and PUT partial-batch behavior remain unchanged.
 - Full test binary and debug/release default checks remain scheduled for step 3, along with shipping/development policy documentation. No public catalog submodule or product-version changes were made.
+
+
+## Step 3: shipping policy and final validation
+
+2026-12-12, starting commit `72dbaf1`. Both this checkout and `origin/main:CMakeLists.txt:33` still
+declare `project(arbiterAI VERSION 0.1.17 ...)`; the upcoming enforcement release is documented as
+0.1.18. No product version, build identity or catalog submodule was changed. The docs explicitly warn
+that released servers through 0.1.17 ignore the bounds, and development builds compare the declared
+project version without assuming next-patch capabilities.
+
+No tests were added or changed in step 3. All 17 retained tests added/changed in steps 1 and 2 have
+individual assertion-failure and owning-suite evidence above, including the schema metadata test's
+old-schema failure. The default-version test below is the same already-falsified test.
+
+- `mm run --lock build -- ./build.sh`: passed (incremental Debug build).
+- `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelManager*:ModelConfig*:ModelDownloaderTest.*:ModelConfigHandlerTest.*'`:
+  all 67 tests from 8 suites passed; log `$MM_TASK_DIR/step3-focused.log`.
+- `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelManagerCompatibilityTest.ProductionDefaultUsesDeclaredProjectVersionAndLogsOnce'`:
+  passed alone in Debug; log `$MM_TASK_DIR/step3-default-debug.log`.
+- `mm run --lock build -- python3 "$MM_TASK_DIR/check-release-compatibility.py"`: passed. This focused
+  Release check recompiles the actual `modelManager.cpp`, its existing `modelManagerTests.cpp` fixture,
+  `configTestSupport.cpp` and `main.cpp` with CMake's Release flags `-O3 -DNDEBUG`. It reuses the configured
+  generated version header and unrelated Debug objects/dependencies, explicitly linking the Release
+  ModelManager object before the archive so the Debug policy implementation is not extracted. This is
+  a Release-compiled policy check, not a full Release product build; it avoids rebuilding unrelated
+  engines/dashboard. Only the existing executable-stack linker warning was emitted.
+- `"$MM_TASK_DIR/release-compatibility/arbiterai_tests" --gtest_filter='ModelManagerCompatibilityTest.ProductionDefaultUsesDeclaredProjectVersionAndLogsOnce'`:
+  passed; log `$MM_TASK_DIR/step3-default-release.log`. Both modes log `Config compatibility: client version
+  0.1.17` once before catalog loading, accept the exact 0.1.17 range and exclude a 0.1.18 minimum.
+
+CPU builds/tests require no managed lock under the active project skill; `mm run --lock build` reports
+that `build` is unmanaged on this host. No GPU/inference was used. The full-suite outcome is recorded
+below. There is no UI/rendered product change requiring before/after pictures.
+
+### Replay the focused Release compilation
+
+After `./build.sh`, save this as `$MM_TASK_DIR/check-release-compatibility.py` and run the command above:
+
+```python
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+
+root = Path('/app')
+build = root / 'build/linux_x64_debug'
+out = Path(os.environ['MM_TASK_DIR']) / 'release-compatibility'
+out.mkdir(exist_ok=True)
+entries = json.loads((build / 'compile_commands.json').read_text())
+objects = {}
+# Recompile the policy and its real test fixture with CMake's Release flags.
+for suffix in ('/modelManager.cpp', '/modelManagerTests.cpp', '/configTestSupport.cpp', '/main.cpp'):
+    entry = next(e for e in entries if e['file'].endswith(suffix))
+    args = shlex.split(entry['command'])
+    args.remove('-g')
+    args[1:1] = ['-O3', '-DNDEBUG']
+    output = out / (Path(entry['file']).stem + '.o')
+    args[args.index('-o') + 1] = str(output)
+    subprocess.run(args, cwd=build, check=True)
+    objects[entry['output']] = str(output)
+# Reuse unrelated objects and dependencies; do not build engines/dashboard twice.
+command = subprocess.check_output(
+    ['ninja', '-C', str(build), '-t', 'commands', 'arbiterai_tests'], text=True).splitlines()[-1]
+args = shlex.split(command)
+assert args[:2] == [':', '&&'] and args[-2:] == ['&&', ':']
+args = args[2:-2]
+args.remove('-g')
+args[1:1] = ['-O3', '-DNDEBUG']
+args = [objects.get(arg, arg) for arg in args]
+# An explicit policy object before libarbiterai.a prevents extracting its Debug copy.
+args.insert(args.index('libarbiterai.a'), objects['CMakeFiles/arbiterai.dir/src/arbiterAI/modelManager.cpp.o'])
+executable = out / 'arbiterai_tests'
+args[args.index('-o') + 1] = str(executable)
+subprocess.run(args, cwd=build, check=True)
+subprocess.run([str(executable), '--gtest_filter=ModelManagerCompatibilityTest.ProductionDefaultUsesDeclaredProjectVersionAndLogsOnce'], cwd=root, check=True)
+```
+
+### Final whole-binary outcome
+
+- `./build/linux_x64_debug/arbiterai_tests`: exit 0; 872 tests from 120 suites ran in 71.917 seconds,
+  736 passed, 136 skipped, zero failures. Skips include unavailable GPU/model fixtures and remote-server
+  integration tests. Log: `$MM_TASK_DIR/step3-full.log`. No external server or model inference was launched.
+- `git diff --check --ignore-submodules`: passed before committing the documentation and this evidence.
+  No new or changed tests require additional falsification in this documentation-only step.

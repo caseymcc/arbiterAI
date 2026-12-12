@@ -5,9 +5,55 @@ added, renamed or removed (with their defaults), the llama.cpp build the version
 existing config. Agents update the default configs in `arbiterAI_config` from this file.
 
 A config that uses a field added here sets `compatibility.min_client_version` to the version that first reads
-it: older servers ignore fields they don't know.
+it. Range enforcement starts in the upcoming 0.1.18 release; servers through 0.1.17 ignore these bounds and
+may ignore unknown fields or apply incomplete behavior. Config entries served to those servers must remain
+safe for them; adding a bound cannot protect an already shipped reader.
 
 ---
+
+## 0.1.18 (upcoming): enforce model catalog client-version ranges
+
+JSON catalog entries now use `compatibility.min_client_version` and `compatibility.max_client_version`
+to decide whether they may enter ModelManager. Both bounds are inclusive. Each is an optional string of
+three numeric components (`^\d+\.\d+\.\d+$`); an absent side is unbounded, and an absent compatibility
+object permits the entry. Components compare numerically, so `0.1.10` is later than `0.1.9`.
+The schema property definitions now match these snake_case names; `MODEL_CONFIG_SCHEMA_VERSION` remains
+1.2.0. Strings such as `v0.1.17` or `0.1` are invalid.
+
+Each JSON entry is validated and parsed before checking its range, before merging or registering it:
+
+- A file entry outside the range is skipped with one warning; later entries still load. A skipped override
+  cannot change an earlier model, including its provider or optional fields.
+- JSON add/update refuses the entry before changing the catalog or writing an injected file.
+  `POST` and `PUT /api/models/config` return HTTP 400 with the reason. A failed multi-model POST rolls
+  back earlier additions and their files; PUT retains its existing partial-batch behavior.
+- Restoring an injected entry after a downgrade applies the same check. An incompatible entry is not
+  registered, its file stays unchanged, and a later compatible upgrade can restore it.
+- An accepted override with a `compatibility` object replaces both stored bounds, clearing any omitted
+  side. Without that object it preserves the stored bounds. Serialization, persisted files and
+  `GET /api/models/config/:name` retain the applicable range.
+
+For example, a development build whose declared project version is still 0.1.17 logs:
+
+```text
+Config compatibility: client version 0.1.17
+Skipping model 'future': required client version range [0.1.18, unbounded], client version 0.1.17 (file /configs/models/future.json)
+```
+
+JSON rejection uses the same `model 'future': required client version range ...` reason. Injected
+restore logs `Failed to restore injected config` with that reason. A maximum-only range is printed as
+`[unbounded, 0.1.16]`. Malformed bounds fail schema validation instead.
+
+**Development policy:** release and development builds both compare the numeric `ARBITERAI_VERSION_STRING`
+generated from CMake's `PROJECT_VERSION` (currently 0.1.17). Development builds do not claim the next
+patch's capabilities: entries requiring 0.1.18 remain excluded until the declared project version advances.
+Commit counts, build identity, llama.cpp build numbers and `getVersion().toString()` suffixes do not
+participate. This fix does not change the reported product version or release workflow.
+
+Publish new gated config only after the code that reads its fields and enforces the range is on main.
+Choose the minimum for the declared version that supports those fields, accounting for the development
+policy above. Continue supplying safe entries to servers through 0.1.17; their missing enforcement cannot
+be repaired by publishing a new compatibility block.
 
 ## 0.1.17: llama.cpp b9204 → b12977, runtime options from one registry, sampling, chat templates, vision, LoRA adapters, speculative decoding
 
@@ -22,6 +68,8 @@ verified) and a download `url` may be empty (the file is provided locally), as t
 ### Config fields added
 
 Every field is read first by 0.1.17; a config that uses one sets `compatibility.min_client_version: "0.1.17"`.
+That annotation is enforced only by readers shipping the 0.1.18 fix above; 0.1.17 and earlier do not skip
+entries based on it.
 
 | field | default | what it does |
 |-------|---------|--------------|
@@ -210,15 +258,19 @@ through its template.
 ### How to update a config
 
 Nothing is required for the upgrade. For this version's fields:
+
+- The bounds below describe capability requirements; they do not protect servers through 0.1.17.
+  Keep entries consumed by those servers safe for their actual behavior.
 - A config that uses a new field sets `compatibility.min_client_version: "0.1.17"`, and may set
   `schema_version: "1.2.0"`.
 - Remove any `runtime_options` key not listed above: the schema now refuses the whole model entry for it.
 - For a large MoE on a GPU too small for it, set `n_cpu_moe` (or `cpu_moe`) rather than raising `min_vram_mb`:
   the fit check counts the weights they keep off the GPU.
 - `api_format: harmony` can be dropped from gpt-oss entries (the template gives the same reasoning and tool
-  calls); such an entry sets `compatibility.min_client_version: "0.1.17"`, because older servers need the
-  override. Use `api_format: think_tags` or `runtime_options.chat_template` only for a model whose template is
-  wrong.
+  calls) for readers that support the template path; such an entry sets
+  `compatibility.min_client_version: "0.1.17"`. Older servers still need the override and do not enforce that
+  bound, so retain a safe config for them. Use `api_format: think_tags` or `runtime_options.chat_template`
+  only for a model whose template is wrong.
 - A vision model sets `input_modalities: ["text", "image"]`, an `mmproj` on each variant (with its
   `file_size_mb`, which the fit check adds to `min_vram_mb`), and `compatibility.min_client_version: "0.1.17"`:
   an older server would load it text-only and answer image requests from the text alone. Set `image_min_tokens`
