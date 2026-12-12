@@ -284,130 +284,56 @@ bool StorageManager::deleteModelFile(const std::string &modelName, const std::st
 
     freedBytes=0;
 
-    if(variant.empty())
+    // Check every targeted variant before removing any files.
+    bool found=false;
+    for(const ModelFileEntry &entry:m_entries)
     {
-        // Delete all variants of this model
-        std::vector<size_t> toRemove;
-
-        for(size_t i=0; i<m_entries.size(); ++i)
+        if(entry.modelName!=modelName||(!variant.empty()&&entry.variant!=variant))
+            continue;
+        found=true;
+        if(entry.hotReady||entry.isProtected)
         {
-            if(m_entries[i].modelName==modelName)
-            {
-                if(m_entries[i].hotReady||m_entries[i].isProtected)
-                {
-                    spdlog::warn("StorageManager: cannot delete {} variant {} — guarded (hotReady={}, protected={})",
-                        modelName, m_entries[i].variant, m_entries[i].hotReady, m_entries[i].isProtected);
-                    return false;
-                }
-                toRemove.push_back(i);
-            }
-        }
-
-        if(toRemove.empty())
-        {
+            spdlog::warn("StorageManager: cannot delete {} variant {} — guarded (hotReady={}, protected={})",
+                modelName, entry.variant, entry.hotReady, entry.isProtected);
             return false;
         }
-
-        // Delete files and remove entries (in reverse order to preserve indices)
-        for(auto it=toRemove.rbegin(); it!=toRemove.rend(); ++it)
-        {
-            ModelFileEntry &entry=m_entries[*it];
-
-            // Delete primary file
-            std::filesystem::path filePath=m_modelsDir/entry.filename;
-
-            std::error_code ec;
-            if(std::filesystem::exists(filePath, ec))
-            {
-                std::filesystem::remove(filePath, ec);
-                if(ec)
-                {
-                    spdlog::error("StorageManager: failed to delete file {}: {}", filePath.string(), ec.message());
-                    return false;
-                }
-            }
-
-            // Delete additional shard files, keeping those another entry shares (LoRA adapters)
-            for(const std::string &extraFile:entry.additionalFiles)
-            {
-                if(listedByAnother(extraFile, entry))
-                    continue;
-                std::filesystem::path extraPath=m_modelsDir/extraFile;
-                if(std::filesystem::exists(extraPath, ec))
-                {
-                    std::filesystem::remove(extraPath, ec);
-                    if(ec)
-                    {
-                        spdlog::warn("StorageManager: failed to delete shard {}: {}", extraPath.string(), ec.message());
-                    }
-                }
-            }
-
-            freedBytes+=entry.fileSizeBytes;
-            spdlog::info("StorageManager: deleted {} variant {} ({})",
-                entry.modelName, entry.variant, formatBytes(entry.fileSizeBytes));
-            m_entries.erase(m_entries.begin()+static_cast<ptrdiff_t>(*it));
-        }
     }
-    else
+    if(!found)
+        return false;
+
+    bool removedEntry=false;
+    bool success=true;
+    for(auto it=m_entries.begin(); it!=m_entries.end();)
     {
-        // Delete a specific variant
-        for(auto it=m_entries.begin(); it!=m_entries.end(); ++it)
+        if(it->modelName!=modelName||(!variant.empty()&&it->variant!=variant))
         {
-            if(it->modelName==modelName&&it->variant==variant)
-            {
-                if(it->hotReady||it->isProtected)
-                {
-                    spdlog::warn("StorageManager: cannot delete {} variant {} — guarded", modelName, variant);
-                    return false;
-                }
-
-                // Delete primary file
-                std::filesystem::path filePath=m_modelsDir/it->filename;
-
-                std::error_code ec;
-                if(std::filesystem::exists(filePath, ec))
-                {
-                    std::filesystem::remove(filePath, ec);
-                    if(ec)
-                    {
-                        spdlog::error("StorageManager: failed to delete file {}: {}", filePath.string(), ec.message());
-                        return false;
-                    }
-                }
-
-                // Delete additional shard files, keeping those another entry shares (LoRA adapters)
-                for(const std::string &extraFile:it->additionalFiles)
-                {
-                    if(listedByAnother(extraFile, *it))
-                        continue;
-                    std::filesystem::path extraPath=m_modelsDir/extraFile;
-                    if(std::filesystem::exists(extraPath, ec))
-                    {
-                        std::filesystem::remove(extraPath, ec);
-                        if(ec)
-                        {
-                            spdlog::warn("StorageManager: failed to delete shard {}: {}", extraPath.string(), ec.message());
-                        }
-                    }
-                }
-
-                freedBytes=it->fileSizeBytes;
-                spdlog::info("StorageManager: deleted {} variant {} ({})",
-                    modelName, variant, formatBytes(it->fileSizeBytes));
-                m_entries.erase(it);
-                break;
-            }
+            ++it;
+            continue;
         }
+
+        int64_t entryFreed=0;
+        bool filesRemoved=removeEntryFiles(*it, entryFreed);
+        freedBytes+=entryFreed;
+        if(!filesRemoved)
+        {
+            success=false;
+            ++it;
+            continue;
+        }
+
+        spdlog::info("StorageManager: deleted {} variant {} ({})",
+            it->modelName, it->variant, formatBytes(entryFreed));
+        it=m_entries.erase(it);
+        removedEntry=true;
     }
 
-    if(freedBytes>0)
+    if(removedEntry)
     {
         m_dirty=true;
         saveUsageData();
     }
 
-    return freedBytes>0;
+    return success;
 }
 
 bool StorageManager::setHotReady(const std::string &modelName, const std::string &variant, bool enabled)
@@ -667,38 +593,31 @@ int64_t StorageManager::runCleanup(const RuntimeStateMap &runtimeStates)
     }
 
     int64_t totalFreed=0;
+    bool removedEntry=false;
 
     for(const CleanupCandidate &candidate:candidates)
     {
-        // Delete the file
-        std::filesystem::path filePath=m_modelsDir/candidate.filename;
-
-        std::error_code ec;
-        if(std::filesystem::exists(filePath, ec))
-        {
-            std::filesystem::remove(filePath, ec);
-            if(ec)
+        auto it=std::find_if(m_entries.begin(), m_entries.end(),
+            [&candidate](const ModelFileEntry &entry)
             {
-                spdlog::error("StorageManager cleanup: failed to delete {}: {}", filePath.string(), ec.message());
-                continue;
-            }
-        }
+                return entry.modelName==candidate.modelName&&entry.variant==candidate.variant;
+            });
+        if(it==m_entries.end())
+            continue;
 
-        // Remove from entries
-        for(auto it=m_entries.begin(); it!=m_entries.end(); ++it)
-        {
-            if(it->modelName==candidate.modelName&&it->variant==candidate.variant)
-            {
-                totalFreed+=it->fileSizeBytes;
-                spdlog::info("StorageManager cleanup: deleted {} variant {} ({})",
-                    it->modelName, it->variant, formatBytes(it->fileSizeBytes));
-                m_entries.erase(it);
-                break;
-            }
-        }
+        int64_t entryFreed=0;
+        bool filesRemoved=removeEntryFiles(*it, entryFreed);
+        totalFreed+=entryFreed;
+        if(!filesRemoved)
+            continue;
+
+        spdlog::info("StorageManager cleanup: deleted {} variant {} ({})",
+            it->modelName, it->variant, formatBytes(entryFreed));
+        m_entries.erase(it);
+        removedEntry=true;
     }
 
-    if(totalFreed>0)
+    if(removedEntry)
     {
         m_dirty=true;
         saveUsageData();
@@ -736,16 +655,79 @@ const StorageManager::ModelFileEntry *StorageManager::findEntry(
     return nullptr;
 }
 
-bool StorageManager::listedByAnother(const std::string &filename, const ModelFileEntry &self) const
+std::vector<std::filesystem::path> StorageManager::entryFilePaths(const ModelFileEntry &entry) const
+{
+    std::vector<std::filesystem::path> paths;
+    std::unordered_set<std::filesystem::path> seen;
+    auto addPath=[&](const std::string &filename)
+    {
+        std::filesystem::path path=(m_modelsDir/filename).lexically_normal();
+        if(seen.insert(path).second)
+            paths.push_back(path);
+    };
+    addPath(entry.filename);
+    for(const std::string &filename:entry.additionalFiles)
+        addPath(filename);
+    return paths;
+}
+
+const StorageManager::ModelFileEntry *StorageManager::listedByAnother(
+    const std::filesystem::path &filePath, const ModelFileEntry &self) const
 {
     for(const ModelFileEntry &entry:m_entries)
     {
         if(&entry==&self)
             continue;
-        if(entry.filename==filename||std::find(entry.additionalFiles.begin(), entry.additionalFiles.end(), filename)!=entry.additionalFiles.end())
-            return true;
+        for(const std::filesystem::path &path:entryFilePaths(entry))
+        {
+            if(path==filePath)
+                return &entry;
+        }
     }
-    return false;
+    return nullptr;
+}
+
+bool StorageManager::removeEntryFiles(const ModelFileEntry &entry, int64_t &freedBytes)
+{
+    freedBytes=0;
+    bool success=true;
+    for(const std::filesystem::path &filePath:entryFilePaths(entry))
+    {
+        const ModelFileEntry *owner=listedByAnother(filePath, entry);
+        if(owner)
+        {
+            spdlog::info("StorageManager: keeping shared file {} — still listed by {} variant {}",
+                filePath.string(), owner->modelName, owner->variant);
+            continue;
+        }
+
+        std::error_code sizeError;
+        uintmax_t size=std::filesystem::file_size(filePath, sizeError);
+        if(sizeError==std::errc::no_such_file_or_directory)
+            continue;
+        if(sizeError)
+        {
+            spdlog::error("StorageManager: failed to stat file {}: {}",
+                filePath.string(), sizeError.message());
+            success=false;
+        }
+
+        std::error_code removeError;
+        bool removed=std::filesystem::remove(filePath, removeError);
+        if(removeError)
+        {
+            spdlog::error("StorageManager: failed to delete file {}: {}",
+                filePath.string(), removeError.message());
+            success=false;
+        }
+        else if(removed&&!sizeError)
+        {
+            freedBytes+=static_cast<int64_t>(size);
+            spdlog::info("StorageManager: removed file {} ({})",
+                filePath.string(), formatBytes(static_cast<int64_t>(size)));
+        }
+    }
+    return success;
 }
 
 void StorageManager::loadUsageData()

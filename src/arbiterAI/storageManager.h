@@ -206,8 +206,16 @@ private:
     ModelFileEntry *findEntry(const std::string &modelName, const std::string &variant);
     const ModelFileEntry *findEntry(const std::string &modelName, const std::string &variant) const;
 
-    /// Whether an entry other than self lists the file (caller holds m_mutex).
-    bool listedByAnother(const std::string &filename, const ModelFileEntry &self) const;
+    /// Distinct normalized paths listed by an entry (caller holds m_mutex).
+    std::vector<std::filesystem::path> entryFilePaths(const ModelFileEntry &entry) const;
+
+    /// Remaining owner of a normalized path, excluding self (caller holds m_mutex).
+    const ModelFileEntry *listedByAnother(const std::filesystem::path &filePath,
+        const ModelFileEntry &self) const;
+
+    /// Remove unshared files, counting only successful removals (caller holds m_mutex).
+    /// Returns false on filesystem errors so the entry can be retained for retry.
+    bool removeEntryFiles(const ModelFileEntry &entry, int64_t &freedBytes);
 
     void loadUsageData();
     void saveUsageData() const;
