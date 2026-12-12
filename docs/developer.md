@@ -836,9 +836,16 @@ ai.completion(request, response);
 
 ### Model Configuration Files
 
-Models are defined in JSON files validated against [`schemas/model_config.schema.json`](../schemas/model_config.schema.json). See [`examples/model_config_v2.json`](../examples/model_config_v2.json) for an example.
+Models are defined in JSON files validated against [`schemas/model_config.schema.json`](../schemas/model_config.schema.json). See [`examples/config/models/cloud_models.json`](../examples/config/models/cloud_models.json) for cloud provider entries and [`examples/config/models/mock_models.json`](../examples/config/models/mock_models.json) for offline test models.
 
-The schema is embedded in the library at build time. Each model entry of a config file is validated on load; an entry that does not match is skipped with a logged reason, and the rest of the file still loads. `addModelFromJson`/`updateModelFromJson` refuse an entry that does not match. The schema's `runtime_options` section must equal what the option registry generates (`runtimeOptionsSchema()` in `src/arbiterAI/runtimeOptions.cpp`); `ModelConfigSchemaTest.SchemaRuntimeOptionsMatchRegistry` fails with the expected section when they differ. Every config in `arbiterAI_config/configs/defaults/models` must validate (`ModelConfigSchemaTest.EveryDefaultConfigValidates`).
+The mock and HTTP proxy examples both initialize with `{"examples/config"}`:
+local config directories contain `models/*.json`. Build with `./build.sh` inside
+the container, then run `./build/linux_x64_debug/arbiterAI-mock --offline` from the
+repository root for deterministic echo and streaming without config sync.
+`arbiterAI-proxy` is an HTTP proxy example; see [examples/README.md](../examples/README.md)
+for its run instructions.
+
+The schema is embedded in the library at build time. Each model entry of a config file is validated on load; an entry that does not match is skipped with a logged reason, and the rest of the file still loads. `addModelFromJson`/`updateModelFromJson` refuse an entry that does not match. The schema's `runtime_options` section must equal what the option registry generates (`runtimeOptionsSchema()` in `src/arbiterAI/runtimeOptions.cpp`); `ModelConfigSchemaTest.SchemaRuntimeOptionsMatchRegistry` fails with the expected section when they differ. Every config in `arbiterAI_config/configs/defaults/models` must validate (`ModelConfigSchemaTest.EveryDefaultConfigValidates`), as must all model configs recursively under `examples/` (`ModelConfigSchemaTest.EveryExampleConfigValidates`).
 
 ### Selecting the Configuration Source
 

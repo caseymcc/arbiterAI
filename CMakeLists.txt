@@ -490,6 +490,12 @@ target_link_libraries(arbiterAI-cli
         cxxopts::cxxopts
 )
 
+add_executable(arbiterAI-mock
+    examples/mock_example.cpp
+)
+
+target_link_libraries(arbiterAI-mock PRIVATE arbiterai)
+
 add_executable(arbiterAI-proxy
     examples/proxy/main.cpp
 )

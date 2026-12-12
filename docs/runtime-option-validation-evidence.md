@@ -420,3 +420,85 @@ for CPU builds.
 The full library/dashboard runs and final HTTP/UI evidence remain scheduled for
 step 5. Step 4 (bundled examples) is next; this run changes only step 3 and its
 supporting tests and evidence.
+
+# Bundled example configuration evidence
+
+Task #1056, step 4, December 12, 2026.
+
+The mock and cloud examples now live in `examples/config/models/`, and both the
+mock executable and proxy example initialize with `{"examples/config"}`. The
+mock config retains `mock-model` and `mock-chat`, uses `model` identifiers and
+supported context/token/pricing fields, and drops the obsolete fields. The cloud
+config has one schema-shaped entry for each of OpenAI, Anthropic, DeepSeek and
+OpenRouter, with schema version `1.2.0` and no download metadata. No schema was
+loosened. A narrow `.gitignore` exception keeps these example JSON files tracked
+without changing the downloaded-model cache exclusion.
+
+CMake now builds `arbiterAI-mock` beside CLI/proxy. The example includes the
+ChatClient interface, checks completion errors and exact echo/streaming results
+for both mock models, and demonstrates history and usage statistics. It clears
+history before selecting a different echo response, since the mock provider
+uses the first echo tag in all messages. `--offline` disables config sync for
+this example process; normal initialization defaults are unchanged. Documentation
+uses directory initialization, valid schema fields and the current build/run
+paths, and labels the retained HTTP proxy as an example.
+
+## Test-first failures
+
+Both new tests were compiled against unchanged `0c0bbb6` example files and run
+individually, then together with `ModelConfigSchemaTest.*`. That six-test suite
+had exactly two failures and four passes. Raw individual/suite output is under
+`$MM_TASK_DIR/step4/before-*.log`. These were assertion failures after test
+execution, not compiler or fixture setup failures.
+
+```text
+test: ModelConfigSchemaTest.EveryExampleConfigValidates
+break: none (test first); old examples/mock_models.json lacks model keys, and examples/model_config_v2.json uses an unsupported provider
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelConfigSchemaTest.EveryExampleConfigValidates'
+failed with: expected validateConfig true, got false; mock_models.json: required property 'model' not found;
+             model_config_v2.json: /models/0/provider "meta" not found in required enum
+also failed: ExampleDirectoryLoadsMockModelsAndEcho
+```
+
+This is a repository/schema scan with no behavioral branch to disable; it
+already demonstrated rejection of the unchanged invalid fixtures. It recursively
+checks all example JSON objects with a top-level `models` array, reports full
+filenames on failure and requires at least one checked config. All four current
+model configs pass, including the unchanged `multimodal_models.json` and
+`stt_models.json`; `server_config.json` has no model array and is excluded.
+
+```text
+test: ModelConfigSchemaTest.ExampleDirectoryLoadsMockModelsAndEcho
+break: none (test first); unchanged examples have no examples/config/models directory
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelConfigSchemaTest.ExampleDirectoryLoadsMockModelsAndEcho'
+failed with: expected ai.initialize({source/examples/config}) == ErrorCode::Success (0), got error code 6
+also failed: EveryExampleConfigValidates
+```
+
+The passing smoke test explicitly disables config sync, with the runner's
+isolated empty remote-cache defaults. It discovers both mock identifiers from
+the real example directory, checks their mock provider, creates ChatClients,
+and asserts exact completion/streaming text plus the stream's final callback.
+No API keys, network access, model download or inference are needed.
+
+## Verification
+
+```sh
+./build.sh
+./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelConfigSchemaTest.*:ModelConfigEnforcementTest.*:MockProviderTest.*'
+./build/linux_x64_debug/arbiterAI-mock --offline
+```
+
+The normal build passed, including the new mock executable, existing proxy,
+CLI/server and native dashboard tests. All 36 targeted tests passed with no
+skips. The executable printed `mock-model assistant: 4` and
+`mock-chat assistant: 4`, streamed `one, two, three, four, five` for each, and
+exited 0 with `All mock examples completed successfully!`. Logs are saved under
+`$MM_TASK_DIR/step4/{targeted,mock-example}.log`.
+CPU builds and mock-only tests require no hardware lock on this host under the
+project-specific master-mind skill. No server process was started. The known
+submodule Git-path setup issue #1067 remains unchanged; diff/status checks use
+`--ignore-submodules=all`.
+
+The ConfigPanel state fix, matching UI captures/review, complete library/native
+dashboard suites and bounded HTTP 400-plus-followup check remain in step 5.

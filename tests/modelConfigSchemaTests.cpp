@@ -1,4 +1,5 @@
 #include "configTestSupport.h"
+#include "arbiterAI/chatClient.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/runtimeOptions.h"
 #include <gtest/gtest.h>
@@ -70,6 +71,63 @@ TEST(ModelConfigSchemaTest, EveryDefaultConfigValidates)
         ++checked;
     }
     EXPECT_GT(checked, 0);
+}
+
+TEST(ModelConfigSchemaTest, EveryExampleConfigValidates)
+{
+    std::filesystem::path examples=std::filesystem::path(ARBITERAI_SOURCE_DIR)/"examples";
+    ASSERT_TRUE(std::filesystem::is_directory(examples))<<examples;
+
+    int checked=0;
+    for(const std::filesystem::directory_entry &entry:std::filesystem::recursive_directory_iterator(examples))
+    {
+        if(!entry.is_regular_file() || entry.path().extension()!=".json")
+            continue;
+
+        SCOPED_TRACE(entry.path().string());
+        std::ifstream file(entry.path());
+        nlohmann::json config=nlohmann::json::parse(file);
+        if(!config.is_object() || !config.contains("models") || !config["models"].is_array())
+            continue;
+
+        std::string error;
+        EXPECT_TRUE(ModelManager::validateConfig(config, error))<<error;
+        ++checked;
+    }
+    EXPECT_GT(checked, 0);
+}
+
+TEST(ModelConfigSchemaTest, ExampleDirectoryLoadsMockModelsAndEcho)
+{
+    ModelManager &manager=ModelManager::instance();
+    manager.setConfigSync(false);
+    ArbiterAI ai;
+    ASSERT_EQ(ai.initialize({std::filesystem::path(ARBITERAI_SOURCE_DIR)/"examples/config"}), ErrorCode::Success);
+
+    for(const std::string &name:{"mock-model", "mock-chat"})
+    {
+        SCOPED_TRACE(name);
+        ASSERT_EQ(manager.getProvider(name), std::optional<std::string>("mock"));
+        ChatConfig config;
+        config.model=name;
+        std::shared_ptr<ChatClient> client=ai.createChatClient(config);
+        ASSERT_NE(client, nullptr);
+        CompletionRequest request;
+        request.messages={{"user", "What is 2 + 2? <echo>4</echo>"}};
+        CompletionResponse response;
+        ASSERT_EQ(client->completion(request, response), ErrorCode::Success);
+        EXPECT_EQ(response.text, "4");
+
+        std::string streamed;
+        bool done=false;
+        ASSERT_EQ(client->streamingCompletion(request, [&](const std::string &chunk, bool finished)
+        {
+            streamed+=chunk;
+            done=finished;
+        }), ErrorCode::Success);
+        EXPECT_EQ(streamed, "4");
+        EXPECT_TRUE(done);
+    }
 }
 
 TEST(ModelConfigSchemaTest, SchemaRuntimeOptionsMatchRegistry)

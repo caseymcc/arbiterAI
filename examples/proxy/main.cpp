@@ -50,7 +50,7 @@ int main()
 
     // Initialize ArbiterAI
     arbiterAI::ArbiterAI arbiterInstance;
-    std::vector<std::filesystem::path> configPaths={ "./examples/model_config_v2.json" };
+    std::vector<std::filesystem::path> configPaths={ "examples/config" };
     arbiterAI::ErrorCode err=arbiterInstance.initialize(configPaths);
     if(err!=arbiterAI::ErrorCode::Success)
     {

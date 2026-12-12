@@ -43,10 +43,9 @@ To use the Mock provider, configure a model with `"provider": "mock"` in your mo
 {
   "models": [
     {
-      "name": "mock-model",
+      "model": "mock-model",
       "provider": "mock",
-      "ranking": 1,
-      "description": "Mock provider for testing"
+      "ranking": 1
     }
   ]
 }
@@ -369,33 +368,40 @@ TEST_F(IntegrationTest, TemperatureChange) {
 
 ### Sample Configuration File
 
-Create a test configuration file (`test_models.json`):
+Create a test configuration file (`path/to/config/models/test_models.json`)
+and initialize with `{"path/to/config"}`:
 
 ```json
 {
   "models": [
     {
-      "name": "mock-model",
+      "model": "mock-model",
       "provider": "mock",
-      "ranking": 1,
-      "description": "Mock provider for testing",
-      "capabilities": {
-        "completion": true,
-        "streaming": true,
-        "embeddings": false
-      }
+      "ranking": 1
     },
     {
-      "name": "mock-chat",
+      "model": "mock-chat",
       "provider": "mock",
-      "ranking": 1,
-      "description": "Mock chat model for testing conversations"
+      "ranking": 1
     }
   ]
 }
 ```
 
-See also [`examples/mock_models.json`](../examples/mock_models.json) for a ready-to-use configuration.
+See also [`examples/config/models/mock_models.json`](../examples/config/models/mock_models.json)
+for a ready-to-use configuration. The bundled mock and proxy examples initialize
+with `{"examples/config"}`. Inside the container, build with `./build.sh`, then run
+`./build/linux_x64_debug/arbiterAI-mock --offline` from the repository root.
+The example verifies deterministic completion and streaming for both `mock-model`
+and `mock-chat`; `--offline` disables config sync without changing library defaults.
+
+`ModelConfigSchemaTest.ExampleDirectoryLoadsMockModelsAndEcho` covers directory
+loading and both mock models with config sync disabled and an isolated empty
+cache, so the smoke test requires no keys or network. Run it with:
+
+```bash
+./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelConfigSchemaTest.ExampleDirectoryLoadsMockModelsAndEcho'
+```
 
 ### Test Files
 

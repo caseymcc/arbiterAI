@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.2.0",
+  "models": [
+    {
+      "model": "mock-model",
+      "provider": "mock",
+      "ranking": 1,
+      "context_window": 100000,
+      "max_tokens": 100000,
+      "pricing": {
+        "prompt_token_cost": 0.0,
+        "completion_token_cost": 0.0
+      }
+    },
+    {
+      "model": "mock-chat",
+      "provider": "mock",
+      "ranking": 1,
+      "context_window": 100000,
+      "max_tokens": 100000,
+      "pricing": {
+        "prompt_token_cost": 0.0,
+        "completion_token_cost": 0.0
+      }
+    }
+  ]
+}

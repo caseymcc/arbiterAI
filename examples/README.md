@@ -16,9 +16,11 @@ See [`cli/main.cpp`](cli/main.cpp) for details.
 
 **Build target:** `arbiterAI-cli`
 
-### HTTP Proxy Server (`proxy/`)
+### HTTP Proxy Example (`proxy/`)
 
-An OpenAI-compatible HTTP proxy server demonstrating how to build production services with ArbiterAI.
+An example OpenAI-compatible HTTP proxy using ArbiterAI. It loads the cloud and mock
+models from `examples/config/models/`. Configure API keys for cloud requests.
+The standalone server is documented in the [Server Guide](../docs/server.md).
 
 **Build target:** `arbiterAI-proxy`
 
@@ -26,7 +28,7 @@ An OpenAI-compatible HTTP proxy server demonstrating how to build production ser
 
 Demonstrates the Mock provider for testing without actual LLM calls. Shows echo tag usage, streaming, conversation history, and usage statistics.
 
-**Note:** This example is not currently wired into CMakeLists.txt as a build target.
+**Build target:** `arbiterAI-mock`
 
 ## Mock Provider Usage
 
@@ -37,8 +39,8 @@ The Mock provider enables testing without network calls or API keys. Use `<echo>
 #include "arbiterAI/chatClient.h"
 
 // Initialize with mock configuration
-arbiterAI::ArbiterAI& ai = arbiterAI::ArbiterAI::instance();
-ai.initialize({"examples/mock_models.json"});
+arbiterAI::ArbiterAI ai;
+ai.initialize({"examples/config"});
 
 // Create chat client with mock model
 arbiterAI::ChatConfig config;
@@ -70,8 +72,14 @@ See the [Testing Guide](../docs/testing.md) for comprehensive documentation.
 
 | File | Description |
 |------|-------------|
-| [`mock_models.json`](mock_models.json) | Mock model definitions for testing (no API keys needed) |
-| [`model_config_v2.json`](model_config_v2.json) | Production model configurations for real LLM providers |
+| [`config/models/mock_models.json`](config/models/mock_models.json) | `mock-model` and `mock-chat` for testing without API keys |
+| [`config/models/cloud_models.json`](config/models/cloud_models.json) | Sample OpenAI, Anthropic, DeepSeek and OpenRouter entries; supply credentials for the selected provider |
+| [`multimodal_models.json`](multimodal_models.json) | Audio and image model config reference |
+| [`stt_models.json`](stt_models.json) | Speech-to-text model config reference |
+
+`initialize()` takes directories containing `models/*.json`, rather than individual
+JSON files. To use either reference file, copy it into your own config directory's
+`models/` subdirectory. `server_config.json` is a server settings example.
 
 ## Building
 
@@ -83,6 +91,20 @@ All examples are built as part of the main ArbiterAI build:
 ```
 
 Build output is in `build/linux_x64_debug/`.
+
+Run from the repository root inside the container:
+
+```bash
+# Deterministic echo and streaming with both bundled mock models, no config sync
+./build/linux_x64_debug/arbiterAI-mock --offline
+
+# HTTP proxy example on port 8080 (normal config sync remains enabled)
+./build/linux_x64_debug/arbiterAI-proxy
+```
+
+The mock example's default invocation keeps normal config synchronization enabled.
+`--offline` disables it for that example process; mock completions need no API keys
+or network. Unit smoke coverage also disables sync and uses an isolated empty cache.
 
 ## Further Documentation
 

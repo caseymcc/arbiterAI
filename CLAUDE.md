@@ -25,7 +25,7 @@ are managed by vcpkg (`vcpkg.json`).
 ```
 
 Build output: `build/${OS}_${ARCH}_${BUILD_TYPE}`, default `build/linux_x64_debug/`.
-Targets: `arbiterai` (library), `arbiterai_tests`, `arbiterAI-cli`, `arbiterAI-proxy`, `arbiterAI-server`,
+Targets: `arbiterai` (library), `arbiterai_tests`, `arbiterAI-cli`, `arbiterAI-mock`, `arbiterAI-proxy`, `arbiterAI-server`,
 and (with emsdk, `ARBITERAI_WEB_DASHBOARD`) the dashboard's `dashboard_web` (wasm, embedded in the server) and
 `dashboard_native` (`dashboard/native/dashboard_tests`).
 

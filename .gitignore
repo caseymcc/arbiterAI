@@ -42,6 +42,8 @@ vcpkg_installed/
 # Downloaded model cache
 model_cache/
 models/
+!examples/config/models/
+!examples/config/models/*.json
 
 # local info
 push-server.sh
