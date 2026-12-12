@@ -22,10 +22,12 @@ public:
     ConfigDownloader()=default;
 
     /// Initialize and sync the config repository.
+    /// Gitfile-backed submodules/worktrees are read-only: no Git operations are performed.
     /// @param repoUrl       Git repository URL to clone/pull from.
     /// @param localPath     Local directory to clone into.
     /// @param version       Branch, tag, or commit to checkout. Default: "main".
-    /// @return Status of the download operation.
+    /// @return Status of the download operation; for gitfile-backed checkouts,
+    /// FallbackToCache if configs exist, NotInitialized otherwise.
     ConfigDownloadStatus initialize(
         const std::string &repoUrl,
         const std::filesystem::path &localPath,
@@ -37,6 +39,7 @@ public:
     ConfigDownloadStatus openCached(const std::filesystem::path &localPath);
 
     /// Re-sync the config repository if the refresh interval has elapsed.
+    /// Recheck for a gitfile-backed checkout before the interval check and skip all Git operations.
     /// @return Status of the refresh operation, or Success if no refresh was needed.
     ConfigDownloadStatus refresh();
 

@@ -16,6 +16,13 @@ ConfigDownloadStatus ConfigDownloader::initialize(
     m_version=version;
     m_initialized=true;
 
+    if(std::filesystem::is_regular_file(m_localPath/".git"))
+    {
+        spdlog::info("Skipping config sync for gitfile-backed checkout at {}; using read-only cache", m_localPath.string());
+        m_status=hasCachedConfig()?ConfigDownloadStatus::FallbackToCache:ConfigDownloadStatus::NotInitialized;
+        return m_status;
+    }
+
     git_libgit2_init();
 
     ConfigDownloadStatus status;
@@ -63,6 +70,13 @@ ConfigDownloadStatus ConfigDownloader::refresh()
     if(!m_initialized)
     {
         return ConfigDownloadStatus::NotInitialized;
+    }
+
+    if(std::filesystem::is_regular_file(m_localPath/".git"))
+    {
+        spdlog::info("Skipping config refresh for gitfile-backed checkout at {}; using read-only cache", m_localPath.string());
+        m_status=hasCachedConfig()?ConfigDownloadStatus::FallbackToCache:ConfigDownloadStatus::NotInitialized;
+        return m_status;
     }
 
     // Skip refresh if interval has not elapsed

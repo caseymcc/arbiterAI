@@ -281,6 +281,44 @@ TEST_P(ConfigDownloaderGitfileTest, RefreshRechecksConvertedCheckoutWithoutFetch
     expectPreserved(downloader, before, workingFilesBefore);
 }
 
+TEST_P(ConfigDownloaderGitfileTest, RefreshRechecksConvertedCheckoutBeforeInterval)
+{
+    ASSERT_NO_FATAL_FAILURE(cloneAtA());
+    ConfigDownloader downloader;
+    ASSERT_EQ(downloader.initialize(m_remote.string(), m_cache), ConfigDownloadStatus::Success);
+    ASSERT_NO_FATAL_FAILURE(convertToGitfile());
+    ASSERT_NO_FATAL_FAILURE(dirtyCache());
+    ASSERT_NO_FATAL_FAILURE(advanceRemote());
+    FileSnapshot before=snapshotFiles(m_metadata);
+    FileSnapshot workingFilesBefore=snapshotFiles(m_cache);
+
+    EXPECT_EQ(downloader.refresh(), ConfigDownloadStatus::FallbackToCache);
+    EXPECT_EQ(downloader.getStatus(), ConfigDownloadStatus::FallbackToCache);
+    expectPreserved(downloader, before, workingFilesBefore);
+}
+
+TEST_P(ConfigDownloaderGitfileTest, GitfileWithoutConfigsRemainsReadOnly)
+{
+    ASSERT_NO_FATAL_FAILURE(cloneAtA());
+    ASSERT_NO_FATAL_FAILURE(convertToGitfile());
+    ASSERT_TRUE(std::filesystem::remove(m_cache/modelPath));
+    ASSERT_TRUE(std::filesystem::remove(m_cache/rulesPath));
+    ASSERT_NO_FATAL_FAILURE(advanceRemote());
+    FileSnapshot before=snapshotFiles(m_metadata);
+    FileSnapshot workingFilesBefore=snapshotFiles(m_cache);
+
+    ConfigDownloader downloader;
+    EXPECT_EQ(downloader.initialize(m_remote.string(), m_cache), ConfigDownloadStatus::NotInitialized);
+    EXPECT_FALSE(downloader.hasCachedConfig());
+    downloader.setRefreshInterval(std::chrono::seconds(0));
+    EXPECT_EQ(downloader.refresh(), ConfigDownloadStatus::NotInitialized);
+    EXPECT_EQ(downloader.getStatus(), ConfigDownloadStatus::NotInitialized);
+    EXPECT_EQ(revision("HEAD"), m_commitA);
+    EXPECT_EQ(revision("refs/remotes/origin/main"), m_commitA);
+    EXPECT_TRUE(snapshotFiles(m_metadata)==before)<<"Git metadata changed";
+    EXPECT_TRUE(snapshotFiles(m_cache)==workingFilesBefore)<<"Working files changed";
+}
+
 INSTANTIATE_TEST_SUITE_P(OwnedLayouts, ConfigDownloaderGitfileTest, ::testing::Values(false, true),
     [](const ::testing::TestParamInfo<bool> &parameter)
     {
