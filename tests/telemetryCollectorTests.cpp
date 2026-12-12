@@ -1,3 +1,4 @@
+#include "configTestSupport.h"
 #include "arbiterAI/telemetryCollector.h"
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/modelManager.h"
@@ -20,9 +21,9 @@ protected:
         ModelManager::reset();
 
         // Set up minimal config for ModelRuntime tests that need it
-        std::filesystem::create_directories("tel_config/models");
+        std::filesystem::create_directories(test::configPath("tel_config/models"));
 
-        std::ofstream config("tel_config/models/mock.json");
+        std::ofstream config(test::configPath("tel_config/models/mock.json"));
         config << R"({
             "models": [
                 {
@@ -43,12 +44,12 @@ protected:
         })";
         config.close();
 
-        ModelManager::instance().initialize({"tel_config"});
+        ModelManager::instance().initialize({test::configPath("tel_config")});
     }
 
     void TearDown() override
     {
-        std::filesystem::remove_all("tel_config");
+        std::filesystem::remove_all(test::configPath("tel_config"));
     }
 
     InferenceStats makeStats(

@@ -1,3 +1,4 @@
+#include "configTestSupport.h"
 #include "arbiterAI/hardwareDetector.h"
 #include "arbiterAI/modelFitCalculator.h"
 #include "arbiterAI/modelManager.h"
@@ -631,7 +632,7 @@ TEST(RuntimeOptionsTest, WhichOptionsMoveWeightsOffTheGpu)
 // download or after it.
 TEST_F(ModelFitCalculatorTest, AllLayersOnTheGpuLeaveTheEstimateUnchanged)
 {
-    std::ifstream file(std::string(ARBITERAI_SOURCE_DIR)+"/arbiterAI_config/configs/defaults/models/llama.json");
+    std::ifstream file(test::copiedPinnedDefaults()/"models"/"llama.json");
     ASSERT_TRUE(file.is_open());
     const nlohmann::json configs=nlohmann::json::parse(file);
     nlohmann::json gptOss;

@@ -1,9 +1,9 @@
+#include "configTestSupport.h"
 #include "arbiterAI/modelManager.h"
 #include <gtest/gtest.h>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <set>
-#include <unistd.h>
 #include <string>
 
 namespace arbiterAI
@@ -16,9 +16,9 @@ protected:
     {
         ModelManager::reset();
         // Create dummy config files in the expected directory structure
-        std::filesystem::create_directory("config1");
-        std::filesystem::create_directory("config1/models");
-        std::ofstream outfile1("config1/models/model1.json");
+        std::filesystem::create_directory(test::configPath("config1"));
+        std::filesystem::create_directory(test::configPath("config1/models"));
+        std::ofstream outfile1(test::configPath("config1/models/model1.json"));
         outfile1 << R"({
             "models": [
                 {
@@ -30,9 +30,9 @@ protected:
         })";
         outfile1.close();
 
-        std::filesystem::create_directory("config2");
-        std::filesystem::create_directory("config2/models");
-        std::ofstream outfile2("config2/models/model2.json");
+        std::filesystem::create_directory(test::configPath("config2"));
+        std::filesystem::create_directory(test::configPath("config2/models"));
+        std::ofstream outfile2(test::configPath("config2/models/model2.json"));
         outfile2 << R"({
             "models": [
                 {
@@ -44,8 +44,8 @@ protected:
         })";
         outfile2.close();
 
-        std::filesystem::create_directory("override");
-        std::ofstream override_outfile("override/override.json");
+        std::filesystem::create_directory(test::configPath("override"));
+        std::ofstream override_outfile(test::configPath("override/override.json"));
         override_outfile << R"({
             "models": [
                 {
@@ -60,16 +60,16 @@ protected:
 
     void TearDown() override
     {
-        std::filesystem::remove_all("config1");
-        std::filesystem::remove_all("config2");
-        std::filesystem::remove_all("override");
+        std::filesystem::remove_all(test::configPath("config1"));
+        std::filesystem::remove_all(test::configPath("config2"));
+        std::filesystem::remove_all(test::configPath("override"));
     }
 };
 
 TEST_F(ModelManagerTest, InitializeWithMultipleConfigs)
 {
     ModelManager &mm = ModelManager::instance();
-    mm.initialize({"config1", "config2"});
+    mm.initialize({test::configPath("config1"), test::configPath("config2")});
 
     auto model1 = mm.getModelInfo("model1");
     auto model2 = mm.getModelInfo("model2");
@@ -83,7 +83,7 @@ TEST_F(ModelManagerTest, InitializeWithMultipleConfigs)
 TEST_F(ModelManagerTest, InitializeWithOverride)
 {
     ModelManager &mm = ModelManager::instance();
-    mm.initialize({"config1"}, "override");
+    mm.initialize({test::configPath("config1")}, test::configPath("override"));
 
     auto model1 = mm.getModelInfo("model1");
     ASSERT_TRUE(model1.has_value());
@@ -117,9 +117,9 @@ TEST_F(ModelManagerTest, SchemaCompatibility)
 
 TEST_F(ModelManagerTest, ParseHardwareRequirements)
 {
-    std::filesystem::create_directory("config_hw");
-    std::filesystem::create_directory("config_hw/models");
-    std::ofstream outfile("config_hw/models/local_model.json");
+    std::filesystem::create_directory(test::configPath("config_hw"));
+    std::filesystem::create_directory(test::configPath("config_hw/models"));
+    std::ofstream outfile(test::configPath("config_hw/models/local_model.json"));
     outfile << R"({
         "models": [
             {
@@ -136,7 +136,7 @@ TEST_F(ModelManagerTest, ParseHardwareRequirements)
     outfile.close();
 
     ModelManager &mm = ModelManager::instance();
-    mm.initialize({"config_hw"});
+    mm.initialize({test::configPath("config_hw")});
 
     auto model = mm.getModelInfo("llama-7b");
     ASSERT_TRUE(model.has_value());
@@ -144,14 +144,14 @@ TEST_F(ModelManagerTest, ParseHardwareRequirements)
     EXPECT_EQ(model->hardwareRequirements->minSystemRamMb, 8192);
     EXPECT_EQ(model->hardwareRequirements->parameterCount, "7B");
 
-    std::filesystem::remove_all("config_hw");
+    std::filesystem::remove_all(test::configPath("config_hw"));
 }
 
 TEST_F(ModelManagerTest, ParseContextScaling)
 {
-    std::filesystem::create_directory("config_cs");
-    std::filesystem::create_directory("config_cs/models");
-    std::ofstream outfile("config_cs/models/scaled_model.json");
+    std::filesystem::create_directory(test::configPath("config_cs"));
+    std::filesystem::create_directory(test::configPath("config_cs/models"));
+    std::ofstream outfile(test::configPath("config_cs/models/scaled_model.json"));
     outfile << R"({
         "models": [
             {
@@ -168,7 +168,7 @@ TEST_F(ModelManagerTest, ParseContextScaling)
     outfile.close();
 
     ModelManager &mm = ModelManager::instance();
-    mm.initialize({"config_cs"});
+    mm.initialize({test::configPath("config_cs")});
 
     auto model = mm.getModelInfo("llama-7b-scaled");
     ASSERT_TRUE(model.has_value());
@@ -177,14 +177,14 @@ TEST_F(ModelManagerTest, ParseContextScaling)
     EXPECT_EQ(model->contextScaling->maxContext, 131072);
     EXPECT_EQ(model->contextScaling->vramPer1kContextMb, 64);
 
-    std::filesystem::remove_all("config_cs");
+    std::filesystem::remove_all(test::configPath("config_cs"));
 }
 
 TEST_F(ModelManagerTest, ParseVariants)
 {
-    std::filesystem::create_directory("config_var");
-    std::filesystem::create_directory("config_var/models");
-    std::ofstream outfile("config_var/models/variant_model.json");
+    std::filesystem::create_directory(test::configPath("config_var"));
+    std::filesystem::create_directory(test::configPath("config_var/models"));
+    std::ofstream outfile(test::configPath("config_var/models/variant_model.json"));
     outfile << R"({
         "models": [
             {
@@ -220,7 +220,7 @@ TEST_F(ModelManagerTest, ParseVariants)
     outfile.close();
 
     ModelManager &mm = ModelManager::instance();
-    mm.initialize({"config_var"});
+    mm.initialize({test::configPath("config_var")});
 
     auto model = mm.getModelInfo("llama-7b-variants");
     ASSERT_TRUE(model.has_value());
@@ -238,13 +238,13 @@ TEST_F(ModelManagerTest, ParseVariants)
     EXPECT_EQ(model->variants[1].minVramMb, 8192);
     EXPECT_EQ(model->variants[1].recommendedVramMb, 12288);
 
-    std::filesystem::remove_all("config_var");
+    std::filesystem::remove_all(test::configPath("config_var"));
 }
 
 TEST_F(ModelManagerTest, NoHardwareFieldsForCloudModels)
 {
     ModelManager &mm = ModelManager::instance();
-    mm.initialize({"config1"});
+    mm.initialize({test::configPath("config1")});
 
     auto model = mm.getModelInfo("model1");
     ASSERT_TRUE(model.has_value());
@@ -256,9 +256,9 @@ TEST_F(ModelManagerTest, NoHardwareFieldsForCloudModels)
 TEST_F(ModelManagerTest, OverrideVariants)
 {
     // Create initial config with variants
-    std::filesystem::create_directory("config_v1");
-    std::filesystem::create_directory("config_v1/models");
-    std::ofstream outfile1("config_v1/models/model.json");
+    std::filesystem::create_directory(test::configPath("config_v1"));
+    std::filesystem::create_directory(test::configPath("config_v1/models"));
+    std::ofstream outfile1(test::configPath("config_v1/models/model.json"));
     outfile1 << R"({
         "models": [
             {
@@ -276,8 +276,8 @@ TEST_F(ModelManagerTest, OverrideVariants)
     outfile1.close();
 
     // Create override config with different variants
-    std::filesystem::create_directory("override_v");
-    std::ofstream outfile2("override_v/model_override.json");
+    std::filesystem::create_directory(test::configPath("override_v"));
+    std::ofstream outfile2(test::configPath("override_v/model_override.json"));
     outfile2 << R"({
         "models": [
             {
@@ -299,7 +299,7 @@ TEST_F(ModelManagerTest, OverrideVariants)
     outfile2.close();
 
     ModelManager &mm = ModelManager::instance();
-    mm.initialize({"config_v1"}, "override_v");
+    mm.initialize({test::configPath("config_v1")}, test::configPath("override_v"));
 
     auto model = mm.getModelInfo("local-model");
     ASSERT_TRUE(model.has_value());
@@ -308,8 +308,8 @@ TEST_F(ModelManagerTest, OverrideVariants)
     EXPECT_EQ(model->variants[0].quantization, "Q8_0");
     EXPECT_EQ(model->variants[1].quantization, "F16");
 
-    std::filesystem::remove_all("config_v1");
-    std::filesystem::remove_all("override_v");
+    std::filesystem::remove_all(test::configPath("config_v1"));
+    std::filesystem::remove_all(test::configPath("override_v"));
 }
 
 // ========== Runtime Config Injection Tests ==========
@@ -321,9 +321,9 @@ protected:
     {
         ModelManager::reset();
 
-        std::filesystem::create_directory("config_inject");
-        std::filesystem::create_directory("config_inject/models");
-        std::ofstream outfile("config_inject/models/base.json");
+        std::filesystem::create_directory(test::configPath("config_inject"));
+        std::filesystem::create_directory(test::configPath("config_inject/models"));
+        std::ofstream outfile(test::configPath("config_inject/models/base.json"));
         outfile<<R"({
             "models": [
                 {
@@ -336,12 +336,12 @@ protected:
         })";
         outfile.close();
 
-        ModelManager::instance().initialize({"config_inject"});
+        ModelManager::instance().initialize({test::configPath("config_inject")});
     }
 
     void TearDown() override
     {
-        std::filesystem::remove_all("config_inject");
+        std::filesystem::remove_all(test::configPath("config_inject"));
         std::filesystem::remove_all("test_overrides");
     }
 };
@@ -852,9 +852,9 @@ TEST_F(ModelManagerConfigInjectionTest, AddModelFromJson_AllOptionalFields)
 
 TEST_F(ModelManagerTest, ParseSplitGGUFVariant)
 {
-    std::filesystem::create_directory("config_split");
-    std::filesystem::create_directory("config_split/models");
-    std::ofstream outfile("config_split/models/split_model.json");
+    std::filesystem::create_directory(test::configPath("config_split"));
+    std::filesystem::create_directory(test::configPath("config_split/models"));
+    std::ofstream outfile(test::configPath("config_split/models/split_model.json"));
     outfile << R"({
         "models": [
             {
@@ -891,7 +891,7 @@ TEST_F(ModelManagerTest, ParseSplitGGUFVariant)
     outfile.close();
 
     ModelManager &mm=ModelManager::instance();
-    mm.initialize({"config_split"});
+    mm.initialize({test::configPath("config_split")});
 
     auto model=mm.getModelInfo("big-model-120b");
     ASSERT_TRUE(model.has_value());
@@ -920,14 +920,14 @@ TEST_F(ModelManagerTest, ParseSplitGGUFVariant)
     EXPECT_EQ(allFiles[0].filename, "big-model-Q4_K_M-00001-of-00002.gguf");
     EXPECT_EQ(allFiles[1].filename, "big-model-Q4_K_M-00002-of-00002.gguf");
 
-    std::filesystem::remove_all("config_split");
+    std::filesystem::remove_all(test::configPath("config_split"));
 }
 
 TEST_F(ModelManagerTest, SingleFileVariantBackwardCompat)
 {
     // Single-file variant without "files" array should still work
     ModelManager &mm=ModelManager::instance();
-    mm.initialize({"config1"});
+    mm.initialize({test::configPath("config1")});
 
     auto model=mm.getModelInfo("model1");
     ASSERT_TRUE(model.has_value());
@@ -1001,7 +1001,7 @@ TEST_F(ModelManagerTest, SplitVariantSerializationRoundTrip)
     };
 
     ModelManager &mm=ModelManager::instance();
-    mm.initialize({"config1"});
+    mm.initialize({test::configPath("config1")});
 
     std::string error;
     ASSERT_TRUE(mm.addModelFromJson(modelJson, error))<<error;
@@ -1051,7 +1051,7 @@ TEST_F(ModelManagerTest, VisionModelMmprojParsing)
     };
 
     ModelManager &mm=ModelManager::instance();
-    mm.initialize({"config1"});
+    mm.initialize({test::configPath("config1")});
 
     std::string error;
     ASSERT_TRUE(mm.addModelFromJson(modelJson, error))<<error;
@@ -1103,7 +1103,7 @@ TEST_F(ModelManagerTest, VisionModelMmprojParsing)
 TEST_F(ModelManagerTest, TextModelHasNoImageSupport)
 {
     ModelManager &mm=ModelManager::instance();
-    mm.initialize({"config1"});
+    mm.initialize({test::configPath("config1")});
 
     nlohmann::json modelJson={
         {"model", "text-only-model"},
@@ -1141,11 +1141,12 @@ protected:
     {
         ModelManager::reset();
         m_previousCwd=std::filesystem::current_path();
-        m_cwd=std::filesystem::temp_directory_path()/("modelManagerConfigSync_"+std::to_string(::getpid()));
-        std::filesystem::remove_all(m_cwd);
+        m_cwd=test::configTestRoot()/"sync-cwd";
         std::filesystem::create_directories(m_cwd/"local"/"models");
         std::ofstream(m_cwd/"local"/"models"/"local.json")<<R"({"models": [{"model": "local-model", "provider": "mock"}]})";
         std::filesystem::current_path(m_cwd);
+        // Exercise the production cwd default only inside this owned directory.
+        ModelManager::instance().setRemoteConfigOptions(RemoteConfigOptions{});
     }
 
     void TearDown() override

@@ -1,3 +1,4 @@
+#include "configTestSupport.h"
 #include "arbiterAI/runtimeOptions.h"
 #include "arbiterAI/modelManager.h"
 #include <gtest/gtest.h>
@@ -49,15 +50,15 @@ protected:
     void SetUp() override
     {
         ModelManager::reset();
-        std::filesystem::create_directories("runtime_options_cfg/models");
-        std::ofstream("runtime_options_cfg/models/base.json")<<R"({"models": []})";
+        std::filesystem::create_directories(test::configPath("runtime_options_cfg/models"));
+        std::ofstream(test::configPath("runtime_options_cfg/models/base.json"))<<R"({"models": []})";
         ModelManager::instance().setConfigSync(false);
-        ModelManager::instance().initialize({"runtime_options_cfg"});
+        ModelManager::instance().initialize({test::configPath("runtime_options_cfg")});
     }
 
     void TearDown() override
     {
-        std::filesystem::remove_all("runtime_options_cfg");
+        std::filesystem::remove_all(test::configPath("runtime_options_cfg"));
         ModelManager::reset();
     }
 

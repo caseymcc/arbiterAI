@@ -380,6 +380,8 @@ endif()
 
     add_executable(arbiterai_tests
         tests/main.cpp
+        tests/configTestSupport.cpp
+        tests/configIsolationTests.cpp
         tests/modelManagerTests.cpp
         tests/modelConfigSchemaTests.cpp
         tests/modelDownloaderTests.cpp

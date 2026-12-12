@@ -1,3 +1,4 @@
+#include "configTestSupport.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/runtimeOptions.h"
 #include <gtest/gtest.h>
@@ -11,8 +12,6 @@ namespace arbiterAI
 namespace
 {
 
-const std::filesystem::path sourceDir=ARBITERAI_SOURCE_DIR;
-
 nlohmann::json envelope(const nlohmann::json &model)
 {
     return {{"schema_version", "1.1.0"}, {"models", nlohmann::json::array({model})}};
@@ -22,7 +21,7 @@ nlohmann::json envelope(const nlohmann::json &model)
 
 TEST(ModelConfigSchemaTest, EveryDefaultConfigValidates)
 {
-    std::filesystem::path modelsDir=sourceDir/"arbiterAI_config"/"configs"/"defaults"/"models";
+    std::filesystem::path modelsDir=test::copiedPinnedDefaults()/"models";
     ASSERT_TRUE(std::filesystem::is_directory(modelsDir))<<modelsDir;
 
     int checked=0;
@@ -61,7 +60,7 @@ TEST(ModelConfigSchemaTest, SchemaViolationIsReported)
 TEST(ModelConfigSchemaTest, ValidationNeedsNoSchemaFileOnDisk)
 {
     std::filesystem::path cwd=std::filesystem::current_path();
-    std::filesystem::path empty=std::filesystem::temp_directory_path()/"arbiterai_schema_cwd";
+    std::filesystem::path empty=test::configTestRoot()/"schema-cwd";
     std::filesystem::create_directories(empty);
     std::filesystem::current_path(empty);
 
@@ -79,8 +78,8 @@ protected:
     void SetUp() override
     {
         ModelManager::reset();
-        std::filesystem::create_directories("schema_enforce_cfg/models");
-        std::ofstream("schema_enforce_cfg/models/models.json")<<R"({
+        std::filesystem::create_directories(test::configPath("schema_enforce_cfg/models"));
+        std::ofstream(test::configPath("schema_enforce_cfg/models/models.json"))<<R"({
             "schema_version": "1.1.0",
             "models": [
                 {"model": "good-model", "provider": "mock"},
@@ -92,21 +91,21 @@ protected:
 
     void TearDown() override
     {
-        std::filesystem::remove_all("schema_enforce_cfg");
+        std::filesystem::remove_all(test::configPath("schema_enforce_cfg"));
         ModelManager::reset();
     }
 };
 
 TEST_F(ModelConfigEnforcementTest, InvalidEntryIsSkippedAtStartupLoad)
 {
-    EXPECT_TRUE(ModelManager::instance().initialize({"schema_enforce_cfg"}));
+    EXPECT_TRUE(ModelManager::instance().initialize({test::configPath("schema_enforce_cfg")}));
     EXPECT_TRUE(ModelManager::instance().getModelInfo("good-model").has_value());
     EXPECT_FALSE(ModelManager::instance().getModelInfo("bad-model").has_value());
 }
 
 TEST_F(ModelConfigEnforcementTest, AddModelFromJsonRefusesSchemaViolation)
 {
-    ModelManager::instance().initialize({"schema_enforce_cfg"});
+    ModelManager::instance().initialize({test::configPath("schema_enforce_cfg")});
 
     std::string error;
     nlohmann::json model={{"model", "injected"}, {"provider", "mock"}, {"runtime_options", {{"kv_cache_type_k", "q9_9"}}}};

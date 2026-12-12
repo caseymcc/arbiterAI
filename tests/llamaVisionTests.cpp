@@ -1,3 +1,4 @@
+#include "configTestSupport.h"
 #include <gtest/gtest.h>
 
 #include "arbiterAI/arbiterAI.h"
@@ -270,7 +271,7 @@ protected:
     void SetUp() override
     {
         ModelRuntime::reset();
-        ArbiterAI::instance().initialize({"tests/config"});
+        ArbiterAI::instance().initialize({test::emptyLocalConfig()});
     }
 
     void TearDown() override
@@ -711,7 +712,7 @@ protected:
         ModelRuntime::reset();
         ModelManager::reset();
         ModelManager::instance().setConfigSync(false);
-        ASSERT_EQ(ArbiterAI::instance().initialize({std::filesystem::path(ARBITERAI_SOURCE_DIR)/"arbiterAI_config"/"configs"/"defaults"}),
+        ASSERT_EQ(ArbiterAI::instance().initialize({test::copiedPinnedDefaults()}),
             ErrorCode::Success);
     }
 

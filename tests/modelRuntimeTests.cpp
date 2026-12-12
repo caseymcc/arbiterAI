@@ -1,3 +1,4 @@
+#include "configTestSupport.h"
 #include <httplib.h>
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/modelManager.h"
@@ -27,9 +28,9 @@ protected:
         ModelManager::reset();
 
         // Create a config directory with a local model that has variants
-        std::filesystem::create_directories("rt_config/models");
+        std::filesystem::create_directories(test::configPath("rt_config/models"));
 
-        std::ofstream localModel("rt_config/models/local_model.json");
+        std::ofstream localModel(test::configPath("rt_config/models/local_model.json"));
         localModel << R"({
             "models": [
                 {
@@ -77,7 +78,7 @@ protected:
         localModel.close();
 
         // Create a cloud model config (no variants)
-        std::ofstream cloudModel("rt_config/models/cloud_model.json");
+        std::ofstream cloudModel(test::configPath("rt_config/models/cloud_model.json"));
         cloudModel << R"({
             "models": [
                 {
@@ -108,12 +109,12 @@ protected:
         })";
         cloudModel.close();
 
-        ModelManager::instance().initialize({"rt_config"});
+        ModelManager::instance().initialize({test::configPath("rt_config")});
     }
 
     void TearDown() override
     {
-        std::filesystem::remove_all("rt_config");
+        std::filesystem::remove_all(test::configPath("rt_config"));
     }
 };
 
@@ -987,7 +988,7 @@ TEST_F(ModelRuntimeTest, LoadModelMissingFilesReturnsDownloading)
     ModelRuntime &rt=ModelRuntime::instance();
 
     // Create a config with a downloadable URL (fake but non-empty)
-    std::ofstream dlModel("rt_config/models/download_model.json");
+    std::ofstream dlModel(test::configPath("rt_config/models/download_model.json"));
     dlModel << R"({
         "models": [
             {
@@ -1025,7 +1026,7 @@ TEST_F(ModelRuntimeTest, LoadModelMissingFilesReturnsDownloading)
 
     // Re-initialize ModelManager to pick up the new config
     ModelManager::reset();
-    ModelManager::instance().initialize({"rt_config"});
+    ModelManager::instance().initialize({test::configPath("rt_config")});
     ModelRuntime::reset();
 
     // Initialize StorageManager so canDownload() succeeds
@@ -1050,7 +1051,7 @@ TEST_F(ModelRuntimeTest, DownloadModelMissingFilesReturnsDownloading)
     ModelRuntime &rt=ModelRuntime::instance();
 
     // Create a config with a downloadable URL
-    std::ofstream dlModel("rt_config/models/download_model2.json");
+    std::ofstream dlModel(test::configPath("rt_config/models/download_model2.json"));
     dlModel << R"({
         "models": [
             {
@@ -1087,7 +1088,7 @@ TEST_F(ModelRuntimeTest, DownloadModelMissingFilesReturnsDownloading)
     dlModel.close();
 
     ModelManager::reset();
-    ModelManager::instance().initialize({"rt_config"});
+    ModelManager::instance().initialize({test::configPath("rt_config")});
     ModelRuntime::reset();
 
     // Initialize StorageManager so canDownload() succeeds
@@ -1111,7 +1112,7 @@ TEST_F(ModelRuntimeTest, ResetClearsDownloadState)
     ModelRuntime &rt=ModelRuntime::instance();
 
     // Create a config with a downloadable URL
-    std::ofstream dlModel("rt_config/models/download_model3.json");
+    std::ofstream dlModel(test::configPath("rt_config/models/download_model3.json"));
     dlModel << R"({
         "models": [
             {
@@ -1148,7 +1149,7 @@ TEST_F(ModelRuntimeTest, ResetClearsDownloadState)
     dlModel.close();
 
     ModelManager::reset();
-    ModelManager::instance().initialize({"rt_config"});
+    ModelManager::instance().initialize({test::configPath("rt_config")});
     ModelRuntime::reset();
 
     // Initialize StorageManager so canDownload() succeeds
@@ -1257,7 +1258,7 @@ TEST_F(ModelRuntimeTest, LoadWithInsufficientStorageDoesNotDeadlock)
 
     // A variant with a real URL and a size no budget below will satisfy, so the
     // load path is forced down the canDownload()-false branch that runs cleanup.
-    std::ofstream bigModel("rt_config/models/big_model.json");
+    std::ofstream bigModel(test::configPath("rt_config/models/big_model.json"));
     bigModel << R"({
         "models": [
             {
@@ -1289,7 +1290,7 @@ TEST_F(ModelRuntimeTest, LoadWithInsufficientStorageDoesNotDeadlock)
     bigModel.close();
 
     ModelManager::reset();
-    ModelManager::instance().initialize({"rt_config"});
+    ModelManager::instance().initialize({test::configPath("rt_config")});
 
     StorageManager::reset();
     StorageManager::instance().initialize(modelsDir);
@@ -1325,7 +1326,7 @@ TEST_F(ModelRuntimeTest, ExitAfterDownloadDoesNotAbort)
 {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
 
-    std::ofstream dlModel("rt_config/models/download_model_exit.json");
+    std::ofstream dlModel(test::configPath("rt_config/models/download_model_exit.json"));
     dlModel << R"({
         "models": [
             {
@@ -1359,7 +1360,7 @@ TEST_F(ModelRuntimeTest, ExitAfterDownloadDoesNotAbort)
     EXPECT_EXIT(
         {
             ModelManager::reset();
-            ModelManager::instance().initialize({"rt_config"});
+            ModelManager::instance().initialize({test::configPath("rt_config")});
             ModelRuntime::reset();
             std::filesystem::create_directories("rt_test_models_exit");
             StorageManager::instance().initialize("rt_test_models_exit");
@@ -1478,7 +1479,7 @@ TEST_F(ModelRuntimeTest, ProjectorDownloadsWithTheVariantAndItsProgressCoversIt)
     } cleanup{server, serverThread, releaseMmproj};
 
     const std::string base="http://127.0.0.1:"+std::to_string(port);
-    std::ofstream config("rt_config/models/vision_model.json");
+    std::ofstream config(test::configPath("rt_config/models/vision_model.json"));
     config<<R"({"models": [{
         "model": "test-vision",
         "provider": "llama",
@@ -1493,7 +1494,7 @@ TEST_F(ModelRuntimeTest, ProjectorDownloadsWithTheVariantAndItsProgressCoversIt)
     config.close();
 
     ModelManager::reset();
-    ModelManager::instance().initialize({"rt_config"});
+    ModelManager::instance().initialize({test::configPath("rt_config")});
     ModelRuntime::reset();
     ModelRuntime &rt=ModelRuntime::instance();
 
@@ -1588,7 +1589,7 @@ TEST_F(ModelRuntimeTest, LoraAdaptersDownloadWithTheVariantAndAreStoredWithIt)
     } cleanup{server, serverThread, releaseLora};
 
     const std::string base="http://127.0.0.1:"+std::to_string(port);
-    std::ofstream config("rt_config/models/lora_model.json");
+    std::ofstream config(test::configPath("rt_config/models/lora_model.json"));
     config<<R"({"models": [{
         "model": "test-lora",
         "provider": "llama",
@@ -1602,7 +1603,7 @@ TEST_F(ModelRuntimeTest, LoraAdaptersDownloadWithTheVariantAndAreStoredWithIt)
     config.close();
 
     ModelManager::reset();
-    ModelManager::instance().initialize({"rt_config"});
+    ModelManager::instance().initialize({test::configPath("rt_config")});
     ModelRuntime::reset();
     ModelRuntime &rt=ModelRuntime::instance();
 
@@ -1710,7 +1711,7 @@ TEST_F(ModelRuntimeTest, TheDraftModelDownloadsWithTheModel)
     } cleanup{server, serverThread};
 
     const std::string base="http://127.0.0.1:"+std::to_string(port);
-    std::ofstream config("rt_config/models/draft_models.json");
+    std::ofstream config(test::configPath("rt_config/models/draft_models.json"));
     config<<R"({"models": [{
         "model": "test-target",
         "provider": "llama",
@@ -1732,7 +1733,7 @@ TEST_F(ModelRuntimeTest, TheDraftModelDownloadsWithTheModel)
     config.close();
 
     ModelManager::reset();
-    ModelManager::instance().initialize({"rt_config"});
+    ModelManager::instance().initialize({test::configPath("rt_config")});
     ModelRuntime::reset();
     ModelRuntime &rt=ModelRuntime::instance();
 
@@ -1771,7 +1772,7 @@ TEST_F(ModelRuntimeTest, TheDraftModelDownloadsWithTheModel)
 // A draft model that is not a usable config fails the load, with the reason.
 TEST_F(ModelRuntimeTest, AnUnknownDraftModelFailsTheLoad)
 {
-    std::ofstream config("rt_config/models/draft_missing.json");
+    std::ofstream config(test::configPath("rt_config/models/draft_missing.json"));
     config<<R"({"models": [{
         "model": "test-target-nodraft",
         "provider": "llama",
@@ -1784,7 +1785,7 @@ TEST_F(ModelRuntimeTest, AnUnknownDraftModelFailsTheLoad)
     }]})";
     config.close();
     ModelManager::reset();
-    ModelManager::instance().initialize({"rt_config"});
+    ModelManager::instance().initialize({test::configPath("rt_config")});
     ModelRuntime::reset();
     ModelRuntime &rt=ModelRuntime::instance();
 

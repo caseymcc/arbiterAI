@@ -1,9 +1,9 @@
 #include "gtest/gtest.h"
-#include "arbiterAI/modelManager.h"
+#include "configTestSupport.h"
 
 int main(int argc, char **argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    arbiterAI::ModelManager::setDefaultConfigSync(false);
+    arbiterAI::test::installConfigIsolation();
     return RUN_ALL_TESTS();
 }

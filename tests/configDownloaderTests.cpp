@@ -333,6 +333,29 @@ TEST_F(ConfigDownloaderTest, StandaloneCacheClonesUpdatesAndSelectsVersions)
     EXPECT_EQ(readFile(m_cache/modelPath), modelB);
 }
 
+TEST_F(ConfigDownloaderTest, OpenCachedDisablesRefreshAfterEarlierSynchronization)
+{
+    ConfigDownloader downloader;
+    ASSERT_EQ(downloader.initialize(m_remote.string(), m_cache), ConfigDownloadStatus::Success);
+    std::string commitA=revision("HEAD");
+    ASSERT_NO_FATAL_FAILURE(advanceRemote());
+    ASSERT_NO_FATAL_FAILURE(dirtyCache());
+    FileSnapshot before=snapshotFiles(m_cache);
+    downloader.setRefreshInterval(std::chrono::seconds(0));
+
+    EXPECT_EQ(downloader.openCached(m_cache), ConfigDownloadStatus::FallbackToCache);
+    EXPECT_EQ(downloader.refresh(), ConfigDownloadStatus::NotInitialized);
+    EXPECT_EQ(downloader.getStatus(), ConfigDownloadStatus::FallbackToCache);
+    EXPECT_EQ(snapshotFiles(m_cache), before);
+    EXPECT_EQ(revision("HEAD"), commitA);
+    EXPECT_EQ(readFile(m_cache/modelPath), dirtyModel);
+
+    std::filesystem::path absent=m_root/"absent-read-only-cache";
+    EXPECT_EQ(downloader.openCached(absent), ConfigDownloadStatus::NotInitialized);
+    EXPECT_EQ(downloader.refresh(), ConfigDownloadStatus::NotInitialized);
+    EXPECT_FALSE(std::filesystem::exists(absent));
+}
+
 class ConfigDownloaderGitfileTest : public ConfigDownloaderTest,
     public ::testing::WithParamInterface<bool>
 {

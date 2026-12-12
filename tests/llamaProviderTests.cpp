@@ -1,3 +1,4 @@
+#include "configTestSupport.h"
 #include <gtest/gtest.h>
 #include <thread>
 #include <atomic>
@@ -94,7 +95,7 @@ protected:
         TelemetryCollector::reset();
 
         ArbiterAI &ai=ArbiterAI::instance();
-        ai.initialize({"tests/config"});
+        ai.initialize({test::emptyLocalConfig()});
 
         std::filesystem::path file=modelFileFromEnv("NOTHINK_MODEL_PATH");
         if(file.empty())
@@ -493,7 +494,7 @@ protected:
     void SetUp() override
     {
         ModelRuntime::reset();
-        ArbiterAI::instance().initialize({"tests/config"});
+        ArbiterAI::instance().initialize({test::emptyLocalConfig()});
         std::filesystem::path file=modelFileFromEnv("MOE_MODEL_PATH");
         if(file.empty())
             GTEST_SKIP()<<"MOE_MODEL_PATH not set or file missing";
@@ -586,7 +587,7 @@ protected:
     void SetUp() override
     {
         ModelRuntime::reset();
-        ArbiterAI::instance().initialize({"tests/config"});
+        ArbiterAI::instance().initialize({test::emptyLocalConfig()});
         m_modelFile=modelFileFromEnv("MOE_MODEL_PATH");
         m_loraFile=modelFileFromEnv("MOE_LORA_PATH");
         if(m_modelFile.empty()||m_loraFile.empty())
@@ -893,7 +894,7 @@ static double gpuFreeMib()
 TEST(LlamaGptOssMoeTest, ExpertsOnTheCpuCutTheVram)
 {
     ModelRuntime::reset();
-    ArbiterAI::instance().initialize({"tests/config"});
+    ArbiterAI::instance().initialize({test::emptyLocalConfig()});
     std::filesystem::path file=modelFileFromEnv("GPTOSS_MODEL_PATH");
     if(file.empty())
         GTEST_SKIP()<<"GPTOSS_MODEL_PATH not set or file missing";
@@ -953,7 +954,7 @@ protected:
         TelemetryCollector::reset();
 
         ArbiterAI &ai=ArbiterAI::instance();
-        ai.initialize({"tests/config"});
+        ai.initialize({test::emptyLocalConfig()});
 
         modelFile=modelFileFromEnv("NOTHINK_MODEL_PATH");
         if(modelFile.empty())
@@ -1216,7 +1217,7 @@ protected:
         ModelRuntime::reset();
         TelemetryCollector::reset();
 
-        ArbiterAI::instance().initialize({"tests/config"});
+        ArbiterAI::instance().initialize({test::emptyLocalConfig()});
 
         if(!std::filesystem::exists("/models/"+VISION_MODEL_FILE))
         {
@@ -1457,7 +1458,7 @@ protected:
     {
         ModelRuntime::reset();
         TelemetryCollector::reset();
-        ArbiterAI::instance().initialize({"tests/config"});
+        ArbiterAI::instance().initialize({test::emptyLocalConfig()});
     }
 
     void TearDown() override

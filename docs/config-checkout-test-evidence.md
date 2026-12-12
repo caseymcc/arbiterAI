@@ -671,3 +671,171 @@ Step 3's actual source-submodule checks match before and after: HEAD and index
 gitlink both `9542a16cf4e251558ca4fd61a720f7c359893be6`, empty submodule status,
 identical SHA-256 snapshots of 11 working files and 28 Git metadata files. No
 submodule update/reset/cleanup ran. Main worktree status contains only task edits.
+
+## Step 4: isolated suite configuration
+
+Every test now gets an exclusively owned temporary root and defaults with both
+sync controls disabled and an absent selected cache. `ModelManager::reset()`
+inherits these defaults, including calls made through `ArbiterAI`. The runner
+also bootstraps isolation before running tests because Google Test suppresses
+listener callbacks in re-executed death-test children; an exit owner cleans up
+that process's root. No suite-wide cwd change is made.
+
+The audit covered every ModelManager/ArbiterAI initialization in tests. Generated
+model-manager, model-runtime, telemetry, runtime-option and schema config files
+now live under the owned root. The old `tests/config` path used by llama fixtures
+does not exist in this checkout: those fixtures now initialize an owned empty
+config and inject their own models. `LlamaDefaultConfigTest`, default-config
+schema validation and the hardware test reading `llama.json` use a copied defaults
+tree with read-only JSON files. Only the copy is explicitly loaded; the pinned
+source is read solely to copy it. Existing behavioral assertions are unchanged
+in these fixture/path migrations. No unrelated schema or network tests changed.
+
+The new default-inheritance regression creates its own ambient cwd/cache with
+`ambient-model` and an ambient GPU rule. It proves the selected empty cache wins
+before and after reset and through the original library initialize signature.
+The temporary cwd change is scoped to this explicit default-resolution test and
+restored by its fixture. Both relative and absolute explicit paths have separate
+model/GPU/connection tests. A downloader regression proves `openCached()` disables
+later refreshes even after a previous successful synchronization and after
+selecting an absent path.
+
+All four new cases have observed assertion falsification. Each narrow mutation
+compiled, ran each named case alone, then ran its containing file's tests. Full
+commands (including XML output), assertion output, saved originals, exact driver
+and restoration checks are in the step 4 task evidence archive. Every mutation
+was restored byte-for-byte; production files have no diff in this step. No new
+test pins constants/schema/framework behavior, so no exemption is needed.
+
+Containing-file commands, in addition to each named command recorded below:
+
+```sh
+./build/linux_x64_debug/arbiterai_tests --gtest_filter='ConfigIsolationTest.*:OwnedPaths/ExplicitConfigPathTest.*'
+./build/linux_x64_debug/arbiterai_tests --gtest_filter='ConfigDownloaderTest.*:OwnedLayouts/ConfigDownloaderGitfileTest.*:RemoteConfigTest.*'
+```
+
+The first containing-file run collects three cases; the second collects 17.
+Each mutated run exited 1 due to the reported assertions, with normal fixture
+setup/collection. Named commands below omit only the archived XML output option.
+
+
+```text
+test: ConfigIsolationTest.DefaultSourceStaysEmptyAcrossResetAndLibraryInitialization
+break: src/arbiterAI/modelManager.h:272
+  RemoteConfigOptions m_remoteConfig{ s_defaultRemoteConfig };
+  -> RemoteConfigOptions m_remoteConfig{};
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ConfigIsolationTest.DefaultSourceStaysEmptyAcrossResetAndLibraryInitialization
+failed with:
+/app/tests/configIsolationTests.cpp:44
+Value of: ModelManager::instance().initialize()
+  Actual: true
+Expected: false
+/app/tests/configIsolationTests.cpp:47
+Expected equality of these values:
+  ModelManager::instance().getModelProviderMap()
+    Which is: { ("ambient-model", "mock"), ("owned-model", "mock") }
+  (std::map<std::string, std::string>{{"owned-model", "mock"}})
+    Which is: { ("owned-model", "mock") }
+/app/tests/configIsolationTests.cpp:49
+Value of: ModelManager::instance().getGpuBackendRules().empty()
+  Actual: false
+Expected: true
+
+also failed in containing-file run: none
+```
+
+
+```text
+test: OwnedPaths/ExplicitConfigPathTest.LoadsOnlySelectedModelsGpuRulesAndConnections/Absolute
+break: src/arbiterAI/arbiterAI.cpp:107
+  loadProviderConfig(connectionConfigFile);
+  -> /* falsification: skip supplied connection config */
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=OwnedPaths/ExplicitConfigPathTest.LoadsOnlySelectedModelsGpuRulesAndConnections/Absolute
+failed with:
+/app/tests/configIsolationTests.cpp:94
+Expected equality of these values:
+  ai.connectionModels.count("explicit-model")
+    Which is: 0
+  1u
+    Which is: 1
+
+also failed in containing-file run: OwnedPaths/ExplicitConfigPathTest.LoadsOnlySelectedModelsGpuRulesAndConnections/Relative
+```
+
+
+```text
+test: OwnedPaths/ExplicitConfigPathTest.LoadsOnlySelectedModelsGpuRulesAndConnections/Relative
+break: src/arbiterAI/arbiterAI.cpp:107
+  loadProviderConfig(connectionConfigFile);
+  -> /* falsification: skip supplied connection config */
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=OwnedPaths/ExplicitConfigPathTest.LoadsOnlySelectedModelsGpuRulesAndConnections/Relative
+failed with:
+/app/tests/configIsolationTests.cpp:94
+Expected equality of these values:
+  ai.connectionModels.count("explicit-model")
+    Which is: 0
+  1u
+    Which is: 1
+
+also failed in containing-file run: OwnedPaths/ExplicitConfigPathTest.LoadsOnlySelectedModelsGpuRulesAndConnections/Absolute
+```
+
+
+```text
+test: ConfigDownloaderTest.OpenCachedDisablesRefreshAfterEarlierSynchronization
+break: src/arbiterAI/configDownloader.cpp:63
+  m_initialized=false;
+  -> /* falsification: retain prior synchronization state */
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ConfigDownloaderTest.OpenCachedDisablesRefreshAfterEarlierSynchronization
+failed with:
+/app/tests/configDownloaderTests.cpp:347
+Expected equality of these values:
+  downloader.refresh()
+    Which is: 4-byte object <01-00 00-00>
+  ConfigDownloadStatus::NotInitialized
+    Which is: 4-byte object <00-00 00-00>
+/app/tests/configDownloaderTests.cpp:350
+Expected equality of these values:
+  revision("HEAD")
+    Which is: "6cdc5112511eba10448d711e53edc2e13f56d191"
+  commitA
+    Which is: "4df54c29fdf25151c7b88b885c3490265d8f5178"
+/app/tests/configDownloaderTests.cpp:351
+Expected equality of these values:
+  readFile(m_cache/modelPath)
+    Which is: "{\"models\":[{\"provider\":\"mock\",\"model\":\"fixture-b\"}]}"
+  dirtyModel
+    Which is: "{\"models\":[{\"provider\":\"mock\",\"model\":\"dirty-local-model\"}]}"
+
+also failed in containing-file run: none
+```
+
+
+Restored validation, from `/app` inside the master-mind project container:
+
+```sh
+./build.sh
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelRuntimeTest.ExitAfterDownloadDoesNotAbort'
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='ConfigIsolationTest.*:OwnedPaths/ExplicitConfigPathTest.*:ConfigDownloaderTest.*:OwnedLayouts/ConfigDownloaderGitfileTest.*:RemoteConfigTest.*:ModelManager*:ModelRuntimeTest.*:TelemetryCollectorTest.*:RuntimeOptions*:ModelConfig*:HardwareDetector*:ModelFitCalculatorTest.*:Llama*:VisionModelLoadTest.*:ImageRecordIds.*:MultimodalReuse.*:KvPrefixReuse.*:LoraScales.*:ProviderManagedModels.*:StripTokenStrings.*:VramOverrideTest.*:YieldingPrompts.*'
+```
+
+Build and all commands exit 0. The broad run collects 373 tests: 249 pass, 124 skip for unavailable model files, zero failures. All four new cases also pass alone after restoration. The explicit GPU-lock
+wrapper reports GPU unmanaged on this host; Vulkan reports no devices. CPU
+builds need no lock under the active project skill. The first broad run found
+the missing death-child bootstrap (expected exit 0, observed exit 1); that fixture
+issue was corrected and the death test passes alone and in the broad run. It is
+not counted as falsification evidence.
+
+The final log audit finds 277 ModelManager source diagnostics, all selected paths
+under owned `/tmp` roots. Only two diagnostics have `sync=true`, both from
+`RemoteConfigTest.EnabledSourceSelectsLocalRemoteAndVersion` and its local remote.
+All 11 clone/fetch diagnostics belong to owned local downloader/source tests;
+ordinary suite initialization never selects the repository source. The
+`log-audit.json` artifact records each Git diagnostic with its test selector.
+
+Before/after actual source checks match: empty submodule status, HEAD and index
+gitlink `9542a16cf4e251558ca4fd61a720f7c359893be6`, and identical SHA-256 snapshots
+of all 11 working files and 28 Git metadata files. No submodule cleanup/reset or
+update was used. The main worktree contains only task edits. The full suite with
+external egress blocked, final server recheck and public configuration docs are
+left for step 5, per the one-step-per-run instruction.
