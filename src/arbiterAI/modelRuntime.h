@@ -95,8 +95,11 @@ struct LoadedLora {
 };
 
 /// The scales a lora field (a request's, or POST /api/models/{m}/lora's)
-/// gives \p loras, by index: those it leaves out get 0.  An id that is not
-/// an adapter of the model is an error.
+/// gives \p loras, by index: those it leaves out get 0. An unknown adapter id,
+/// a non-finite scale or one outside the inclusive float range is an error.
+/// Validates the original double before conversion; negative and fractional
+/// scales are allowed. On failure, \p scales may be partially resolved and
+/// must not be committed.
 bool resolveLoraScales(const std::vector<LoadedLora> &loras, const std::vector<LoraRequest> &requested,
     std::vector<float> &scales, std::string &error);
 
@@ -351,7 +354,9 @@ public:
     /// Sets a loaded model's adapter scales, the ones its requests get unless
     /// they give their own; adapters \p scales leaves out get 0 (llama-server's
     /// POST /lora-adapters).  They hold until the model unloads.  Returns
-    /// ModelNotLoaded or InvalidRequest (an unknown id) with \p error.
+    /// ModelNotLoaded or InvalidRequest (an unknown id, non-finite scale or
+    /// scale outside the inclusive float range) with \p error. Negative and
+    /// fractional scales are allowed; invalid updates leave all scales unchanged.
     ErrorCode setLoraScales(const std::string &model, const std::vector<LoraRequest> &scales, std::string &error);
 
     /// The chat template of a loaded model, which renders its prompts and
