@@ -267,6 +267,11 @@ ErrorCode ArbiterAI::completion(const CompletionRequest &request, CompletionResp
         return ErrorCode::InvalidRequest;
     }
 
+    std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(request.model);
+    std::string imageError;
+    if(modelInfo && modelInfo->provider=="llama" && !checkImageParts(request.messages, imageError))
+        return ErrorCode::InvalidRequest;
+
     if(m_cacheManager)
     {
         auto cachedResponse=m_cacheManager->get(request);
@@ -277,7 +282,6 @@ ErrorCode ArbiterAI::completion(const CompletionRequest &request, CompletionResp
         }
     }
 
-    std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(request.model);
     if(!modelInfo)
     {
         return ErrorCode::UnknownModel;
@@ -348,6 +352,10 @@ ErrorCode ArbiterAI::streamingCompletion(const CompletionRequest &request,
         return ErrorCode::UnknownModel;
     }
 
+    std::string imageError;
+    if(modelInfo->provider=="llama" && !checkImageParts(request.messages, imageError))
+        return ErrorCode::InvalidRequest;
+
     BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
 
     if(!provider)
@@ -380,6 +388,11 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
     for(size_t i=0; i<requests.size(); ++i)
     {
         originalIndices[i]=i;
+        std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(requests[i].model);
+        std::string imageError;
+        if(modelInfo && modelInfo->provider=="llama" && !checkImageParts(requests[i].messages, imageError))
+            continue;
+
         if(m_cacheManager)
         {
             auto cachedResponse=m_cacheManager->get(requests[i]);
@@ -390,7 +403,6 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
             }
         }
 
-        std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(requests[i].model);
         if(!modelInfo)
         {
             // Mark as error or skip

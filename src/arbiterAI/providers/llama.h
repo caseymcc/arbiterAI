@@ -10,6 +10,7 @@
 #include <functional>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <utility>
 
@@ -135,7 +136,7 @@ public:
     /// Human-readable detail for the most recent failure on this instance.
     /// Set alongside a returned error code so callers can report *why* a
     /// generation failed rather than just the error code. Empty on success.
-    const std::string &lastErrorDetail() const { return m_lastErrorDetail; }
+    std::string lastErrorDetail() const;
 
     /// Why the last successful generation on this instance ended: "length"
     /// when it reached max_tokens, "stop" otherwise (an end-of-generation
@@ -157,6 +158,8 @@ public:
     /// tokenizer thread like tokenizePrompt (mtmd_tokenize is thread-safe on a
     /// shared context).  Each image part becomes the projector's media marker
     /// in its message, and the prompt is rendered like tokenizePrompt's.
+    /// Image validation runs before context checks, request copies or decoding;
+    /// failures return InvalidRequest with checkImageParts' diagnostic.
     ErrorCode tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmdCtx,
         const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
         MultimodalPrompt &prompt, std::string &formattedPrompt,
@@ -197,6 +200,9 @@ public:
         std::chrono::milliseconds startTimeout=std::chrono::milliseconds(0));
 
 private:
+    bool validateImageParts(const std::vector<Message> &messages);
+    void setLastErrorDetail(std::string detail);
+
     /// Render the request's prompt: the chat template's (starting \p session),
     /// or our harmony prompt.
     ErrorCode renderPrompt(const CompletionRequest &request, const ModelInfo &modelInfo,
@@ -216,6 +222,7 @@ private:
         const std::function<void()> &waitCallback, std::chrono::milliseconds startTimeout);
 
     /// Detail for the most recent failure (see lastErrorDetail()).
+    mutable std::mutex m_errorMutex;
     std::string m_lastErrorDetail;
     std::string m_lastFinishReason;
     // speculative decoding of the last generation: tokens drafted and kept

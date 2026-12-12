@@ -74,6 +74,13 @@ bool parseChatMessages(const nlohmann::json &messagesJson, std::vector<Message> 
 
 bool checkImageInput(const std::vector<Message> &messages, const std::string &model, RequestError &error)
 {
+    std::string detail;
+    if(!checkImageParts(messages, detail))
+    {
+        error={detail, "messages", "invalid_content"};
+        return false;
+    }
+
     if(!hasImageContent(messages))
         return true;
 
