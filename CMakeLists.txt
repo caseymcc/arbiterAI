@@ -404,6 +404,7 @@ endif()
         tests/dashboardServingTests.cpp
         tests/updateManagerTests.cpp
         tests/drainControllerTests.cpp
+        tests/requestLimitsTests.cpp
         tests/installerTests.cpp
         tests/installEnvironmentTests.cpp
         tests/updateStagingTests.cpp
@@ -413,6 +414,7 @@ endif()
         tests/contentPartsTests.cpp
         tests/chatRequestTests.cpp
         src/server/drainController.cpp
+        src/server/requestLimits.cpp
         src/server/chatRequest.cpp
         src/server/routes.cpp
     )
@@ -556,6 +558,8 @@ add_executable(arbiterAI-server
     src/server/chatRequest.cpp
     src/server/drainController.h
     src/server/drainController.cpp
+    src/server/requestLimits.h
+    src/server/requestLimits.cpp
 )
 
 target_include_directories(arbiterAI-server
