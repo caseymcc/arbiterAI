@@ -619,6 +619,48 @@ TEST_F(ModelRuntimeTest, AutomaticIntentTracksCurrentDefaultsAndVariantPreferenc
     EXPECT_EQ(rt.getModelState("replay-variants")->activeOptions.reasoningBudget, 777);
 }
 
+TEST_F(ModelRuntimeTest, SameResidentSelectionsBecomeReplayIntentWithoutFreezingOmittedDefaults)
+{
+    ReplayModelsDirRestore restoreDir;
+    ModelRuntime &rt=ModelRuntime::instance();
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(replayVariantConfig(), error))<<error;
+    for(int callKind:{0, 1, 2})
+    {
+        for(int selections:{1, 2, 3})
+        {
+            SCOPED_TRACE(::testing::Message()<<"callKind="<<callKind<<" selections="<<selections);
+            nlohmann::json config=replayVariantConfig();
+            config["default_context"]=2048;
+            rt.forgetLoadConfiguration("replay-variants");
+            ASSERT_TRUE(ModelManager::instance().updateModelFromJson(config, error))<<error;
+            ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+            ASSERT_EQ(rt.getModelState("replay-variants")->variant, "Q8_0");
+            ASSERT_EQ(rt.getModelState("replay-variants")->contextSize, 2048);
+            const std::string variant=(selections&1)?"Q8_0":"";
+            const int context=(selections&2)?2048:0;
+            // Busy models accept these calls only if no allocation reload is needed.
+            rt.beginInference("replay-variants");
+            RuntimeOptions defaults;
+            ErrorCode result=callKind
+                ?ArbiterAI::instance().loadModel("replay-variants", variant, context, callKind==2?&defaults:nullptr)
+                :rt.loadModel("replay-variants", variant, context);
+            rt.endInference("replay-variants");
+            ASSERT_EQ(result, ErrorCode::Success);
+            ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+            ASSERT_EQ(rt.unloadModel("replay-variants"), ErrorCode::Success);
+            config["variants"][1]["recommended_vram_mb"]=3;
+            config["default_context"]=1024;
+            ASSERT_TRUE(ModelManager::instance().updateModelFromJson(config, error))<<error;
+            ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+            EXPECT_EQ(rt.getModelState("replay-variants")->variant, (selections&1)?"Q8_0":"Q4_K_M");
+            EXPECT_EQ(rt.getModelState("replay-variants")->requestedContextSize, context);
+            EXPECT_EQ(rt.getModelState("replay-variants")->contextSize, context?context:1024);
+            ASSERT_EQ(rt.unloadModel("replay-variants"), ErrorCode::Success);
+        }
+    }
+}
+
 TEST_F(ModelRuntimeTest, ClampedContextReplaysRequestWithoutResidentReloadLoop)
 {
     ReplayModelsDirRestore restoreDir;

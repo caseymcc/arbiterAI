@@ -540,8 +540,8 @@ ErrorCode ModelRuntime::loadModel(
 
     if(!loadRequestDiffers(it->second, variant, contextSize, request.optionsOverride, targetDevices, applyToLoaded))
     {
-        // Preserve load-time provenance on a same-settings call. Live fields
-        // can be set or unset independently, including while inference runs.
+        // Matching explicit selections still establish caller intent. Omitted
+        // fields retain their provenance, and only Live options change here.
         LoadRequest original;
         if(saved!=m_loadRequests.end())
             original=saved->second;
@@ -554,9 +554,17 @@ ErrorCode ModelRuntime::loadModel(
         }
         ErrorCode result=loadModelLocked(lock, model, variant, contextSize,
             request.optionsOverride, targetDevices, applyToLoaded);
-        if(result==ErrorCode::Success&&applyToLoaded)
+        if(result==ErrorCode::Success
+            &&(applyToLoaded||!variant.empty()||contextSize>0||!targetDevices.empty()))
         {
-            original.optionsOverride.takeLiveOptions(optionsOverride);
+            if(!variant.empty())
+                original.variant=variant;
+            if(contextSize>0)
+                original.contextSize=contextSize;
+            if(!targetDevices.empty())
+                original.targetDevices=targetDevices;
+            if(applyToLoaded)
+                original.optionsOverride.takeLiveOptions(optionsOverride);
             if(saved!=m_loadRequests.end())
                 m_loadRequests[model]=std::move(original);
             else
