@@ -375,14 +375,20 @@ ConfigPanel::ConfigPanel(gweni::controls::Base *page, DataSource &data):
     renderGpus();
 }
 
+bool ConfigPanel::loaded() const
+{
+    return m_configRequest.complete && m_catalogRequest.complete && m_hardwareRequest.complete
+        && m_optionRequests.at("vulkan").complete && m_optionRequests.at("cuda").complete;
+}
+
 void ConfigPanel::load()
 {
-    if(!m_catalogLoaded && !m_catalogLoading)
+    if(!m_catalogRequest.complete && !m_catalogRequest.inFlight)
     {
-        m_catalogLoading=true;
+        m_catalogRequest.inFlight=true;
         m_data.getJson("/api/runtime-options", [this](const Response &response)
         {
-            m_catalogLoading=false;
+            m_catalogRequest.inFlight=false;
             if(!response.ok)
             {
                 m_catalogError=response.error;
@@ -392,36 +398,52 @@ void ConfigPanel::load()
             updateCatalog(response.json);
         });
     }
-    if(m_loaded || m_loading)
-        return;
-    m_loading=true;
-
-    m_data.getJson("/api/server/config", [this](const Response &response)
+    if(!m_configRequest.complete && !m_configRequest.inFlight)
     {
-        m_loading=false;
-        if(!response.ok)
+        m_configRequest.inFlight=true;
+        m_data.getJson("/api/server/config", [this](const Response &response)
         {
-            m_message->setText("Failed to load the server configuration: "+response.error);
-            m_message->setTextColor(palette::bad);
-            m_message->setHeight(RowHeight);
-            layoutContent();
-            return;
-        }
-        m_message->setText("");
-        m_message->setHeight(0);
-        updateConfig(response.json);
-    });
-    m_data.getJson("/api/hardware", [this](const Response &response)
+            m_configRequest.inFlight=false;
+            if(!response.ok)
+            {
+                m_message->setText("Failed to load the server configuration: "+response.error);
+                m_message->setTextColor(palette::bad);
+                m_message->setHeight(RowHeight);
+                layoutContent();
+                return;
+            }
+            m_message->setText("");
+            m_message->setHeight(0);
+            updateConfig(response.json);
+        });
+    }
+    if(!m_hardwareRequest.complete && !m_hardwareRequest.inFlight)
     {
-        if(response.ok)
-            updateHardware(response.json);
-    });
+        m_hardwareRequest.inFlight=true;
+        m_data.getJson("/api/hardware", [this](const Response &response)
+        {
+            m_hardwareRequest.inFlight=false;
+            if(response.ok)
+                updateHardware(response.json);
+        });
+    }
     for(const char *accelerator:{"vulkan", "cuda"})
     {
-        m_data.getJson(std::string("/api/server/startup-options?accelerator=")+accelerator, [this](const Response &response)
+        RequestState &request=m_optionRequests.at(accelerator);
+        if(request.complete || request.inFlight)
+            continue;
+        request.inFlight=true;
+        m_data.getJson(std::string("/api/server/startup-options?accelerator=")+accelerator,
+            [this, accelerator](const Response &response)
         {
-            if(response.ok)
+            RequestState &request=m_optionRequests.at(accelerator);
+            request.inFlight=false;
+            if(response.ok && response.json.is_object()
+                && response.json.contains("options") && response.json["options"].is_array())
+            {
+                request.complete=true;
                 updateOptions(response.json);
+            }
         });
     }
 }
@@ -430,7 +452,7 @@ void ConfigPanel::updateConfig(const nlohmann::json &config)
 {
     if(!config.is_object())
         return;
-    m_loaded=true;
+    m_configRequest.complete=true;
     m_add->setDisabled(false);
     m_models.clear();
     m_statuses.clear();
@@ -456,7 +478,7 @@ void ConfigPanel::updateCatalog(const nlohmann::json &catalog)
         m_catalogError.clear();
     if(!m_catalogError.empty())
     {
-        m_catalogLoaded=false;
+        m_catalogRequest.complete=false;
         renderModels();
         return;
     }
@@ -466,7 +488,7 @@ void ConfigPanel::updateCatalog(const nlohmann::json &catalog)
         if(option.is_object() && !text(option, "name").empty())
             m_catalog.push_back(option);
     }
-    m_catalogLoaded=true;
+    m_catalogRequest.complete=true;
     m_catalogError.clear();
     renderModels();
 }
@@ -501,6 +523,7 @@ void ConfigPanel::updateHardware(const nlohmann::json &hardware)
 {
     if(!hardware.is_object())
         return;
+    m_hardwareRequest.complete=true;
     m_gpus=hardware.value("gpus", nlohmann::json::array());
     renderGpus();
     renderModels();
@@ -1133,7 +1156,7 @@ void ConfigPanel::renderModels()
         if(m_catalog.empty())
         {
             const std::string note=!m_catalogError.empty()?"The runtime options are unavailable: "+m_catalogError:
-                m_catalogLoaded?"The server lists no runtime options.":"Loading the runtime options...";
+                m_catalogRequest.complete?"The server lists no runtime options.":"Loading the runtime options...";
             view.runtimeNote=addLine(view.box, note, LabelHeight, m_catalogError.empty()?palette::muted:palette::bad);
             height+=LabelHeight;
         }

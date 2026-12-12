@@ -56,6 +56,161 @@ protected:
     }
 };
 
+class ConfigInitializationTest: public DashboardTest
+{
+protected:
+    void TearDown() override
+    {
+        m_panel.reset();
+        m_page.reset();
+        DashboardTest::TearDown();
+    }
+
+    void openPanel()
+    {
+        m_page.reset(m_headless->canvas()->newChild<gweni::controls::Base>());
+        m_panel=std::make_unique<ConfigPanel>(m_page.get(), m_data);
+        m_panel->load();
+    }
+
+    const std::vector<std::string> m_paths={
+        "/api/runtime-options", "/api/server/config", "/api/hardware",
+        "/api/server/startup-options?accelerator=vulkan", "/api/server/startup-options?accelerator=cuda"};
+    std::unique_ptr<gweni::controls::Base> m_page;
+    std::unique_ptr<ConfigPanel> m_panel;
+};
+
+TEST_F(ConfigInitializationTest, ConfigFailureRetriesOnlyConfig)
+{
+    m_data.setFailure("/api/server/config", 503, "restarting");
+    openPanel();
+    EXPECT_FALSE(m_panel->loaded());
+    EXPECT_TRUE(m_panel->addButton()->isDisabled());
+    m_panel->load();
+    for(const std::string &path:m_paths)
+        EXPECT_EQ(m_data.count(path), path=="/api/server/config"?2u:1u)<<path;
+
+    m_data.setJson("/api/server/config", loadFixture("serverConfig.json"));
+    m_panel->load();
+    EXPECT_TRUE(m_panel->loaded());
+    EXPECT_FALSE(m_panel->addButton()->isDisabled());
+    m_panel->load();
+    for(const std::string &path:m_paths)
+        EXPECT_EQ(m_data.count(path), path=="/api/server/config"?3u:1u)<<path;
+}
+
+class ConfigAuxiliaryTest: public ConfigInitializationTest, public ::testing::WithParamInterface<std::string>
+{
+};
+
+TEST_P(ConfigAuxiliaryTest, RetriesOnlyTheFailedAuxiliaryAndPreservesEdits)
+{
+    const std::string path=GetParam();
+    m_data.setFailure(path, 503, "try again");
+    openPanel();
+    EXPECT_FALSE(m_panel->loaded());
+    EXPECT_FALSE(m_panel->addButton()->isDisabled());
+    ASSERT_EQ(m_panel->models().size(), 2u);
+
+    m_data.setJson("/api/models/config", nlohmann::json::object(), "PUT");
+    m_data.setJson("/api/server/config", nlohmann::json::object(), "PUT");
+    m_data.setJson("/api/models/gpt-oss-120b/load", nlohmann::json::object(), "POST");
+    m_panel->saveAndLoad(0);
+    const std::string status=m_panel->entries()[0].status->getText();
+    ASSERT_EQ(status, "Model loaded successfully.");
+    m_panel->setContextSize(0, 8192);
+    m_panel->setDevice(0, 1, true);
+    m_panel->setApiFormat(0, "chatml");
+    m_panel->setLocked(0, true);
+    m_panel->addLoraAdapter(0);
+    m_panel->setLoraField(0, m_panel->models()[0].loraAdapters.size()-1, "filename", "edited.gguf");
+    m_panel->addModel();
+    const nlohmann::json edited=m_panel->configBody();
+    const nlohmann::json adapters=m_panel->models()[0].loraAdapters;
+    const uint64_t id=m_panel->models()[0].id;
+
+    m_data.hold(true);
+    m_panel->load();
+    ASSERT_EQ(m_data.heldCount(), 1u);
+    m_panel->load();
+    EXPECT_EQ(m_data.count(path), 2u);
+    m_data.answerHeld(0);
+    EXPECT_FALSE(m_panel->loaded());
+    EXPECT_EQ(m_panel->configBody(), edited);
+
+    const std::string fixture=path=="/api/hardware"?"hardware.json":
+        path=="/api/runtime-options"?"runtimeOptions.json":
+        path.find("vulkan")!=std::string::npos?"startupOptionsVulkan.json":"startupOptionsCuda.json";
+    m_data.setJson(path, loadFixture(fixture));
+    m_panel->load();
+    ASSERT_EQ(m_data.heldCount(), 1u);
+    m_panel->load();
+    EXPECT_EQ(m_data.count(path), 3u);
+    m_data.answerHeld(0);
+    EXPECT_TRUE(m_panel->loaded());
+    EXPECT_EQ(m_panel->configBody(), edited);
+    EXPECT_EQ(m_panel->models()[0].loraAdapters, adapters);
+    EXPECT_TRUE(m_panel->models()[0].loraEdited);
+    EXPECT_EQ(m_panel->models()[0].id, id);
+    EXPECT_EQ(m_panel->entries()[0].status->getText(), status);
+    EXPECT_FALSE(m_panel->entries()[0].save->isDisabled());
+
+    gweni::controls::HorizontalSlider *slider=m_panel->entries()[0].context;
+    m_panel->load();
+    m_panel->load();
+    EXPECT_EQ(m_panel->entries()[0].context, slider);
+    EXPECT_EQ(m_data.heldCount(), 0u);
+    for(const std::string &requested:m_paths)
+        EXPECT_EQ(m_data.count(requested), requested==path?3u:1u)<<requested;
+}
+
+INSTANTIATE_TEST_SUITE_P(EachAuxiliary, ConfigAuxiliaryTest, ::testing::Values(
+    "/api/hardware", "/api/server/startup-options?accelerator=vulkan",
+    "/api/server/startup-options?accelerator=cuda", "/api/runtime-options"),
+    ([](const ::testing::TestParamInfo<std::string> &info)
+    {
+        return std::vector<std::string>{"Hardware", "Vulkan", "Cuda", "Catalog"}[info.index];
+    }));
+
+TEST_F(ConfigInitializationTest, HeldRequestsCompleteIndependentlyWithVulkanPrecedence)
+{
+    nlohmann::json vulkan=loadFixture("startupOptionsVulkan.json");
+    nlohmann::json cuda=loadFixture("startupOptionsCuda.json");
+    vulkan["options"][0]["api_format"]="vulkan-wins";
+    cuda["options"].push_back(vulkan["options"][0]);
+    cuda["options"].back()["api_format"]="cuda-loses";
+    m_data.setJson(m_paths[3], vulkan);
+    m_data.setJson(m_paths[4], cuda);
+    m_data.hold(true);
+    openPanel();
+    ASSERT_EQ(m_data.heldCount(), 5u);
+    EXPECT_TRUE(m_panel->addButton()->isDisabled());
+    m_panel->load();
+    EXPECT_EQ(m_data.heldCount(), 5u);
+    m_data.answerHeld(1); // config before catalog, hardware or options
+    EXPECT_FALSE(m_panel->addButton()->isDisabled());
+    m_panel->setContextSize(0, 8192);
+    m_data.answerHeld(0); // catalog
+    EXPECT_FALSE(m_panel->loaded());
+    m_panel->load();
+    EXPECT_EQ(m_data.heldCount(), 3u);
+    m_data.answerHeld(2); // CUDA first
+    EXPECT_FALSE(m_panel->loaded());
+    m_data.answerHeld(1); // then Vulkan
+    EXPECT_FALSE(m_panel->loaded());
+    ASSERT_FALSE(m_panel->options().empty());
+    EXPECT_EQ(m_panel->options()[0]["api_format"], "vulkan-wins");
+    m_panel->load();
+    EXPECT_EQ(m_data.heldCount(), 1u);
+    m_data.answerHeld(0); // hardware last
+    EXPECT_TRUE(m_panel->loaded());
+    EXPECT_EQ(m_panel->models()[0].contextSize, 8192);
+    m_panel->load();
+    EXPECT_EQ(m_data.heldCount(), 0u);
+    for(const std::string &path:m_paths)
+        EXPECT_EQ(m_data.count(path), 1u)<<path;
+}
+
 TEST(ConfigFit, LikelyAtEightyFivePercentTightAtAllOfTheVram)
 {
     const nlohmann::json option={{"base_memory_mb", 65536}, {"base_context_size", 4096}, {"memory_per_1k_context_mb", 128}};
@@ -673,6 +828,11 @@ TEST_F(ConfigTest, OnlyAnUnfinishedCatalogRequestSaysLoading)
     EXPECT_FALSE(config().loaded());
     frames(125);
     EXPECT_EQ(m_data.count("/api/runtime-options"), 1u);
+    m_data.answerHeld(0);
+    EXPECT_FALSE(config().loaded());
+    // Completion also waits for hardware and both accelerator options.
+    m_data.answerHeld(0);
+    m_data.answerHeld(0);
     m_data.answerHeld(0);
     EXPECT_TRUE(config().loaded());
     EXPECT_EQ(config().entries()[0].runtimeNote, nullptr);

@@ -59,6 +59,29 @@ TEST_F(DashboardTest, PollsEveryTwoSeconds)
     EXPECT_EQ(m_data.count("/api/version"), 1u);
 }
 
+TEST_F(DashboardTest, ConfigPollRetriesAuxiliariesWithoutReloadingEditedConfig)
+{
+    const std::string path="/api/server/startup-options?accelerator=vulkan";
+    m_data.setFailure(path, 503, "restarting");
+    start("/dashboard/config");
+    EXPECT_FALSE(m_app->config().loaded());
+    EXPECT_FALSE(m_app->config().addButton()->isDisabled());
+    m_app->config().setContextSize(0, 8192);
+    frames(125);
+    EXPECT_EQ(m_data.count(path), 2u);
+    EXPECT_EQ(m_data.count("/api/server/config"), 1u);
+    m_data.setJson(path, loadFixture("startupOptionsVulkan.json"));
+    frames(120);
+    EXPECT_TRUE(m_app->config().loaded());
+    EXPECT_EQ(m_data.count(path), 3u);
+    EXPECT_EQ(m_app->config().models()[0].contextSize, 8192);
+    gweni::controls::HorizontalSlider *slider=m_app->config().entries()[0].context;
+    frames(240);
+    EXPECT_EQ(m_data.count(path), 3u);
+    EXPECT_EQ(m_data.count("/api/server/config"), 1u);
+    EXPECT_EQ(m_app->config().entries()[0].context, slider);
+}
+
 TEST_F(DashboardTest, NewStatsReplaceTheOldOnTheNextPoll)
 {
     start();

@@ -183,7 +183,7 @@ void DashboardApp::tabChanged()
     // the Storage tab polls only while it shows: fill it now
     if(tab==Tab::Storage)
         pollStorage();
-    // the Config tab loads once, when it first shows
+    // Config retries unfinished initialization without replacing successful data
     if(tab==Tab::Config && !m_config->loaded())
         m_config->load();
 }
@@ -265,7 +265,7 @@ void DashboardApp::poll()
     });
     if(currentTab()==Tab::Storage)
         pollStorage();
-    // until the configuration arrives (a server restarting), each poll asks again
+    // each unfinished Config request retries independently while the tab shows
     if(currentTab()==Tab::Config && !m_config->loaded())
         m_config->load();
     m_logPanel->poll();

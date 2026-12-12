@@ -63,16 +63,19 @@ ContextFit contextFit(const nlohmann::json &option, double vramMb);
 /// runtime options (one row per option of /api/runtime-options), saved to
 /// /api/server/config and loaded at once; the VRAM overrides; and
 /// the update settings (UpdateSettings).
-/// It loads once (load()) and is not polled, so edits are never overwritten.
+/// Each initialization request retries until it succeeds; successful config
+/// is never loaded again, so edits are never overwritten.
 class ConfigPanel {
 public:
     ConfigPanel(gweni::controls::Base *page, DataSource &data);
 
     /// /api/server/config, /api/hardware, the vulkan and cuda startup options
-    /// and /api/runtime-options; again until the config and the runtime
-    /// options catalog arrive (a server restarting)
+    /// and /api/runtime-options; only unfinished requests not already in flight
     void load();
-    bool loaded() const { return m_loaded && m_catalogLoaded; }
+    /// all five initialization requests have completed
+    bool loaded() const;
+    /// startup entries can be edited before auxiliary data finishes loading
+    bool configReady() const { return m_configRequest.complete; }
 
     void updateConfig(const nlohmann::json &config);
     /// a /api/runtime-options reply: the runtime option rows of every entry
@@ -214,14 +217,18 @@ private:
     /// /api/runtime-options' runtime_options, in its order
     std::vector<nlohmann::json> m_catalog;
     std::string m_catalogError;
-    bool m_catalogLoaded=false;
-    bool m_catalogLoading=false;
+    struct RequestState {
+        bool complete=false;
+        bool inFlight=false;
+    };
+    RequestState m_configRequest;
+    RequestState m_catalogRequest;
+    RequestState m_hardwareRequest;
+    std::map<std::string, RequestState> m_optionRequests={{"vulkan", {}}, {"cuda", {}}};
     nlohmann::json m_gpus=nlohmann::json::array();
     std::vector<GpuRow> m_gpuRows;
     int m_listHeight=0;
     int m_gpuCardHeight=0;
-    bool m_loaded=false;
-    bool m_loading=false;
     bool m_settingSlider=false;
 };
 
