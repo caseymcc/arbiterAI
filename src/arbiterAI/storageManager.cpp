@@ -169,11 +169,22 @@ StorageInfo StorageManager::getStorageInfo() const
         }
     }
 
-    // Sum model file sizes
     int64_t usedBytes=0;
+    std::unordered_set<std::filesystem::path> seen;
     for(const ModelFileEntry &entry:m_entries)
     {
-        usedBytes+=entry.fileSizeBytes;
+        for(const std::filesystem::path &path:entryFilePaths(entry))
+        {
+            if(!seen.insert(path).second)
+                continue;
+
+            std::error_code ec;
+            uintmax_t size=std::filesystem::file_size(path, ec);
+            if(!ec)
+                usedBytes+=static_cast<int64_t>(size);
+            else if(ec!=std::errc::no_such_file_or_directory)
+                spdlog::error("StorageManager: failed to stat file {}: {}", path.string(), ec.message());
+        }
     }
     info.usedByModelsBytes=usedBytes;
     info.modelCount=static_cast<int>(m_entries.size());

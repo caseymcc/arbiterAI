@@ -1699,10 +1699,13 @@ Manage downloaded model files on disk — track usage, set protection flags, con
 - **Hot Ready** — Per-variant flag. Keeps model weights in system RAM after VRAM eviction for fast reload. Hot ready variants are protected from deletion.
 - **Protected** — Per-variant flag. Prevents deletion by both manual delete requests and automated cleanup. Must be cleared before the file can be removed.
 - **Guarded** — A variant is "guarded" if either hot ready or protected is set.
+- **Shared files** — GGUF weights, shards, vision projectors (mmproj), and LoRA adapters remain on disk until their last registered owner is removed, including owners under other model names.
 
 #### `GET /api/storage`
 
 Current storage overview.
+
+`used_by_models_bytes` counts the actual size of each distinct tracked file once. Missing files contribute zero. Storage limits and `available_for_models_bytes` use this physical usage; each variant's `file_size_bytes` remains its whole registered footprint, including shared files.
 
 **Response:**
 
@@ -1809,6 +1812,8 @@ Set the storage limit.
 
 Delete downloaded files for a model. Specify `variant` query parameter to delete a single variant, or omit to delete all variants.
 
+Files still listed by another registered variant remain on disk. `freed_bytes` counts only bytes in files successfully removed, using their actual sizes. Removing an entry can succeed with `freed_bytes: 0` when all its files are shared or already missing.
+
 **Query parameters:**
 
 | Parameter | Description |
@@ -1896,6 +1901,8 @@ Preview what automated cleanup would delete without actually deleting anything.
 #### `POST /api/storage/cleanup/run`
 
 Execute cleanup immediately. Deletes unguarded, unloaded variants that exceed the configured max age.
+
+Cleanup processes primary files and additional shards, projectors, and adapters, including files in variant subdirectories. Shared files remain until the last registered owner is removed. `freed_bytes` counts only actual bytes successfully removed; kept, missing, and failed removals contribute zero.
 
 **Response:**
 
