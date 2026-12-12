@@ -17,9 +17,11 @@
 #include <chrono>
 #include <cstdlib>
 #include <future>
+#include <cmath>
 #include <iostream>
 #include <memory>
 #include <limits>
+#include <spdlog/fmt/fmt.h>
 #include <thread>
 
 namespace arbiterAI
@@ -2241,6 +2243,37 @@ TEST(LoraScales, ARequestListSetsItsAdaptersAndLeavesTheRestAtZero)
     EXPECT_NE(error.find("lora id 3 is not an adapter of the model (ids 0 to 2)"), std::string::npos)<<error;
     EXPECT_FALSE(resolveLoraScales({}, {{0, 1.0}}, scales, error));
     EXPECT_NE(error.find("it has none"), std::string::npos)<<error;
+}
+
+TEST(LoraScales, RejectsNonFiniteAndOutOfFloatRangeBeforeConversion)
+{
+    const double limit=std::numeric_limits<float>::max();
+    const double infinity=std::numeric_limits<double>::infinity();
+    for(double value:{std::numeric_limits<double>::quiet_NaN(), infinity, -infinity, 1e300, -1e300,
+        std::nextafter(limit, infinity), std::nextafter(-limit, -infinity)})
+    {
+        SCOPED_TRACE(fmt::format("scale {}", value));
+        std::vector<float> scales;
+        std::string error;
+        EXPECT_FALSE(resolveLoraScales(std::vector<LoadedLora>(2), {{0, 0.25}, {1, value}}, scales, error));
+        EXPECT_NE(error.find("lora id 1"), std::string::npos)<<error;
+        EXPECT_NE(error.find(fmt::format("{}", value)), std::string::npos)<<error;
+        EXPECT_NE(error.find("finite"), std::string::npos)<<error;
+        EXPECT_NE(error.find("float range"), std::string::npos)<<error;
+    }
+}
+
+TEST(LoraScales, AcceptsNegativeFractionalZeroAndInclusiveFloatBounds)
+{
+    const double limit=std::numeric_limits<float>::max();
+    for(double value:{-limit, -1.5, -0.1, 0.0, 0.1, 0.5, limit})
+    {
+        SCOPED_TRACE(value);
+        std::vector<float> scales;
+        std::string error;
+        ASSERT_TRUE(resolveLoraScales(std::vector<LoadedLora>(2), {{1, value}}, scales, error))<<error;
+        EXPECT_EQ(scales, (std::vector<float>{0.0f, static_cast<float>(value)}));
+    }
 }
 
 // A model whose speculative block names a draft model: the draft model's

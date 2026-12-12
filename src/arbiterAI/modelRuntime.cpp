@@ -15,8 +15,10 @@
 #include <ggml-backend.h>
 #include <spdlog/spdlog.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <thread>
 #include <regex>
 
@@ -3311,6 +3313,11 @@ ErrorCode ModelRuntime::setLoraScales(const std::string &model, const std::vecto
     return ErrorCode::Success;
 }
 
+static bool validLoraScale(double scale)
+{
+    return std::isfinite(scale)&&std::fabs(scale)<=std::numeric_limits<float>::max();
+}
+
 bool resolveLoraScales(const std::vector<LoadedLora> &loras, const std::vector<LoraRequest> &requested,
     std::vector<float> &scales, std::string &error)
 {
@@ -3321,6 +3328,13 @@ bool resolveLoraScales(const std::vector<LoadedLora> &loras, const std::vector<L
         {
             error="lora id "+std::to_string(entry.id)+" is not an adapter of the model ("
                 +(loras.empty()?std::string("it has none"):"ids 0 to "+std::to_string(loras.size()-1))+")";
+            return false;
+        }
+        if(!validLoraScale(entry.scale))
+        {
+            const double limit=std::numeric_limits<float>::max();
+            error=fmt::format("lora id {} scale {} must be finite and within float range [-{}, {}]",
+                entry.id, entry.scale, limit, limit);
             return false;
         }
         scales[entry.id]=static_cast<float>(entry.scale);
