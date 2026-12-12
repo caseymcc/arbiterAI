@@ -552,11 +552,36 @@ template's parser reads the closed block as `reasoning_content`. Templates witho
 `api_format: harmony` models (no `ChatSession`) ignore it for every value.
 
 The value comes from `LoadedModel::activeOptions`, read once when each request starts (the scheduler keeps it on
-the job from tokenization on). `ArbiterAI::loadModel(model, variant, context, &options)` on a model that is already
-loaded re-resolves only the live options, `reasoningBudget` and the `sampling` group (model config merged with
-`options`), so a change applies live from the next request. Passing no key returns to the config's value. A call
-with `optionsOverride == nullptr` (every inference makes one to ensure the model is loaded) leaves it alone.
-Load-time options (KV types, flash attention, GPU layers, …) are not changed on a loaded model.
+the job from tokenization on). `ArbiterAI::loadModel(model, variant, context, &options)` replaces the saved
+options override. Live fields (`reasoningBudget` and `sampling`) apply from the next request without a
+reload, including unset fields returning to config defaults. Load-time changes reload the resident model;
+busy or locked models refuse reloads. Failed reloads attempt restoration and preserve the last accepted
+request. Same-settings ensure calls preserve it and pinned `Ready` promotion keeps its context settings.
+
+`ModelRuntime` keeps a per-model load request under `m_mutex`, independently of `m_models` allocations;
+`m_loadMutex` still serializes loads before taking `m_mutex`. Unload, both eviction paths and backend
+recovery preserve the record. Before fresh variant selection, fitting, draft resolution and option
+merging, an ensure-loaded call inherits saved variant/context/device/options intent. Nonempty variant
+or devices and positive context replace those fields; omitted fields inherit. A chat `model:variant`
+preload can therefore change the variant while retaining context, devices and options. Empty auto
+selection and context 0 retain their original semantics rather than freezing the allocated result;
+requested context remains separate from the fitted allocation to avoid repeated reloads after clamping.
+
+Every fresh load merges CURRENT config defaults with the saved override, never a snapshot of active
+options. Config edits to unoverridden fields are visible after reload. A public `nullptr` options pointer
+reuses the override; a non-null pointer replaces it, with empty `RuntimeOptions` explicitly selecting
+config defaults. Direct runtime callers use `applyToLoaded=true` to distinguish an explicit empty
+override from ensure-loaded; nonempty arguments/options also work without this flag. Live-only updates
+copy registry Live fields into the saved override, including removal, preserving load-time provenance.
+
+Success and `ModelDownloading` accept a new request; failures/refusals preserve the previous one even
+when load failure erases the allocation entry or rollback reloads internally. Downloads capture the
+request before async completion, including join/queue paths, and retain the selected variant through
+failure/retry so auto-selection cannot switch to a different missing file. Standalone `downloadModel`
+does not replace saved load options. Records are process-local: reset and successful config deletion
+forget them. The file deletion adapter reports files that actually disappeared (including partial
+deletions); only overlap with recorded variant files invalidates the request. Unrelated variant and
+refused/failed deletions that remove no recorded files leave it intact.
 
 Templated prompts are tokenized with special-token parsing, so the template's turn markers (`<|im_start|>`, …) are control tokens.
 

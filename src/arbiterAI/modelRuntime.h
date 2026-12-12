@@ -148,29 +148,29 @@ public:
     static ModelRuntime &instance();
     static void reset(); // For testing
 
-    /// Load a model into VRAM for inference.
-    /// If files are not yet downloaded, triggers an async download and returns
-    /// ModelDownloading immediately.  If a download is already in progress for
-    /// this model the call also returns ModelDownloading.
-    /// @param model     Model name from ModelManager.
-    /// @param variant   Quantization variant (empty = auto-select best fitting).
-    /// @param contextSize  Context size (0 = use model default).
-    /// @param optionsOverride  Optional runtime options to merge on top of model config defaults.
-    /// @param targetDevices  Optional GPU indices to target (empty = auto-select).
+    /// Load a model, replaying its last accepted request after unload or eviction.
+    /// The request is kept independently of allocations, in memory until reset,
+    /// config deletion or deletion of a recorded variant file. Each fresh load
+    /// merges CURRENT config defaults with the saved override, preserving auto
+    /// variant/device selection and default context intent (not allocated values).
+    /// @param model  Model name from ModelManager.
+    /// @param variant  Nonempty selects a variant; empty reuses saved intent, or auto.
+    /// @param contextSize  Positive replaces saved context; 0 reuses it, or defaults.
+    /// @param optionsOverride  Nonempty replaces the saved override. Empty reuses
+    ///        it unless applyToLoaded is true, which explicitly selects config defaults.
+    /// @param targetDevices  Nonempty replaces saved GPU indices; empty reuses intent, or auto.
+    /// @param applyToLoaded  Explicit options replacement, including an empty override.
     ///
-    /// A model that is already loaded is reloaded when the request asks for a
-    /// different variant, context size, runtime options or devices; otherwise
-    /// the call is a no-op.  If the reload fails the previous settings are
-    /// restored (the failure is still returned).  A model mid-inference is not
-    /// reloaded: the call returns ServerOverloaded.  A change of
-    /// reasoning_budget alone never reloads.
-    /// @param applyToLoaded  On a model that is already loaded, optionsOverride
-    ///        is the complete set the caller wants: reasoning_budget is
-    ///        re-resolved live and an empty override goes back to the config's
-    ///        options.  Set for explicit load requests.  Without it an empty
-    ///        override (the ensure-loaded calls made before each inference)
-    ///        keeps the options the model was loaded with.
-    /// @return ErrorCode::Success, ModelDownloading, ModelNotFound, ModelLoadError, ServerOverloaded.
+    /// Resident load-time changes reload; busy/locked models refuse such changes.
+    /// Failed reloads attempt restoration and keep the previous saved request.
+    /// Same-settings ensure calls preserve it. Registry Live fields (reasoning
+    /// budget and sampling) update without reload when applyToLoaded is true,
+    /// including removing overrides to return to config defaults.
+    /// Missing files start/join/queue an async download and return ModelDownloading;
+    /// that accepted request survives download failure for deterministic retry.
+    /// Other failures/refusals preserve the previous request. Standalone downloadModel
+    /// does not replace load settings. Requested context survives fit clamping.
+    /// @return Success, ModelDownloading or an error (including ModelLocked/ServerOverloaded).
     ErrorCode loadModel(
         const std::string &model,
         const std::string &variant="",

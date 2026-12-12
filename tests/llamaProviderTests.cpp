@@ -361,6 +361,68 @@ private:
 
 class LlamaLoadOptionsTest : public LlamaProviderTest {};
 
+TEST_F(LlamaLoadOptionsTest, UnpinnedCompletionAndSchedulerReplayNonBestVariantAndOptions)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+    const std::filesystem::path file=modelFileFromEnv("NOTHINK_MODEL_PATH");
+    const std::string name="load-replay-completion";
+    nlohmann::json variants=nlohmann::json::array();
+    // Aliases share real weights to expose a wrong variant without another
+    // download. The preferred variant has the higher fit ranking and comes
+    // first even on hosts where neither fits on a GPU.
+    for(const std::string &quant:{"Q8_0", "Q4_K_M"})
+        variants.push_back({{"quantization", quant},
+            {"file_size_mb", static_cast<int>(std::filesystem::file_size(file)/(1024*1024))},
+            {"recommended_vram_mb", quant=="Q8_0"?2:1},
+            {"download", {{"filename", file.filename().string()}, {"url", ""}}}});
+    ASSERT_TRUE(registerModelFile(file, name, "Q4_K_M", {{"variants", variants}}));
+    // Prove auto-selection would make a different choice with this fixture.
+    ASSERT_EQ(rt.loadModel(name, "", 1024), ErrorCode::Success);
+    ASSERT_EQ(rt.getModelState(name)->variant, "Q8_0");
+    ASSERT_EQ(rt.unloadModel(name), ErrorCode::Success);
+    RuntimeOptions options;
+    options.kvCacheTypeK="q8_0";
+    ASSERT_EQ(ArbiterAI::instance().loadModel(name, "Q4_K_M", 1024, &options), ErrorCode::Success);
+    ASSERT_FALSE(rt.getModelState(name)->pinned);
+    auto checkState=[&]()
+    {
+        std::optional<LoadedModel> state=rt.getModelState(name);
+        ASSERT_TRUE(state.has_value());
+        EXPECT_EQ(state->state, ModelState::Loaded);
+        EXPECT_EQ(state->variant, "Q4_K_M");
+        EXPECT_EQ(state->requestedContextSize, 1024);
+        EXPECT_EQ(state->contextSize, 1024);
+        EXPECT_EQ(state->activeOptions.kvCacheTypeK, "q8_0");
+        ASSERT_NE(rt.getSlotEngine(name), nullptr);
+        EXPECT_EQ(llama_n_ctx(rt.getSlotEngine(name)->context()), 1024u);
+    };
+    CompletionRequest request;
+    request.model=name;
+    request.max_tokens=8;
+    request.messages={{"user", "What is 2+2?"}};
+    ASSERT_EQ(rt.unloadModel(name), ErrorCode::Success);
+    CompletionResponse response;
+    LogCapture log;
+    ASSERT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+    EXPECT_FALSE(response.text.empty());
+    checkState();
+    EXPECT_GT(log.count("K (q8_0)"), 0u);
+
+    ASSERT_EQ(rt.unloadModel(name), ErrorCode::Success);
+    InferenceScheduler &scheduler=InferenceScheduler::instance();
+    std::shared_ptr<void> stopScheduler(nullptr, [&scheduler](void *) { scheduler.shutdown(); });
+    if(!scheduler.isRunning())
+        scheduler.initialize({});
+    std::shared_ptr<InferenceJob> job=scheduler.submit(request, false);
+    {
+        std::unique_lock<std::mutex> lock(job->completionMutex);
+        ASSERT_TRUE(job->completionCv.wait_for(lock, std::chrono::minutes(5), [&job]() { return job->complete.load(); }));
+    }
+    EXPECT_EQ(job->result, ErrorCode::Success);
+    EXPECT_GT(job->completionTokens.load(), 0);
+    checkState();
+}
+
 TEST_F(LlamaLoadOptionsTest, EveryLoadOptionShowsInRuntimeOptionsAndTheLoadLog)
 {
     RuntimeOptions options;

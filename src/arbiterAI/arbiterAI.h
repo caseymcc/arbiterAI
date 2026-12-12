@@ -1243,12 +1243,21 @@ public:
     // ========== Local Model Management ==========
 
     /**
-     * @brief Load a local model into VRAM for inference
+     * @brief Load a local model, preserving the accepted request across unload/eviction.
      * @param model Model name
-     * @param variant Quantization variant (empty = auto-select)
-     * @param contextSize Context size (0 = model default)
-     * @param optionsOverride Optional runtime options to merge on top of model config defaults (nullptr = use config defaults).
-     *        When given and the model is already loaded, reasoning_budget is re-resolved from the config and this override.
+     * @param variant Nonempty selects a variant; empty reuses saved intent, or auto-selects.
+     * @param contextSize Positive replaces saved context; 0 reuses it, or the model default.
+     * @param optionsOverride nullptr reuses the saved override; a non-null pointer replaces it.
+     *        An empty RuntimeOptions returns to CURRENT config defaults. Each fresh load
+     *        merges the current model config with this override, retaining override provenance.
+     * @param targetDevices Nonempty selects GPU indices; empty reuses saved intent, or auto-selects.
+     *
+     * Resident load-time changes reload; busy/locked models refuse reloads. Failed reloads
+     * attempt to restore prior settings and preserve the previous request. Live options
+     * (reasoning budget and sampling) apply without reload, including Default/unset values.
+     * Missing files return ModelDownloading and retain the accepted request through failure
+     * and retry. Other failed/refused requests do not replace it. Settings are process-local;
+     * reset, config deletion and deletion of a recorded variant file forget them.
      * @return ErrorCode indicating success, ModelDownloading, or failure
      */
     ErrorCode loadModel(const std::string &model, const std::string &variant="", int contextSize=0,

@@ -951,8 +951,8 @@ Load a model into VRAM for inference.
 
 | Parameter | Description |
 |-----------|-------------|
-| `variant` | Quantization variant (e.g., `Q4_K_M`). Omit to auto-select. |
-| `context` | Context size. Omit for the model config's `default_context`, or else the largest that fits. |
+| `variant` | Quantization variant (e.g., `Q4_K_M`). Omit to reuse saved selection intent, or auto-select on the first load. |
+| `context` | Context size. Omit to reuse saved intent; on the first load use `default_context`, or else the largest that fits. |
 
 **Request body (optional, JSON; takes precedence over the query string):** `variant`, `context` (or `context_size`), `devices` (array of GPU indices), `locked` (boolean) and `runtime_options` (object). `GET /api/runtime-options` lists the options: each entry has `name`, `label` (a short display name), `type`, `default`, `description`, `apply` (`load` or `live`) and, where they apply, `valid_values`, `minimum` and `maximum`. An option that is not listed, or a value of the wrong type or outside its values or range, is refused with 400 (`code: invalid_runtime_option`). A `runtime_options` value given here overrides the same key in the model config's `runtime_options`, and a key that is absent falls back to the config.
 
@@ -960,6 +960,28 @@ If the model is already loaded with the same settings this is a no-op. If the re
 different variant, context size, load-time runtime options or devices, the model is unloaded and reloaded
 with them; if that reload fails, the previous settings are restored and the error is returned. The live
 options (`reasoning_budget`, `sampling`) apply from the next request without a reload.
+
+The runtime remembers each successful load request separately from model allocations. Unload, LRU
+evictions and backend recovery retain it, so inference automatically replays the requested variant,
+context, devices and runtime override. Omitted variant/context/devices inherit saved intent; a
+`model:variant` chat preload selects that variant while retaining the other settings. Auto/default
+intent stays automatic: fresh loads fit current hardware and merge the CURRENT model config with the
+saved override. Config edits to fields without an override therefore apply on the next fresh load.
+The requested context is retained even when the allocated context is clamped to fit.
+
+This REST endpoint supplies an explicit options object: keys supplied in `runtime_options` override
+config, and omitted keys use config defaults; `{}` (also an omitted options object here) clears the
+saved override. Library `loadModel(..., nullptr)` and inference ensure-loaded calls instead reuse the
+saved override; a non-null pointer replaces it, including an empty object to select defaults.
+Live-only changes update saved Live fields too, including Default, while retaining load-time intent.
+
+A `202` (`ModelDownloading`) records the accepted load request before download completion, including
+when it joins or queues behind another download. Failure retains that request for deterministic retry,
+without choosing a different missing variant. A standalone download does not replace successful load
+settings. Other failed or refused loads preserve the last accepted request. This memory lasts only
+within the process; reset, successful config deletion or actual deletion of a recorded variant file
+clears it. Deleting an unrelated variant or refusing a deletion preserves it; partial deletion clears
+it if a recorded file actually disappeared.
 
 A locked model refuses a reload with other settings (409, `model_locked`) unless the call gives `locked`:
 then it is reloaded, and left locked (`true`) or unlocked (`false`) once loaded. If that load fails, the lock
@@ -1081,7 +1103,7 @@ reply is the same text as without speculation (`LlamaSpeculativeTest.BenchGenera
 continues. A draft model pays off when it is much cheaper than the model: on this GPU Qwen3-0.6B costs about
 60% of Qwen3-1.7B per token, but a seventh of Qwen3-8B.
 
-**Runtime options on a loaded model.** Load-time options (`apply: load` in the catalog: everything but `reasoning_budget` and `sampling`) take effect only when the model is loaded, and again when a pinned model's context is recreated (`Ready` → `Loaded`), with the options it first loaded with. A load call on a model that is already loaded does not change them. `reasoning_budget` and the `sampling` options (`apply: live`) are the exception: such a call resolves them again (model config merged with this call's `runtime_options`), and the new values apply from the next request, with no reload. Leaving the key out returns to the config's value. A request that is already generating keeps the budget it started with.
+**Runtime options on a loaded model.** Changing load-time options (`apply: load` in the catalog) reloads the model. Busy or locked models refuse a settings reload; failed reloads attempt to restore the previous settings and return the error. Same-settings calls keep the resident model. Registry Live fields (`reasoning_budget` and `sampling`) apply from the next request without reloading; omitting a Live field from an explicit override returns it to the config's value. A request already generating keeps the values it started with. Pinned `Ready` promotion recreates the context with its retained settings.
 
 **`reasoning_budget`** limits the reasoning block (`<think>` on the Qwen3 family) of local llama.cpp models, through llama.cpp's reasoning-budget sampler, as llama-server's `--reasoning-budget`. The tags come from the model's chat template:
 
@@ -1163,7 +1185,7 @@ curl -X POST http://localhost:8080/api/models/qwen3-8b/load \
 
 #### `POST /api/models/:name/unload`
 
-Unload a model from VRAM. Pinned models move to `Ready` state instead.
+Unload a model from VRAM. Pinned models move to `Ready` state instead. The saved load request survives both unload and eviction; the next inference reloads it with current config defaults merged with its saved overrides.
 
 **Response (200):** `{"status": "unloaded", "model": "qwen2.5-7b-instruct"}`
 

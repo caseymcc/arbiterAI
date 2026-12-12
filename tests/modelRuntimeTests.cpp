@@ -19,6 +19,7 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <limits>
 #include <thread>
 
 namespace arbiterAI
@@ -268,6 +269,374 @@ TEST_F(ModelRuntimeTest, LiveSamplingSurvivesUnloadThenEnsureLoaded)
     EXPECT_EQ(state->activeOptions.temperature.value_or(-1), 0.25);
     EXPECT_EQ(state->requestedOptions.topK.value_or(-1), 7);
     EXPECT_EQ(state->activeOptions.topK.value_or(-1), 7);
+}
+
+class ReplayModelsDirRestore {
+public:
+    ReplayModelsDirRestore():m_previous(ModelRuntime::instance().getModelsDir()) {}
+    ~ReplayModelsDirRestore() { ModelRuntime::instance().setModelsDir(m_previous); }
+private:
+    std::string m_previous;
+};
+
+// Owned fake files exercise variant selection and fitting without llama.cpp.
+static nlohmann::json replayVariantConfig()
+{
+    std::filesystem::path dir=test::configPath("rt_config/replay");
+    std::filesystem::create_directories(dir);
+    for(const std::string &file:{"auto.gguf", "chosen.gguf"})
+        std::ofstream(dir/file)<<"mock weights";
+    ModelRuntime::instance().setModelsDir(dir.string());
+    return {{"model", "replay-variants"}, {"provider", "mock"}, {"context_window", 4096},
+        {"runtime_options", {{"reasoning_budget", 512}}},
+        {"variants", {
+            {{"quantization", "Q8_0"}, {"file_size_mb", 1}, {"recommended_vram_mb", 2},
+                {"download", {{"filename", "auto.gguf"}, {"url", ""}}}},
+            {{"quantization", "Q4_K_M"}, {"file_size_mb", 1}, {"recommended_vram_mb", 1},
+                {"download", {{"filename", "chosen.gguf"}, {"url", ""}}}}
+        }}};
+}
+
+TEST_F(ModelRuntimeTest, ReplayMergesOverrideWithCurrentConfig)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+    RuntimeOptions options;
+    options.flashAttn=true;
+    ASSERT_EQ(rt.loadModel("mock-think", "", 1024, options), ErrorCode::Success);
+    ASSERT_EQ(rt.unloadModel("mock-think"), ErrorCode::Success);
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson({{"model", "mock-think"},
+        {"provider", "mock"}, {"context_window", 8192},
+        {"runtime_options", {{"reasoning_budget", 777}, {"flash_attn", false}}}}, error))<<error;
+    ASSERT_EQ(rt.loadModel("mock-think"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("mock-think")->activeOptions.reasoningBudget, 777);
+    EXPECT_EQ(rt.getModelState("mock-think")->activeOptions.flashAttn, true);
+    EXPECT_EQ(runtimeOptionsToJson(rt.getModelState("mock-think")->requestedOptions), runtimeOptionsToJson(options));
+}
+
+TEST_F(ModelRuntimeTest, FreshOptionsPointerReusesReplacesAndClearsOverride)
+{
+    ArbiterAI &ai=ArbiterAI::instance();
+    ModelRuntime &rt=ModelRuntime::instance();
+    RuntimeOptions options;
+    options.flashAttn=true;
+    options.reasoningBudget=64;
+    ASSERT_EQ(ai.loadModel("mock-think", "", 1024, &options), ErrorCode::Success);
+    ASSERT_EQ(rt.unloadModel("mock-think"), ErrorCode::Success);
+    ASSERT_EQ(ai.loadModel("mock-think"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("mock-think")->activeOptions.flashAttn, true);
+    ASSERT_EQ(rt.unloadModel("mock-think"), ErrorCode::Success);
+    RuntimeOptions replacement;
+    replacement.topK=7;
+    ASSERT_EQ(ai.loadModel("mock-think", "", 0, &replacement), ErrorCode::Success);
+    EXPECT_FALSE(rt.getModelState("mock-think")->activeOptions.flashAttn.has_value());
+    EXPECT_EQ(rt.getModelState("mock-think")->activeOptions.topK, 7);
+    ASSERT_EQ(rt.unloadModel("mock-think"), ErrorCode::Success);
+    RuntimeOptions defaults;
+    ASSERT_EQ(ai.loadModel("mock-think", "", 0, &defaults), ErrorCode::Success);
+    ASSERT_EQ(rt.unloadModel("mock-think"), ErrorCode::Success);
+    ASSERT_EQ(ai.loadModel("mock-think"), ErrorCode::Success);
+    EXPECT_TRUE(runtimeOptionsToJson(rt.getModelState("mock-think")->requestedOptions).empty());
+    EXPECT_EQ(rt.getModelState("mock-think")->activeOptions.reasoningBudget, 512);
+    EXPECT_EQ(rt.getModelState("mock-think")->contextSize, 1024);
+}
+
+TEST_F(ModelRuntimeTest, LiveDefaultRemovesSavedFieldsAndKeepsLoadSettings)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+    RuntimeOptions options;
+    options.flashAttn=true;
+    options.reasoningBudget=64;
+    options.topK=7;
+    ASSERT_EQ(rt.loadModel("mock-think", "", 1024, options), ErrorCode::Success);
+    options.reasoningBudget.reset();
+    options.topK.reset();
+    rt.beginInference("mock-think");
+    ErrorCode changed=rt.loadModel("mock-think", "", 0, options, {}, true);
+    rt.endInference("mock-think");
+    ASSERT_EQ(changed, ErrorCode::Success);
+    ASSERT_EQ(rt.unloadModel("mock-think"), ErrorCode::Success);
+    ASSERT_EQ(rt.loadModel("mock-think"), ErrorCode::Success);
+    EXPECT_FALSE(rt.getModelState("mock-think")->requestedOptions.reasoningBudget.has_value());
+    EXPECT_FALSE(rt.getModelState("mock-think")->requestedOptions.topK.has_value());
+    EXPECT_EQ(rt.getModelState("mock-think")->activeOptions.reasoningBudget, 512);
+    EXPECT_EQ(rt.getModelState("mock-think")->activeOptions.flashAttn, true);
+    EXPECT_EQ(rt.getModelState("mock-think")->contextSize, 1024);
+}
+
+TEST_F(ModelRuntimeTest, LiveChangeWithoutRecordReconstructsResidentRequest)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+    RuntimeOptions options;
+    options.flashAttn=true;
+    ASSERT_EQ(rt.loadModel("mock-think", "", 1024, options), ErrorCode::Success);
+    rt.forgetLoadConfiguration("mock-think");
+    options.reasoningBudget=64;
+    options.topK=7;
+    rt.beginInference("mock-think");
+    ErrorCode changed=rt.loadModel("mock-think", "", 0, options, {}, true);
+    rt.endInference("mock-think");
+    ASSERT_EQ(changed, ErrorCode::Success);
+    ASSERT_EQ(rt.unloadModel("mock-think"), ErrorCode::Success);
+    ASSERT_EQ(rt.loadModel("mock-think"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("mock-think")->requestedContextSize, 1024);
+    EXPECT_EQ(rt.getModelState("mock-think")->activeOptions.flashAttn, true);
+    EXPECT_EQ(rt.getModelState("mock-think")->activeOptions.reasoningBudget, 64);
+    EXPECT_EQ(rt.getModelState("mock-think")->activeOptions.topK, 7);
+}
+
+TEST_F(ModelRuntimeTest, ResidentReloadAndRefusalsPreserveLastAcceptedRequest)
+{
+    ReplayModelsDirRestore restoreDir;
+    ModelRuntime &rt=ModelRuntime::instance();
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(replayVariantConfig(), error))<<error;
+    RuntimeOptions options;
+    options.flashAttn=true;
+    ASSERT_EQ(rt.loadModel("replay-variants", "Q4_K_M", 1024, options), ErrorCode::Success);
+    options.kvCacheTypeK="q8_0";
+    ASSERT_EQ(rt.loadModel("replay-variants", "", 2048, options), ErrorCode::Success);
+    rt.beginInference("replay-variants");
+    ErrorCode busy=rt.loadModel("replay-variants", "", 3072);
+    rt.endInference("replay-variants");
+    EXPECT_EQ(busy, ErrorCode::ServerOverloaded);
+    ASSERT_EQ(rt.lockModel("replay-variants"), ErrorCode::Success);
+    EXPECT_EQ(rt.loadModel("replay-variants", "", 3072), ErrorCode::ModelLocked);
+    ASSERT_EQ(rt.unlockModel("replay-variants"), ErrorCode::Success);
+    EXPECT_EQ(rt.loadModel("replay-variants", "absent", 3072), ErrorCode::ModelNotFound);
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+    ASSERT_EQ(rt.unloadModel("replay-variants"), ErrorCode::Success);
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("replay-variants")->variant, "Q4_K_M");
+    EXPECT_EQ(rt.getModelState("replay-variants")->requestedContextSize, 2048);
+    EXPECT_EQ(runtimeOptionsToJson(rt.getModelState("replay-variants")->requestedOptions), runtimeOptionsToJson(options));
+}
+
+TEST_F(ModelRuntimeTest, VariantPreloadInheritsSavedContextDevicesAndOptionsAfterEviction)
+{
+    ReplayModelsDirRestore restoreDir;
+    ModelRuntime &rt=ModelRuntime::instance();
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(replayVariantConfig(), error))<<error;
+    RuntimeOptions options;
+    options.reasoningBudget=64;
+    const std::vector<int> devices={12345}; // fitting seam: no physical GPU required
+    ASSERT_EQ(rt.loadModel("replay-variants", "Q4_K_M", 1024, options, devices), ErrorCode::Success);
+    rt.evictIfNeeded(std::numeric_limits<int>::max()/2);
+    ASSERT_EQ(rt.getModelState("replay-variants")->state, ModelState::Unloaded);
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("replay-variants")->variant, "Q4_K_M");
+    ASSERT_EQ(rt.unloadModel("replay-variants"), ErrorCode::Success);
+    ASSERT_EQ(rt.loadModel("replay-variants", "Q8_0"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("replay-variants")->variant, "Q8_0");
+    EXPECT_EQ(rt.getModelState("replay-variants")->requestedContextSize, 1024);
+    EXPECT_EQ(rt.getModelState("replay-variants")->gpuIndices, devices);
+    EXPECT_EQ(rt.getModelState("replay-variants")->activeOptions.reasoningBudget, 64);
+}
+
+TEST_F(ModelRuntimeTest, FailedAutomaticLoadRetainsRequestAfterEntryErasure)
+{
+    ReplayModelsDirRestore restoreDir;
+    ModelRuntime &rt=ModelRuntime::instance();
+    std::string error;
+    nlohmann::json config=replayVariantConfig();
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(config, error))<<error;
+    RuntimeOptions options;
+    options.kvCacheTypeK="q8_0";
+    ASSERT_EQ(rt.loadModel("replay-variants", "Q4_K_M", 1024, options), ErrorCode::Success);
+    ASSERT_EQ(rt.unloadModel("replay-variants"), ErrorCode::Success);
+    config["provider"]="llama";
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson(config, error))<<error;
+    EXPECT_EQ(rt.loadModel("replay-variants"), ErrorCode::ModelLoadError);
+    ASSERT_FALSE(rt.getModelState("replay-variants").has_value());
+    config["provider"]="mock";
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson(config, error))<<error;
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("replay-variants")->variant, "Q4_K_M");
+    EXPECT_EQ(rt.getModelState("replay-variants")->requestedContextSize, 1024);
+    EXPECT_EQ(rt.getModelState("replay-variants")->activeOptions.kvCacheTypeK, "q8_0");
+}
+
+TEST_F(ModelRuntimeTest, ResetAndTargetedInvalidationRestoreDefaultReloadBehavior)
+{
+    ReplayModelsDirRestore restoreDir;
+    ModelRuntime &rt=ModelRuntime::instance();
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(replayVariantConfig(), error))<<error;
+    RuntimeOptions options;
+    options.reasoningBudget=64;
+    auto loadChosen=[&]() { return rt.loadModel("replay-variants", "Q4_K_M", 1024, options); };
+    ASSERT_EQ(loadChosen(), ErrorCode::Success);
+    ASSERT_EQ(rt.unloadModel("replay-variants"), ErrorCode::Success);
+    rt.forgetLoadConfigurationForFiles("replay-variants", {"auto.gguf"});
+    rt.forgetLoadConfigurationForFiles("replay-variants", {});
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("replay-variants")->requestedContextSize, 1024);
+    ASSERT_EQ(rt.unloadModel("replay-variants"), ErrorCode::Success);
+    rt.forgetLoadConfigurationForFiles("replay-variants", {"chosen.gguf"});
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("replay-variants")->requestedContextSize, 0);
+    EXPECT_EQ(rt.getModelState("replay-variants")->activeOptions.reasoningBudget, 512);
+    ASSERT_EQ(loadChosen(), ErrorCode::Success);
+    ASSERT_EQ(rt.unloadModel("replay-variants"), ErrorCode::Success);
+    rt.forgetLoadConfiguration("replay-variants");
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("replay-variants")->requestedContextSize, 0);
+    ASSERT_EQ(loadChosen(), ErrorCode::Success);
+    ModelRuntime::reset();
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("replay-variants")->requestedContextSize, 0);
+    EXPECT_EQ(rt.getModelState("replay-variants")->activeOptions.reasoningBudget, 512);
+}
+
+TEST_F(ModelRuntimeTest, AcceptedDownloadRequestSurvivesFailureJoinQueueAndCompletion)
+{
+    ReplayModelsDirRestore restoreDir;
+    ModelRuntime &rt=ModelRuntime::instance();
+    std::string error;
+    nlohmann::json config=replayVariantConfig();
+    const std::filesystem::path dir=rt.getModelsDir();
+    std::filesystem::remove(dir/"auto.gguf");
+    std::filesystem::remove(dir/"chosen.gguf");
+    StorageManager::reset();
+    StorageManager::instance().initialize(dir);
+    httplib::Server server;
+    std::atomic<bool> fail{true};
+    server.Get(R"(/(auto|chosen)\.gguf)", [&fail](const httplib::Request &, httplib::Response &res)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if(fail)
+            res.status=503;
+        else
+            res.set_content(std::string(4096, 'x'), "application/octet-stream");
+    });
+    int port=server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    std::thread serverThread([&server]() { server.listen_after_bind(); });
+    // Assertions can return early; stop downloads before disposing their server.
+    std::shared_ptr<void> cleanup(nullptr, [&](void *)
+    {
+        ModelRuntime::reset();
+        server.stop();
+        serverThread.join();
+        StorageManager::instance().shutdown();
+    });
+    for(nlohmann::json &variant:config["variants"])
+        variant["download"]["url"]="http://127.0.0.1:"+std::to_string(port)+"/"+
+            variant["download"]["filename"].get<std::string>();
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(config, error))<<error;
+    auto waitDone=[&]()
+    {
+        auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(15);
+        while(std::chrono::steady_clock::now()<deadline)
+        {
+            std::optional<LoadedModel> state=rt.getModelState("replay-variants");
+            if(rt.getActiveDownloadSnapshots().empty()&&(!state||state->state!=ModelState::Downloading))
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+    RuntimeOptions options;
+    options.reasoningBudget=64;
+    options.kvCacheTypeK="q8_0";
+    const std::vector<int> devices={12345};
+    ASSERT_EQ(rt.loadModel("replay-variants", "Q4_K_M", 1024, options, devices), ErrorCode::ModelDownloading);
+    // Joining the in-flight request must inherit its options.
+    EXPECT_EQ(rt.loadModel("replay-variants"), ErrorCode::ModelDownloading);
+    ASSERT_TRUE(waitDone());
+    ASSERT_FALSE(std::filesystem::exists(dir/"chosen.gguf"));
+    fail=false;
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::ModelDownloading);
+    ASSERT_TRUE(waitDone());
+    ASSERT_TRUE(std::filesystem::exists(dir/"chosen.gguf"));
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("replay-variants")->variant, "Q4_K_M");
+    EXPECT_EQ(rt.getModelState("replay-variants")->requestedContextSize, 1024);
+    EXPECT_EQ(rt.getModelState("replay-variants")->gpuIndices, devices);
+    EXPECT_EQ(rt.getModelState("replay-variants")->activeOptions.kvCacheTypeK, "q8_0");
+    // Standalone downloads do not replace a successful request's overrides.
+    EXPECT_EQ(rt.downloadModel("replay-variants", "Q4_K_M"), ErrorCode::Success);
+    ASSERT_EQ(rt.unloadModel("replay-variants"), ErrorCode::Success);
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("replay-variants")->activeOptions.reasoningBudget, 64);
+
+    // A load joining/queuing behind a standalone download records the load,
+    // even when the placeholder still names the other variant.
+    ASSERT_EQ(rt.unloadModel("replay-variants"), ErrorCode::Success);
+    std::filesystem::remove(dir/"chosen.gguf");
+    ASSERT_EQ(rt.downloadModel("replay-variants", "Q8_0"), ErrorCode::ModelDownloading);
+    options.reasoningBudget=128;
+    ASSERT_EQ(rt.loadModel("replay-variants", "Q4_K_M", 2048, options, devices), ErrorCode::ModelDownloading);
+    ASSERT_TRUE(waitDone());
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("replay-variants")->variant, "Q4_K_M");
+    EXPECT_EQ(rt.getModelState("replay-variants")->requestedContextSize, 2048);
+    EXPECT_EQ(rt.getModelState("replay-variants")->activeOptions.reasoningBudget, 128);
+
+    ASSERT_EQ(rt.unloadModel("replay-variants"), ErrorCode::Success);
+    rt.forgetLoadConfiguration("replay-variants");
+    std::filesystem::remove(dir/"auto.gguf");
+    std::filesystem::remove(dir/"chosen.gguf");
+    ASSERT_EQ(rt.loadModel("replay-variants", "", 512, options), ErrorCode::ModelDownloading);
+    // Change the best fit after an automatic request has been accepted.
+    config["variants"][1]["recommended_vram_mb"]=3;
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson(config, error))<<error;
+    ASSERT_TRUE(waitDone());
+    ASSERT_TRUE(std::filesystem::exists(dir/"auto.gguf"));
+    ASSERT_FALSE(std::filesystem::exists(dir/"chosen.gguf"));
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("replay-variants")->variant, "Q8_0");
+    EXPECT_EQ(rt.getModelState("replay-variants")->requestedContextSize, 512);
+    // Once loaded, the original automatic intent applies on later reloads.
+    ASSERT_EQ(rt.unloadModel("replay-variants"), ErrorCode::Success);
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::ModelDownloading);
+    ASSERT_TRUE(waitDone());
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("replay-variants")->variant, "Q4_K_M");
+}
+
+TEST_F(ModelRuntimeTest, AutomaticIntentTracksCurrentDefaultsAndVariantPreference)
+{
+    ReplayModelsDirRestore restoreDir;
+    ModelRuntime &rt=ModelRuntime::instance();
+    nlohmann::json config=replayVariantConfig();
+    config["default_context"]=2048;
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(config, error))<<error;
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+    ASSERT_EQ(rt.getModelState("replay-variants")->variant, "Q8_0");
+    ASSERT_EQ(rt.getModelState("replay-variants")->contextSize, 2048);
+    ASSERT_EQ(rt.unloadModel("replay-variants"), ErrorCode::Success);
+    config["variants"][1]["recommended_vram_mb"]=3;
+    config["default_context"]=1024;
+    config["runtime_options"]["reasoning_budget"]=777;
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson(config, error))<<error;
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("replay-variants")->variant, "Q4_K_M");
+    EXPECT_EQ(rt.getModelState("replay-variants")->requestedContextSize, 0);
+    EXPECT_EQ(rt.getModelState("replay-variants")->contextSize, 1024);
+    EXPECT_EQ(rt.getModelState("replay-variants")->activeOptions.reasoningBudget, 777);
+}
+
+TEST_F(ModelRuntimeTest, ClampedContextReplaysRequestWithoutResidentReloadLoop)
+{
+    ReplayModelsDirRestore restoreDir;
+    ModelRuntime &rt=ModelRuntime::instance();
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(replayVariantConfig(), error))<<error;
+    const int requested=1024*1024;
+    ASSERT_EQ(rt.loadModel("replay-variants", "Q4_K_M", requested), ErrorCode::Success);
+    int allocated=rt.getModelState("replay-variants")->contextSize;
+    ASSERT_LT(allocated, requested);
+    rt.beginInference("replay-variants");
+    ErrorCode repeated=rt.loadModel("replay-variants", "Q4_K_M", requested);
+    rt.endInference("replay-variants");
+    EXPECT_EQ(repeated, ErrorCode::Success);
+    ASSERT_EQ(rt.unloadModel("replay-variants"), ErrorCode::Success);
+    ASSERT_EQ(rt.loadModel("replay-variants"), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState("replay-variants")->requestedContextSize, requested);
+    EXPECT_EQ(rt.getModelState("replay-variants")->contextSize, allocated);
 }
 
 TEST_F(ModelRuntimeTest, ArbiterAILoadAppliesOptionsToLoadedModelOnlyWhenGiven)
