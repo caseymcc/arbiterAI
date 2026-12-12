@@ -1502,24 +1502,19 @@ void setDrainController(DrainController *drainController)
     g_drainController=drainController;
 }
 
-void registerRoutes(httplib::Server &server)
+void registerRoutes(RequestLimitsServer &server, const OriginPolicy &originPolicy,
+    size_t requestBodyLimit, DrainController *drainController)
 {
-    // CORS preflight handler for all routes
-    server.Options(R"(.*)", [](const httplib::Request &, httplib::Response &res)
+    configureRequestLimits(server, requestBodyLimit, drainController, originPolicy);
+
+    server.Options(R"(.*)", [originPolicy](const httplib::Request &req, httplib::Response &res)
     {
-        res.set_header("Access-Control-Allow-Origin", "*");
-        res.set_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS, DELETE");
-        res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
-        res.set_header("Access-Control-Max-Age", "86400");
-        res.status=204;
+        handleOriginPreflight(originPolicy, req, res);
     });
 
-    // Set CORS headers on all responses
-    server.set_post_routing_handler([](const httplib::Request &, httplib::Response &res)
+    server.set_post_routing_handler([originPolicy](const httplib::Request &req, httplib::Response &res)
     {
-        res.set_header("Access-Control-Allow-Origin", "*");
-        res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS, DELETE");
-        res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
+        applyCorsHeaders(originPolicy, req, res);
     });
 
     // Health check

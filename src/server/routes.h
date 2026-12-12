@@ -2,6 +2,7 @@
 #define _ARBITERAI_SERVER_ROUTES_H_
 
 #include "drainController.h"
+#include "requestLimits.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -11,11 +12,12 @@ namespace arbiterAI
 namespace server
 {
 
-/// Use this controller for drain routes; also pass it to configureRequestLimits().
+/// Use this controller for drain routes; also pass it to registerRoutes().
 void setDrainController(DrainController *drainController);
 
-/// Register routes after configureRequestLimits() installs the shared hooks.
-void registerRoutes(httplib::Server &server);
+/// Install the server-wide request boundary and register all routes.
+void registerRoutes(RequestLimitsServer &server, const OriginPolicy &originPolicy=OriginPolicy(),
+    size_t requestBodyLimit=32*1024*1024, DrainController *drainController=nullptr);
 
 /// Set the main server configuration JSON path for persisted dashboard updates.
 void setServerConfigPath(const std::string &path);

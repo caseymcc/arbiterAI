@@ -33,7 +33,7 @@ protected:
             m_thread.join();
     }
 
-    httplib::Server m_server;
+    server::RequestLimitsServer m_server;
     std::thread m_thread;
     int m_port=0;
 };

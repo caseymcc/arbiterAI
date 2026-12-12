@@ -803,6 +803,14 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    const arbiterAI::server::OriginPolicyParseResult parsedOriginPolicy=arbiterAI::server::parseOriginPolicy(cfg);
+    if(!parsedOriginPolicy.policy)
+    {
+        std::cerr<<"Error: "<<parsedOriginPolicy.error<<"\n";
+        return 1;
+    }
+    const arbiterAI::server::OriginPolicy originPolicy=*parsedOriginPolicy.policy;
+
     // ── Extract settings with defaults ───────────────────────────
     std::string host=cfg.value("host", "0.0.0.0");
     int port=cfg.value("port", 8080);
@@ -930,6 +938,8 @@ int main(int argc, char *argv[])
         sinks.begin(), sinks.end());
     logger->set_level(spdlog::get_level());
     spdlog::set_default_logger(logger);
+    if(originPolicy.isWildcard())
+        spdlog::warn("allowed_origins contains '*': browser-origin write protection is disabled across the server; all origins receive wildcard CORS approval");
 
     // Install crash signal handlers for better diagnostics
     auto crashHandler=[](int sig)
@@ -1223,8 +1233,7 @@ int main(int argc, char *argv[])
     });
     arbiterAI::server::setDrainController(&drainController);
 
-    arbiterAI::server::configureRequestLimits(server, requestBodyLimit, &drainController);
-    arbiterAI::server::registerRoutes(server);
+    arbiterAI::server::registerRoutes(server, originPolicy, requestBodyLimit, &drainController);
     arbiterAI::server::setServerConfigPath(configPath);
 
     if(!overridePath.empty())

@@ -40,7 +40,7 @@ public:
     /// Install the logger that ends a request's count once its response is written.
     void attach(httplib::Server &server);
 
-    /// Call first in the server's pre-routing handler. While draining it
+    /// Call after the origin guard in the server's pre-routing handler. While draining it
     /// answers 503 and returns Handled; otherwise it counts the request.
     httplib::Server::HandlerResponse gate(const httplib::Request &req, httplib::Response &res);
 

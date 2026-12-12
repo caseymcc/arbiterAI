@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
 #include "originGuard.h"
+#include "requestLimits.h"
+#include "drainController.h"
 
 #include <algorithm>
 #include <optional>
@@ -392,6 +394,160 @@ TEST(OriginGuardTest, ContentTypeBodyAndForwardedHeadersDoNotChangePolicy)
             EXPECT_TRUE(evaluateOrigin(OriginPolicy(), readOriginRequest(request)).allowed);
         }
     }
+}
+
+TEST(OriginPolicyHookTest, DeniedWritesStopBeforeDrainFramingAndBodylessProcessing)
+{
+    RequestLimitsServer server;
+    DrainController drain;
+    httplib::Server::HandlerWithResponse hook=makeRequestPreRoutingHandler(server, OriginPolicy(), &drain);
+    for(bool draining : {false, true})
+    {
+        if(draining)
+            drain.beginDrain();
+        for(const std::string &path : {"/api/server/config", "/api/updates/apply", "/api/updates/rollback",
+                "/v1/chat/completions", "/future"})
+        {
+            for(const std::string &method : {"POST", "PUT", "DELETE", "PATCH", "FUTURE"})
+            {
+                for(const std::string &contentType : {"", "text/plain", "application/json", "multipart/form-data; boundary=test"})
+                {
+                    SCOPED_TRACE(path+"/"+method+"/"+contentType+"/draining="+std::to_string(draining));
+                    httplib::Request request;
+                    request.method=method;
+                    request.path=path;
+                    request.set_header("Origin", "https://untrusted.test");
+                    request.set_header("Host", "api.test");
+                    if(!contentType.empty())
+                        request.set_header("Content-Type", contentType);
+                    // Framing and encoding would independently refuse this request.
+                    if(contentType=="application/json")
+                    {
+                        request.set_header("Transfer-Encoding", "chunked");
+                        request.set_header("Content-Encoding", "gzip");
+                        request.body="private payload";
+                    }
+                    const httplib::Headers headers=request.headers;
+                    const std::string body=request.body;
+                    httplib::Response response;
+                    EXPECT_EQ(hook(request, response), httplib::Server::HandlerResponse::Handled);
+                    EXPECT_EQ(response.status, 403);
+                    EXPECT_EQ(response.get_header_value("Connection"), "close");
+                    EXPECT_EQ(response.get_header_value("Content-Type"), "application/json");
+                    nlohmann::json error=nlohmann::json::parse(response.body);
+                    EXPECT_EQ(error["error"]["code"], "cross_origin_request");
+                    EXPECT_EQ(error["error"]["type"], "invalid_request_error");
+                    EXPECT_TRUE(error["error"]["param"].is_null());
+                    EXPECT_FALSE(error["error"]["message"].get<std::string>().empty());
+                    EXPECT_EQ(drain.inFlightRequests(), 0u);
+                    EXPECT_EQ(request.headers, headers);
+                    EXPECT_EQ(request.body, body);
+                    drain.responseWritten();
+                }
+            }
+        }
+    }
+}
+
+TEST(OriginPolicyHookTest, AllowedRequestsCountAndKeepBodylessNativeCompatibility)
+{
+    RequestLimitsServer server;
+    DrainController drain;
+    httplib::Server::HandlerWithResponse hook=makeRequestPreRoutingHandler(server, trustedPolicy(), &drain);
+    for(const std::string &method : {"POST", "PUT", "DELETE"})
+    {
+        for(const std::string &client : {"native", "trusted", "proxy"})
+        {
+            for(const std::string &contentType : {"", "text/plain", "application/json", "multipart/form-data; boundary=test"})
+            {
+                SCOPED_TRACE(method+"/"+client+"/"+contentType);
+                httplib::Request request;
+                request.method=method;
+                request.path="/future";
+                if(client!="native")
+                {
+                    request.set_header("Origin", client=="proxy"?"https://dashboard.test":"https://ui.test");
+                    request.set_header("Host", "internal.test:8080");
+                    request.set_header("Sec-Fetch-Site", client=="proxy"?"same-origin":"cross-site");
+                }
+                if(!contentType.empty())
+                    request.set_header("Content-Type", contentType);
+                httplib::Response response;
+                EXPECT_EQ(hook(request, response), httplib::Server::HandlerResponse::Unhandled);
+                EXPECT_EQ(drain.inFlightRequests(), 1u);
+                EXPECT_EQ(request.get_header_value("Content-Length"), "0");
+                EXPECT_TRUE(request.body.empty());
+                drain.responseWritten();
+                EXPECT_TRUE(drain.isIdle());
+            }
+        }
+    }
+}
+
+TEST(OriginPolicyHookTest, AllowedRequestsStillReceiveDrainRefusal)
+{
+    RequestLimitsServer server;
+    DrainController drain;
+    drain.beginDrain();
+    httplib::Server::HandlerWithResponse hook=makeRequestPreRoutingHandler(server, OriginPolicy(), &drain);
+    httplib::Request request;
+    request.method="POST";
+    httplib::Response response;
+    EXPECT_EQ(hook(request, response), httplib::Server::HandlerResponse::Handled);
+    EXPECT_EQ(response.status, 503);
+    EXPECT_EQ(nlohmann::json::parse(response.body)["error"]["code"], "server_shutting_down");
+    EXPECT_EQ(drain.inFlightRequests(), 0u);
+    EXPECT_FALSE(request.has_header("Content-Length"));
+}
+
+TEST(OriginPolicyHookTest, AllowedRequestsStillReachFramingGateAndPreserveFiniteBodies)
+{
+    RequestLimitsServer server;
+    DrainController drain;
+    httplib::Server::HandlerWithResponse hook=makeRequestPreRoutingHandler(server, OriginPolicy(), &drain);
+    for(const std::string &framing : {"chunked", "gzip", "missing-patch-length", "finite"})
+    {
+        SCOPED_TRACE(framing);
+        httplib::Request request;
+        request.method=framing=="missing-patch-length"?"PATCH":"POST";
+        request.body="multipart bytes";
+        request.set_header("Content-Type", "multipart/form-data; boundary=test");
+        if(framing=="chunked")
+            request.set_header("Transfer-Encoding", "chunked");
+        else if(framing=="gzip")
+            request.set_header("Content-Encoding", "gzip");
+        else if(framing=="finite")
+            request.set_header("Content-Length", "15");
+        httplib::Response response;
+        EXPECT_EQ(hook(request, response), framing=="finite"?
+            httplib::Server::HandlerResponse::Unhandled:httplib::Server::HandlerResponse::Handled);
+        EXPECT_EQ(drain.inFlightRequests(), 1u);
+        if(framing!="finite")
+        {
+            EXPECT_EQ(response.status, framing=="gzip"?415:411);
+            EXPECT_EQ(nlohmann::json::parse(response.body)["error"]["code"],
+                framing=="gzip"?"unsupported_content_encoding":"length_required");
+        }
+        else
+            EXPECT_EQ(request.get_header_value("Content-Length"), "15");
+        EXPECT_EQ(request.body, "multipart bytes");
+        drain.responseWritten();
+    }
+}
+
+TEST(OriginPolicyHookTest, HookOwnsImmutableStartupPolicy)
+{
+    RequestLimitsServer server;
+    OriginPolicy policy=trustedPolicy();
+    httplib::Server::HandlerWithResponse hook=makeRequestPreRoutingHandler(server, policy);
+    policy=OriginPolicy();
+    httplib::Request request;
+    request.method="POST";
+    request.set_header("Origin", "https://ui.test");
+    request.set_header("Sec-Fetch-Site", "cross-site");
+    httplib::Response response;
+    EXPECT_EQ(hook(request, response), httplib::Server::HandlerResponse::Unhandled);
+    EXPECT_EQ(request.get_header_value("Content-Length"), "0");
 }
 
 } // namespace server

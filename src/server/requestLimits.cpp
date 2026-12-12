@@ -3,6 +3,7 @@
 #include "drainController.h"
 
 #include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
 
 #include <string>
 #include <limits>
@@ -79,14 +80,19 @@ bool parseRequestBodyLimit(const nlohmann::json &config, size_t &byteLimit, std:
 
 thread_local bool RequestLimitsServer::s_closeAfterResponse=false;
 
+void RequestLimitsServer::closeAfterResponse(httplib::Response &res)
+{
+    res.set_header("Connection", "close");
+    s_closeAfterResponse=true;
+}
+
 httplib::Server::HandlerResponse RequestLimitsServer::requestGate(const httplib::Request &req, httplib::Response &res)
 {
     if(req.has_header("Transfer-Encoding"))
     {
         res.status=411;
         setRequestError(res, "Transfer-Encoding is not supported; send a finite body with Content-Length.", "length_required");
-        res.set_header("Connection", "close");
-        s_closeAfterResponse=true;
+        closeAfterResponse(res);
         return httplib::Server::HandlerResponse::Handled;
     }
 
@@ -97,8 +103,7 @@ httplib::Server::HandlerResponse RequestLimitsServer::requestGate(const httplib:
         {
             res.status=415;
             setRequestError(res, "Content-Encoding is not supported; only identity is accepted.", "unsupported_content_encoding");
-            res.set_header("Connection", "close");
-            s_closeAfterResponse=true;
+            closeAfterResponse(res);
             return httplib::Server::HandlerResponse::Handled;
         }
     }
@@ -108,8 +113,7 @@ httplib::Server::HandlerResponse RequestLimitsServer::requestGate(const httplib:
     {
         res.status=411;
         setRequestError(res, "PATCH requires Content-Length; send a finite body.", "length_required");
-        res.set_header("Connection", "close");
-        s_closeAfterResponse=true;
+        closeAfterResponse(res);
         return httplib::Server::HandlerResponse::Handled;
     }
     return httplib::Server::HandlerResponse::Unhandled;
@@ -142,7 +146,8 @@ bool RequestLimitsServer::process_and_close_socket(socket_t sock)
     return result;
 }
 
-void configureRequestLimits(RequestLimitsServer &server, size_t byteLimit, DrainController *drainController)
+void configureRequestLimits(RequestLimitsServer &server, size_t byteLimit, DrainController *drainController,
+    const OriginPolicy &originPolicy)
 {
     server.set_payload_max_length(byteLimit);
     server.set_error_handler([byteLimit](const httplib::Request &, httplib::Response &res) -> httplib::Server::HandlerResponse
@@ -165,8 +170,24 @@ void configureRequestLimits(RequestLimitsServer &server, size_t byteLimit, Drain
 
     if(drainController)
         drainController->attach(server);
-    server.set_pre_routing_handler([&server, drainController](const httplib::Request &req, httplib::Response &res)
+    server.set_pre_routing_handler(makeRequestPreRoutingHandler(server, originPolicy, drainController));
+}
+
+httplib::Server::HandlerWithResponse makeRequestPreRoutingHandler(RequestLimitsServer &server,
+    const OriginPolicy &originPolicy, DrainController *drainController)
+{
+    return [&server, originPolicy, drainController](const httplib::Request &req, httplib::Response &res)
     {
+        OriginDecision decision=evaluateOrigin(originPolicy, readOriginRequest(req));
+        if(!decision.allowed)
+        {
+            res.status=403;
+            server.closeAfterResponse(res);
+            setRequestError(res, "Cross-origin request refused: "+decision.reason
+                +". Configure allowed_origins to trust another browser origin.", "cross_origin_request");
+            spdlog::warn("Refused browser-origin request {} {}: {}", req.method, req.path, decision.reason);
+            return httplib::Server::HandlerResponse::Handled;
+        }
         if(drainController && drainController->gate(req, res)==httplib::Server::HandlerResponse::Handled)
             return httplib::Server::HandlerResponse::Handled;
 
@@ -179,7 +200,7 @@ void configureRequestLimits(RequestLimitsServer &server, size_t byteLimit, Drain
             const_cast<httplib::Request &>(req).set_header("Content-Length", "0");
         }
         return httplib::Server::HandlerResponse::Unhandled;
-    });
+    };
 }
 
 } // namespace server
