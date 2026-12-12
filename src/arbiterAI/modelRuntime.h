@@ -179,6 +179,12 @@ public:
         const std::vector<int> &targetDevices={},
         bool applyToLoaded=false);
 
+    /// Forget replay settings after a successful config deletion.
+    void forgetLoadConfiguration(const std::string &model);
+    /// Forget replay settings if a file of the recorded variant was deleted.
+    /// Filenames are relative to the model directory; an empty list is a no-op.
+    void forgetLoadConfigurationForFiles(const std::string &model, const std::vector<std::string> &deletedFiles);
+
     /// Download model files without loading into VRAM.
     /// Launches an async background download that respects the concurrent
     /// download limit.  Returns ModelDownloading on success, Success if
@@ -399,6 +405,20 @@ public:
     int getEstimatedFreeVramMb(int gpuIndex) const;
 
 private:
+    struct LoadRequest {
+        std::string variant; // empty retains automatic variant selection
+        int contextSize=0; // requested, before fitting; 0 retains config/native defaults
+        RuntimeOptions optionsOverride;
+        std::vector<int> targetDevices; // empty retains automatic placement
+        std::string selectedVariant;
+        std::vector<std::string> selectedFiles;
+        bool awaitingDownload=false; // finish the accepted variant before auto-selecting again
+    };
+
+    /// Save an accepted request and the files of its selected variant. Caller holds m_mutex.
+    void rememberLoadRequestLocked(const std::string &model, const LoadRequest &request,
+        const std::string &selectedVariant, bool awaitingDownload);
+
     ModelRuntime();
     ~ModelRuntime();
 
@@ -491,7 +511,8 @@ private:
         int contextSize,
         const RuntimeOptions &optionsOverride,
         const std::vector<int> &targetDevices,
-        bool applyToLoaded=false);
+        bool applyToLoaded=false,
+        const LoadRequest *request=nullptr);
 
     /// Whether a load request asks for something the loaded entry does not have.
     static bool loadRequestDiffers(const LoadedModel &entry, const std::string &variant, int contextSize,
@@ -513,6 +534,7 @@ private:
     RuntimeStateMap snapshotRuntimeStateLocked() const;
 
     std::map<std::string, LoadedModel> m_models;
+    std::map<std::string, LoadRequest> m_loadRequests; // independent of allocations; protected by m_mutex
     mutable std::mutex m_mutex;
     std::mutex m_loadMutex; // one load at a time; taken before m_mutex
     mutable std::timed_mutex m_inferenceMutex; // the GPU lock, held for each engine step

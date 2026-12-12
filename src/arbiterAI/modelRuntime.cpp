@@ -99,6 +99,7 @@ void ModelRuntime::reset()
     }
 
     rt.m_models.clear();
+    rt.m_loadRequests.clear();
     rt.m_vramReturnsUntil={};
     rt.m_activeInference.clear();
     while(!rt.m_pendingSwaps.empty())
@@ -449,6 +450,53 @@ bool ModelRuntime::loadRequestDiffers(const LoadedModel &entry, const std::strin
     return false;
 }
 
+void ModelRuntime::rememberLoadRequestLocked(const std::string &model, const LoadRequest &request,
+    const std::string &selectedVariant, bool awaitingDownload)
+{
+    LoadRequest saved=request;
+    saved.selectedVariant=selectedVariant;
+    saved.awaitingDownload=awaitingDownload;
+    saved.selectedFiles.clear();
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(model);
+    if(info.has_value())
+    {
+        for(const ModelVariant &variant:info->variants)
+        {
+            if(variant.quantization==selectedVariant)
+            {
+                for(const VariantDownload &file:info->downloadFiles(variant))
+                    saved.selectedFiles.push_back(file.filename);
+                break;
+            }
+        }
+    }
+    m_loadRequests[model]=std::move(saved);
+}
+
+void ModelRuntime::forgetLoadConfiguration(const std::string &model)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_loadRequests.erase(model);
+}
+
+void ModelRuntime::forgetLoadConfigurationForFiles(const std::string &model,
+    const std::vector<std::string> &deletedFiles)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto saved=m_loadRequests.find(model);
+    if(saved==m_loadRequests.end())
+        return;
+    for(const std::string &filename:deletedFiles)
+    {
+        if(std::find(saved->second.selectedFiles.begin(), saved->second.selectedFiles.end(), filename)
+            !=saved->second.selectedFiles.end())
+        {
+            m_loadRequests.erase(saved);
+            return;
+        }
+    }
+}
+
 ErrorCode ModelRuntime::loadModel(
     const std::string &model,
     const std::string &variant,
@@ -460,12 +508,62 @@ ErrorCode ModelRuntime::loadModel(
     std::lock_guard<std::mutex> loadLock(m_loadMutex);
     std::unique_lock<std::mutex> lock(m_mutex);
 
+    LoadRequest request;
+    auto saved=m_loadRequests.find(model);
+    if(saved!=m_loadRequests.end())
+        request=saved->second;
+    if(!variant.empty())
+    {
+        request.variant=variant;
+        request.awaitingDownload=false;
+    }
+    if(contextSize>0)
+        request.contextSize=contextSize;
+    if(!targetDevices.empty())
+        request.targetDevices=targetDevices;
+    if(applyToLoaded||!runtimeOptionsToJson(optionsOverride).empty())
+        request.optionsOverride=optionsOverride;
+    const std::string resolvedVariant=request.awaitingDownload?request.selectedVariant:request.variant;
+
     auto it=m_models.find(model);
     bool resident=it!=m_models.end()&&!it->second.providerManaged
         &&(it->second.state==ModelState::Loaded||it->second.state==ModelState::Ready);
 
-    if(!resident||!loadRequestDiffers(it->second, variant, contextSize, optionsOverride, targetDevices, applyToLoaded))
-        return loadModelLocked(lock, model, variant, contextSize, optionsOverride, targetDevices, applyToLoaded);
+    if(!resident)
+    {
+        ErrorCode result=loadModelLocked(lock, model, resolvedVariant, request.contextSize,
+            request.optionsOverride, request.targetDevices, applyToLoaded, &request);
+        if(result==ErrorCode::Success)
+            rememberLoadRequestLocked(model, request, m_models.at(model).variant, false);
+        return result;
+    }
+
+    if(!loadRequestDiffers(it->second, variant, contextSize, request.optionsOverride, targetDevices, applyToLoaded))
+    {
+        // Preserve load-time provenance on a same-settings call. Live fields
+        // can be set or unset independently, including while inference runs.
+        LoadRequest original;
+        if(saved!=m_loadRequests.end())
+            original=saved->second;
+        else
+        {
+            original.variant=it->second.variant;
+            original.contextSize=it->second.requestedContextSize;
+            original.optionsOverride=it->second.requestedOptions;
+            original.targetDevices=it->second.gpuIndices;
+        }
+        ErrorCode result=loadModelLocked(lock, model, variant, contextSize,
+            request.optionsOverride, targetDevices, applyToLoaded);
+        if(result==ErrorCode::Success&&applyToLoaded)
+        {
+            original.optionsOverride.takeLiveOptions(optionsOverride);
+            if(saved!=m_loadRequests.end())
+                m_loadRequests[model]=std::move(original);
+            else
+                rememberLoadRequestLocked(model, original, m_models.at(model).variant, false);
+        }
+        return result;
+    }
 
     {
         std::lock_guard<std::mutex> activeLock(m_activeInferenceMutex);
@@ -521,7 +619,11 @@ ErrorCode ModelRuntime::loadModel(
     if(onGpu)
         HardwareDetector::instance().refreshUntilVramSettles(std::chrono::seconds(15), expectFreeMb);
 
-    ErrorCode result=loadModelLocked(lock, model, variant, contextSize, optionsOverride, targetDevices);
+    ErrorCode result=loadModelLocked(lock, model, resolvedVariant, request.contextSize,
+        request.optionsOverride, request.targetDevices, false, &request);
+
+    if(result==ErrorCode::Success)
+        rememberLoadRequestLocked(model, request, m_models.at(model).variant, false);
 
     if(result!=ErrorCode::Success&&result!=ErrorCode::ModelDownloading)
     {
@@ -549,7 +651,8 @@ ErrorCode ModelRuntime::loadModelLocked(
     int contextSize,
     const RuntimeOptions &optionsOverride,
     const std::vector<int> &targetDevices,
-    bool applyToLoaded)
+    bool applyToLoaded,
+    const LoadRequest *request)
 {
     // Clear previous load error
     m_lastLoadError=LoadErrorDetail{};
@@ -567,6 +670,8 @@ ErrorCode ModelRuntime::loadModelLocked(
         }
         if(it->second.state==ModelState::Downloading&&(variant.empty()||variant==it->second.variant))
         {
+            if(request)
+                rememberLoadRequestLocked(model, *request, it->second.variant, true);
             return ErrorCode::ModelDownloading;
         }
         if(it->second.state==ModelState::Ready)
@@ -782,7 +887,7 @@ ErrorCode ModelRuntime::loadModelLocked(
             if(shortOfVram&&std::chrono::steady_clock::now()<m_vramReturnsUntil)
             {
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                return loadModelLocked(lock, model, variant, contextSize, optionsOverride, targetDevices, applyToLoaded);
+                return loadModelLocked(lock, model, variant, contextSize, optionsOverride, targetDevices, applyToLoaded, request);
             }
 
             std::vector<std::string> locks=lockedModelsLocked(model);
@@ -858,11 +963,18 @@ ErrorCode ModelRuntime::loadModelLocked(
 
                     // Another variant of this model is downloading: queue this one behind it.
                     if(m_activeVariantDownloads.count(model))
-                        return downloadModelLocked(model, selectedVariant);
+                    {
+                        ErrorCode result=downloadModelLocked(model, selectedVariant);
+                        if(result==ErrorCode::ModelDownloading&&request)
+                            rememberLoadRequestLocked(model, *request, selectedVariant, true);
+                        return result;
+                    }
 
                     spdlog::info("Model '{}' variant '{}' needs download — launching async download",
                         model, selectedVariant);
                     // the entry's options name the draft model the download fetches too
+                    if(request)
+                        rememberLoadRequestLocked(model, *request, selectedVariant, true);
                     launchDownloadLocked(model, selectedVariant, modelInfo.value(), fitOptions, draft);
                     return ErrorCode::ModelDownloading;
                 }
@@ -874,6 +986,8 @@ ErrorCode ModelRuntime::loadModelLocked(
             entry.variant=selectedVariant;
             entry.requestedContextSize=contextSize;
             entry.requestedOptions=optionsOverride;
+            entry.activeOptions=modelInfo->runtimeOptions;
+            entry.activeOptions.mergeFrom(optionsOverride);
             entry.contextSize=useNativeContext?0:std::min(resolvedContext, fit.maxContextSize);
             entry.estimatedVramUsageMb=fit.estimatedVramUsageMb;
             entry.gpuIndices=fit.gpuIndices;
@@ -896,8 +1010,7 @@ ErrorCode ModelRuntime::loadModelLocked(
             if(modelInfo->provider=="llama")
             {
                 // Resolve runtime options: model config defaults + API override
-                RuntimeOptions resolvedOptions=modelInfo->runtimeOptions;
-                resolvedOptions.mergeFrom(optionsOverride);
+                RuntimeOptions resolvedOptions=entry.activeOptions;
 
                 // No GPU selected means the fit fell back to CPU. Without a
                 // device list llama.cpp would otherwise offload n_gpu_layers to

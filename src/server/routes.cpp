@@ -4356,6 +4356,7 @@ void handleDeleteModelConfig(const httplib::Request &req, httplib::Response &res
         res.set_content(errorJson("Model not found: "+modelName, "not_found_error").dump(), "application/json");
         return;
     }
+    ModelRuntime::instance().forgetLoadConfiguration(modelName);
 
     // Legacy: persist to single override file if configured
     if(!g_overridePath.empty())
@@ -4797,8 +4798,33 @@ void handleDeleteModelFiles(const httplib::Request &req, httplib::Response &res)
         }
     }
 
+    // Storage deletion can partly succeed (including before returning false).
+    // Only files that actually disappear invalidate the saved load request.
+    std::vector<std::string> existingFiles;
+    for(const DownloadedModelFile &file:StorageManager::instance().getModelStats(modelName))
+    {
+        if(!variant.empty()&&file.variant!=variant)
+            continue;
+        std::vector<std::string> filenames=file.additionalFiles;
+        filenames.push_back(file.filename);
+        for(const std::string &filename:filenames)
+        {
+            std::error_code ec;
+            if(std::filesystem::exists(StorageManager::instance().getModelsDir()/filename, ec)&&!ec)
+                existingFiles.push_back(filename);
+        }
+    }
+
     int64_t freedBytes=0;
     bool deleted=StorageManager::instance().deleteModelFile(modelName, variant, freedBytes);
+    std::vector<std::string> deletedFiles;
+    for(const std::string &filename:existingFiles)
+    {
+        std::error_code ec;
+        if(!std::filesystem::exists(StorageManager::instance().getModelsDir()/filename, ec)&&!ec)
+            deletedFiles.push_back(filename);
+    }
+    ModelRuntime::instance().forgetLoadConfigurationForFiles(modelName, deletedFiles);
 
     if(!deleted)
     {
