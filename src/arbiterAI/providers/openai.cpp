@@ -530,43 +530,75 @@ ErrorCode OpenAI::streamingCompletion(const CompletionRequest &request,
     session.SetBody(body.dump());
     session.SetVerifySsl(true);
 
-    // Make streaming request
-    session.SetOption(cpr::WriteCallback([callback](const std::string_view &data, intptr_t) -> bool
+    int timeoutMs=300000;
+    if(request.timeout_ms.has_value() && request.timeout_ms.value() > 0)
+        timeoutMs=request.timeout_ms.value();
+    session.SetTimeout(cpr::Timeout{timeoutMs});
+
+    std::string pending;
+    std::string eventData;
+    bool done=false;
+    session.SetOption(cpr::WriteCallback([&](const std::string_view &data, intptr_t) -> bool
         {
-            if(data.empty()||data=="\n") return true;
+            if(done)
+                return true;
 
-            try
+            pending.append(data.data(), data.size());
+            size_t newline;
+            while((newline=pending.find('\n')) != std::string::npos)
             {
-                if(data.substr(0, 6)=="data: ")
-                {
-                    std::string jsonStr=std::string(data.substr(6)); // Remove "data: " prefix
-                    if(jsonStr=="[DONE]") return true;
+                std::string line=pending.substr(0, newline);
+                pending.erase(0, newline+1);
+                if(!line.empty() && line.back() == '\r')
+                    line.pop_back();
 
-                    auto json=nlohmann::json::parse(jsonStr);
-                    if(json.contains("choices")&&!json["choices"].empty()&&
+                if(!line.empty())
+                {
+                    if(line.compare(0, 5, "data:") == 0)
+                    {
+                        size_t offset=(line.size() > 5 && line[5] == ' ')?6:5;
+                        eventData+=line.substr(offset)+"\n";
+                    }
+                    continue;
+                }
+                if(eventData.empty())
+                    continue;
+
+                eventData.pop_back();
+                if(eventData == "[DONE]")
+                {
+                    done=true;
+                    return true;
+                }
+
+                try
+                {
+                    auto json=nlohmann::json::parse(eventData);
+                    if(json.contains("choices") && !json["choices"].empty() &&
                         json["choices"][0].contains("delta"))
                     {
-                        const auto &delta = json["choices"][0]["delta"];
+                        const auto &delta=json["choices"][0]["delta"];
                         std::string chunk;
                         if(delta.contains("reasoning_content") && !delta["reasoning_content"].is_null())
-                            chunk += delta["reasoning_content"].get<std::string>();
+                            chunk+=delta["reasoning_content"].get<std::string>();
                         if(delta.contains("content") && !delta["content"].is_null())
-                            chunk += delta["content"].get<std::string>();
+                            chunk+=delta["content"].get<std::string>();
                         if(!chunk.empty())
                             callback(chunk);
                     }
                 }
-            }
-            catch(const std::exception &)
-            {
-                return false;
+                catch(const std::exception &)
+                {
+                    return false;
+                }
+                eventData.clear();
             }
             return true;
         }));
 
     auto response=session.Post();
 
-    if(response.status_code!=200)
+    if(response.error || response.status_code!=200)
     {
         return ErrorCode::NetworkError;
     }
@@ -673,7 +705,8 @@ ErrorCode OpenAI::getAvailableModels(std::vector<std::string>& models)
     auto raw_response = cpr::Get(
         cpr::Url{ modelsUrl },
         headers,
-        cpr::VerifySsl{ true }
+        cpr::VerifySsl{ true },
+        cpr::Timeout{ 10000 }
     );
 
     if (raw_response.status_code != 200)

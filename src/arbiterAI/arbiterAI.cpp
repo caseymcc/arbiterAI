@@ -102,8 +102,7 @@ ErrorCode ArbiterAI::initialize(const std::vector<std::filesystem::path> &config
         }
     }
 
-    // Mark global singleton initialized so subsequent operations succeed
-    ArbiterAI::instance().initialized = true;
+    initialized=true;
 
     // Note: StorageManager is initialized by the application (e.g., server main.cpp)
     // with the user-configured models directory path, not here.
@@ -203,10 +202,8 @@ std::unique_ptr<BaseProvider> createProvider(const std::string &provider)
 
 namespace
 {
-BaseProvider *getProvider(const std::string &providerName, const std::string &modelName = "")
+BaseProvider *getProvider(ArbiterAI &arbiter, const std::string &providerName, const std::string &modelName = "")
 {
-    auto &arbiter = ArbiterAI::instance();
-
     // First check if this model is registered to a specific connection
     if(!modelName.empty())
     {
@@ -259,7 +256,7 @@ void waitForCompute(const ModelInfo &modelInfo, const std::function<void()> &onW
 
 ErrorCode ArbiterAI::completion(const CompletionRequest &request, CompletionResponse &response)
 {
-    if (!ArbiterAI::instance().initialized)
+    if (!initialized)
     {
         return ErrorCode::InvalidRequest;
     }
@@ -299,7 +296,7 @@ ErrorCode ArbiterAI::completion(const CompletionRequest &request, CompletionResp
         }
     }
 
-    BaseProvider *provider=getProvider(modelInfo->provider, request.model);
+    BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
 
     if(!provider)
     {
@@ -334,7 +331,7 @@ ErrorCode ArbiterAI::streamingCompletion(const CompletionRequest &request,
     std::function<void(const std::string &)> callback,
     std::function<void()> waitCallback)
 {
-    if (!ArbiterAI::instance().initialized)
+    if (!initialized)
     {
         return ErrorCode::InvalidRequest;
     }
@@ -345,7 +342,7 @@ ErrorCode ArbiterAI::streamingCompletion(const CompletionRequest &request,
         return ErrorCode::UnknownModel;
     }
 
-    BaseProvider *provider=getProvider(modelInfo->provider, request.model);
+    BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
 
     if(!provider)
     {
@@ -368,7 +365,7 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
     std::vector<CompletionRequest> uncachedRequests;
     std::map<int, int> uncachedRequestIndexMap; // Maps original index to uncached index
 
-    if (!ArbiterAI::instance().initialized)
+    if (!initialized)
     {
         return allResponses; // Return responses with default/error state
     }
@@ -445,7 +442,7 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
             continue;
         }
 
-        BaseProvider *provider=getProvider(modelInfo->provider, modelName);
+        BaseProvider *provider=getProvider(*this, modelInfo->provider, modelName);
         if(!provider)
         {
             // Handle unsupported provider
@@ -480,7 +477,7 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
 
 ErrorCode ArbiterAI::getEmbeddings(const EmbeddingRequest &request, EmbeddingResponse &response)
 {
-    if (!ArbiterAI::instance().initialized)
+    if (!initialized)
     {
         return ErrorCode::InvalidRequest;
     }
@@ -491,7 +488,7 @@ ErrorCode ArbiterAI::getEmbeddings(const EmbeddingRequest &request, EmbeddingRes
         return ErrorCode::UnknownModel;
     }
 
-    BaseProvider *provider=getProvider(modelInfo->provider, request.model);
+    BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
 
     if(!provider)
     {
@@ -504,7 +501,7 @@ ErrorCode ArbiterAI::getEmbeddings(const EmbeddingRequest &request, EmbeddingRes
 
 ErrorCode ArbiterAI::transcribe(const AudioTranscriptionRequest &request, AudioTranscriptionResponse &response)
 {
-    if(!ArbiterAI::instance().initialized)
+    if(!initialized)
     {
         return ErrorCode::InvalidRequest;
     }
@@ -515,7 +512,7 @@ ErrorCode ArbiterAI::transcribe(const AudioTranscriptionRequest &request, AudioT
         return ErrorCode::UnknownModel;
     }
 
-    BaseProvider *provider=getProvider(modelInfo->provider, request.model);
+    BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
     if(!provider)
     {
         return ErrorCode::UnsupportedProvider;
@@ -550,7 +547,7 @@ ErrorCode ArbiterAI::transcribe(const AudioTranscriptionRequest &request, AudioT
 
 ErrorCode ArbiterAI::embedAudio(const AudioEmbeddingRequest &request, AudioEmbeddingResponse &response)
 {
-    if(!ArbiterAI::instance().initialized)
+    if(!initialized)
     {
         return ErrorCode::InvalidRequest;
     }
@@ -561,7 +558,7 @@ ErrorCode ArbiterAI::embedAudio(const AudioEmbeddingRequest &request, AudioEmbed
         return ErrorCode::UnknownModel;
     }
 
-    BaseProvider *provider=getProvider(modelInfo->provider, request.model);
+    BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
     if(!provider)
     {
         return ErrorCode::UnsupportedProvider;
@@ -587,7 +584,7 @@ ErrorCode ArbiterAI::embedAudio(const AudioEmbeddingRequest &request, AudioEmbed
 
 ErrorCode ArbiterAI::classifyAudio(const AudioClassificationRequest &request, AudioClassificationResponse &response)
 {
-    if(!ArbiterAI::instance().initialized)
+    if(!initialized)
     {
         return ErrorCode::InvalidRequest;
     }
@@ -598,7 +595,7 @@ ErrorCode ArbiterAI::classifyAudio(const AudioClassificationRequest &request, Au
         return ErrorCode::UnknownModel;
     }
 
-    BaseProvider *provider=getProvider(modelInfo->provider, request.model);
+    BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
     if(!provider)
     {
         return ErrorCode::UnsupportedProvider;
@@ -624,7 +621,7 @@ ErrorCode ArbiterAI::classifyAudio(const AudioClassificationRequest &request, Au
 
 ErrorCode ArbiterAI::synthesizeSpeech(const SpeechRequest &request, SpeechResponse &response)
 {
-    if(!ArbiterAI::instance().initialized)
+    if(!initialized)
     {
         return ErrorCode::InvalidRequest;
     }
@@ -635,7 +632,7 @@ ErrorCode ArbiterAI::synthesizeSpeech(const SpeechRequest &request, SpeechRespon
         return ErrorCode::UnknownModel;
     }
 
-    BaseProvider *provider=getProvider(modelInfo->provider, request.model);
+    BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
     if(!provider)
     {
         return ErrorCode::UnsupportedProvider;
@@ -668,7 +665,7 @@ ErrorCode ArbiterAI::synthesizeSpeech(const SpeechRequest &request, SpeechRespon
 
 ErrorCode ArbiterAI::generateImage(const ImageGenerationRequest &request, ImageGenerationResponse &response)
 {
-    if(!ArbiterAI::instance().initialized)
+    if(!initialized)
     {
         return ErrorCode::InvalidRequest;
     }
@@ -679,7 +676,7 @@ ErrorCode ArbiterAI::generateImage(const ImageGenerationRequest &request, ImageG
         return ErrorCode::UnknownModel;
     }
 
-    BaseProvider *provider=getProvider(modelInfo->provider, request.model);
+    BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
     if(!provider)
     {
         return ErrorCode::UnsupportedProvider;
@@ -723,7 +720,7 @@ ErrorCode ArbiterAI::getDownloadStatus(const std::string &modelName, std::string
         return ErrorCode::UnknownModel;
     }
 
-    BaseProvider *provider=getProvider(modelInfo->provider, modelName);
+    BaseProvider *provider=getProvider(*this, modelInfo->provider, modelName);
 
     if(provider)
     {
