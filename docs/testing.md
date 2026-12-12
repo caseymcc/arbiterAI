@@ -447,3 +447,6 @@ outside the default merge gate.
 - [Examples](../examples/README.md) — Working example code
 - [`src/arbiterAI/providers/mock.h`](../src/arbiterAI/providers/mock.h) — Mock provider header
 - [`src/arbiterAI/providers/mock.cpp`](../src/arbiterAI/providers/mock.cpp) — Mock provider implementation
+
+The [HTTP client validation record](httpClientValidation.md) includes the original
+regression failures, narrow mutation recipes, full-gate results and opt-in runs.
