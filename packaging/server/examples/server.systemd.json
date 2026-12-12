@@ -1,6 +1,7 @@
 {
     "host": "0.0.0.0",
     "port": 8080,
+    "allowed_origins": [],
 
     "model_config_paths": ["/var/lib/arbiterAI/config"],
     "models_dir": "/var/lib/arbiterAI/models",

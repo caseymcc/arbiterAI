@@ -33,7 +33,7 @@ The server supports:
 - **Storage management** — Track downloaded model files, set hot ready / protected flags, configure automated cleanup, monitor disk usage and download progress with speed and ETA
 - **Telemetry** — System snapshots, inference history, swap history, active scheduler jobs, and hardware info
 - **Live dashboard** — A WebAssembly app at `/dashboard` (Overview, Storage and Config tabs, and the server log), embedded in the server binary
-- **CORS** — All responses include permissive CORS headers
+- **Browser-origin policy and CORS** — Same-origin dashboard access works by default; other browser origins require an explicit server-wide allowlist
 
 ---
 
@@ -83,6 +83,7 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 {
     "host": "0.0.0.0",
     "port": 8080,
+    "allowed_origins": [],
     "max_request_body_mb": 32,
     "model_config_paths": ["config"],
     "remote_config": {
@@ -134,6 +135,7 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 |-------|------|---------|-------------|
 | `host` | `string` | `"0.0.0.0"` | Bind address |
 | `port` | `int` | `8080` | HTTP port |
+| `allowed_origins` | `string[]` | `[]` | Trusted full HTTP(S) browser origins across all routes, including admin APIs. Requires restart; see Browser origins and CORS below. |
 | `max_request_body_mb` | positive integer | `32` | Complete HTTP request body cap; one MB is 1024 × 1024 bytes. Requires restart; see Request limits below. |
 | `model_config_paths` | `string[]` | `["config"]` | Additional local config directories (`models/`, `backends/gpu_backends.json`, `connections.json`) |
 | `remote_config` | `object` | See below | Remote config source, independent of local paths |
@@ -245,6 +247,77 @@ saved to the config file and applied at once (auto-update reads it at its next c
 `updates` block are kept as they are. `GET /api/server/config` returns the current values as
 `updates`. An invalid `updates` block in the file is ignored at startup with a warning: the defaults apply, except that `allow_apply` and `auto_apply` are off, so a typo in any key cannot turn installing back on. `apply_blocked_reason` then names the invalid key. Fixing the block over `PUT /api/server/config` does not turn apply back on: `allow_apply` is read from the file at startup, so apply stays off, and the reason says so, until the server restarts.
 
+#### Browser origins and CORS
+
+`allowed_origins` defaults to `[]`: other browser origins receive no CORS approval,
+and untrusted cross-origin writes are refused before handlers, drain accounting or
+request-body processing. This applies across the server, including `/api/*`,
+update apply/rollback, `/v1/*` inference endpoints and future routes.
+
+**Migrating a browser UI hosted elsewhere:** add the UI's full origin to the
+top-level server configuration and restart the server. For example:
+
+```json
+"allowed_origins": ["https://chat.example.test", "http://localhost:3000", "https://[2001:db8::1]:8443"]
+```
+
+An origin consists of the scheme, host and effective port. Scheme and host
+comparisons ignore case; `https://chat.example.test:443` matches
+`https://chat.example.test`, while `http://chat.example.test` and
+`https://chat.example.test:8443` are different origins. Entries must be HTTP(S)
+origins without credentials, paths (including a trailing `/`), query strings or
+fragments. `null`, partial wildcards such as `https://*.example.test`, and
+non-string entries are invalid. Invalid configuration fails startup, including
+`--self-test`, even if the array also contains `"*"`.
+
+The same policy applies to every method and path:
+
+1. `GET`, `HEAD` and `OPTIONS` are exempt from the write guard.
+2. For every other method, a matching allowlisted `Origin` or wildcard mode
+   permits the request.
+3. Otherwise, if `Sec-Fetch-Site` is present, only `same-origin` and `none`
+   pass. `same-site`, `cross-site`, empty and unknown values are refused,
+   even if `Origin` matches `Host`.
+4. Only when `Sec-Fetch-Site` is absent, a present `Origin` must have the same
+   host and effective port as `Host`. If `Host` omits its port, the Origin
+   scheme's default port is used. Empty, malformed, multiple or opaque/null
+   origins cannot establish this match.
+5. Requests with neither header pass unchanged.
+
+An absent `Origin` cannot match an allowlist entry. A refusal returns HTTP `403`
+with the OpenAI-shaped JSON error `type: invalid_request_error`,
+`code: cross_origin_request`, `param: null` and an explanatory message. Refused
+writes still return `403` while the server is draining.
+
+The bundled dashboard uses relative requests and needs no allowlist entry.
+`Sec-Fetch-Site: same-origin` takes precedence over Origin/Host comparison,
+so same-origin dashboard requests still work behind a TLS proxy that rewrites
+`Host`. Forwarded headers do not establish additional trusted origins. Native
+SDKs, CLI tools, scripts and proxies sending neither browser header continue
+to work. This policy adds no custom-header, JSON-only or nonempty-body
+requirement; existing multipart uploads and bodyless POST/PUT/DELETE actions
+remain supported subject to the existing request limits.
+
+For an allowlisted request Origin, responses reflect that validated Origin in
+`Access-Control-Allow-Origin` and add `Origin` to `Vary`, preserving existing
+tokens. Unlisted or absent origins receive no CORS approval, including on the
+`204` OPTIONS response. Approved preflights allow
+`GET, HEAD, POST, PUT, PATCH, OPTIONS, DELETE`, headers `Content-Type, Authorization`,
+and a max age of 86400 seconds. CORS credentials are not enabled.
+
+The standalone entry `"*"` explicitly restores legacy permissiveness:
+`"allowed_origins": ["*"]` disables the write restriction, including for requests
+with only Fetch Metadata, and emits `Access-Control-Allow-Origin: *`.
+It produces a startup warning after logging is initialized. Use explicit origins
+to trust selected browser UIs instead. Changes to this setting require a restart;
+existing config-save operations preserve it, but there is no dashboard editor
+or live reload for it.
+
+**Security limits:** the server still has no authentication. Direct clients able
+to reach the port remain trusted. Approved origins get server-wide access,
+including admin routes; this is not a per-route permission system. DNS rebinding
+is not addressed.
+
 #### Request limits
 
 `max_request_body_mb` bounds the complete serialized HTTP entity on every method
@@ -279,7 +352,7 @@ Changes take effect after restart.
 
 On `SIGTERM` or `SIGINT` (`systemctl stop`, `docker stop`, Ctrl-C) the server drains before it exits:
 
-1. New requests get `503` with `Retry-After` and the error code `server_shutting_down`.
+1. New requests that pass the browser-origin guard get `503` with `Retry-After` and the error code `server_shutting_down`; refused cross-origin writes get `403` first.
 2. In-flight requests (streamed responses until their last chunk is written), scheduler jobs and model downloads get up to `updates.drain_timeout_s` to finish.
 3. The server stops listening, stops the inference scheduler, unloads every model, logs `shutdown complete` and exits `0`.
 
@@ -2447,6 +2520,7 @@ HTTP status codes:
 | `201` | Created (model config added) |
 | `202` | Accepted (model downloading) |
 | `400` | Bad request / validation error |
+| `403` | Browser-origin write refused (`cross_origin_request`), or an operation is forbidden |
 | `404` | Not found |
 | `409` | Conflict (model already exists on POST, or variant is guarded on DELETE) |
 | `411` | Transfer-Encoding or PATCH without Content-Length refused (`length_required`) |
