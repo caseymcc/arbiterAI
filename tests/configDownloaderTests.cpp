@@ -1,98 +1,290 @@
 #include "arbiterAI/configDownloader.h"
-#include <gtest/gtest.h>
-#include <gmock/gmock.h>
-#include <fstream>
-#include <memory>
-#include <httplib.h>
-#include <thread>
-#include <git2.h>
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <gtest/gtest.h>
+#include <git2.h>
+#include <nlohmann/json.hpp>
+
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <random>
 
 namespace arbiterAI
 {
 
+namespace
+{
+
+std::string shellQuote(const std::string &value)
+{
+    std::string quoted="'";
+    for(char character:value)
+    {
+        quoted+=character=='\''?"'\\''":std::string(1, character);
+    }
+    return quoted+"'";
+}
+
+std::string readFile(const std::filesystem::path &path)
+{
+    std::ifstream input(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+}
+
+void writeFile(const std::filesystem::path &path, const std::string &contents)
+{
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream output(path, std::ios::binary);
+    ASSERT_TRUE(output.is_open())<<path;
+    output<<contents;
+    output.close();
+    ASSERT_TRUE(output.good())<<path;
+}
+
+using FileSnapshot=std::map<std::string, std::string>;
+
+FileSnapshot snapshotFiles(const std::filesystem::path &root)
+{
+    FileSnapshot snapshot;
+    for(const auto &entry:std::filesystem::recursive_directory_iterator(root))
+    {
+        if(entry.is_regular_file())
+        {
+            snapshot.emplace(entry.path().lexically_relative(root).generic_string(), readFile(entry.path()));
+        }
+    }
+    return snapshot;
+}
+
+const std::filesystem::path modelPath="configs/defaults/models/fixture.json";
+const std::filesystem::path rulesPath="configs/defaults/backends/gpu_backends.json";
+const std::string modelA=R"({"models":[{"provider":"mock","model":"fixture-a"}]})";
+const std::string modelB=R"({"models":[{"provider":"mock","model":"fixture-b"}]})";
+const std::string dirtyModel=R"({"models":[{"provider":"mock","model":"dirty-local-model"}]})";
+const std::string rules=R"({"gpu_backends":[{"name":"Fixture GPU","match":["fixture-gpu"],"backend_priority":["vulkan"]}]})";
+
+} // namespace
+
 class ConfigDownloaderTest : public ::testing::Test
 {
 protected:
-    std::string remote_repo_path;
-    std::string local_repo_path;
+    std::filesystem::path m_root;
+    std::filesystem::path m_remote;
+    std::filesystem::path m_cache;
+    std::filesystem::path m_metadata;
+    std::string m_commitA;
+    std::string m_commitB;
 
-    /// Poll until the git daemon accepts TCP connections (or timeout).
-    static bool waitForDaemon(int port, std::chrono::seconds timeout)
+    int git(const std::filesystem::path &directory, const std::string &arguments)
     {
-        auto deadline=std::chrono::steady_clock::now()+timeout;
+        std::string command="git -c commit.gpgsign=false -c core.hooksPath=/dev/null -C "+
+            shellQuote(directory.string())+" "+arguments;
+        return std::system(command.c_str());
+    }
 
-        while(std::chrono::steady_clock::now()<deadline)
+    std::string revision(const std::string &name)
+    {
+        git_repository *repository=nullptr;
+        int error=git_repository_open(&repository, m_cache.c_str());
+        EXPECT_EQ(error, 0);
+        if(error!=0)
         {
-            int sock=socket(AF_INET, SOCK_STREAM, 0);
-            if(sock>=0)
-            {
-                sockaddr_in addr{};
-                addr.sin_family=AF_INET;
-                addr.sin_port=htons(port);
-                addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-
-                int result=connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
-                close(sock);
-                if(result==0)
-                    return true;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            return {};
         }
-        return false;
+        git_object *object=nullptr;
+        error=git_revparse_single(&object, repository, name.c_str());
+        EXPECT_EQ(error, 0)<<name;
+        std::string result;
+        if(error==0)
+        {
+            char oid[GIT_OID_HEXSZ+1];
+            git_oid_tostr(oid, sizeof(oid), git_object_id(object));
+            result=oid;
+            git_object_free(object);
+        }
+        git_repository_free(repository);
+        return result;
     }
 
     void SetUp() override
     {
-        local_repo_path=(std::filesystem::temp_directory_path()/"test_repo").string();
-        remote_repo_path=(std::filesystem::temp_directory_path()/"remote_repo.git").string();
-
-        // Clean up any leftovers from a previous (crashed) run
-        std::system("pkill -x git-daemon >/dev/null 2>&1");
-        std::filesystem::remove_all(local_repo_path);
-        std::filesystem::remove_all(remote_repo_path);
-
-        // Create a bare git repository to act as the remote.
-        // libgit2 must be initialized first — without it
-        // git_repository_init produces an invalid repository.
         git_libgit2_init();
-
-        git_repository *repo=nullptr;
-        ASSERT_EQ(git_repository_init(&repo, remote_repo_path.c_str(), 1), 0);
-        git_repository_free(repo);
-
-        std::thread server_thread([]()
+        std::random_device random;
+        for(int attempt=0; attempt<100; ++attempt)
         {
-            std::string base_path=std::filesystem::temp_directory_path().string();
-            std::string command="git daemon --export-all --port=8080 --reuseaddr --base-path="+base_path+" >/dev/null 2>&1";
-
-            std::system(command.c_str());
-        });
-        server_thread.detach();
-
-        // Wait until the daemon is actually accepting connections
-        ASSERT_TRUE(waitForDaemon(8080, std::chrono::seconds(10)))
-            <<"git daemon did not start listening on port 8080";
+            std::filesystem::path candidate=std::filesystem::temp_directory_path()/
+                ("arbiterai-config-downloader-"+std::to_string(random()));
+            if(std::filesystem::create_directory(candidate))
+            {
+                m_root=candidate;
+                break;
+            }
+        }
+        ASSERT_FALSE(m_root.empty());
+        m_remote=m_root/"remote";
+        m_cache=m_root/"cache";
+        std::filesystem::create_directory(m_remote);
+        ASSERT_EQ(git(m_remote, "init -q --initial-branch=main"), 0);
+        ASSERT_EQ(git(m_remote, "config user.name 'Config Downloader Test'"), 0);
+        ASSERT_EQ(git(m_remote, "config user.email config-downloader@example.invalid"), 0);
+        ASSERT_NO_FATAL_FAILURE(writeFile(m_remote/modelPath, modelA));
+        ASSERT_NO_FATAL_FAILURE(writeFile(m_remote/rulesPath, rules));
+        ASSERT_NO_FATAL_FAILURE(writeFile(m_remote/"staged.txt", "original\n"));
+        ASSERT_EQ(git(m_remote, "add ."), 0);
+        ASSERT_EQ(git(m_remote, "commit -q -m A"), 0);
+        ASSERT_EQ(git(m_remote, "tag fixture-a"), 0);
     }
 
     void TearDown() override
     {
-        std::system("pkill -x git-daemon >/dev/null 2>&1");
-        std::filesystem::remove_all(local_repo_path);
-        std::filesystem::remove_all(remote_repo_path);
+        if(!m_root.empty())
+        {
+            std::filesystem::remove_all(m_root);
+        }
         git_libgit2_shutdown();
+    }
+
+    void cloneAtA()
+    {
+        ASSERT_EQ(git(m_root, "clone -q "+shellQuote(m_remote.string())+" "+shellQuote(m_cache.string())), 0);
+        m_commitA=revision("HEAD");
+        ASSERT_FALSE(m_commitA.empty());
+        ASSERT_EQ(revision("refs/remotes/origin/main"), m_commitA);
+    }
+
+    void advanceRemote()
+    {
+        ASSERT_NO_FATAL_FAILURE(writeFile(m_remote/modelPath, modelB));
+        ASSERT_EQ(git(m_remote, "add ."), 0);
+        ASSERT_EQ(git(m_remote, "commit -q -m B"), 0);
+    }
+
+    void dirtyCache()
+    {
+        ASSERT_NO_FATAL_FAILURE(writeFile(m_cache/"staged.txt", "staged edit\n"));
+        ASSERT_EQ(git(m_cache, "add staged.txt"), 0);
+        ASSERT_NO_FATAL_FAILURE(writeFile(m_cache/modelPath, dirtyModel));
     }
 };
 
-TEST_F(ConfigDownloaderTest, InitializeClonesRepo)
+TEST_F(ConfigDownloaderTest, StandaloneCacheClonesUpdatesAndSelectsVersions)
 {
     ConfigDownloader downloader;
-    downloader.initialize("git://localhost:8080/remote_repo.git", local_repo_path);
-    EXPECT_TRUE(std::filesystem::exists(local_repo_path+"/.git"));
+    ASSERT_EQ(downloader.initialize(m_remote.string(), m_cache), ConfigDownloadStatus::Success);
+    EXPECT_TRUE(std::filesystem::is_directory(m_cache/".git"));
+    EXPECT_TRUE(downloader.hasCachedConfig());
+    EXPECT_EQ(readFile(m_cache/modelPath), modelA);
+    m_commitA=revision("HEAD");
+
+    ASSERT_NO_FATAL_FAILURE(dirtyCache());
+    ASSERT_NO_FATAL_FAILURE(advanceRemote());
+    downloader.setRefreshInterval(std::chrono::seconds(0));
+    ASSERT_EQ(downloader.refresh(), ConfigDownloadStatus::Success);
+    m_commitB=revision("refs/remotes/origin/main");
+    EXPECT_NE(m_commitB, m_commitA);
+    EXPECT_EQ(revision("HEAD"), m_commitB);
+    EXPECT_EQ(readFile(m_cache/modelPath), modelB);
+    EXPECT_EQ(readFile(m_cache/"staged.txt"), "original\n");
+
+    ASSERT_EQ(downloader.initialize(m_remote.string(), m_cache, "fixture-a"), ConfigDownloadStatus::Success);
+    EXPECT_EQ(revision("HEAD"), m_commitA);
+    EXPECT_EQ(readFile(m_cache/modelPath), modelA);
+    ASSERT_EQ(downloader.initialize(m_remote.string(), m_cache, m_commitB), ConfigDownloadStatus::Success);
+    EXPECT_EQ(revision("HEAD"), m_commitB);
+    EXPECT_EQ(readFile(m_cache/modelPath), modelB);
 }
+
+class ConfigDownloaderGitfileTest : public ConfigDownloaderTest,
+    public ::testing::WithParamInterface<bool>
+{
+protected:
+    void convertToGitfile()
+    {
+        if(GetParam())
+        {
+            std::filesystem::path primary=m_root/"primary";
+            std::filesystem::rename(m_cache, primary);
+            ASSERT_EQ(git(primary, "worktree add -q --detach "+shellQuote(m_cache.string())+" "+m_commitA), 0);
+            m_metadata=primary/".git";
+        }
+        else
+        {
+            ASSERT_EQ(git(m_root, "init -q --initial-branch=main"), 0);
+            ASSERT_EQ(git(m_root, "-c protocol.file.allow=always submodule add -q --name cache "+
+                shellQuote(m_remote.string())+" cache"), 0);
+            ASSERT_EQ(git(m_root, "submodule absorbgitdirs cache"), 0);
+            m_metadata=m_root/".git"/"modules"/"cache";
+        }
+        ASSERT_TRUE(std::filesystem::is_regular_file(m_cache/".git"));
+        ASSERT_EQ(revision("HEAD"), m_commitA);
+        ASSERT_EQ(revision("refs/remotes/origin/main"), m_commitA);
+    }
+
+    void expectPreserved(ConfigDownloader &downloader, const FileSnapshot &before,
+        const FileSnapshot &workingFilesBefore)
+    {
+        EXPECT_EQ(revision("HEAD"), m_commitA)<<"gitfile HEAD moved";
+        EXPECT_EQ(revision("refs/remotes/origin/main"), m_commitA)<<"gitfile remote-tracking ref advanced";
+        FileSnapshot after=snapshotFiles(m_metadata);
+        // Distinguish a fetch from a checkout, including linked-worktree FETCH_HEAD.
+        for(const auto &entry:after)
+        {
+            if(std::filesystem::path(entry.first).filename()=="FETCH_HEAD")
+            {
+                auto previous=before.find(entry.first);
+                EXPECT_NE(previous, before.end())<<"FETCH_HEAD created: "<<entry.first;
+                if(previous!=before.end())
+                {
+                    EXPECT_EQ(entry.second, previous->second)<<"FETCH_HEAD changed: "<<entry.first;
+                }
+            }
+        }
+        EXPECT_TRUE(after==before)<<"Git metadata (including index, refs, logs and FETCH_HEAD) changed";
+        EXPECT_TRUE(snapshotFiles(m_cache)==workingFilesBefore)<<"Working files changed";
+        EXPECT_EQ(readFile(m_cache/modelPath), dirtyModel)<<"Dirty tracked model was overwritten";
+        EXPECT_EQ(readFile(m_cache/"staged.txt"), "staged edit\n")<<"Staged tracked file was overwritten";
+        EXPECT_TRUE(downloader.hasCachedConfig());
+        EXPECT_EQ(nlohmann::json::parse(readFile(m_cache/modelPath)).at("models").at(0).at("model"), "dirty-local-model");
+        EXPECT_EQ(nlohmann::json::parse(readFile(m_cache/rulesPath)).at("gpu_backends").at(0).
+            at("backend_priority").at(0), "vulkan");
+    }
+};
+
+TEST_P(ConfigDownloaderGitfileTest, InitializePreservesCheckoutWithoutFetching)
+{
+    ASSERT_NO_FATAL_FAILURE(cloneAtA());
+    ASSERT_NO_FATAL_FAILURE(convertToGitfile());
+    ASSERT_NO_FATAL_FAILURE(dirtyCache());
+    ASSERT_NO_FATAL_FAILURE(advanceRemote());
+    FileSnapshot before=snapshotFiles(m_metadata);
+    FileSnapshot workingFilesBefore=snapshotFiles(m_cache);
+
+    ConfigDownloader downloader;
+    EXPECT_EQ(downloader.initialize(m_remote.string(), m_cache), ConfigDownloadStatus::FallbackToCache);
+    expectPreserved(downloader, before, workingFilesBefore);
+}
+
+TEST_P(ConfigDownloaderGitfileTest, RefreshRechecksConvertedCheckoutWithoutFetching)
+{
+    ASSERT_NO_FATAL_FAILURE(cloneAtA());
+    ConfigDownloader downloader;
+    ASSERT_EQ(downloader.initialize(m_remote.string(), m_cache), ConfigDownloadStatus::Success);
+    ASSERT_NO_FATAL_FAILURE(convertToGitfile());
+    ASSERT_NO_FATAL_FAILURE(dirtyCache());
+    ASSERT_NO_FATAL_FAILURE(advanceRemote());
+    FileSnapshot before=snapshotFiles(m_metadata);
+    FileSnapshot workingFilesBefore=snapshotFiles(m_cache);
+
+    downloader.setRefreshInterval(std::chrono::seconds(0));
+    EXPECT_EQ(downloader.refresh(), ConfigDownloadStatus::FallbackToCache);
+    expectPreserved(downloader, before, workingFilesBefore);
+}
+
+INSTANTIATE_TEST_SUITE_P(OwnedLayouts, ConfigDownloaderGitfileTest, ::testing::Values(false, true),
+    [](const ::testing::TestParamInfo<bool> &parameter)
+    {
+        return parameter.param?"LinkedWorktree":"Submodule";
+    });
 
 } // namespace arbiterAI
