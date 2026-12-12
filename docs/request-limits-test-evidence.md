@@ -355,3 +355,126 @@ Raw mutation single/suite logs, the runners, restoration checks and final build/
 test logs are retained in the step-2 evidence attachment on task #1060.
 Upload compatibility coverage and the user-facing configuration/request-limit
 documentation remain step 3.
+
+## Step 3: JSON and multipart compatibility and user documentation
+
+Recorded on 2026-12-12 in the project container. All three new tests use the
+production `configureRequestLimits()` and `RequestLimitsServer`, loopback-only
+servers and finite client/server deadlines. The JSON test sends the repository's
+`cpr::Post` / `cpr::Body` shape, checks the finite Content-Length and exact JSON,
+and separately verifies an identity request with Accept-Encoding: br receives
+a Brotli response which httplib decodes back to the original JSON. The multipart
+test sends the provider's actual `cpr::Multipart` / `cpr::Buffer` shape and checks
+the model field, filename and all nine binary bytes (including NUL, FF and CRLF).
+Neither test loads a model or contacts an external server.
+
+The fixed multipart fixture is a **195-byte complete serialized entity** holding
+nine file bytes plus a model field, boundaries and part headers. Its exact same
+wire bytes pass with a 195-byte cap, fail with a 194-byte cap (despite the file
+alone fitting), and pass after raising the cap to 259 bytes. This pins whole
+entity counting rather than a file-size allowance. Existing identity duplicate/
+whitespace and bodyless POST/PUT/DELETE tests remain unchanged; their rejecting
+mutation recipes are recorded in step 1 and they pass in final validation.
+
+For each mutation below, save `src/server/requestLimits.cpp` byte for byte,
+apply only the specified change, build with:
+
+```sh
+mm run --lock build -- cmake --build build/linux_x64_debug --target arbiterai_tests -j 4
+```
+
+Run each listed single-test command, then run:
+
+```sh
+./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsTest.*:RequestLimitsConfigTest.*:RequestLimitsStartupTest.*'
+```
+
+Every build passed; all four single-test runs and all three suite runs exited 1
+at the assertions below. After each mutation the saved source was restored
+exactly and checked against SHA-256
+`7fc9d7499a891648e7751ef840dae4b126076eb7fe2db2213c6b5d65f0c304e7`.
+The temporary rejection deliberately targets Content-Type acceptance, to
+falsify compatibility rather than merely deleting a rejection guard.
+
+```text
+test: RequestLimitsTest.AcceptsCprJsonAndCompressedResponse
+break: src/server/requestLimits.cpp:84, insert at the start of requestGate,
+       immediately before if(req.has_header("Transfer-Encoding")):
+       if(req.get_header_value("Content-Type").find("application/json") == 0)
+       {
+           res.status=415;
+           res.set_content("mutated rejection", "text/plain");
+           return httplib::Server::HandlerResponse::Handled;
+       }
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsTest.AcceptsCprJsonAndCompressedResponse'
+failed with: cpr reply.status_code and compressed->status expected 200, got 415;
+             reply.text and compressed->body expected the original JSON,
+             got "mutated rejection".
+also failed: RequestLimitsTest.AcceptsIdentityTokensIncludingDuplicates
+```
+
+```text
+test: RequestLimitsTest.AcceptsCprMultipartAudioWithBinaryFileAndModel
+break: src/server/requestLimits.cpp:84, insert at the start of requestGate,
+       immediately before if(req.has_header("Transfer-Encoding")):
+       if(req.get_header_value("Content-Type").find("multipart/form-data") == 0)
+       {
+           res.status=415;
+           res.set_content("mutated rejection", "text/plain");
+           return httplib::Server::HandlerResponse::Handled;
+       }
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsTest.AcceptsCprMultipartAudioWithBinaryFileAndModel'
+failed with: reply.status_code expected 200, got 415;
+             reply.text expected "transcription reached", got "mutated rejection".
+also failed: RequestLimitsTest.MultipartCapCountsCompleteEntityAndRaisingCapAdmitsSameUpload
+```
+
+```text
+test: RequestLimitsTest.MultipartCapCountsCompleteEntityAndRaisingCapAdmitsSameUpload
+break: src/server/requestLimits.cpp:84, same multipart Content-Type rejection
+       insertion as the preceding block (all six lines, no other changes).
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsTest.MultipartCapCountsCompleteEntityAndRaisingCapAdmitsSameUpload'
+failed with: at cap 195, status expected 200, got 415; body expected
+             "upload reached", got "mutated rejection"; handler count expected 1,
+             got 0. At cap 194, expected 413 and an object error envelope, got
+             415 and a non-JSON body. This is the acceptance/rejecting mutation.
+also failed: RequestLimitsTest.AcceptsCprMultipartAudioWithBinaryFileAndModel
+```
+
+```text
+test: RequestLimitsTest.MultipartCapCountsCompleteEntityAndRaisingCapAdmitsSameUpload
+break: src/server/requestLimits.cpp:137, configureRequestLimits:
+       server.set_payload_max_length(byteLimit);
+       -> server.set_payload_max_length(byteLimit+1);
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsTest.MultipartCapCountsCompleteEntityAndRaisingCapAdmitsSameUpload'
+failed with: at cap 194, status expected 413, got 200;
+             handler count expected 0, got 1; expected an object error envelope,
+             got the non-JSON "upload reached" body. This independently falsifies
+             the whole-entity refusal boundary.
+also failed: RequestLimitsTest.CapPlusOneIsJson413OnEveryMethodAndUnknownPath,
+             RequestLimitsTest.DiscardedOversizeAllowsCleanConnectionReuse,
+             RequestLimitsTest.DeclaredOversizeIsDiscardedWithoutRetainingBody
+```
+
+All added tests have assertion-level falsification; none needs a framework,
+schema or constant exemption. The user documentation and example now include
+`max_request_body_mb`, the 1024*1024 byte unit, restart and startup validation,
+every-method/path coverage, JSON 411/413/415 errors, identity support, multipart/
+base64/JSON overhead and raising the cap for longer audio. The existing 20 MiB
+per-image encoded-data limit remains separate.
+
+Final validation after restoring all mutations:
+
+- `mm run --lock build -- ./build.sh` passed the normal project build.
+- `./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsTest.*:RequestLimitsConfigTest.*:RequestLimitsStartupTest.*:DrainControllerTest.*'`
+  passed all 25 tests, including the six existing drain tests.
+- `mm run --lock gpu -- env -u ARBITERAI_TEST_SERVER_URL ./build/linux_x64_debug/arbiterai_tests`
+  exited 0: 834 tests, 698 passed, 136 optional skips, no failures.
+- `node .github/scripts/mergedPrsSinceTag.test.js` passed all release-script checks.
+- `python3 -m json.tool examples/server_config.json` and `git diff --check` passed.
+
+Build/GPU locks were requested through `mm run`; this host reported both names
+as unmanaged. Raw single/suite mutation logs, the replay runner, restoration
+hashes and final build/test logs are retained in the step-3 evidence attachment
+on task #1060. No UI or rendering behavior changed, so there are no screenshots.
+All three task steps are now implemented and validated.

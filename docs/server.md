@@ -83,6 +83,7 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 {
     "host": "0.0.0.0",
     "port": 8080,
+    "max_request_body_mb": 32,
     "model_config_paths": ["config"],
     "remote_config": {
         "enabled": true,
@@ -133,6 +134,7 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 |-------|------|---------|-------------|
 | `host` | `string` | `"0.0.0.0"` | Bind address |
 | `port` | `int` | `8080` | HTTP port |
+| `max_request_body_mb` | positive integer | `32` | Complete HTTP request body cap; one MB is 1024 × 1024 bytes. Requires restart; see Request limits below. |
 | `model_config_paths` | `string[]` | `["config"]` | Additional local config directories (`models/`, `backends/gpu_backends.json`, `connections.json`) |
 | `remote_config` | `object` | See below | Remote config source, independent of local paths |
 | `models_dir` | `string` | `"/models"` | Directory for downloaded model files |
@@ -242,6 +244,34 @@ saved to the config file and applied at once (auto-update reads it at its next c
 15 s). Only these keys are accepted (`drain_timeout_s` is read from the file at startup); a request that sets `allow_apply` is refused with 400; any other keys already in the file's
 `updates` block are kept as they are. `GET /api/server/config` returns the current values as
 `updates`. An invalid `updates` block in the file is ignored at startup with a warning: the defaults apply, except that `allow_apply` and `auto_apply` are off, so a typo in any key cannot turn installing back on. `apply_blocked_reason` then names the invalid key. Fixing the block over `PUT /api/server/config` does not turn apply back on: `allow_apply` is read from the file at startup, so apply stays off, and the reason says so, until the server restarts.
+
+#### Request limits
+
+`max_request_body_mb` bounds the complete serialized HTTP entity on every method
+and path, including `GET /health` and unknown routes. Exactly the cap is allowed;
+a declared body above it is discarded with bounded memory and returns `413`,
+with `error.type="invalid_request_error"`, `error.code="request_too_large"` and
+a message naming the configured byte limit and `max_request_body_mb`.
+
+Every `Transfer-Encoding` header is refused with `411` / `length_required`.
+Send finite bodies with `Content-Length`. `Content-Encoding` supports only
+`identity` (case-insensitive, with surrounding whitespace allowed); other
+encodings return `415` / `unsupported_content_encoding`. These two refusals use
+the same error type, happen before reading a body, and close the connection.
+Multipart and JSON Content-Type values, bodyless REST actions, `Accept-Encoding`,
+and compressed responses remain supported.
+
+The cap includes multipart boundaries and form fields, plus JSON and base64
+overhead. A 32 MiB file plus multipart overhead can exceed a 32 MiB request cap.
+Raise `max_request_body_mb` and restart for longer audio uploads, allowing room
+for the entire entity. This HTTP cap is separate from the existing 20 MiB
+per-image encoded-data limit (the image bytes after base64 decoding).
+
+The setting is validated at startup and by `--self-test`, before model loading
+or listening. An explicit value must be a positive JSON integer whose byte
+conversion fits the server's size type. Zero, negatives, booleans, strings,
+fractions, null, and overflow fail with a diagnostic naming the setting.
+Changes take effect after restart.
 
 ### Stopping the Server
 
@@ -2395,6 +2425,9 @@ HTTP status codes:
 | `400` | Bad request / validation error |
 | `404` | Not found |
 | `409` | Conflict (model already exists on POST, or variant is guarded on DELETE) |
+| `411` | Transfer-Encoding refused (`length_required`) |
+| `413` | HTTP body exceeds `max_request_body_mb` (`request_too_large`) |
+| `415` | Content-Encoding other than identity (`unsupported_content_encoding`) |
 | `500` | Internal server error |
 | `507` | Insufficient storage (download or load rejected) |
 

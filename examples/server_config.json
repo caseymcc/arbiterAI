@@ -1,6 +1,7 @@
 {
     "host": "0.0.0.0",
     "port": 8080,
+    "max_request_body_mb": 32,
 
     "model_config_paths": [
         "config"

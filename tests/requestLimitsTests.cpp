@@ -5,6 +5,7 @@
 #include "configTestSupport.h"
 
 #include <brotli/decode.h>
+#include <cpr/cpr.h>
 #include <nlohmann/json.hpp>
 
 #include <atomic>
@@ -452,6 +453,106 @@ TEST(RequestLimitsTest, AcceptsIdentityTokensIncludingDuplicates)
         ASSERT_TRUE(reply);
         EXPECT_EQ(reply->status, 200);
         EXPECT_EQ(reply->body, "plain body");
+    }
+}
+
+TEST(RequestLimitsTest, AcceptsCprJsonAndCompressedResponse)
+{
+    const std::string body=R"({"model":"fixture","messages":[{"role":"user","content":"hello"}],"stream":false})";
+    LimitsTestServer testServer(1024);
+    testServer.server.Post("/v1/chat/completions", [&body](const httplib::Request &req, httplib::Response &res)
+    {
+        EXPECT_EQ(req.body, body);
+        EXPECT_EQ(req.get_header_value("Content-Type"), "application/json");
+        EXPECT_EQ(req.get_header_value("Content-Length"), std::to_string(body.size()));
+        EXPECT_FALSE(req.has_header("Transfer-Encoding"));
+        res.set_content(body, "application/json");
+    });
+    testServer.start();
+    cpr::Response reply=cpr::Post(
+        cpr::Url{"http://127.0.0.1:"+std::to_string(testServer.port)+"/v1/chat/completions"},
+        cpr::Header{{"Content-Type", "application/json"}, {"Content-Encoding", "identity"}},
+        cpr::Body{body}, cpr::Timeout{2000});
+    EXPECT_EQ(reply.status_code, 200);
+    EXPECT_EQ(reply.text, body);
+    httplib::Result compressed=testServer.client()->Post("/v1/chat/completions",
+        {{"Content-Encoding", "identity"}, {"Accept-Encoding", "br"}}, body, "application/json");
+    ASSERT_TRUE(compressed);
+    EXPECT_EQ(compressed->status, 200);
+    EXPECT_EQ(compressed->body, body);
+    EXPECT_EQ(compressed->get_header_value("Content-Encoding"), "br");
+}
+
+TEST(RequestLimitsTest, AcceptsCprMultipartAudioWithBinaryFileAndModel)
+{
+    const std::string audio("\x00\xffRIFF\r\n\x00", 9);
+    LimitsTestServer testServer(1024);
+    testServer.server.Post("/v1/audio/transcriptions", [&audio](const httplib::Request &req, httplib::Response &res)
+    {
+        ASSERT_TRUE(req.has_file("file"));
+        ASSERT_TRUE(req.has_file("model"));
+        EXPECT_EQ(req.get_file_value("file").content, audio);
+        EXPECT_EQ(req.get_file_value("file").filename, "clip.wav");
+        EXPECT_EQ(req.get_file_value("model").content, "fixture-whisper");
+        EXPECT_EQ(req.files.size(), 2u);
+        EXPECT_GT(std::stoul(req.get_header_value("Content-Length")), audio.size());
+        EXPECT_FALSE(req.has_header("Transfer-Encoding"));
+        res.set_content("transcription reached", "text/plain");
+    });
+    testServer.start();
+    cpr::Response reply=cpr::Post(
+        cpr::Url{"http://127.0.0.1:"+std::to_string(testServer.port)+"/v1/audio/transcriptions"},
+        cpr::Multipart{
+            {"file", cpr::Buffer{audio.begin(), audio.end(), "clip.wav"}},
+            {"model", "fixture-whisper"}
+        },
+        cpr::Timeout{2000});
+    EXPECT_EQ(reply.status_code, 200);
+    EXPECT_EQ(reply.text, "transcription reached");
+}
+
+TEST(RequestLimitsTest, MultipartCapCountsCompleteEntityAndRaisingCapAdmitsSameUpload)
+{
+    const std::string audio("\x00\xffRIFF\r\n\x00", 9);
+    const std::string body="--tiny\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n"
+        "Content-Type: audio/wav\r\n\r\n"+audio+"\r\n"
+        "--tiny\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nfixture-whisper\r\n--tiny--\r\n";
+    ASSERT_LT(body.size(), 1024u);
+    ASSERT_GT(body.size()-1, audio.size());
+    const std::string wire="POST /v1/audio/transcriptions HTTP/1.1\r\nHost: localhost\r\n"
+        "Content-Type: multipart/form-data; boundary=tiny\r\nContent-Length: "+std::to_string(body.size())
+        +"\r\nConnection: close\r\n\r\n"+body;
+    for(size_t cap:{body.size(), body.size()-1, body.size()+64})
+    {
+        SCOPED_TRACE(cap);
+        std::atomic<int> reached{0};
+        LimitsTestServer testServer(cap);
+        testServer.server.Post("/v1/audio/transcriptions", [&audio, &reached](const httplib::Request &req, httplib::Response &res)
+        {
+            ++reached;
+            ASSERT_TRUE(req.has_file("file"));
+            ASSERT_TRUE(req.has_file("model"));
+            EXPECT_EQ(req.get_file_value("file").content, audio);
+            EXPECT_EQ(req.get_file_value("model").content, "fixture-whisper");
+            res.set_content("upload reached", "text/plain");
+        });
+        testServer.start();
+        RawReply reply=request(testServer.port, wire);
+        if(cap<body.size())
+        {
+            expectError(reply.status(), reply.body(), 413, "request_too_large");
+            EXPECT_EQ(reached.load(), 0);
+            nlohmann::json parsed=nlohmann::json::parse(reply.body(), nullptr, false);
+            ASSERT_TRUE(parsed.is_object());
+            EXPECT_EQ(parsed["error"]["message"], "Request body exceeds the configured limit of "
+                +std::to_string(cap)+" bytes (max_request_body_mb).");
+        }
+        else
+        {
+            EXPECT_EQ(reply.status(), 200);
+            EXPECT_EQ(reply.body(), "upload reached");
+            EXPECT_EQ(reached.load(), 1);
+        }
     }
 }
 
