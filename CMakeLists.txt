@@ -417,6 +417,8 @@ endif()
 
     if(ARBITERAI_ENABLE_LLAMA)
         target_sources(arbiterai_tests PRIVATE
+            src/server/routes.cpp
+            tests/localImageEntryTests.cpp
             tests/modelRuntimeTests.cpp
             tests/llamaParamsTests.cpp
             tests/llamaSamplerTests.cpp

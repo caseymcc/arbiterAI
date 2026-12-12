@@ -199,11 +199,28 @@ A model whose config has no `"image"` in `input_modalities` refuses it (`ErrorCo
 vision model encodes it with its projector. Cloud providers do not receive image parts.
 
 `contentToParts(json, parts, error)` parses an OpenAI `content` array (`text`, `image_url`, `input_image` parts) into
-`ContentPart`s; only base64 `data:` URIs of image types are decoded, up to `kMaxImagePartBytes` (20 MB), and a
-remote URL is an error (never fetched). `contentToString(json)` is the text alone. A `Message`'s JSON round-trips
+`ContentPart`s; only base64 `data:` URIs of image types are decoded, up to `kMaxImagePartBytes`
+(20 MiB of encoded file bytes after base64 decoding), and a remote URL is an error (never fetched). `contentToString(json)` is the text alone. A `Message`'s JSON round-trips
 its image parts as `data:` URIs (so `CacheManager`'s key includes them); `from_json` leaves out parts it cannot
 parse, so a caller that must refuse them calls `contentToParts` (the server's `parseChatMessages` does).
 `hasImageContent(messages)` tells whether any message has an image.
+
+`checkImageParts(const std::vector<Message> &messages, std::string &error)` is the common header-only
+validator. Call it directly for the detailed diagnostic when a local facade returns only
+`ErrorCode::InvalidRequest`. It clears `error` on success; image indices start at 1 across all messages.
+PNG and JPEG are recognized by magic bytes, regardless of a different declared `image/*` MIME type.
+Other formats, including previously decodable GIF/BMP, are intentionally refused. Each image is limited
+to 20 MiB of encoded PNG/JPEG file bytes (not decoded RGB pixels), positive dimensions of at most 8192
+pixels per side, and the entire request to 32 images and 67,108,864 declared pixels (8192×8192).
+
+These checks cover hand-built `ContentPart`s and the full `ChatClient` history. Local `ChatClient`,
+`ArbiterAI::completion` and both `ArbiterAI::streamingCompletion` forms return `InvalidRequest` before
+cache lookup, provider work or model loading; streaming callbacks receive no output on rejection.
+`Llama::lastErrorDetail()` exposes the common diagnostic when that provider handles the rejection.
+The server uses exactly the same detail in HTTP 400 `invalid_request_error` / `invalid_content` responses,
+before loading a variant, submitting a job or starting SSE. Cloud-provider behavior is unchanged.
+Header metadata validation does not guarantee that a complete bitmap will subsequently decode.
+Text-only builds remain usable; without llama support the validator refuses image metadata validation.
 
 ### `ChatConfig` (defined in [`chatClient.h`](../src/arbiterAI/chatClient.h))
 

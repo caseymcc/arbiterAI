@@ -523,8 +523,16 @@ model's vision encoder:
   `{"type": "input_image", "image_url": "..."}` are accepted. `detail` is accepted and ignored.
 - Only `data:` URIs are decoded. Remote `http(s)` image URLs are **not** fetched (server-side fetching
   of client-supplied URLs is an SSRF surface) and return `400 invalid_request_error`.
-- Maximum decoded size per image is 20 MB.
-- Sending an image to a model that does not declare `"image"` in `input_modalities` returns
+- Only PNG and JPEG are accepted, recognized by file bytes rather than the declared image MIME type.
+  GIF and BMP support is intentionally removed, along with all other formats.
+- Each image may contain at most 20 MiB of encoded file bytes **after base64 decoding**; this is not
+  a limit on decoded RGB pixels. Each side must be positive and at most 8192 pixels. Across the complete
+  request (all messages/history), at most 32 images and 67,108,864 declared pixels (8192×8192) are allowed.
+- Invalid image bytes, metadata or limits return HTTP 400 (`invalid_request_error`, `invalid_content`,
+  `param: messages`) before variant loading, queueing or starting SSE, for both streaming and ordinary
+  requests. Diagnostics number images from 1 across all messages. Header validation does not guarantee
+  that the complete bitmap will decode.
+- Sending an otherwise valid image to a model that does not declare `"image"` in `input_modalities` returns
   `400 invalid_request_error` with code `unsupported_content`.
 - Image tokens count toward `usage.prompt_tokens`. A single image can be well over a thousand tokens on
   models with dynamic resolution (e.g. Qwen3-VL).
@@ -664,20 +672,33 @@ streaming or not:
 ```
 
 The Responses-API spelling `{"type": "input_image", "image_url": "data:image/jpeg;base64,..."}` is accepted
-too. An image must be a base64 `data:` URI of an image type (PNG or JPEG; other formats stb_image reads may
-decode), at most 20 MB decoded. It goes to a local (llama) model whose config lists `"image"` in
+too. An image must be a base64 `data:` URI of an image MIME type containing **PNG or JPEG bytes**.
+The actual format is recognized by magic bytes: a different `image/*` declaration does not override it.
+GIF/BMP compatibility is intentionally removed; audio, video and other image formats are refused.
+The 20 MiB per-image cap counts encoded file bytes after base64 decoding, not decoded RGB pixels.
+Each declared side must be positive and at most 8192 pixels. The complete request, including every
+message/history image, may contain at most 32 images and 67,108,864 declared pixels (8192×8192 total).
+Headers are validated before any full bitmap decode. It goes to a local (llama) model whose config lists `"image"` in
 `input_modalities` and whose variant has an `mmproj`: the projector (libmtmd) encodes it in place of the part,
 and the prompt is rendered by the model's chat template as for text (reasoning, tools and structured output
-apply). Refused with 400 before any model loads:
+apply). Invalid images in both streaming and ordinary requests are refused with HTTP 400 before variant
+loading or scheduler submission; no SSE stream starts. The error has `type: invalid_request_error` and
+`param: messages`. Image indices below start at 1 across all messages. Refusals:
 
 | Request | `code` | message |
 |---------|--------|---------|
 | an `http(s)` (or any non-`data:`) image URL; it is never fetched by the server | `invalid_content` | `only data: image URLs are supported (remote image URLs are not fetched)` |
-| an image to a model without `"image"` in `input_modalities` (cloud models included) | `unsupported_content` | `Model 'm' does not accept image input (its input_modalities has no "image")` |
-| an image over 20 MB decoded | `invalid_content` | `image exceeds the maximum accepted size of 20 MB` |
+| an otherwise valid image to a model without `"image"` in `input_modalities` (cloud models included) | `unsupported_content` | `Model 'm' does not accept image input (its input_modalities has no "image")` |
+| an image over 20 MiB of encoded file bytes after base64 decoding | `invalid_content` | `image exceeds the maximum accepted size of 20 MB` |
+| an image side over 8192 pixels | `invalid_content` | `Image #1 dimensions 8193×1 exceed the 8192 pixel limit per side` |
+| total declared pixels over 67,108,864 | `invalid_content` | `Image #2 exceeds the request total of 67108864 declared image pixels` |
+| more than 32 images across all messages | `invalid_content` | `Image #33 exceeds the request limit of 32 images` |
+| bytes other than PNG/JPEG, regardless of the declared image MIME type | `invalid_content` | `Image #1 has unsupported format: only PNG or JPEG image bytes are allowed` |
+| invalid/truncated headers or nonpositive dimensions | `invalid_content` | `Image #1 has invalid PNG/JPEG image metadata (missing or invalid dimensions)` |
 | a `data:` URI that is not base64, not an image type, malformed or empty | `invalid_content` | says which |
 
-An image that the projector cannot decode is refused with 400 when the request reaches the model.
+Passing header validation does not guarantee a complete bitmap: an image that the projector cannot decode
+is refused with 400 when the request reaches the model.
 `cache_prompt` keeps an image's KV cells only for the same image (the record holds its SHA-256): a request with
 the same text and another image reuses at most the text before the image, and on M-RoPE models (Qwen-VL) the
 reuse always stops at the first image. `usage.prompt_tokens` counts the image's tokens.
@@ -2345,7 +2366,7 @@ HTTP status codes:
 | `200` | Success |
 | `201` | Created (model config added) |
 | `202` | Accepted (model downloading) |
-| `400` | Bad request / validation error |
+| `400` | Bad request / validation error; invalid image bytes, metadata or fixed limits use `invalid_request_error` with code `invalid_content` and param `messages` before model loading or queueing |
 | `404` | Not found |
 | `409` | Conflict (model already exists on POST, or variant is guarded on DELETE) |
 | `500` | Internal server error |
