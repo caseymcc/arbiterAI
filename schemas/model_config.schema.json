@@ -151,11 +151,11 @@
                 "type": "string",
                 "pattern": "^\\d+\\.\\d+\\.\\d+$"
               },
-              "minClientVersion": {
+              "min_client_version": {
                 "type": "string",
                 "pattern": "^\\d+\\.\\d+\\.\\d+$"
               },
-              "maxClientVersion": {
+              "max_client_version": {
                 "type": "string",
                 "pattern": "^\\d+\\.\\d+\\.\\d+$"
               }

@@ -1,6 +1,10 @@
 #include "configTestSupport.h"
 #include "arbiterAI/modelManager.h"
+#include "arbiterAI/version.h"
 #include <gtest/gtest.h>
+#include <spdlog/spdlog.h>
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <algorithm>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -8,6 +12,270 @@
 
 namespace arbiterAI
 {
+
+class ModelManagerCompatibilityTest : public ::testing::Test
+{
+protected:
+    void SetUp() override
+    {
+        ModelManager::setDefaultClientVersion("0.1.17");
+        ModelManager::reset();
+        m_sink=std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(1000);
+        m_sink->set_pattern("%l: %v");
+        spdlog::default_logger()->sinks().push_back(m_sink);
+    }
+
+    void TearDown() override
+    {
+        std::vector<spdlog::sink_ptr> &sinks=spdlog::default_logger()->sinks();
+        sinks.erase(std::remove(sinks.begin(), sinks.end(), m_sink), sinks.end());
+        ModelManager::setDefaultClientVersion(std::nullopt);
+        ModelManager::reset();
+    }
+
+    static nlohmann::json model(const std::string &name, const nlohmann::json &range=nullptr)
+    {
+        nlohmann::json entry={{"model", name}, {"provider", "mock"}};
+        if(!range.is_null())
+            entry["compatibility"]=range;
+        return entry;
+    }
+
+    static std::filesystem::path write(const std::string &directory, const nlohmann::json &entries, bool override=false)
+    {
+        std::filesystem::path path=test::configTestRoot()/directory;
+        if(!override)
+            path/="models";
+        std::filesystem::create_directories(path);
+        path/="models.json";
+        std::ofstream(path)<<nlohmann::json({{"models", entries}});
+        return path;
+    }
+
+    std::vector<std::string> warnings(const std::filesystem::path &path) const
+    {
+        std::vector<std::string> result;
+        for(const std::string &line:m_sink->last_formatted())
+        {
+            if(line.find("warning: ")==0&&line.find(path.string())!=std::string::npos)
+                result.push_back(line);
+        }
+        return result;
+    }
+
+    std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> m_sink;
+};
+
+TEST_F(ModelManagerCompatibilityTest, MixedFileSkipsIncompatibleEntriesWithOneWarningEach)
+{
+    std::filesystem::path path=write("mixed", nlohmann::json::array({
+        model("A", {{"min_client_version", "0.1.18"}}),
+        model("B"),
+        model("C", {{"max_client_version", "0.1.16"}}),
+        model("D", {{"min_client_version", "0.1.16"}, {"max_client_version", "0.1.18"}})
+    }));
+    ModelManager &manager=ModelManager::instance();
+    ASSERT_TRUE(manager.initialize({path.parent_path().parent_path()}));
+    EXPECT_FALSE(manager.getModelInfo("A"));
+    EXPECT_FALSE(manager.getProvider("A"));
+    EXPECT_FALSE(manager.getModelInfo("C"));
+    EXPECT_FALSE(manager.getProvider("C"));
+    EXPECT_TRUE(manager.getModelInfo("B"));
+    EXPECT_TRUE(manager.getModelInfo("D"));
+    EXPECT_EQ(manager.getModelsByRanking().size(), 2u);
+    std::vector<std::string> lines=warnings(path);
+    ASSERT_EQ(lines.size(), 2u);
+    EXPECT_NE(lines[0].find("model 'A'"), std::string::npos);
+    EXPECT_NE(lines[0].find("[0.1.18, unbounded]"), std::string::npos);
+    EXPECT_NE(lines[1].find("model 'C'"), std::string::npos);
+    EXPECT_NE(lines[1].find("[unbounded, 0.1.16]"), std::string::npos);
+    for(const std::string &line:lines)
+        EXPECT_NE(line.find("client version 0.1.17"), std::string::npos);
+}
+
+TEST_F(ModelManagerCompatibilityTest, InclusiveUnboundedAndNumericRanges)
+{
+    ModelManager &manager=ModelManager::instance();
+    manager.setClientVersion("1.10.20");
+    std::filesystem::path path=write("boundaries", nlohmann::json::array({
+        model("min-equal", {{"min_client_version", "1.10.20"}}),
+        model("max-equal", {{"max_client_version", "1.10.20"}}),
+        model("both-equal", {{"min_client_version", "1.10.20"}, {"max_client_version", "1.10.20"}}),
+        model("empty", nlohmann::json::object()),
+        model("numeric", {{"min_client_version", "1.9.100"}, {"max_client_version", "2.0.0"}}),
+        model("too-new", {{"min_client_version", "1.10.21"}}),
+        model("too-old", {{"max_client_version", "1.9.100"}})
+    }));
+    ASSERT_TRUE(manager.initialize({path.parent_path().parent_path()}));
+    for(const std::string &name:{"min-equal", "max-equal", "both-equal", "empty", "numeric"})
+        EXPECT_TRUE(manager.getModelInfo(name))<<name;
+    EXPECT_FALSE(manager.getModelInfo("too-new"));
+    EXPECT_FALSE(manager.getModelInfo("too-old"));
+    EXPECT_EQ(manager.getModelsByRanking().size(), 5u);
+}
+
+TEST_F(ModelManagerCompatibilityTest, HugeNumericComponentsDoNotOverflow)
+{
+    const std::string huge(100, '9');
+    EXPECT_NO_THROW(EXPECT_LT(ModelManager::compareVersions("0.1.17", huge+".0.0"), 0));
+    EXPECT_NO_THROW(EXPECT_GT(ModelManager::compareVersions("1."+huge+".0", "1.10.999"), 0));
+    EXPECT_EQ(ModelManager::compareVersions("0001.0010.00020", "1.10.20"), 0);
+    std::filesystem::path path=write("huge", nlohmann::json::array({
+        model("huge-max", {{"max_client_version", "0.1."+huge}}),
+        model("huge-min", {{"min_client_version", huge+".0.0"}}),
+        model("after")
+    }));
+    ASSERT_TRUE(ModelManager::instance().initialize({path.parent_path().parent_path()}));
+    EXPECT_TRUE(ModelManager::instance().getModelInfo("huge-max"));
+    EXPECT_FALSE(ModelManager::instance().getModelInfo("huge-min"));
+    EXPECT_TRUE(ModelManager::instance().getModelInfo("after"));
+}
+
+TEST_F(ModelManagerCompatibilityTest, DisjointDuplicatesDoNotLeakSkippedFields)
+{
+    nlohmann::json old=model("X", {{"max_client_version", "0.1.16"}});
+    old["api_format"]="harmony";
+    std::filesystem::path path=write("duplicates", nlohmann::json::array({
+        old, model("X", {{"min_client_version", "0.1.17"}})
+    }));
+    for(const std::string &version:{"0.1.16", "0.1.17"})
+    {
+        SCOPED_TRACE(version);
+        ModelManager::instance().setClientVersion(version);
+        ASSERT_TRUE(ModelManager::instance().initialize({path.parent_path().parent_path()}));
+        std::optional<ModelInfo> info=ModelManager::instance().getModelInfo("X");
+        ASSERT_TRUE(info);
+        EXPECT_EQ(info->apiFormat, version=="0.1.16"?"harmony":"");
+        EXPECT_EQ(info->minClientVersion, version=="0.1.16"?std::nullopt:std::optional<std::string>("0.1.17"));
+        EXPECT_EQ(info->maxClientVersion, version=="0.1.16"?std::optional<std::string>("0.1.16"):std::nullopt);
+        EXPECT_EQ(ModelManager::instance().getModelsByRanking().size(), 1u);
+    }
+}
+
+TEST_F(ModelManagerCompatibilityTest, RejectedLaterDirectoryAndLocalOverridesPreserveModel)
+{
+    nlohmann::json original=model("X", {{"min_client_version", "0.1.10"}, {"max_client_version", "0.1.20"}});
+    original["api_format"]="harmony";
+    original["runtime_options"]={{"n_batch", 128}};
+    original["backend_priority"]={"vulkan"};
+    write("base", nlohmann::json::array({original}));
+    nlohmann::json replacement=model("X", {{"min_client_version", "0.1.18"}});
+    replacement["provider"]="openai";
+    replacement["api_format"]="";
+    replacement["runtime_options"]={{"n_batch", 512}};
+    write("later", nlohmann::json::array({replacement}));
+    write("override", nlohmann::json::array({replacement}), true);
+    ModelManager &manager=ModelManager::instance();
+    ASSERT_TRUE(manager.initialize({test::configPath("base")}));
+    ASSERT_TRUE(manager.getModelInfo("X"));
+    nlohmann::json before=ModelManager::modelInfoToJson(*manager.getModelInfo("X"));
+    for(bool localOverride:{false, true})
+    {
+        SCOPED_TRACE(localOverride);
+        ASSERT_TRUE(localOverride
+            ?manager.initialize({test::configPath("base")}, test::configPath("override"))
+            :manager.initialize({test::configPath("base"), test::configPath("later")}));
+        ASSERT_TRUE(manager.getModelInfo("X"));
+        EXPECT_EQ(ModelManager::modelInfoToJson(*manager.getModelInfo("X")), before);
+        EXPECT_EQ(manager.getProvider("X"), std::optional<std::string>("mock"));
+    }
+}
+
+TEST_F(ModelManagerCompatibilityTest, AcceptedOverridesPreserveCompatibilityMergeSemantics)
+{
+    nlohmann::json original=model("X", {{"min_client_version", "0.1.10"}, {"max_client_version", "0.1.20"}});
+    original["api_format"]="harmony";
+    original["runtime_options"]={{"n_batch", 128}};
+    original["backend_priority"]={"vulkan"};
+    write("base", nlohmann::json::array({original}));
+    ModelManager &manager=ModelManager::instance();
+    for(const nlohmann::json &range:{nlohmann::json(nullptr),
+        nlohmann::json{{"min_client_version", "0.1.17"}}, nlohmann::json{{"max_client_version", "0.1.17"}},
+        nlohmann::json::object()})
+    {
+        SCOPED_TRACE(range.dump());
+        write("later", nlohmann::json::array({model("X", range)}));
+        ASSERT_TRUE(manager.initialize({test::configPath("base"), test::configPath("later")}));
+        std::optional<ModelInfo> info=manager.getModelInfo("X");
+        ASSERT_TRUE(info);
+        nlohmann::json serialized=ModelManager::modelInfoToJson(*info);
+        nlohmann::json expected=range.is_null()?original["compatibility"]:range;
+        EXPECT_EQ(info->minClientVersion, expected.contains("min_client_version")
+            ?std::optional<std::string>(expected["min_client_version"]):std::nullopt);
+        EXPECT_EQ(info->maxClientVersion, expected.contains("max_client_version")
+            ?std::optional<std::string>(expected["max_client_version"]):std::nullopt);
+        if(expected.empty())
+            EXPECT_FALSE(serialized.contains("compatibility"));
+        else
+            EXPECT_EQ(serialized["compatibility"], expected);
+        EXPECT_EQ(info->apiFormat, "harmony");
+        EXPECT_EQ(serialized["runtime_options"], original["runtime_options"]);
+        EXPECT_EQ(serialized["backend_priority"], original["backend_priority"]);
+    }
+}
+
+TEST_F(ModelManagerCompatibilityTest, MalformedBoundsDoNotStopLaterFileEntries)
+{
+    for(const std::string &bound:{"min_client_version", "max_client_version"})
+    {
+        for(const nlohmann::json &bad:{nlohmann::json("v0.1.17"), nlohmann::json("0.1"), nlohmann::json(17)})
+        {
+            SCOPED_TRACE(bound+"="+bad.dump());
+            std::filesystem::path path=write(bound+bad.dump(), nlohmann::json::array({
+                model("bad", {{bound, bad}}), model("after")
+            }));
+            EXPECT_TRUE(ModelManager::instance().initialize({path.parent_path().parent_path()}));
+            EXPECT_FALSE(ModelManager::instance().getModelInfo("bad"));
+            EXPECT_TRUE(ModelManager::instance().getModelInfo("after"));
+            std::vector<std::string> lines=warnings(path);
+            ASSERT_EQ(lines.size(), 1u);
+            EXPECT_NE(lines[0].find("model 'bad'"), std::string::npos);
+            EXPECT_NE(lines[0].find("schema"), std::string::npos);
+            EXPECT_NE(lines[0].find(bound), std::string::npos);
+        }
+    }
+}
+
+TEST_F(ModelManagerCompatibilityTest, SelectedDefaultSurvivesResetAndInstanceOverride)
+{
+    ModelManager::setDefaultClientVersion("0.1.16");
+    std::filesystem::path path=write("selected-default", nlohmann::json::array({
+        model("X", {{"min_client_version", "0.1.17"}}), model("always")
+    }));
+    for(int attempt=0; attempt<2; ++attempt)
+    {
+        ModelManager::reset();
+        ASSERT_TRUE(ModelManager::instance().initialize({path.parent_path().parent_path()}));
+        EXPECT_FALSE(ModelManager::instance().getModelInfo("X"));
+        ModelManager::instance().setClientVersion("0.1.17");
+        ASSERT_TRUE(ModelManager::instance().initialize({path.parent_path().parent_path()}));
+        EXPECT_TRUE(ModelManager::instance().getModelInfo("X"));
+    }
+}
+
+TEST_F(ModelManagerCompatibilityTest, ProductionDefaultUsesDeclaredProjectVersionAndLogsOnce)
+{
+    ModelManager::setDefaultClientVersion(std::nullopt);
+    ModelManager::reset();
+    std::string next=std::to_string(ARBITERAI_VERSION_MAJOR)+"."+std::to_string(ARBITERAI_VERSION_MINOR)+
+        "."+std::to_string(ARBITERAI_VERSION_PATCH+1);
+    std::filesystem::path path=write("production-default", nlohmann::json::array({
+        model("current", {{"min_client_version", ARBITERAI_VERSION_STRING}, {"max_client_version", ARBITERAI_VERSION_STRING}}),
+        model("next", {{"min_client_version", next}})
+    }));
+    ASSERT_TRUE(ModelManager::instance().initialize({path.parent_path().parent_path()}));
+    EXPECT_TRUE(ModelManager::instance().getModelInfo("current"));
+    EXPECT_FALSE(ModelManager::instance().getModelInfo("next"));
+    std::vector<std::string> lines=m_sink->last_formatted();
+    const std::string message="Config compatibility: client version "+std::string(ARBITERAI_VERSION_STRING);
+    EXPECT_EQ(std::count_if(lines.begin(), lines.end(), [&](const std::string &line)
+        { return line.find(message)!=std::string::npos; }), 1);
+    auto announcement=std::find_if(lines.begin(), lines.end(), [&](const std::string &line)
+        { return line.find(message)!=std::string::npos; });
+    auto skipped=std::find_if(lines.begin(), lines.end(), [](const std::string &line)
+        { return line.find("Skipping model 'next'")!=std::string::npos; });
+    EXPECT_LT(announcement, skipped);
+}
 
 class ModelManagerTest : public ::testing::Test
 {

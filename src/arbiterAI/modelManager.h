@@ -195,6 +195,11 @@ public:
     /// The config sync of every ModelManager made from now on, reset() included.
     /// The tests turn it off so they never move the arbiterAI_config checkout.
     static void setDefaultConfigSync(bool enabled) { s_defaultConfigSync=enabled; }
+    /// Numeric declared project version used for catalog compatibility.
+    void setClientVersion(const std::string &version) { m_clientVersion=version; }
+    /// Test version for new managers, including after reset(); nullopt restores
+    /// the generated project version.
+    static void setDefaultClientVersion(const std::optional<std::string> &version) { s_defaultClientVersion=version; }
     /// Select the source for subsequent initialize() calls. Local configPaths
     /// remain additive. A disabled source can still read an existing cache.
     void setRemoteConfigOptions(const RemoteConfigOptions &options) { m_remoteConfig=options; }
@@ -246,10 +251,11 @@ public:
     static int compareVersions(const std::string &v1, const std::string &v2);
 
 private:
-    ModelManager()=default;
+    ModelManager();
     bool loadModelFile(const std::filesystem::path &filePath);
     bool parseModelInfo(const nlohmann::json &jsonData, ModelInfo &info) const;
     bool validateModelJson(const nlohmann::json &modelJson, std::string &error) const;
+    bool checkCompatibility(const ModelInfo &info, std::string &error) const;
     void mergeModelInfo(ModelInfo &existing, const ModelInfo &source, const nlohmann::json &sourceJson) const;
 
     /// Persist a single injected model config to the injected config directory.
@@ -268,6 +274,8 @@ private:
     ConfigDownloader m_configDownloader;
     static inline bool s_defaultConfigSync{ true };
     bool m_configSync{ s_defaultConfigSync };
+    static inline std::optional<std::string> s_defaultClientVersion;
+    std::string m_clientVersion;
     static inline RemoteConfigOptions s_defaultRemoteConfig;
     RemoteConfigOptions m_remoteConfig{ s_defaultRemoteConfig };
     std::filesystem::path m_injectedConfigDir;

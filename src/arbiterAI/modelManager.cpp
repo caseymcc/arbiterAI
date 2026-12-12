@@ -1,4 +1,5 @@
 #include "arbiterAI/modelManager.h"
+#include "arbiterAI/version.h"
 #include <nlohmann/json.hpp>
 #include <nlohmann/json-schema.hpp>
 #include <fstream>
@@ -10,6 +11,10 @@
 
 namespace arbiterAI
 {
+
+ModelManager::ModelManager():m_clientVersion(s_defaultClientVersion.value_or(ARBITERAI_VERSION_STRING))
+{
+}
 
 bool ModelInfo::isCompatible(const std::string &clientVersion) const
 {
@@ -171,6 +176,8 @@ bool ModelManager::initialize(const std::vector<std::filesystem::path> &configPa
     m_models.clear();
     m_modelProviderMap.clear();
     m_gpuBackendRules.clear();
+
+    spdlog::info("Config compatibility: client version {}", m_clientVersion);
 
     bool anyLoaded=false;
 
@@ -611,15 +618,27 @@ bool ModelManager::parseModelInfo(const nlohmann::json &modelJson, ModelInfo &in
 
 int ModelManager::compareVersions(const std::string &v1, const std::string &v2)
 {
-    std::vector<int> v1Parts, v2Parts;
+    std::vector<std::string> v1Parts, v2Parts;
     std::stringstream ss1(v1), ss2(v2);
     std::string part;
 
-    while(std::getline(ss1, part, '.')) v1Parts.push_back(std::stoi(part));
-    while(std::getline(ss2, part, '.')) v2Parts.push_back(std::stoi(part));
+    // Compare numeric components without an integer conversion: the schema
+    // permits components larger than any fixed-width integer.
+    while(std::getline(ss1, part, '.'))
+    {
+        size_t first=part.find_first_not_of('0');
+        v1Parts.push_back(first==std::string::npos?"0":part.substr(first));
+    }
+    while(std::getline(ss2, part, '.'))
+    {
+        size_t first=part.find_first_not_of('0');
+        v2Parts.push_back(first==std::string::npos?"0":part.substr(first));
+    }
 
     for(size_t i=0; i<std::min(v1Parts.size(), v2Parts.size()); ++i)
     {
+        if(v1Parts[i].size()<v2Parts[i].size()) return -1;
+        if(v1Parts[i].size()>v2Parts[i].size()) return 1;
         if(v1Parts[i]<v2Parts[i]) return -1;
         if(v1Parts[i]>v2Parts[i]) return 1;
     }
@@ -627,6 +646,17 @@ int ModelManager::compareVersions(const std::string &v1, const std::string &v2)
     if(v1Parts.size()<v2Parts.size()) return -1;
     if(v1Parts.size()>v2Parts.size()) return 1;
     return 0;
+}
+
+bool ModelManager::checkCompatibility(const ModelInfo &info, std::string &error) const
+{
+    if(info.isCompatible(m_clientVersion))
+        return true;
+
+    error="model '"+info.model+"': required client version range ["+
+        info.minClientVersion.value_or("unbounded")+", "+
+        info.maxClientVersion.value_or("unbounded")+"], client version "+m_clientVersion;
+    return false;
 }
 
 std::vector<ModelInfo> ModelManager::getModelsByRanking() const
@@ -699,6 +729,13 @@ bool ModelManager::loadModelFile(const std::filesystem::path &filePath)
             ModelInfo info;
             if(!parseModelInfo(modelJson, info))
             {
+                continue;
+            }
+
+            std::string compatibilityError;
+            if(!checkCompatibility(info, compatibilityError))
+            {
+                spdlog::warn("Skipping {} (file {})", compatibilityError, filePath.string());
                 continue;
             }
 

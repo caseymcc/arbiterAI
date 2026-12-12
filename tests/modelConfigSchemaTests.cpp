@@ -148,6 +148,27 @@ TEST(ModelConfigSchemaTest, SchemaViolationIsReported)
     EXPECT_FALSE(error.empty());
 }
 
+TEST(ModelConfigSchemaTest, SnakeCaseClientBoundsRequireNumericTriples)
+{
+    for(const std::string &bound:{"min_client_version", "max_client_version"})
+    {
+        for(const nlohmann::json &value:{nlohmann::json("v0.1.17"), nlohmann::json("0.1"), nlohmann::json(17)})
+        {
+            SCOPED_TRACE(bound+"="+value.dump());
+            std::string error;
+            EXPECT_FALSE(ModelManager::validateConfig(envelope({
+                {"model", "m"}, {"provider", "mock"}, {"compatibility", {{bound, value}}}}), error));
+            EXPECT_NE(error.find(bound), std::string::npos)<<error;
+        }
+        for(const std::string &value:std::vector<std::string>{"0.1.17", "1.10.200", std::string(100, '9')+".0.0"})
+        {
+            std::string error;
+            EXPECT_TRUE(ModelManager::validateConfig(envelope({
+                {"model", "m"}, {"provider", "mock"}, {"compatibility", {{bound, value}}}}), error))<<error;
+        }
+    }
+}
+
 TEST(ModelConfigSchemaTest, ValidationNeedsNoSchemaFileOnDisk)
 {
     std::filesystem::path cwd=std::filesystem::current_path();
