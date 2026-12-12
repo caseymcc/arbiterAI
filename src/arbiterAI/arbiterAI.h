@@ -24,6 +24,7 @@
 #include <nlohmann/json.hpp>
 
 #include "arbiterAI/base64.h"
+#include "arbiterAI/remoteConfigOptions.h"
 
 namespace arbiterAI
 {
@@ -1076,10 +1077,14 @@ public:
 
     /**
     * @brief Initialize the ArbiterAI library
-    * @param configPaths List of paths to configuration directories (will search for providers.json in each)
+    * @param configPaths Additive local directories containing models/, backends/
+    * and connections.json. The selected remote/cache source loads first.
     * @return ErrorCode indicating success or failure
     */
     ErrorCode initialize(const std::vector<std::filesystem::path> &configPaths);
+    /// Select a remote/cache source independently of the additive local paths.
+    /// ModelManager sync controls still take precedence over source.enabled.
+    ErrorCode initialize(const std::vector<std::filesystem::path> &configPaths, const RemoteConfigOptions &remoteConfig);
 
     // ========== ChatClient Factory ==========
 

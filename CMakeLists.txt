@@ -156,6 +156,7 @@ set(arbiterai_src
     ./src/arbiterAI/costManager.h
     ./src/arbiterAI/costManager.cpp
     ./src/arbiterAI/modelManager.h
+    ./src/arbiterAI/remoteConfigOptions.h
     ./src/arbiterAI/modelManager.cpp
     ./src/arbiterAI/runtimeOptions.h
     ./src/arbiterAI/runtimeOptions.cpp

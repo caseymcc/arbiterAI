@@ -85,6 +85,12 @@ ArbiterAI::~ArbiterAI()
 {
 }
 
+ErrorCode ArbiterAI::initialize(const std::vector<std::filesystem::path> &configPaths, const RemoteConfigOptions &remoteConfig)
+{
+    ModelManager::instance().setRemoteConfigOptions(remoteConfig);
+    return initialize(configPaths);
+}
+
 ErrorCode ArbiterAI::initialize(const std::vector<std::filesystem::path> &configPaths)
 {
     if(!ModelManager::instance().initialize(configPaths))

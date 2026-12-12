@@ -1,4 +1,6 @@
 #include "arbiterAI/configDownloader.h"
+#include "arbiterAI/modelManager.h"
+#include "arbiterAI/arbiterAI.h"
 
 #include <gtest/gtest.h>
 #include <git2.h>
@@ -167,6 +169,142 @@ protected:
         ASSERT_NO_FATAL_FAILURE(writeFile(m_cache/modelPath, dirtyModel));
     }
 };
+
+class RemoteConfigTest : public ConfigDownloaderTest
+{
+protected:
+    void SetUp() override
+    {
+        ConfigDownloaderTest::SetUp();
+        ModelManager::reset();
+    }
+
+    void TearDown() override
+    {
+        ModelManager::reset();
+        ConfigDownloaderTest::TearDown();
+    }
+
+    RemoteConfigOptions source(bool enabled=false) const
+    {
+        RemoteConfigOptions options;
+        options.enabled=enabled;
+        options.url=m_remote.string();
+        options.localPath=m_cache;
+        return options;
+    }
+};
+
+TEST_F(RemoteConfigTest, DisabledSourceDoesNotCreateCacheOnReinitialize)
+{
+    ModelManager &manager=ModelManager::instance();
+    manager.setConfigSync(true);
+    EXPECT_FALSE(manager.initialize({}, {}, source()));
+    EXPECT_FALSE(std::filesystem::exists(m_cache));
+    EXPECT_FALSE(manager.initialize());
+    EXPECT_FALSE(std::filesystem::exists(m_cache));
+    EXPECT_TRUE(manager.getModelProviderMap().empty());
+}
+
+TEST_F(RemoteConfigTest, DisabledSourceReadsSelectedCacheWithoutWrites)
+{
+    ASSERT_NO_FATAL_FAILURE(cloneAtA());
+    ASSERT_NO_FATAL_FAILURE(advanceRemote());
+    ASSERT_NO_FATAL_FAILURE(writeFile(m_cache/modelPath, dirtyModel));
+    FileSnapshot before=snapshotFiles(m_cache);
+
+    ModelManager &manager=ModelManager::instance();
+    manager.setConfigSync(true);
+    ASSERT_TRUE(manager.initialize({}, {}, source()));
+    EXPECT_EQ(manager.getModelProviderMap(), (std::map<std::string, std::string>{{"dirty-local-model", "mock"}}));
+    ASSERT_EQ(manager.getGpuBackendRules().size(), 1u);
+    EXPECT_EQ(manager.getGpuBackendRules()[0].name, "Fixture GPU");
+    EXPECT_EQ(snapshotFiles(m_cache), before);
+}
+
+TEST_F(RemoteConfigTest, EnabledSourceSelectsLocalRemoteAndVersion)
+{
+    ASSERT_NO_FATAL_FAILURE(advanceRemote());
+    RemoteConfigOptions options=source(true);
+    options.version="fixture-a";
+    ModelManager &manager=ModelManager::instance();
+    manager.setConfigSync(true);
+    ASSERT_TRUE(manager.initialize({}, {}, options));
+    EXPECT_EQ(manager.getModelProviderMap(), (std::map<std::string, std::string>{{"fixture-a", "mock"}}));
+    options.version="main";
+    ASSERT_TRUE(manager.initialize({}, {}, options));
+    EXPECT_EQ(manager.getModelProviderMap(), (std::map<std::string, std::string>{{"fixture-b", "mock"}}));
+}
+
+TEST_F(RemoteConfigTest, ExistingSyncControlsOverrideEnabledSource)
+{
+    ModelManager &manager=ModelManager::instance();
+    manager.setConfigSync(false);
+    EXPECT_FALSE(manager.initialize({}, {}, source(true)));
+    EXPECT_FALSE(std::filesystem::exists(m_cache));
+
+    // tests/main.cpp sets this default to false; reset must preserve it.
+    ModelManager::reset();
+    EXPECT_FALSE(ModelManager::instance().initialize({}, {}, source(true)));
+    EXPECT_FALSE(std::filesystem::exists(m_cache));
+}
+
+TEST_F(RemoteConfigTest, LocalPathsPreserveModelsOverridesAndLastRulesWin)
+{
+    ASSERT_NO_FATAL_FAILURE(cloneAtA());
+    std::filesystem::path first=m_root/"first";
+    std::filesystem::path second=m_root/"second";
+    std::filesystem::path overrides=m_root/"overrides";
+    ASSERT_NO_FATAL_FAILURE(writeFile(first/"models"/"local.json",
+        R"({"models":[{"model":"local-model","provider":"mock"},{"model":"fixture-a","provider":"mock","ranking":71}]})"));
+    ASSERT_NO_FATAL_FAILURE(writeFile(second/"models"/"second.json",
+        R"({"models":[{"model":"second-model","provider":"mock"}]})"));
+    ASSERT_NO_FATAL_FAILURE(writeFile(overrides/"override.json",
+        R"({"models":[{"model":"fixture-a","provider":"mock","ranking":99}]})"));
+    ASSERT_NO_FATAL_FAILURE(writeFile(first/"backends"/"gpu_backends.json",
+        R"({"gpu_backends":[{"name":"first","match":["first-gpu"],"backend_priority":["rocm"]}]})"));
+    ASSERT_NO_FATAL_FAILURE(writeFile(second/"backends"/"gpu_backends.json",
+        R"({"gpu_backends":[{"name":"second","match":["second-gpu"],"disabled_backends":["rocm"],"backend_priority":["vulkan"]}]})"));
+
+    ModelManager &manager=ModelManager::instance();
+    ASSERT_TRUE(manager.initialize({first, second}, overrides, source()));
+    EXPECT_EQ(manager.getModelProviderMap(), (std::map<std::string, std::string>{
+        {"fixture-a", "mock"}, {"local-model", "mock"}, {"second-model", "mock"}}));
+    ASSERT_TRUE(manager.getModelInfo("fixture-a").has_value());
+    EXPECT_EQ(manager.getModelInfo("fixture-a")->ranking, 99);
+    EXPECT_FALSE(manager.findGpuBackendRule("fixture-gpu").has_value());
+    EXPECT_FALSE(manager.findGpuBackendRule("first-gpu").has_value());
+    auto rule=manager.findGpuBackendRule("SECOND-GPU");
+    ASSERT_TRUE(rule.has_value());
+    EXPECT_EQ(rule->name, "second");
+    EXPECT_EQ(rule->disabledBackends, (std::vector<std::string>{"rocm"}));
+    EXPECT_EQ(rule->backendPriority, (std::vector<std::string>{"vulkan"}));
+}
+
+TEST_F(RemoteConfigTest, ReinitializeClearsStaleRules)
+{
+    ASSERT_NO_FATAL_FAILURE(cloneAtA());
+    ModelManager &manager=ModelManager::instance();
+    ASSERT_TRUE(manager.initialize({}, {}, source()));
+    ASSERT_FALSE(manager.getGpuBackendRules().empty());
+    RemoteConfigOptions empty=source();
+    empty.localPath=m_root/"absent";
+    EXPECT_FALSE(manager.initialize({}, {}, empty));
+    EXPECT_TRUE(manager.getGpuBackendRules().empty());
+    EXPECT_TRUE(manager.getModelProviderMap().empty());
+    EXPECT_FALSE(std::filesystem::exists(empty.localPath));
+}
+
+TEST_F(RemoteConfigTest, ArbiterAIForwardsSourceAndRetainsLocalPaths)
+{
+    ASSERT_NO_FATAL_FAILURE(cloneAtA());
+    std::filesystem::path local=m_root/"local";
+    ASSERT_NO_FATAL_FAILURE(writeFile(local/"models"/"local.json",
+        R"({"models":[{"model":"local-model","provider":"mock"}]})"));
+    ASSERT_EQ(ArbiterAI::instance().initialize({local}, source()), ErrorCode::Success);
+    EXPECT_EQ(ModelManager::instance().getModelProviderMap(), (std::map<std::string, std::string>{
+        {"fixture-a", "mock"}, {"local-model", "mock"}}));
+}
 
 TEST_F(ConfigDownloaderTest, StandaloneCacheClonesUpdatesAndSelectsVersions)
 {

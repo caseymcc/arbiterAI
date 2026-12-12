@@ -817,6 +817,28 @@ int main(int argc, char *argv[])
     std::map<std::string, StartupDefaultSelection> startupDefaults=parseStartupDefaults(cfg);
     std::string overridePath=cfg.value("override_path", "");
     std::string injectedConfigDir=cfg.value("injected_config_dir", "");
+    arbiterAI::RemoteConfigOptions remoteConfig;
+    if(cfg.contains("remote_config"))
+    {
+        try
+        {
+            const nlohmann::json &source=cfg.at("remote_config");
+            if(!source.is_object())
+            {
+                std::cerr<<"Error: remote_config must be an object\n";
+                return 1;
+            }
+            remoteConfig.enabled=source.value("enabled", remoteConfig.enabled);
+            remoteConfig.url=source.value("url", remoteConfig.url);
+            remoteConfig.localPath=source.value("local_path", std::string());
+            remoteConfig.version=source.value("version", remoteConfig.version);
+        }
+        catch(const nlohmann::json::exception &e)
+        {
+            std::cerr<<"Error parsing remote_config: "<<e.what()<<"\n";
+            return 1;
+        }
+    }
     int ramBudget=cfg.value("ram_budget_mb", 0);
     int maxDownloads=cfg.value("max_concurrent_downloads", 2);
 
@@ -932,17 +954,17 @@ int main(int argc, char *argv[])
     spdlog::info("Initializing ArbiterAI...");
 
     // The self-test may run next to a live server in its working directory:
-    // read that server's arbiterAI_config checkout, never fetch into it.
+    // read the selected cache without Git work, regardless of source.enabled.
     if(selfTest)
         arbiterAI::ModelManager::instance().setConfigSync(false);
 
     arbiterAI::ArbiterAI &ai=arbiterAI::ArbiterAI::instance();
-    arbiterAI::ErrorCode err=ai.initialize(fsPaths);
+    arbiterAI::ErrorCode err=ai.initialize(fsPaths, remoteConfig);
 
     if(err!=arbiterAI::ErrorCode::Success)
     {
         spdlog::error("Failed to initialize ArbiterAI (error={}): no model config could be loaded from model_config_paths or {}",
-            static_cast<int>(err), (std::filesystem::current_path()/"arbiterAI_config").string());
+            static_cast<int>(err), remoteConfig.resolvedLocalPath().string());
         return 1;
     }
 

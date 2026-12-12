@@ -11,6 +11,7 @@
 #include <nlohmann/json-schema.hpp>
 
 #include "configDownloader.h"
+#include "remoteConfigOptions.h"
 #include "runtimeOptions.h"
 
 namespace arbiterAI
@@ -186,13 +187,19 @@ public:
     static void reset(); // For testing
 
     bool initialize(const std::vector<std::filesystem::path> &configPaths={}, const std::filesystem::path &localOverridePath="");
+    bool initialize(const std::vector<std::filesystem::path> &configPaths, const std::filesystem::path &localOverridePath, const RemoteConfigOptions &remoteConfig);
 
-    /// When false, initialize() reads the arbiterAI_config checkout in the
-    /// current directory as it is and never clones or fetches it. Default: true.
+    /// When false, initialize() reads the selected cache without any Git work
+    /// or directory creation, even if RemoteConfigOptions::enabled is true.
     void setConfigSync(bool enabled) { m_configSync=enabled; }
     /// The config sync of every ModelManager made from now on, reset() included.
     /// The tests turn it off so they never move the arbiterAI_config checkout.
     static void setDefaultConfigSync(bool enabled) { s_defaultConfigSync=enabled; }
+    /// Select the source for subsequent initialize() calls. Local configPaths
+    /// remain additive. A disabled source can still read an existing cache.
+    void setRemoteConfigOptions(const RemoteConfigOptions &options) { m_remoteConfig=options; }
+    /// Defaults for newly constructed managers, including after reset().
+    static void setDefaultRemoteConfigOptions(const RemoteConfigOptions &options) { s_defaultRemoteConfig=options; }
     std::optional<std::string> getProvider(const std::string &model) const;
     std::optional<ModelInfo> getModelInfo(const std::string &model) const;
     std::vector<ModelInfo> getModels(const std::string &provider) const;
@@ -230,7 +237,9 @@ public:
     /// Returns nullopt if no rule matches.
     std::optional<GpuBackendRule> findGpuBackendRule(const std::string &gpuName) const;
 
-    /// Get all loaded GPU backend rules (for diagnostics / API).
+    /// Get all loaded GPU backend rules (for diagnostics / API). Remote rules
+    /// load first; each valid configPaths/backends/gpu_backends.json replaces
+    /// the whole rule set in path order. Reinitialization clears stale rules.
     const std::vector<GpuBackendRule> &getGpuBackendRules() const { return m_gpuBackendRules; }
 
 public:
@@ -259,6 +268,8 @@ private:
     ConfigDownloader m_configDownloader;
     static inline bool s_defaultConfigSync{ true };
     bool m_configSync{ s_defaultConfigSync };
+    static inline RemoteConfigOptions s_defaultRemoteConfig;
+    RemoteConfigOptions m_remoteConfig{ s_defaultRemoteConfig };
     std::filesystem::path m_injectedConfigDir;
     bool m_initialized{ false };
 

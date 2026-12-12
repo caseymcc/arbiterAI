@@ -170,15 +170,18 @@ bool ModelManager::initialize(const std::vector<std::filesystem::path> &configPa
     // Clear existing data
     m_models.clear();
     m_modelProviderMap.clear();
+    m_gpuBackendRules.clear();
 
     bool anyLoaded=false;
 
     // Initialize ConfigDownloader
-    const std::string remoteUrl="https://github.com/caseymcc/arbiterAI_config.git";
-    std::filesystem::path remotePath=std::filesystem::current_path()/"arbiterAI_config";
+    std::filesystem::path remotePath=m_remoteConfig.resolvedLocalPath();
+    bool syncEnabled=m_configSync&&m_remoteConfig.enabled;
+    spdlog::info("Config source: url={}, path={}, version={}, sync={}",
+        m_remoteConfig.url, remotePath.string(), m_remoteConfig.version, syncEnabled);
 
-    ConfigDownloadStatus dlStatus=m_configSync
-        ?m_configDownloader.initialize(remoteUrl, remotePath)
+    ConfigDownloadStatus dlStatus=syncEnabled
+        ?m_configDownloader.initialize(m_remoteConfig.url, remotePath, m_remoteConfig.version)
         :m_configDownloader.openCached(remotePath);
     if(dlStatus==ConfigDownloadStatus::Success||dlStatus==ConfigDownloadStatus::FallbackToCache)
     {
@@ -208,8 +211,8 @@ bool ModelManager::initialize(const std::vector<std::filesystem::path> &configPa
     }
     else
     {
-        if(m_configSync)
-            spdlog::warn("Config download failed (status {}), skipping remote configs", static_cast<int>(dlStatus));
+        if(syncEnabled)
+            spdlog::warn("Config download failed at {} (status {}), skipping remote configs", remotePath.string(), static_cast<int>(dlStatus));
         else
             spdlog::warn("Config sync is off and there is no cached config at {}, skipping remote configs", remotePath.string());
     }
@@ -234,6 +237,12 @@ bool ModelManager::initialize(const std::vector<std::filesystem::path> &configPa
                 }
             }
         }
+
+        std::filesystem::path backendsPath=configPath/"backends"/"gpu_backends.json";
+        if(std::filesystem::exists(backendsPath))
+        {
+            loadGpuBackendRules(backendsPath);
+        }
     }
 
     // Process local override directory
@@ -253,6 +262,12 @@ bool ModelManager::initialize(const std::vector<std::filesystem::path> &configPa
 
     m_initialized=anyLoaded;
     return anyLoaded;
+}
+
+bool ModelManager::initialize(const std::vector<std::filesystem::path> &configPaths, const std::filesystem::path &localOverridePath, const RemoteConfigOptions &remoteConfig)
+{
+    setRemoteConfigOptions(remoteConfig);
+    return initialize(configPaths, localOverridePath);
 }
 
 extern const unsigned char modelConfigSchemaData[];
@@ -1013,7 +1028,7 @@ bool ModelManager::loadGpuBackendRules(const std::filesystem::path &filePath)
             return false;
         }
 
-        m_gpuBackendRules.clear();
+        std::vector<GpuBackendRule> rules;
 
         for(const nlohmann::json &entry:j["gpu_backends"])
         {
@@ -1068,10 +1083,11 @@ bool ModelManager::loadGpuBackendRules(const std::filesystem::path &filePath)
                         for(const std::string &d:rule.disabledBackends) { if(!s.empty()) s+=", "; s+=d; }
                         return s;
                     }());
-                m_gpuBackendRules.push_back(std::move(rule));
+                rules.push_back(std::move(rule));
             }
         }
 
+        m_gpuBackendRules=std::move(rules);
         spdlog::info("Loaded {} GPU backend rules", m_gpuBackendRules.size());
         return true;
     }

@@ -455,3 +455,219 @@ snapshots are saved under `$MM_TASK_DIR/step2` and attached to the task. Both
 unstaged and staged diffs were inspected before committing; the only production
 changes are the two guards and API comments. There were no production mutations
 in this step.
+
+
+## Step 3: configurable sources and local GPU rules
+
+`RemoteConfigOptions` retains enabled synchronization, the GitHub URL and `main`
+by default; an empty path resolves to `cwd/arbiterAI_config` at initialization.
+The effective sync flag is `m_configSync && m_remoteConfig.enabled`. The original
+initialize signatures delegate compatibly, and the selected source persists for
+reinitialization. New manager defaults can select isolated caches across reset.
+Local configPaths remain additive; model overrides load last. Remote GPU rules
+load first, then each valid local `backends/gpu_backends.json` replaces the whole
+rule set in configPaths order. Every initialize clears stale GPU rules first.
+
+The seven new `RemoteConfigTest` cases share the exclusively owned local Git
+fixture in `tests/configDownloaderTests.cpp`. No source submodule is synchronized.
+Only the enabled-source positive test synchronizes, using its local remote.
+
+Build and restored validation commands (inside the project container):
+
+```sh
+./build.sh
+./build/linux_x64_debug/arbiterai_tests --gtest_filter='RemoteConfigTest.*'
+./build/linux_x64_debug/arbiterai_tests --gtest_filter='ConfigDownloaderTest.*:OwnedLayouts/ConfigDownloaderGitfileTest.*:RemoteConfigTest.*:ModelManager*'
+```
+
+All commands exit 0: seven source tests, then 52 focused tests in six suites.
+Each mutation below compiled, ran the named test alone, and ran the entire
+containing file with this selector:
+
+```sh
+./build/linux_x64_debug/arbiterai_tests --gtest_filter='ConfigDownloaderTest.*:OwnedLayouts/ConfigDownloaderGitfileTest.*:RemoteConfigTest.*'
+```
+
+Every mutated named/containing-file run exited 1 with assertion failures; each
+containing-file run collected 16 tests. Full logs/XML, original source copies,
+the exact mutation driver, JSON assertion records, and before/after submodule
+snapshots are in the step 3 evidence archive attached to task #1048. Each edit
+was restored byte-for-byte before the next mutation; restored builds and tests
+passed. No compile, fixture or collection failure is counted as falsification.
+
+### DisabledSourceDoesNotCreateCacheOnReinitialize
+
+```text
+test: RemoteConfigTest.DisabledSourceDoesNotCreateCacheOnReinitialize
+break: src/arbiterAI/modelManager.cpp:179
+  bool syncEnabled=m_configSync&&m_remoteConfig.enabled;
+  -> bool syncEnabled=m_configSync;
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RemoteConfigTest.DisabledSourceDoesNotCreateCacheOnReinitialize
+failed with:
+/app/tests/configDownloaderTests.cpp:202
+Value of: manager.initialize({}, {}, source())
+  Actual: true
+Expected: false
+also failed in containing-file run: RemoteConfigTest.DisabledSourceReadsSelectedCacheWithoutWrites
+```
+
+### DisabledSourceReadsSelectedCacheWithoutWrites
+
+```text
+test: RemoteConfigTest.DisabledSourceReadsSelectedCacheWithoutWrites
+break: src/arbiterAI/modelManager.cpp:179
+  bool syncEnabled=m_configSync&&m_remoteConfig.enabled;
+  -> bool syncEnabled=m_configSync;
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RemoteConfigTest.DisabledSourceReadsSelectedCacheWithoutWrites
+failed with:
+/app/tests/configDownloaderTests.cpp:219
+Expected equality of these values:
+  manager.getModelProviderMap()
+    Which is: { ("fixture-b", "mock") }
+  (std::map<std::string, std::string>{{"dirty-local-model", "mock"}})
+    Which is: { ("dirty-local-model", "mock") }
+also failed in containing-file run: RemoteConfigTest.DisabledSourceDoesNotCreateCacheOnReinitialize
+```
+
+### ExistingSyncControlsOverrideEnabledSource
+
+```text
+test: RemoteConfigTest.ExistingSyncControlsOverrideEnabledSource
+break: src/arbiterAI/modelManager.cpp:179
+  bool syncEnabled=m_configSync&&m_remoteConfig.enabled;
+  -> bool syncEnabled=m_remoteConfig.enabled;
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RemoteConfigTest.ExistingSyncControlsOverrideEnabledSource
+failed with:
+/app/tests/configDownloaderTests.cpp:243
+Value of: manager.initialize({}, {}, source(true))
+  Actual: true
+Expected: false
+also failed in containing-file run: none
+```
+
+### EnabledSourceSelectsLocalRemoteAndVersion
+
+```text
+test: RemoteConfigTest.EnabledSourceSelectsLocalRemoteAndVersion
+break: src/arbiterAI/modelManager.cpp:184
+  m_configDownloader.initialize(m_remoteConfig.url, remotePath, m_remoteConfig.version)
+  -> m_configDownloader.initialize(m_remoteConfig.url, remotePath, "main")
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RemoteConfigTest.EnabledSourceSelectsLocalRemoteAndVersion
+failed with:
+/app/tests/configDownloaderTests.cpp:233
+Expected equality of these values:
+  manager.getModelProviderMap()
+    Which is: { ("fixture-b", "mock") }
+  (std::map<std::string, std::string>{{"fixture-a", "mock"}})
+    Which is: { ("fixture-a", "mock") }
+also failed in containing-file run: none
+```
+
+### LocalPathsPreserveModelsOverridesAndLastRulesWin
+
+```text
+test: RemoteConfigTest.LocalPathsPreserveModelsOverridesAndLastRulesWin
+break: src/arbiterAI/modelManager.cpp:241
+  std::filesystem::path backendsPath=configPath/"backends"/"gpu_backends.json";
+          if(std::filesystem::exists(backendsPath))
+          {
+              loadGpuBackendRules(backendsPath);
+          }
+  -> std::filesystem::path backendsPath=configPath/"backends"/"gpu_backends.json";
+          if(std::filesystem::exists(backendsPath))
+          {
+              /* falsification: skip local rule loading */
+          }
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RemoteConfigTest.LocalPathsPreserveModelsOverridesAndLastRulesWin
+failed with:
+/app/tests/configDownloaderTests.cpp:275
+Value of: manager.findGpuBackendRule("fixture-gpu").has_value()
+  Actual: true
+Expected: false
+also failed in containing-file run: none
+```
+
+### ReinitializeClearsStaleRules
+
+```text
+test: RemoteConfigTest.ReinitializeClearsStaleRules
+break: src/arbiterAI/modelManager.cpp:173
+  m_gpuBackendRules.clear();
+  -> <remove the line>
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RemoteConfigTest.ReinitializeClearsStaleRules
+failed with:
+/app/tests/configDownloaderTests.cpp:293
+Value of: manager.getGpuBackendRules().empty()
+  Actual: false
+Expected: true
+also failed in containing-file run: none
+```
+
+### ArbiterAIForwardsSourceAndRetainsLocalPaths
+
+```text
+test: RemoteConfigTest.ArbiterAIForwardsSourceAndRetainsLocalPaths
+break: src/arbiterAI/arbiterAI.cpp:90
+  ModelManager::instance().setRemoteConfigOptions(remoteConfig);
+  -> RemoteConfigOptions wrong=remoteConfig;
+      wrong.localPath/="missing";
+      ModelManager::instance().setRemoteConfigOptions(wrong);
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RemoteConfigTest.ArbiterAIForwardsSourceAndRetainsLocalPaths
+failed with:
+/app/tests/configDownloaderTests.cpp:305
+Expected equality of these values:
+  ModelManager::instance().getModelProviderMap()
+    Which is: { ("local-model", "mock") }
+  (std::map<std::string, std::string>{ {"fixture-a", "mock"}, {"local-model", "mock"}})
+    Which is: { ("fixture-a", "mock"), ("local-model", "mock") }
+also failed in containing-file run: none
+```
+
+### Server JSON propagation and strict read-only self-test
+
+The archived `server-harness.py` runs each server process with a 30-second timeout
+from `/app`, using an owned temporary root. The `selected-cache` case has no local
+models and must load exactly one model from `remote_config.local_path`. The
+`absent-cache` case uses an absent cache plus an explicit local model/GPU directory.
+Both explicitly set `remote_config.enabled=true`, a unique local URL and a custom
+version. Assertions check the selected URL/path/version, `sync=false`, one loaded
+model, local GPU rules, no clone/fetch log, identical file contents/timestamps, and
+absence of models/log/injected/cache directories that did not exist initially.
+No server keeps running. `mm run --lock gpu` was requested for the hardware query;
+this container reported that `gpu` is not managed and proceeded.
+
+Restored command: `mm run --lock gpu -- python3 /mm/task/step3/server-harness.py`.
+Both cases pass. To falsify the self-test safety assertion, temporarily change only
+the existing sync-disable condition. Both named runs and the containing harness
+exit 1 with the following actual assertion messages (temporary root abbreviated):
+
+```text
+test: server-harness.py selected-cache
+break: src/server/main.cpp:958 `if(selfTest)` -> `if(false)`
+       immediately before ModelManager::instance().setConfigSync(false)
+command: mm run --lock gpu -- python3 /mm/task/step3/server-harness.py selected-cache
+failed with: expected version=server-fixture-tag, sync=false; observed
+  Config source: url=/tmp/arbiterai-server-source-*/owned-remote,
+  path=/tmp/arbiterai-server-source-*/selected, version=server-fixture-tag, sync=true
+also failed: server-harness.py absent-cache
+
+test: server-harness.py absent-cache
+break: src/server/main.cpp:958 `if(selfTest)` -> `if(false)`
+       immediately before ModelManager::instance().setConfigSync(false)
+command: mm run --lock gpu -- python3 /mm/task/step3/server-harness.py absent-cache
+failed with: expected version=server-fixture-tag, sync=false; observed
+  Config source: url=/tmp/arbiterai-server-source-*/owned-remote,
+  path=/tmp/arbiterai-server-source-*/absent, version=server-fixture-tag, sync=true
+also failed: server-harness.py selected-cache
+```
+
+The containing harness command is the restored command above, without a case
+argument. `falsify-server.py` archives the original source and restores it exactly
+in a `finally` block. Mutation stdout and server stderr are archived separately.
+No test in this step requires a constant/schema exemption. Full-suite isolation
+and external-egress-blocked validation are still scheduled for steps 4 and 5.
+
+Step 3's actual source-submodule checks match before and after: HEAD and index
+gitlink both `9542a16cf4e251558ca4fd61a720f7c359893be6`, empty submodule status,
+identical SHA-256 snapshots of 11 working files and 28 Git metadata files. No
+submodule update/reset/cleanup ran. Main worktree status contains only task edits.
