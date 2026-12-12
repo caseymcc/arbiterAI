@@ -1,4 +1,5 @@
 #include "chatRequest.h"
+#include "imageHeaderFixtures.h"
 
 #include "arbiterAI/base64.h"
 #include "arbiterAI/modelManager.h"
@@ -123,6 +124,78 @@ TEST_F(ChatRequestTest, RefusesOversizedImage)
         messages, error));
     EXPECT_EQ(error.code, "invalid_content");
     EXPECT_NE(error.message.find("maximum accepted size"), std::string::npos)<<error.message;
+}
+
+// These fixtures go only through parsing and the header validator, never inference.
+#ifdef ARBITERAI_ENABLE_LLAMA
+TEST_F(ChatRequestTest, RefusesSideLimitWithCommonDiagnostic)
+{
+    std::vector<Message> original={imageFixtures::message({imageFixtures::png(8193, 1)})};
+    std::vector<Message> parsed;
+    RequestError error;
+    ASSERT_TRUE(parseChatMessages(nlohmann::json(original), parsed, error));
+    std::string detail;
+    ASSERT_FALSE(checkImageParts(original, detail));
+    for(const char *model:{"vision-model", "text-model"})
+    {
+        EXPECT_FALSE(checkImageInput(parsed, model, error));
+        EXPECT_EQ(error.code, "invalid_content");
+        EXPECT_EQ(error.param, "messages");
+        EXPECT_EQ(error.message, detail);
+        EXPECT_EQ(error.message, "Image #1 dimensions 8193×1 exceed the 8192 pixel limit per side");
+    }
+}
+
+TEST_F(ChatRequestTest, RefusesAggregateLimitAcrossParsedMessages)
+{
+    std::vector<Message> original={imageFixtures::message({imageFixtures::png(8192, 8192)}),
+        imageFixtures::message({imageFixtures::jpeg(1, 1)})};
+    std::vector<Message> parsed;
+    RequestError error;
+    ASSERT_TRUE(parseChatMessages(nlohmann::json(original), parsed, error));
+    std::string detail;
+    ASSERT_FALSE(checkImageParts(original, detail));
+    EXPECT_FALSE(checkImageInput(parsed, "vision-model", error));
+    EXPECT_EQ(error.code, "invalid_content");
+    EXPECT_EQ(error.param, "messages");
+    EXPECT_EQ(error.message, detail);
+    EXPECT_EQ(error.message, "Image #2 exceeds the request total of 67108864 declared image pixels");
+}
+
+TEST_F(ChatRequestTest, RefusesCountLimitAcrossParsedMessages)
+{
+    std::vector<Message> original(33, imageFixtures::message({imageFixtures::png(1, 1)}));
+    std::vector<Message> parsed;
+    RequestError error;
+    ASSERT_TRUE(parseChatMessages(nlohmann::json(original), parsed, error));
+    std::string detail;
+    ASSERT_FALSE(checkImageParts(original, detail));
+    EXPECT_FALSE(checkImageInput(parsed, "vision-model", error));
+    EXPECT_EQ(error.code, "invalid_content");
+    EXPECT_EQ(error.param, "messages");
+    EXPECT_EQ(error.message, detail);
+    EXPECT_EQ(error.message, "Image #33 exceeds the request limit of 32 images");
+}
+#endif
+
+TEST_F(ChatRequestTest, RefusesUnsupportedBytesWithCommonDiagnostic)
+{
+    for(const std::vector<uint8_t> &bytes:std::vector<std::vector<uint8_t>>{
+        {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E'},
+        {'G', 'I', 'F', '8', '9', 'a'}, {'B', 'M'}, {0, 1, 2}})
+    {
+        std::vector<Message> parsed;
+        RequestError error;
+        ASSERT_TRUE(parseChatMessages(imageRequestMessages("data:image/png;base64,"+base64Encode(bytes)),
+            parsed, error));
+        std::string detail;
+        ASSERT_FALSE(checkImageParts(parsed, detail));
+        EXPECT_FALSE(checkImageInput(parsed, "vision-model", error));
+        EXPECT_EQ(error.code, "invalid_content");
+        EXPECT_EQ(error.param, "messages");
+        EXPECT_EQ(error.message, detail);
+        EXPECT_EQ(error.message, "Image #1 has unsupported format: only PNG or JPEG image bytes are allowed");
+    }
 }
 
 TEST(ChatRequestLora, ParseLoraListReadsIdsAndScales)
