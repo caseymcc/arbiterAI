@@ -414,6 +414,7 @@ endif()
         tests/chatRequestTests.cpp
         src/server/drainController.cpp
         src/server/chatRequest.cpp
+        src/server/routes.cpp
     )
 
     if(ARBITERAI_ENABLE_LLAMA)

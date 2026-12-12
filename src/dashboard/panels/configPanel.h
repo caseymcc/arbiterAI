@@ -134,7 +134,7 @@ public:
         /// lists and presets, a text box for the rest
         std::map<std::string, gweni::controls::ComboBox *> runtimeChoices;
         std::map<std::string, gweni::controls::TextBox *> runtimeFields;
-        /// "Loading..." or why the catalog is missing; null with the rows
+        /// Loading, unavailable or an empty catalog; null with the rows
         gweni::controls::Label *runtimeNote=nullptr;
         struct LoraRow {
             gweni::controls::TextBox *name=nullptr;

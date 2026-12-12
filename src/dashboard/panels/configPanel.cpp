@@ -446,8 +446,20 @@ void ConfigPanel::updateConfig(const nlohmann::json &config)
 
 void ConfigPanel::updateCatalog(const nlohmann::json &catalog)
 {
-    if(!catalog.is_object() || !catalog.contains("runtime_options") || !catalog["runtime_options"].is_array())
+    if(!catalog.is_object())
+        m_catalogError="the reply is not an object";
+    else if(!catalog.contains("runtime_options"))
+        m_catalogError="the reply has no runtime_options list";
+    else if(!catalog["runtime_options"].is_array())
+        m_catalogError="runtime_options is not a list";
+    else
+        m_catalogError.clear();
+    if(!m_catalogError.empty())
+    {
+        m_catalogLoaded=false;
+        renderModels();
         return;
+    }
     m_catalog.clear();
     for(const nlohmann::json &option:catalog["runtime_options"])
     {
@@ -1120,8 +1132,9 @@ void ConfigPanel::renderModels()
         height+=LabelHeight;
         if(m_catalog.empty())
         {
-            view.runtimeNote=addLine(view.box, m_catalogError.empty()?"Loading the runtime options...":
-                "The runtime options are unavailable: "+m_catalogError, LabelHeight, m_catalogError.empty()?palette::muted:palette::bad);
+            const std::string note=!m_catalogError.empty()?"The runtime options are unavailable: "+m_catalogError:
+                m_catalogLoaded?"The server lists no runtime options.":"Loading the runtime options...";
+            view.runtimeNote=addLine(view.box, note, LabelHeight, m_catalogError.empty()?palette::muted:palette::bad);
             height+=LabelHeight;
         }
         std::string group;

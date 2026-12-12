@@ -1,6 +1,7 @@
 #include "configTestSupport.h"
 #include "arbiterAI/runtimeOptions.h"
 #include "arbiterAI/modelManager.h"
+#include "routes.h"
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <filesystem>
@@ -8,9 +9,59 @@
 #include <limits>
 #include <set>
 #include <string>
+#include <thread>
 
 namespace arbiterAI
 {
+
+class RuntimeOptionsHttpTest : public ::testing::Test
+{
+protected:
+    void SetUp() override
+    {
+        server::registerRoutes(m_server);
+        m_port=m_server.bind_to_any_port("127.0.0.1");
+        ASSERT_GT(m_port, 0);
+        m_thread=std::thread([this]() { m_server.listen_after_bind(); });
+        m_server.wait_until_ready();
+    }
+
+    void TearDown() override
+    {
+        m_server.stop();
+        if(m_thread.joinable())
+            m_thread.join();
+    }
+
+    httplib::Server m_server;
+    std::thread m_thread;
+    int m_port=0;
+};
+
+TEST_F(RuntimeOptionsHttpTest, InvalidMoeLoadReturns400AndTheServerStillAnswers)
+{
+    httplib::Client client("127.0.0.1", m_port);
+    client.set_connection_timeout(2);
+    client.set_read_timeout(2);
+    client.set_write_timeout(2);
+    // No model is configured: validation must finish before any load attempt.
+    httplib::Result load=client.Post("/api/models/no-model-needed/load",
+        R"({"runtime_options":{"n_cpu_moe":2147483647}})", "application/json");
+    ASSERT_TRUE(load);
+    EXPECT_EQ(load->status, 400);
+    const nlohmann::json error=nlohmann::json::parse(load->body);
+    EXPECT_EQ(error["error"]["code"], "invalid_runtime_option");
+    EXPECT_EQ(error["error"]["message"], "runtime option 'n_cpu_moe' is out of range");
+
+    httplib::Result health=client.Get("/health");
+    ASSERT_TRUE(health);
+    EXPECT_EQ(health->status, 200);
+    EXPECT_EQ(nlohmann::json::parse(health->body)["status"], "ok");
+    httplib::Result catalog=client.Get("/api/runtime-options");
+    ASSERT_TRUE(catalog);
+    EXPECT_EQ(catalog->status, 200);
+    EXPECT_EQ(nlohmann::json::parse(catalog->body)["runtime_options"], runtimeOptionCatalog());
+}
 
 namespace
 {

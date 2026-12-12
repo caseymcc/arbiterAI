@@ -502,3 +502,155 @@ submodule Git-path setup issue #1067 remains unchanged; diff/status checks use
 
 The ConfigPanel state fix, matching UI captures/review, complete library/native
 dashboard suites and bounded HTTP 400-plus-followup check remain in step 5.
+
+# Completed catalog states and final validation evidence
+
+Task #1056, step 5, December 12, 2026.
+
+`ConfigPanel::updateCatalog` now renders a reason for a completed HTTP-success
+reply that is not an object, omits `runtime_options`, or supplies a non-array
+value. These replies keep the catalog unloaded, so the next load retries only
+the catalog. A valid empty array (including a list filtered to empty because
+its entries have no string name) completes loading and displays
+`The server lists no runtime options.` The server-config load guard remains
+independent, preserving edits through catalog failures and recovery.
+
+The regression holds replies to check immediate rendering and suppression of
+duplicate in-flight requests. It checks exact catalog request counts, a single
+server-config request, and preservation of the entire edited config body,
+including context, lock and saved runtime settings, through recovery.
+
+## Falsification records
+
+The first two tests were built before changing production code and each ran
+individually against `2e01e35`. The containing suite command was also run:
+
+```sh
+./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='ConfigTest.*' --shots /mm/task/step5/before
+```
+
+It ran 44 tests: 42 passed and exactly the two new completed-state tests
+failed. All failures below were normal test assertions.
+
+```text
+test: ConfigTest.MalformedCatalogSuccessRendersImmediatelyAndRecoversWithoutLosingEdits
+break: none (test first); original updateCatalog silently returns on malformed replies
+command: ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='ConfigTest.MalformedCatalogSuccessRendersImmediatelyAndRecoversWithoutLosingEdits' --shots /mm/task/step5/before
+failed with: expected "The runtime options are unavailable: the reply has no runtime_options list",
+             got "Loading the runtime options..."; delayed non-object/non-array replies also retained Loading
+also failed: EmptyAndNamelessCatalogsCompleteWithoutRetries
+```
+
+```text
+test: ConfigTest.EmptyAndNamelessCatalogsCompleteWithoutRetries
+break: none (test first); original renderModels treats every empty catalog as pending
+command: ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='ConfigTest.EmptyAndNamelessCatalogsCompleteWithoutRetries' --shots /mm/task/step5/before
+failed with: expected "The server lists no runtime options.",
+             got "Loading the runtime options..." for both empty and filtered nameless lists
+also failed: MalformedCatalogSuccessRendersImmediatelyAndRecoversWithoutLosingEdits
+```
+
+The unfinished-request test covers an existing guard, so it received a narrow
+mutation after the corrected 44-test Config suite passed:
+
+```text
+test: ConfigTest.OnlyAnUnfinishedCatalogRequestSaysLoading
+break: src/dashboard/panels/configPanel.cpp:380,
+       if(!m_catalogLoaded && !m_catalogLoading) -> if(!m_catalogLoaded)
+command: ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='ConfigTest.OnlyAnUnfinishedCatalogRequestSaysLoading' --shots /mm/task/step5/mutation
+failed with: expected 1 runtime-options request with the reply held, got 2
+also failed: MalformedCatalogSuccessRendersImmediatelyAndRecoversWithoutLosingEdits,
+             measured by ConfigTest.* (44 tests: 42 passed, 2 failed)
+```
+
+`RuntimeOptionsHttpTest` uses the real registered server routes on a loopback
+ephemeral port, with two-second client timeouts and fixture-owned server
+shutdown/join. No model is configured: the invalid request must be rejected
+before any attempt to load it. The POST sends
+`{"runtime_options":{"n_cpu_moe":2147483647}}`, asserts HTTP 400, code
+`invalid_runtime_option` and the exact out-of-range message, then checks health
+and runtime-catalog requests on the same server. The routes source is linked
+into the existing test executable; no server executable is launched.
+
+An initial harness comparison mistakenly compared the complete catalog response
+object with the registry array. It was corrected to compare the response's
+`runtime_options` array; that harness failure is not falsification evidence.
+The corrected test was then observed failing with this narrow mutation:
+
+```text
+test: RuntimeOptionsHttpTest.InvalidMoeLoadReturns400AndTheServerStillAnswers
+break: src/server/routes.cpp:3541, invalid-runtime-option response status 400 -> 422;
+       parsing and the early return remain intact
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RuntimeOptionsHttpTest.InvalidMoeLoadReturns400AndTheServerStillAnswers'
+failed with: expected load->status 400, got 422; the follow-up requests succeeded
+also failed: none, measured by --gtest_filter='RuntimeOptionsHttpTest.*:RuntimeOptionsRegistryTest.*'
+             (runtimeOptionsTests.cpp: 14 tests, 13 passed, 1 failed)
+```
+
+Both deliberate mutations were restored from exact pre-mutation source backups
+under `$MM_TASK_DIR/step5`, followed by rebuilding. No mutation remains in the
+diff.
+
+## Visual evidence and independent review
+
+Before captures were taken against unchanged `2e01e35` production code with the
+new tests. After captures used the same tests, fixture data, fixture clock,
+1280x800 headless native canvas and initial scroll position. No production
+fixture or rendering setting changed between captures. Both pairs were opened
+and inspected:
+
+```text
+$MM_TASK_DIR/step5/before/catalog-malformed.png
+$MM_TASK_DIR/step5/after/catalog-malformed.png
+$MM_TASK_DIR/step5/before/catalog-empty.png
+$MM_TASK_DIR/step5/after/catalog-empty.png
+```
+
+The malformed pair changes the Loading note to a visible unavailable reason;
+the empty pair changes it to the completed empty-state note. Both pairs are
+attached to the task, with Before first.
+
+The image-review skill's `mm codex-ask` command could not start: its Git snapshot
+hit the already reported #1067 submodule `.git` path pointing outside the
+container. This was reported via `mm ask`, as the skill requires. An independent
+read-only image-review agent inspected all four files with the image viewer:
+
+> PASS — malformed catalog pair: “Loading the runtime options...” becomes
+> “The runtime options are unavailable: the reply has no runtime_options list”.
+> The reason is legible and fully visible.
+>
+> PASS — empty catalog pair: loading becomes
+> “The server lists no runtime options.”
+>
+> Both pairs retain matching layout and surrounding controls without clipping
+> or overlap. No actionable visual issues found.
+
+Rendering commands used `mm run --lock gpu`; this host reported that `gpu` is
+not managed and continued. The native harness uses surfaceless EGL/llvmpipe.
+The project-specific mastermind instructions require no lock for builds or CPU
+tests. Raw build, individual-test, suite and mutation logs are under
+`$MM_TASK_DIR/step5`.
+
+## Final commands and results
+
+All commands ran inside the project container on the current task branch:
+
+| Command | Result |
+| --- | --- |
+| `./build.sh` | Passed, including library tests, web dashboard, native dashboard tests, server, CLI, proxy and new mock example targets. |
+| `./build/linux_x64_debug/arbiterai_tests --gtest_output=xml:/mm/task/step5/library-full.xml` | 836 tests across 115 suites: 700 passed, 136 skipped, zero failures/errors (57.576 seconds). |
+| `./build/linux_x64_debug/dashboard/native/dashboard_tests --shots /mm/task/step5/full-shots --gtest_output=xml:/mm/task/step5/dashboard-full.xml` | All 130 tests across nine suites passed, zero skips/failures/errors (57.590 seconds). |
+| `./build/linux_x64_debug/arbiterai_tests --gtest_filter='RuntimeOptionsHttpTest.*:ModelConfigSchemaTest.ExampleDirectoryLoadsMockModelsAndEcho'` | Both passed; the actual invalid POST returned 400, then health/catalog returned 200; the config-directory mock smoke needed no keys/network. |
+| `./build/linux_x64_debug/arbiterAI-mock --offline` | Passed: both mock-model and mock-chat echoed `4`, streamed `one, two, three, four, five`, and exited successfully. |
+| `git diff --ignore-submodules=all --check` | Passed. |
+
+The full library skips are existing opt-in tests requiring absent model files,
+GPU devices, benchmarks, or explicit network/live-server settings. The new
+HTTP regression ran locally and passed; its evidence does not rely on skipped
+`ServerConnect` tests. No long-lived server or model download was started.
+The build retains the existing upstream assembly executable-stack linker warning.
+
+The full test logs and XML reports are under `$MM_TASK_DIR/step5`. The failed
+standard image consultation was also added as new evidence to existing tooling
+issue #1067; its Git metadata was left untouched. Independent visual review
+passed, and no requested validation remains open.

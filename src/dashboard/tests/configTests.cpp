@@ -579,6 +579,105 @@ TEST_F(ConfigTest, AMissingCatalogSaysSoAndIsAskedAgain)
     EXPECT_EQ(selected(config().entries()[0].runtimeChoices.at("kv_cache_type_k")), "q8_0");
 }
 
+TEST_F(ConfigTest, MalformedCatalogSuccessRendersImmediatelyAndRecoversWithoutLosingEdits)
+{
+    m_data.setJson("/api/runtime-options", nlohmann::json::object());
+    start("/dashboard/config");
+    frames(4);
+    shot("catalog-malformed");
+    ASSERT_NE(config().entries()[0].runtimeNote, nullptr);
+    EXPECT_EQ(config().entries()[0].runtimeNote->getText(),
+        "The runtime options are unavailable: the reply has no runtime_options list");
+    EXPECT_FALSE(config().loaded());
+    EXPECT_EQ(m_data.count("/api/runtime-options"), 1u);
+
+    config().setContextSize(0, 8192);
+    config().setLocked(0, true);
+    const nlohmann::json edited=config().configBody();
+    const std::vector<std::pair<nlohmann::json, std::string>> malformed={
+        {nlohmann::json::array(), "the reply is not an object"},
+        {nullptr, "the reply is not an object"},
+        {{{"runtime_options", 5}}, "runtime_options is not a list"},
+        {{{"runtime_options", nlohmann::json::object()}}, "runtime_options is not a list"}
+    };
+    size_t requests=1;
+    for(const auto &reply:malformed)
+    {
+        SCOPED_TRACE(reply.first.dump());
+        m_data.setJson("/api/runtime-options", reply.first);
+        m_data.hold(true);
+        config().load();
+        EXPECT_EQ(m_data.heldCount(), 1u);
+        EXPECT_EQ(m_data.count("/api/runtime-options"), ++requests);
+        config().load();
+        EXPECT_EQ(m_data.count("/api/runtime-options"), requests);
+        m_data.answerHeld(0);
+        m_data.hold(false);
+        ASSERT_NE(config().entries()[0].runtimeNote, nullptr);
+        EXPECT_EQ(config().entries()[0].runtimeNote->getText(), "The runtime options are unavailable: "+reply.second);
+        EXPECT_FALSE(config().loaded());
+        EXPECT_EQ(config().configBody(), edited);
+        EXPECT_EQ(m_data.count("/api/server/config"), 1u);
+    }
+
+    m_data.setJson("/api/runtime-options", loadFixture("runtimeOptions.json"));
+    frames(125);
+    EXPECT_TRUE(config().loaded());
+    EXPECT_EQ(m_data.count("/api/runtime-options"), requests+1);
+    EXPECT_EQ(m_data.count("/api/server/config"), 1u);
+    EXPECT_EQ(config().configBody(), edited);
+    EXPECT_EQ(config().entries()[0].runtimeNote, nullptr);
+    EXPECT_EQ(selected(config().entries()[0].runtimeChoices.at("kv_cache_type_k")), "q8_0");
+    frames(125);
+    EXPECT_EQ(m_data.count("/api/runtime-options"), requests+1);
+}
+
+TEST_F(ConfigTest, EmptyAndNamelessCatalogsCompleteWithoutRetries)
+{
+    m_data.setJson("/api/runtime-options", {{"runtime_options", nlohmann::json::array()}});
+    start("/dashboard/config");
+    frames(4);
+    shot("catalog-empty");
+    for(const nlohmann::json &options:{nlohmann::json::array(),
+        nlohmann::json::array({nullptr, 5, "nameless", nlohmann::json::object(),
+            {{"name", ""}}, {{"name", 5}}})})
+    {
+        config().updateCatalog({{"runtime_options", options}});
+        EXPECT_TRUE(config().loaded());
+        EXPECT_TRUE(config().catalog().empty());
+        for(const ConfigPanel::Entry &entry:config().entries())
+        {
+            ASSERT_NE(entry.runtimeNote, nullptr);
+            EXPECT_EQ(entry.runtimeNote->getText(), "The server lists no runtime options.");
+            EXPECT_TRUE(entry.runtimeChoices.empty());
+            EXPECT_TRUE(entry.runtimeFields.empty());
+        }
+        frames(125);
+        config().load();
+        EXPECT_EQ(m_data.count("/api/runtime-options"), 1u);
+        EXPECT_EQ(m_data.count("/api/server/config"), 1u);
+    }
+}
+
+TEST_F(ConfigTest, OnlyAnUnfinishedCatalogRequestSaysLoading)
+{
+    start("/dashboard");
+    m_data.hold(true);
+    click(m_app->tabButton(Tab::Config));
+    // The catalog request is first. Finish only the server config request.
+    ASSERT_GE(m_data.heldCount(), 2u);
+    m_data.answerHeld(1);
+    ASSERT_FALSE(config().entries().empty());
+    ASSERT_NE(config().entries()[0].runtimeNote, nullptr);
+    EXPECT_EQ(config().entries()[0].runtimeNote->getText(), "Loading the runtime options...");
+    EXPECT_FALSE(config().loaded());
+    frames(125);
+    EXPECT_EQ(m_data.count("/api/runtime-options"), 1u);
+    m_data.answerHeld(0);
+    EXPECT_TRUE(config().loaded());
+    EXPECT_EQ(config().entries()[0].runtimeNote, nullptr);
+}
+
 TEST_F(ConfigTest, RuntimeOptionsShot)
 {
     start("/dashboard/config");
