@@ -5,6 +5,8 @@
 #include <nlohmann/json.hpp>
 
 #include <string>
+#include <limits>
+#include <cstdint>
 
 namespace arbiterAI
 {
@@ -50,6 +52,30 @@ bool isIdentity(const std::string &value)
 }
 
 } // anonymous namespace
+
+bool parseRequestBodyLimit(const nlohmann::json &config, size_t &byteLimit, std::string &error)
+{
+    constexpr size_t bytesPerMb=1024*1024;
+    uint64_t megabytes=32;
+    if(config.contains("max_request_body_mb"))
+    {
+        const nlohmann::json &value=config.at("max_request_body_mb");
+        if(!value.is_number_integer() || (!value.is_number_unsigned() && value.get<int64_t>()<=0))
+        {
+            error="max_request_body_mb must be a positive JSON integer representable in bytes";
+            return false;
+        }
+        megabytes=value.get<uint64_t>();
+        if(megabytes==0 || megabytes>std::numeric_limits<size_t>::max()/bytesPerMb)
+        {
+            error="max_request_body_mb must be a positive JSON integer representable in bytes";
+            return false;
+        }
+    }
+    byteLimit=static_cast<size_t>(megabytes)*bytesPerMb;
+    error.clear();
+    return true;
+}
 
 thread_local bool RequestLimitsServer::s_closeAfterResponse=false;
 

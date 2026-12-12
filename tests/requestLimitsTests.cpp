@@ -2,6 +2,7 @@
 
 #include "requestLimits.h"
 #include "drainController.h"
+#include "configTestSupport.h"
 
 #include <brotli/decode.h>
 #include <nlohmann/json.hpp>
@@ -9,9 +10,20 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char **environ;
+#endif
 
 namespace arbiterAI
 {
@@ -191,6 +203,182 @@ void expectError(int status, const std::string &body, int expectedStatus, const 
     EXPECT_EQ(parsed["error"]["type"], "invalid_request_error");
     EXPECT_EQ(parsed["error"]["code"], code);
     EXPECT_TRUE(parsed["error"]["message"].is_string());
+}
+
+TEST(RequestLimitsConfigTest, DefaultIs32Mebibytes)
+{
+    size_t bytes=0;
+    std::string error;
+    ASSERT_TRUE(parseRequestBodyLimit(nlohmann::json::object(), bytes, error));
+    EXPECT_EQ(bytes, size_t(32)*1024*1024);
+    EXPECT_TRUE(error.empty());
+}
+
+TEST(RequestLimitsConfigTest, AcceptsPositiveIntegersWithCheckedByteConversion)
+{
+    const uint64_t largest=std::numeric_limits<size_t>::max()/(1024*1024);
+    for(uint64_t megabytes:{uint64_t(1), uint64_t(7), largest})
+    {
+        SCOPED_TRACE(megabytes);
+        size_t bytes=0;
+        std::string error="old error";
+        ASSERT_TRUE(parseRequestBodyLimit({{"max_request_body_mb", megabytes}}, bytes, error));
+        EXPECT_EQ(bytes, megabytes*1024*1024);
+        EXPECT_TRUE(error.empty());
+    }
+    size_t bytes=0;
+    std::string error;
+    ASSERT_TRUE(parseRequestBodyLimit({{"max_request_body_mb", int64_t(3)}}, bytes, error));
+    EXPECT_EQ(bytes, size_t(3)*1024*1024);
+}
+
+TEST(RequestLimitsConfigTest, RejectsNonpositiveNonintegerAndOverflowValues)
+{
+    const uint64_t firstOverflow=std::numeric_limits<size_t>::max()/(1024*1024)+uint64_t(1);
+    const nlohmann::json values={0, -1, true, false, "32", 1.5, 32.0, nullptr,
+        nlohmann::json::array(), nlohmann::json::object(), firstOverflow,
+        std::numeric_limits<uint64_t>::max(), nlohmann::json::parse("18446744073709551616")};
+    for(const nlohmann::json &value:values)
+    {
+        SCOPED_TRACE(value.dump());
+        size_t bytes=123;
+        std::string error;
+        EXPECT_FALSE(parseRequestBodyLimit({{"max_request_body_mb", value}}, bytes, error));
+        EXPECT_EQ(bytes, 123u);
+        EXPECT_NE(error.find("max_request_body_mb"), std::string::npos);
+    }
+}
+
+#ifndef _WIN32
+TEST(RequestLimitsStartupTest, InvalidConfigFailsNormalAndSelfTestBeforeInitialization)
+{
+    std::filesystem::path root=arbiterAI::test::configTestRoot();
+    std::filesystem::create_directories(root/"local"/"models");
+    std::ofstream(root/"local"/"models"/"mock.json")
+        <<R"({"models":[{"model":"fixture-mock","provider":"mock"}]})";
+    nlohmann::json config={
+        {"host", "127.0.0.1"}, {"port", 0}, {"max_request_body_mb", 0},
+        {"models_dir", (root/"models-must-not-exist").string()},
+        {"model_config_paths", {(root/"local").string()}},
+        {"default_model", "must-not-load"},
+        {"updates", {{"check", false}}},
+        {"remote_config", {{"enabled", false}, {"local_path", (root/"cache-must-not-exist").string()}}},
+        {"logging", {{"directory", (root/"logs-must-not-exist").string()}}}
+    };
+    std::string configPath=(root/"server.json").string();
+    std::ofstream(configPath)<<config.dump();
+    for(bool selfTest:{false, true})
+    {
+        SCOPED_TRACE(selfTest?"--self-test":"normal");
+        std::string outputPath=(root/"startup.log").string();
+        posix_spawn_file_actions_t actions;
+        ASSERT_EQ(posix_spawn_file_actions_init(&actions), 0);
+        ASSERT_EQ(posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, outputPath.c_str(),
+            O_WRONLY|O_CREAT|O_TRUNC, 0600), 0);
+        ASSERT_EQ(posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO), 0);
+        std::string binary=ARBITERAI_SERVER_TEST_BINARY;
+        std::vector<char *> args={binary.data(), const_cast<char *>("-c"), configPath.data()};
+        if(selfTest)
+            args.push_back(const_cast<char *>("--self-test"));
+        args.push_back(nullptr);
+        pid_t child=0;
+        int spawned=posix_spawn(&child, binary.c_str(), &actions, nullptr, args.data(), environ);
+        posix_spawn_file_actions_destroy(&actions);
+        ASSERT_EQ(spawned, 0);
+        int status=0;
+        pid_t waited=0;
+        std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        while((waited=waitpid(child, &status, WNOHANG))==0 && std::chrono::steady_clock::now()<deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if(waited==0)
+        {
+            kill(child, SIGKILL);
+            waitpid(child, &status, 0);
+        }
+        std::ifstream outputFile(outputPath);
+        std::string output((std::istreambuf_iterator<char>(outputFile)), std::istreambuf_iterator<char>());
+        EXPECT_EQ(waited, child)<<output;
+        EXPECT_TRUE(WIFEXITED(status))<<output;
+        if(WIFEXITED(status))
+            EXPECT_NE(WEXITSTATUS(status), 0)<<output;
+        EXPECT_NE(output.find("Error: max_request_body_mb"), std::string::npos)<<output;
+        EXPECT_EQ(output.find("Loaded config from:"), std::string::npos)<<output;
+        EXPECT_EQ(output.find("Starting server on"), std::string::npos)<<output;
+        EXPECT_FALSE(std::filesystem::exists(root/"models-must-not-exist"));
+        EXPECT_FALSE(std::filesystem::exists(root/"cache-must-not-exist"));
+        EXPECT_FALSE(std::filesystem::exists(root/"logs-must-not-exist"));
+    }
+}
+#endif
+
+TEST(RequestLimitsTest, ExactCapReachesHandlersOnEveryMethod)
+{
+    LimitsTestServer testServer(256);
+    std::atomic<int> reached{0};
+    httplib::Server::Handler handler=[&reached](const httplib::Request &req, httplib::Response &res)
+    {
+        ++reached;
+        EXPECT_EQ(req.body, std::string(256, 'x'));
+        res.set_content("accepted exact cap", "text/plain");
+    };
+    testServer.server.Get("/boundary", handler);
+    testServer.server.Post("/boundary", handler);
+    testServer.server.Put("/boundary", handler);
+    testServer.server.Patch("/boundary", handler);
+    testServer.server.Delete("/boundary", handler);
+    testServer.server.Options("/boundary", handler);
+    testServer.start();
+    for(const std::string &method:{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+    {
+        SCOPED_TRACE(method);
+        RawReply reply=request(testServer.port, method+" /boundary HTTP/1.1\r\nHost: localhost\r\n"
+            "Content-Length: 256\r\nConnection: close\r\n\r\n"+std::string(256, 'x'));
+        EXPECT_EQ(reply.status(), 200);
+        if(method!="HEAD")
+            EXPECT_EQ(reply.body(), "accepted exact cap");
+    }
+    EXPECT_EQ(reached.load(), 7);
+}
+
+TEST(RequestLimitsTest, CapPlusOneIsJson413OnEveryMethodAndUnknownPath)
+{
+    LimitsTestServer testServer(256);
+    testServer.start();
+    for(const std::string &path:{"/health", "/absent"})
+    {
+        for(const std::string &method:{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+        {
+            SCOPED_TRACE(method+" "+path);
+            RawReply reply=request(testServer.port, method+" "+path+" HTTP/1.1\r\nHost: localhost\r\n"
+                "Content-Length: 257\r\nConnection: close\r\n\r\n"+std::string(257, 'x'));
+            EXPECT_EQ(reply.status(), 413);
+            if(method=="HEAD")
+                continue;
+            expectError(reply.status(), reply.body(), 413, "request_too_large");
+            nlohmann::json parsed=nlohmann::json::parse(reply.body(), nullptr, false);
+            ASSERT_TRUE(parsed.is_object());
+            EXPECT_EQ(parsed["error"]["message"],
+                "Request body exceeds the configured limit of 256 bytes (max_request_body_mb).");
+        }
+    }
+}
+
+TEST(RequestLimitsTest, DiscardedOversizeAllowsCleanConnectionReuse)
+{
+    LimitsTestServer testServer(256);
+    testServer.start();
+    RawSocket socket(testServer.port);
+    ASSERT_TRUE(socket.send("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 257\r\n\r\n"
+        +std::string(257, 'x')));
+    RawReply first=socket.read();
+    expectError(first.status(), first.body(), 413, "request_too_large");
+    EXPECT_FALSE(first.closed);
+    ASSERT_TRUE(socket.send("GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n"
+        "Connection: close\r\n\r\nnew"));
+    RawReply second=socket.read();
+    EXPECT_EQ(second.status(), 200);
+    EXPECT_EQ(second.body(), "new");
+    EXPECT_TRUE(second.closed);
 }
 
 TEST(RequestLimitsTest, RejectsEveryTransferEncodingBeforeRouting)

@@ -11,10 +11,10 @@ namespace arbiterAI
 namespace server
 {
 
-/// Gate and count requests with this controller; call before registerRoutes().
+/// Use this controller for drain routes; also pass it to configureRequestLimits().
 void setDrainController(DrainController *drainController);
 
-/// Register all route handlers on the given HTTP server.
+/// Register routes after configureRequestLimits() installs the shared hooks.
 void registerRoutes(httplib::Server &server);
 
 /// Set the main server configuration JSON path for persisted dashboard updates.

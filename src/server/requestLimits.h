@@ -2,8 +2,10 @@
 #define _ARBITERAI_SERVER_REQUESTLIMITS_H_
 
 #include <httplib.h>
+#include <nlohmann/json_fwd.hpp>
 
 #include <cstddef>
+#include <string>
 
 namespace arbiterAI
 {
@@ -11,6 +13,9 @@ namespace server
 {
 
 class DrainController;
+
+// MB in server configuration is 1024*1024 bytes. Validate before initialization.
+bool parseRequestBodyLimit(const nlohmann::json &config, size_t &byteLimit, std::string &error);
 
 // cpp-httplib 0.22.0 does not end keep-alive on a response Connection: close.
 // This adapter ends the socket loop after a pre-body refusal has been written.

@@ -196,3 +196,162 @@ Final validation after restoring all mutations:
 
 The full project test suite and startup/config/upload coverage remain for the
 later task steps. No model was loaded, downloaded or required for this step.
+
+## Step 2: startup configuration and real server wiring
+
+The real server now uses `RequestLimitsServer` and calls
+`configureRequestLimits()` before registering routes. `registerRoutes()` no
+longer overwrites that pre-routing hook. Drain counting/logger attachment,
+the framing/encoding gate, and the missing-length workaround therefore use the
+same composition exercised by the loopback tests.
+
+`parseRequestBodyLimit()` is the production parser called immediately after
+reading startup JSON, before settings extraction or initialization. Tests cover
+the default, signed/unsigned positive overrides, the largest representable byte
+limit, every rejected JSON type, zero/negative values, and multiplication/input
+overflow. No large body is allocated for those numeric boundary tests.
+
+The CLI regression uses the built server in bounded child processes, in normal
+and `--self-test` modes, with an owned temporary local mock config, config sync
+and release checks disabled, and a 5-second kill/wait deadline. Invalid config
+must exit with a diagnostic naming the key before logging, storage, model
+initialization or listener startup. The mock fixture makes a removed guard
+reach normal startup and makes the self-test succeed, instead of failing later
+because the fixture has no valid model config. No model weights are required,
+loaded or downloaded. This process test is POSIX-only; the shared parser and
+loopback boundary tests are platform-independent in intent.
+
+The HTTP tests inject 256 bytes, accept exactly that amount on all seven routed
+methods (HEAD dispatches through GET), and require 413 at 257 bytes on `/health`
+and an unmatched path on those methods. HEAD retains HTTP's body-free response
+semantics; the other methods assert the JSON type, code and exact limit message.
+A separate same-socket test verifies that a fully discarded oversize entity does
+not contaminate the next request.
+
+For every mutation below, save the named file byte for byte, apply only the
+listed replacement(s), build `arbiterai_tests` (which also builds the server),
+run the single command, and then run the combined suite:
+
+```sh
+./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsTest.*:RequestLimitsConfigTest.*:RequestLimitsStartupTest.*'
+```
+
+Build command: `mm run --lock build -- cmake --build build/linux_x64_debug --target arbiterai_tests -j 4`.
+Startup-mutation runs use `mm run --lock gpu --` around the test command because
+removing early validation can reach hardware detection. A GPU lock was also
+requested for the zero-value startup mutation. This host reported those resource
+names as unmanaged. All nine unique mutations compiled, every single and suite
+run exited 1 at assertions, and every source restoration was checked by SHA-256.
+The zero mutation was repeated after strengthening the mock startup fixture.
+“Also failed” below is read from the suite output, excluding the selected test.
+
+```text
+test: RequestLimitsConfigTest.DefaultIs32Mebibytes
+break: src/server/requestLimits.cpp:59
+       uint64_t megabytes=32;
+       -> uint64_t megabytes=31;
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsConfigTest.DefaultIs32Mebibytes'
+failed with: expected 33554432 bytes (32 MiB), got 32505856 (31 MiB).
+also failed: none
+```
+
+```text
+test: RequestLimitsConfigTest.AcceptsPositiveIntegersWithCheckedByteConversion
+break: src/server/requestLimits.cpp:75
+       byteLimit=static_cast<size_t>(megabytes)*bytesPerMb;
+       -> byteLimit=size_t(32)*bytesPerMb;
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsConfigTest.AcceptsPositiveIntegersWithCheckedByteConversion'
+failed with: for 1 MiB expected 1048576 bytes, got 33554432; for 7 MiB expected 7340032, got 33554432; largest accepted override expected 18446744073708503040, got 33554432; signed 3 MiB expected 3145728, got 33554432.
+also failed: none
+```
+
+```text
+test: RequestLimitsConfigTest.RejectsNonpositiveNonintegerAndOverflowValues
+break: src/server/requestLimits.cpp:63
+       !value.is_number_integer()
+       -> !value.is_number()
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsConfigTest.RejectsNonpositiveNonintegerAndOverflowValues'
+failed with: for 1.5 and 32.0, expected parse=false and unchanged output 123, got true and 1048576 / 33554432 bytes; expected a diagnostic naming max_request_body_mb, got an empty diagnostic.
+also failed: none
+```
+
+```text
+test: RequestLimitsConfigTest.RejectsNonpositiveNonintegerAndOverflowValues
+break: src/server/requestLimits.cpp:63
+       value.get<int64_t>()<=0
+       -> value.get<int64_t>()<0
+break: src/server/requestLimits.cpp:69
+       megabytes==0 || megabytes>
+       -> megabytes>
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsConfigTest.RejectsNonpositiveNonintegerAndOverflowValues'
+failed with: for zero, expected parse=false and unchanged output 123, got true and 0 bytes; expected a diagnostic naming max_request_body_mb, got an empty diagnostic.
+also failed: RequestLimitsStartupTest.InvalidConfigFailsNormalAndSelfTestBeforeInitialization
+```
+
+```text
+test: RequestLimitsConfigTest.RejectsNonpositiveNonintegerAndOverflowValues
+break: src/server/requestLimits.cpp:69
+       megabytes==0 || megabytes>std::numeric_limits<size_t>::max()/bytesPerMb
+       -> megabytes==0
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsConfigTest.RejectsNonpositiveNonintegerAndOverflowValues'
+failed with: for 17592186044416 MiB, expected parse=false and unchanged output 123, got true and 0 bytes after wraparound; uint64 max was also admitted; the diagnostic was empty.
+also failed: none
+```
+
+```text
+test: RequestLimitsTest.ExactCapReachesHandlersOnEveryMethod
+break: src/server/requestLimits.cpp:137
+       server.set_payload_max_length(byteLimit);
+       -> server.set_payload_max_length(byteLimit-1);
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsTest.ExactCapReachesHandlersOnEveryMethod'
+failed with: for every routed method, expected status 200, got 413; expected 7 handler calls, got 0; non-HEAD responses contained the JSON request_too_large error instead of "accepted exact cap".
+also failed: none
+```
+
+```text
+test: RequestLimitsTest.CapPlusOneIsJson413OnEveryMethodAndUnknownPath
+break: src/server/requestLimits.cpp:137
+       server.set_payload_max_length(byteLimit);
+       -> server.set_payload_max_length(byteLimit+1);
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsTest.CapPlusOneIsJson413OnEveryMethodAndUnknownPath'
+failed with: GET /health with 257 bytes expected status 413, got 200 and 257 x bytes; expected a JSON object, got non-JSON. The assertion fails before proceeding to later loop cases.
+also failed: RequestLimitsTest.DeclaredOversizeIsDiscardedWithoutRetainingBody, RequestLimitsTest.DiscardedOversizeAllowsCleanConnectionReuse
+```
+
+```text
+test: RequestLimitsTest.DiscardedOversizeAllowsCleanConnectionReuse
+break: src/server/requestLimits.cpp:127
+       connectionClosed=connectionClosed||s_closeAfterResponse;
+       -> connectionClosed=true;
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsTest.DiscardedOversizeAllowsCleanConnectionReuse'
+failed with: expected first.closed=false, got true; second response expected status 200/body "new", got -1/empty.
+also failed: none
+```
+
+```text
+test: RequestLimitsStartupTest.InvalidConfigFailsNormalAndSelfTestBeforeInitialization
+break: src/server/main.cpp:800
+       if(!arbiterAI::server::parseRequestBodyLimit(cfg, requestBodyLimit, requestBodyLimitError))
+       -> if(false && !arbiterAI::server::parseRequestBodyLimit(cfg, requestBodyLimit, requestBodyLimitError))
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsStartupTest.InvalidConfigFailsNormalAndSelfTestBeforeInitialization'
+failed with: normal startup expected the child to exit before the 5-second deadline, got waited=0 and killed the child; expected no "Loaded config from:" / "Starting server on" output and no created models/log directories, got all of them. --self-test expected a nonzero exit, got 0 with "self-test passed: 1 model configs, 0 GPU(s)"; expected Error: max_request_body_mb, got no such diagnostic.
+also failed: none
+```
+
+All seven added tests have assertion-level falsification above; no new test
+needs a framework/schema/constant exemption (even the default constant was
+mutated). The original step-1 tests and their earlier evidence are unchanged.
+
+Final validation after restoring every mutation:
+
+- `./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsTest.*:RequestLimitsConfigTest.*:RequestLimitsStartupTest.*:DrainControllerTest.*'`
+  passed all 22 tests, including all six existing drain tests.
+- `mm run --lock build -- ./build.sh` passed the normal project build.
+- `mm run --lock gpu -- env -u ARBITERAI_TEST_SERVER_URL ./build/linux_x64_debug/arbiterai_tests`
+  exited 0: 831 tests, 695 passed, 136 skipped for unavailable optional models or
+  integrations, no failures.
+
+Raw mutation single/suite logs, the runners, restoration checks and final build/
+test logs are retained in the step-2 evidence attachment on task #1060.
+Upload compatibility coverage and the user-facing configuration/request-limit
+documentation remain step 3.

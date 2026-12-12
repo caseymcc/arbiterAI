@@ -577,6 +577,12 @@ target_link_libraries(arbiterAI-server
 )
 target_compile_definitions(arbiterAI-server PRIVATE ARBITERAI_UPDATE_REPO="${ARBITERAI_UPDATE_REPO}")
 
+if(TARGET arbiterai_tests)
+    target_compile_definitions(arbiterai_tests PRIVATE
+        ARBITERAI_SERVER_TEST_BINARY="$<TARGET_FILE:arbiterAI-server>")
+    add_dependencies(arbiterai_tests arbiterAI-server)
+endif()
+
 install(
     TARGETS arbiterai
     EXPORT arbiterAITargets

@@ -2,6 +2,7 @@
 #include "updateRoutes.h"
 #include "logBuffer.h"
 #include "drainController.h"
+#include "requestLimits.h"
 #include "processEnd.h"
 #include "installer.h"
 #include "updateApplier.h"
@@ -794,6 +795,14 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    size_t requestBodyLimit=0;
+    std::string requestBodyLimitError;
+    if(!arbiterAI::server::parseRequestBodyLimit(cfg, requestBodyLimit, requestBodyLimitError))
+    {
+        std::cerr<<"Error: "<<requestBodyLimitError<<"\n";
+        return 1;
+    }
+
     // ── Extract settings with defaults ───────────────────────────
     std::string host=cfg.value("host", "0.0.0.0");
     int port=cfg.value("port", 8080);
@@ -1201,7 +1210,7 @@ int main(int argc, char *argv[])
 
 
     // ── HTTP server ──────────────────────────────────────────────
-    httplib::Server server;
+    arbiterAI::server::RequestLimitsServer server;
     arbiterAI::server::DrainController drainController;
 
     drainController.addBusyProbe("scheduler_jobs", []()
@@ -1214,6 +1223,7 @@ int main(int argc, char *argv[])
     });
     arbiterAI::server::setDrainController(&drainController);
 
+    arbiterAI::server::configureRequestLimits(server, requestBodyLimit, &drainController);
     arbiterAI::server::registerRoutes(server);
     arbiterAI::server::setServerConfigPath(configPath);
 

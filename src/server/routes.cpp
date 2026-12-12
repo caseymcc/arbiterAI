@@ -1504,25 +1504,6 @@ void setDrainController(DrainController *drainController)
 
 void registerRoutes(httplib::Server &server)
 {
-    if(g_drainController)
-        g_drainController->attach(server);
-
-    // Ensure POST/PUT/DELETE requests without a body include Content-Length: 0.
-    // httplib's read_content() rejects requests that lack Content-Length,
-    // but many REST clients omit it for bodyless POST (e.g. /api/models/:name/load).
-    server.set_pre_routing_handler([](const httplib::Request &req, httplib::Response &res) -> httplib::Server::HandlerResponse {
-        if(g_drainController&&g_drainController->gate(req, res)==httplib::Server::HandlerResponse::Handled)
-            return httplib::Server::HandlerResponse::Handled;
-
-        if((req.method=="POST"||req.method=="PUT"||req.method=="DELETE")
-            &&!req.has_header("Content-Length")
-            &&!req.has_header("Transfer-Encoding"))
-        {
-            const_cast<httplib::Request &>(req).set_header("Content-Length", "0");
-        }
-        return httplib::Server::HandlerResponse::Unhandled;
-    });
-
     // CORS preflight handler for all routes
     server.Options(R"(.*)", [](const httplib::Request &, httplib::Response &res)
     {
