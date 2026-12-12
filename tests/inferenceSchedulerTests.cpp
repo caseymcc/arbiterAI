@@ -201,6 +201,29 @@ TEST(TokenChannelTest, CancelRacingPopNeverWaitsOutTheTimeout)
     });
 }
 
+TEST(InferenceJobTest, StreamedResultReadsOnlyFinishedChannel)
+{
+    InferenceJob job;
+    job.channel=std::make_shared<TokenChannel>();
+    job.finishReason="length";
+    job.promptTokens=42;
+    job.channel->cancel();
+
+    int promptTokens=0;
+    std::string finishReason;
+    EXPECT_EQ(job.streamedResult(promptTokens, finishReason), ErrorCode::Cancelled);
+    EXPECT_EQ(promptTokens, 0);
+    EXPECT_EQ(finishReason, "");
+
+    job.channel->finish(ErrorCode::Success);
+    promptTokens=0;
+    finishReason.clear();
+    EXPECT_TRUE(job.channel->isCancelled());
+    EXPECT_EQ(job.streamedResult(promptTokens, finishReason), ErrorCode::Success);
+    EXPECT_EQ(promptTokens, 42);
+    EXPECT_EQ(finishReason, "length");
+}
+
 // ── InferenceScheduler ────────────────────────────────────────
 
 namespace

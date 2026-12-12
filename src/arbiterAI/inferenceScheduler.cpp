@@ -75,6 +75,7 @@ bool TokenChannel::isDone() const
 
 ErrorCode TokenChannel::getResult() const
 {
+    std::lock_guard<std::mutex> lock(m_mutex);
     return m_result;
 }
 
@@ -90,6 +91,16 @@ void TokenChannel::cancel()
 bool TokenChannel::isCancelled() const
 {
     return m_cancelled.load();
+}
+
+ErrorCode InferenceJob::streamedResult(int &promptTokens, std::string &finishReason) const
+{
+    if(!channel||!channel->isDone())
+        return ErrorCode::Cancelled;
+
+    promptTokens=this->promptTokens;
+    finishReason=this->finishReason;
+    return channel->getResult();
 }
 
 // ── InferenceScheduler ────────────────────────────────────────

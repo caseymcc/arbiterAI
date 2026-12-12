@@ -1951,7 +1951,8 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                             {
                                 // Client disconnected — cancel the job
                                 InferenceScheduler::instance().cancel(job->id);
-                                break;
+                                sink.done();
+                                return true;
                             }
                             continue;
                         }
@@ -2006,15 +2007,21 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                         {
                             // Client disconnected — cancel the job
                             InferenceScheduler::instance().cancel(job->id);
-                            break;
+                            sink.done();
+                            return true;
                         }
                     }
 
-                    err=job->channel->getResult();
-                    usagePromptTokens=job->promptTokens;
+                    if(job->channel->isDone())
+                    {
+                        err=job->streamedResult(usagePromptTokens, finishReason);
+                        timings=jobTimingsJson(*job);
+                    }
+                    else
+                    {
+                        err=ErrorCode::Cancelled;
+                    }
                     usageCompletionTokens=job->completionTokens.load();
-                    finishReason=job->finishReason;
-                    timings=jobTimingsJson(*job);
                 }
                 else
                 {
@@ -2074,7 +2081,8 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                 // For harmony mode, check if tool calls were detected and emit them
                 if(harmonyMode&&harmonyParser.hasToolCall())
                 {
-                    finishReason="tool_calls";
+                    if(err==ErrorCode::Success)
+                        finishReason="tool_calls";
                     const std::vector<HarmonyToolCall> &toolCalls=harmonyParser.getToolCalls();
                     for(size_t i=0; i<toolCalls.size(); i++)
                     {

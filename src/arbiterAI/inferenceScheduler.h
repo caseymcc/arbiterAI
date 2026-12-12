@@ -136,6 +136,11 @@ struct InferenceJob {
     /// For streaming requests — tokens pushed here by accelerator.
     std::shared_ptr<TokenChannel> channel;
 
+    /// Read final streaming metadata only after channel completion publishes it.
+    /// Without a finished channel, return Cancelled and leave outputs untouched.
+    /// Cancellation alone does not hide a subsequently published result.
+    ErrorCode streamedResult(int &promptTokens, std::string &finishReason) const;
+
     /// Condition variable signaled when job is complete (non-streaming).
     std::mutex completionMutex;
     std::condition_variable completionCv;
