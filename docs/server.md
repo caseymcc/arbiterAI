@@ -254,9 +254,11 @@ with `error.type="invalid_request_error"`, `error.code="request_too_large"` and
 a message naming the configured byte limit and `max_request_body_mb`.
 
 Every `Transfer-Encoding` header is refused with `411` / `length_required`.
-Send finite bodies with `Content-Length`. `Content-Encoding` supports only
+PATCH without `Content-Length` is also refused with `411` / `length_required`,
+even for an empty body. Send finite bodies with `Content-Length` (use `0` for
+an empty PATCH). `Content-Encoding` supports only
 `identity` (case-insensitive, with surrounding whitespace allowed); other
-encodings return `415` / `unsupported_content_encoding`. These two refusals use
+encodings return `415` / `unsupported_content_encoding`. These refusals use
 the same error type, happen before reading a body, and close the connection.
 Multipart and JSON Content-Type values, bodyless REST actions, `Accept-Encoding`,
 and compressed responses remain supported.
@@ -2425,7 +2427,7 @@ HTTP status codes:
 | `400` | Bad request / validation error |
 | `404` | Not found |
 | `409` | Conflict (model already exists on POST, or variant is guarded on DELETE) |
-| `411` | Transfer-Encoding refused (`length_required`) |
+| `411` | Transfer-Encoding or PATCH without Content-Length refused (`length_required`) |
 | `413` | HTTP body exceeds `max_request_body_mb` (`request_too_large`) |
 | `415` | Content-Encoding other than identity (`unsupported_content_encoding`) |
 | `500` | Internal server error |

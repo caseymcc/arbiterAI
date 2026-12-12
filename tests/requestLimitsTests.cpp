@@ -184,6 +184,15 @@ public:
         return reply;
     }
 
+    bool finishSending()
+    {
+#ifdef _WIN32
+        return ::shutdown(m_socket, SD_SEND)==0;
+#else
+        return ::shutdown(m_socket, SHUT_WR)==0;
+#endif
+    }
+
 private:
     socket_t m_socket=INVALID_SOCKET;
     bool m_connected=false;
@@ -572,6 +581,96 @@ TEST(RequestLimitsTest, RefusesHeadersWithoutWaitingForAdvertisedBody)
         EXPECT_EQ(reply.status(), entry.second)<<reply.bytes;
         EXPECT_TRUE(reply.closed);
     }
+}
+
+TEST(RequestLimitsTest, RejectsMissingLengthPatchBeforeBodyOnKnownAndUnknownPaths)
+{
+    LimitsTestServer testServer;
+    testServer.server.Patch("/patch", [](const httplib::Request &, httplib::Response &res)
+    {
+        res.set_content("PATCH_HANDLER_EXECUTED", "text/plain");
+    });
+    testServer.start();
+    for(const std::string &path:{"/patch", "/absent"})
+    {
+        SCOPED_TRACE(path);
+        RawReply reply=request(testServer.port, "PATCH "+path+" HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        expectError(reply.status(), reply.body(), 411, "length_required");
+        EXPECT_TRUE(reply.closed);
+        nlohmann::json parsed=nlohmann::json::parse(reply.body(), nullptr, false);
+        if(parsed.is_object())
+            EXPECT_EQ(parsed["error"]["message"], "PATCH requires Content-Length; send a finite body.");
+    }
+}
+
+TEST(RequestLimitsTest, MissingLengthPatchNeverRetainsFiniteOverLimitBody)
+{
+    std::atomic<size_t> observedBody{0};
+    std::atomic<int> reached{0};
+    LimitsTestServer testServer(256);
+    testServer.server.Patch("/patch", [&reached](const httplib::Request &, httplib::Response &res)
+    {
+        ++reached;
+        res.set_content("PATCH_HANDLER_EXECUTED", "text/plain");
+    });
+    testServer.server.set_logger([&observedBody](const httplib::Request &req, const httplib::Response &)
+    {
+        observedBody=req.body.size();
+    });
+    testServer.start();
+    for(const std::string &path:{"/patch", "/absent"})
+    {
+        SCOPED_TRACE(path);
+        RawSocket socket(testServer.port);
+        ASSERT_TRUE(socket.send("PATCH "+path+" HTTP/1.1\r\nHost: localhost\r\n"
+            "Connection: close\r\n\r\n"+std::string(257, 'x')));
+        RawReply reply=socket.read();
+        if(!reply.closed)
+        {
+            // Bound the EOF reader too when the rejection guard is removed.
+            EXPECT_TRUE(socket.finishSending());
+            socket.read();
+        }
+        expectError(reply.status(), reply.body(), 411, "length_required");
+        EXPECT_TRUE(reply.closed);
+        EXPECT_EQ(observedBody.load(), 0u);
+        EXPECT_EQ(reached.load(), 0);
+    }
+}
+
+TEST(RequestLimitsTest, MissingLengthPatchRefusalClosesBeforePipelinedRequest)
+{
+    std::atomic<int> secondRequests{0};
+    std::promise<void> firstWritten;
+    std::promise<void> release;
+    std::shared_future<void> released=release.get_future().share();
+    LimitsTestServer testServer;
+    testServer.server.Get("/second", [&secondRequests](const httplib::Request &, httplib::Response &res)
+    {
+        ++secondRequests;
+        res.set_content("SECOND_REQUEST_EXECUTED", "text/plain");
+    });
+    testServer.server.set_logger([&firstWritten, released](const httplib::Request &req, const httplib::Response &)
+    {
+        if(req.path=="/absent")
+        {
+            firstWritten.set_value();
+            released.wait_for(std::chrono::seconds(1));
+        }
+    });
+    testServer.start();
+    RawSocket socket(testServer.port);
+    ASSERT_TRUE(socket.send("PATCH /absent HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    ASSERT_EQ(firstWritten.get_future().wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    bool sent=socket.send("GET /second HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    release.set_value();
+    ASSERT_TRUE(sent);
+    RawReply reply=socket.read();
+    expectError(reply.status(), reply.body(), 411, "length_required");
+    EXPECT_TRUE(reply.closed)<<reply.bytes;
+    EXPECT_EQ(secondRequests.load(), 0);
+    EXPECT_EQ(reply.bytes.find("SECOND_REQUEST_EXECUTED"), std::string::npos);
+    EXPECT_NE(reply.bytes.find("Connection: close"), std::string::npos);
 }
 
 TEST(RequestLimitsTest, RefusalClosesSocketAndNeverRunsPipelinedRequest)

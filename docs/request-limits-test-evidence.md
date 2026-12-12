@@ -477,4 +477,102 @@ Build/GPU locks were requested through `mm run`; this host reported both names
 as unmanaged. Raw single/suite mutation logs, the replay runner, restoration
 hashes and final build/test logs are retained in the step-3 evidence attachment
 on task #1060. No UI or rendering behavior changed, so there are no screenshots.
-All three task steps are now implemented and validated.
+All three original task steps were implemented and validated before review.
+
+## Review correction: PATCH without Content-Length
+
+The review found that cpp-httplib 0.22.0's `expect_content()` always reads
+PATCH, and its missing-length reader does not consult `payload_max_length`.
+The shared gate now refuses this framing with JSON 411 / `length_required`
+before reading, using the existing actual-close mechanism. POST/PUT/DELETE
+retain their shared zero-length compatibility workaround. PATCH with a declared
+length still uses httplib's bounded reader.
+
+Three bounded regressions were added on 2026-12-12. They use the production
+setup, a 256-byte cap, the existing deadline-controlled sockets, and known
+`/patch` and unmatched `/absent` paths. The finite-body fixture sends only 257
+bytes; when a broken guard fails to reply, it shuts down the write half and
+reads again so the EOF reader finishes and the logger exposes retained bytes.
+The pipeline test queues its second request at the response logger barrier,
+avoiding httplib read-ahead masking a missing connection close.
+
+Each mutation below compiled successfully using:
+
+```sh
+mm run --lock build -- cmake --build build/linux_x64_debug --target arbiterai_tests -j 4
+```
+
+Each selected test ran alone, followed by this complete relevant suite with
+the same mutation still present:
+
+```sh
+./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsTest.*:RequestLimitsConfigTest.*:RequestLimitsStartupTest.*:DrainControllerTest.*'
+```
+
+All listed single and mutated-suite runs exited 1 at assertions. The guard
+mutation's suite failed three of 28 tests; the close mutation's suite failed
+two of 28. “Also failed” below lists the other failures actually observed.
+
+```text
+test: RequestLimitsTest.RejectsMissingLengthPatchBeforeBodyOnKnownAndUnknownPaths
+break: src/server/requestLimits.cpp:107
+       if(req.method=="PATCH" && !req.has_header("Content-Length"))
+       -> if(false && req.method=="PATCH" && !req.has_header("Content-Length"))
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsTest.RejectsMissingLengthPatchBeforeBodyOnKnownAndUnknownPaths'
+failed with: on both /patch and /absent, expected status 411, got -1
+             (no response); expected reply.closed=true, got false;
+             expected a JSON object, got no body.
+also failed: RequestLimitsTest.MissingLengthPatchNeverRetainsFiniteOverLimitBody;
+             RequestLimitsTest.MissingLengthPatchRefusalClosesBeforePipelinedRequest
+             (its bounded logger barrier timed out; this is not claimed as
+             that test's falsification).
+```
+
+```text
+test: RequestLimitsTest.MissingLengthPatchNeverRetainsFiniteOverLimitBody
+break: src/server/requestLimits.cpp:107
+       if(req.method=="PATCH" && !req.has_header("Content-Length"))
+       -> if(false && req.method=="PATCH" && !req.has_header("Content-Length"))
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsTest.MissingLengthPatchNeverRetainsFiniteOverLimitBody'
+failed with: on both paths, expected retained req.body size 0, got 257
+             under a 256-byte cap; expected handler calls 0, got 1;
+             expected status 411/closed=true, got -1/false and no JSON.
+also failed: RequestLimitsTest.RejectsMissingLengthPatchBeforeBodyOnKnownAndUnknownPaths;
+             RequestLimitsTest.MissingLengthPatchRefusalClosesBeforePipelinedRequest
+             (bounded logger barrier timed out).
+```
+
+```text
+test: RequestLimitsTest.MissingLengthPatchRefusalClosesBeforePipelinedRequest
+break: src/server/requestLimits.cpp:112, only in the missing-length PATCH branch:
+       s_closeAfterResponse=true; -> s_closeAfterResponse=false;
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLimitsTest.MissingLengthPatchRefusalClosesBeforePipelinedRequest'
+failed with: expected reply.closed=true, got false; expected secondRequests=0,
+             got 1; expected SECOND_REQUEST_EXECUTED absent, found at offset 376.
+             The first response still had status 411, valid length_required JSON
+             and Connection: close, followed by the pipelined handler's 200.
+also failed: RequestLimitsTest.RejectsMissingLengthPatchBeforeBodyOnKnownAndUnknownPaths.
+```
+
+Before each mutation the production source was saved, then restored exactly
+and compared byte for byte. Both restoration SHA-256 records are
+`8a86a5b63e4fa09abc89d6ce36af0d4e481d9b9153b350947082e8fbea9d7160`.
+All three tests have assertion-level falsification; no exceptions are needed.
+The initial pre-implementation runs also observed the missing refusal and
+257-byte retention. An initial finite-body fixture half-closed before reading,
+which can suppress httplib's response even with the guard; that fixture was
+corrected and both final guard mutation runs above repeated.
+
+Final validation after exact restoration:
+
+- `mm run --lock build -- ./build.sh` passed.
+- The relevant suite command above passed all 28 tests, including drain tests.
+- `mm run --lock gpu -- env -u ARBITERAI_TEST_SERVER_URL ./build/linux_x64_debug/arbiterai_tests`
+  exited 0: 837 tests, 701 passed, 136 optional skips, no failures.
+- `node .github/scripts/mergedPrsSinceTag.test.js`, example JSON validation,
+  and staged/unstaged diff checks passed.
+
+Build/GPU locks were requested; this host reported those names as unmanaged.
+Raw single/suite mutation logs, restoration hashes and final validation logs
+are in the PATCH review-correction evidence attachment on task #1060.
+This is a server-only change with no UI/rendering result to capture.

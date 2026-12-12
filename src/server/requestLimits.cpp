@@ -102,6 +102,16 @@ httplib::Server::HandlerResponse RequestLimitsServer::requestGate(const httplib:
             return httplib::Server::HandlerResponse::Handled;
         }
     }
+
+    // Without a length, pinned httplib reads PATCH until EOF without a cap.
+    if(req.method=="PATCH" && !req.has_header("Content-Length"))
+    {
+        res.status=411;
+        setRequestError(res, "PATCH requires Content-Length; send a finite body.", "length_required");
+        res.set_header("Connection", "close");
+        s_closeAfterResponse=true;
+        return httplib::Server::HandlerResponse::Handled;
+    }
     return httplib::Server::HandlerResponse::Unhandled;
 }
 
