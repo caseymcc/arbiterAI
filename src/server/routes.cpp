@@ -4036,7 +4036,7 @@ void handleAddModelConfig(const httplib::Request &req, httplib::Response &res)
             }
 
             int status=400;
-            if(error.find("already exists")!=std::string::npos)
+            if(error.rfind("Model already exists: ", 0)==0)
                 status=409;
 
             res.status=status;

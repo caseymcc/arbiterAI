@@ -90,6 +90,27 @@ TEST_F(ModelConfigHandlerTest, SinglePostAndPutRefuseInvalidRanges)
     }
 }
 
+TEST_F(ModelConfigHandlerTest, PostDistinguishesCompatibilityErrorsFromDuplicates)
+{
+    const std::string name="already exists";
+    httplib::Response rejected=call(handleAddModelConfig,
+        model(name, {{"min_client_version", "0.1.18"}}));
+    EXPECT_EQ(rejected.status, 400);
+    const std::string message=nlohmann::json::parse(rejected.body)["error"]["message"];
+    EXPECT_NE(message.find("model '"+name+"'"), std::string::npos);
+    EXPECT_NE(message.find("[0.1.18, unbounded]"), std::string::npos);
+    EXPECT_NE(message.find("client version 0.1.17"), std::string::npos);
+    EXPECT_FALSE(ModelManager::instance().getModelInfo(name));
+    EXPECT_TRUE(std::filesystem::is_empty(m_dir));
+
+    ASSERT_EQ(call(handleAddModelConfig, model(name)).status, 201);
+    const nlohmann::json before=persisted("already_exists");
+    httplib::Response duplicate=call(handleAddModelConfig, model(name));
+    EXPECT_EQ(duplicate.status, 409);
+    EXPECT_EQ(nlohmann::json::parse(duplicate.body)["error"]["message"], "Model already exists: "+name);
+    EXPECT_EQ(persisted("already_exists"), before);
+}
+
 TEST_F(ModelConfigHandlerTest, PostRollsBackEarlierAdditionsWhilePutKeepsEarlierUpdates)
 {
     nlohmann::json request={{"models", {model("first"), model("later", {{"min_client_version", "0.1.18"}})}}};

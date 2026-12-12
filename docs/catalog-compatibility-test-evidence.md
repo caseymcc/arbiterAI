@@ -259,3 +259,32 @@ subprocess.run([str(executable), '--gtest_filter=ModelManagerCompatibilityTest.P
   integration tests. Log: `$MM_TASK_DIR/step3-full.log`. No external server or model inference was launched.
 - `git diff --check --ignore-submodules`: passed before committing the documentation and this evidence.
   No new or changed tests require additional falsification in this documentation-only step.
+
+### Review correction: POST error classification
+
+The sole required review change fixes an incompatible model whose name contains `already exists`
+being misclassified as HTTP 409. POST now matches the manager's genuine `Model already exists: `
+error prefix. The new regression also checks that a compatible addition succeeds, a genuine duplicate
+still returns 409, and rejection/duplication preserve registration and persisted state as appropriate.
+
+- test: `ModelConfigHandlerTest.PostDistinguishesCompatibilityErrorsFromDuplicates`
+- break: `src/server/routes.cpp:4044`, unchanged pre-fix behavior
+  `error.find("already exists")!=std::string::npos` instead of
+  `error.rfind("Model already exists: ", 0)==0`. The test was written and run before the fix.
+- command: `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelConfigHandlerTest.PostDistinguishesCompatibilityErrorsFromDuplicates'`
+- failed with: `tests/modelConfigHandlerTests.cpp:98`, expected `rejected.status == 400`, actual `409`;
+  exit 1, with no other assertion/exception failures.
+- also failed: none, measured with
+  `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelConfigHandlerTest.*'`;
+  exit 1, this regression failed and the other three tests passed.
+- Baseline build: `mm run --lock build -- ./build.sh`, exit 0. Logs:
+  `$MM_TASK_DIR/review-fix-baseline-{build,single,suite}.log`. An earlier draft read the unsanitized
+  persistence filename and threw after the status assertion; it was corrected to `already_exists.json`
+  and both baseline commands were rerun. Only the corrected runs above count as evidence.
+- Fixed verification: `mm run --lock build -- ./build.sh` passed (the build lock is unmanaged on this
+  host; CPU builds/tests need no managed lock under the active project skill). The regression alone
+  passed, then `./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelManager*:ModelConfig*:ModelDownloaderTest.*:ModelConfigHandlerTest.*'`
+  passed all 68 tests. `./build/linux_x64_debug/arbiterai_tests` exited 0: 737 passed, 136 skipped,
+  zero failures. Logs: `$MM_TASK_DIR/review-fix-{build,single,focused,full}.log`.
+  The earlier Debug/Release declared-version evidence remains applicable: this correction changes
+  only POST error classification, not version policy or generated defaults.
