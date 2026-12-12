@@ -2426,15 +2426,18 @@ ErrorCode ModelRuntime::loadLlamaModel(
         beginLlamaLogCapture();
 
         LlamaModelStorage modelStorage;
-        llama_model_params mparams=buildModelParams(options, modelStorage);
+        llama_model_params mparams=buildModelParams(options, modelStorage, filePath);
         if(!modelStorage.error.empty())
         {
             endLlamaLogCapture();
             m_lastLoadError=LoadErrorDetail{};
-            m_lastLoadError.reason=LoadFailureReason::UnsupportedOption;
+            m_lastLoadError.reason=modelStorage.invalidMetadata?LoadFailureReason::FileCorrupt:LoadFailureReason::UnsupportedOption;
             m_lastLoadError.summary=modelStorage.error;
-            m_lastLoadError.suggestion="Fix override_tensor: <tensor name pattern>=<buffer type>, with a buffer type this host has.";
-            m_lastLoadError.action="change_runtime_options";
+            m_lastLoadError.suggestion=modelStorage.invalidMetadata
+                ?"Check that the GGUF metadata is valid and the model downloaded fully."
+                :"Fix override_tensor: <tensor name pattern>=<buffer type>, with a buffer type this host has.";
+            m_lastLoadError.action=modelStorage.invalidMetadata?"redownload":"change_runtime_options";
+            m_lastLoadError.recoverable=modelStorage.invalidMetadata;
             spdlog::error("Not loading model '{}': {}", model, m_lastLoadError.summary);
             return ErrorCode::ModelLoadError;
         }

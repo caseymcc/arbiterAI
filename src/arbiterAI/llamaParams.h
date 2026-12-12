@@ -27,9 +27,16 @@ extern const char *const MoeExpertsPattern;
 /// The overrides the options ask for, in order: override_tensor
 /// ("pattern=BUFFER,pattern=BUFFER"), then cpu_moe (every layer's experts on
 /// the CPU) or n_cpu_moe (those of layers 0..N-1), built as upstream's
-/// --cpu-moe / --n-cpu-moe. \return false with \p error for a malformed
+/// --cpu-moe / --n-cpu-moe. Covering every known block uses one expert pattern;
+/// unknown counts expand only within the registry's bounds.
+/// \return false with \p error for an out-of-range n_cpu_moe or a malformed
 /// override_tensor (an entry without '=' or a pattern that is no regex).
-bool tensorOverrides(const RuntimeOptions &options, std::vector<TensorOverride> &overrides, std::string &error);
+bool tensorOverrides(const RuntimeOptions &options, std::vector<TensorOverride> &overrides, std::string &error,
+    std::optional<uint32_t> blockCount=std::nullopt);
+
+/// Read general.architecture (STRING) and <arch>.block_count (UINT32) without
+/// reading weights. Missing, unreadable or mistyped metadata names the key/file.
+bool ggufBlockCount(const std::string &file, uint32_t &blockCount, std::string &error);
 
 /// Where the options put the weights of the GGUF \p files (every shard), from
 /// their tensor tables (read with no_alloc, no weights are read): the tensors an
@@ -45,14 +52,21 @@ struct LlamaModelStorage {
     std::vector<float> tensorSplit;
     std::vector<TensorOverride> overrides;
     std::vector<llama_model_tensor_buft_override> bufferOverrides;
-    /// why the options cannot be applied (an unknown buffer type); empty when they can
+    /// Why the options or metadata cannot be applied; empty on success.
     std::string error;
+    bool invalidMetadata=false;
 };
 
 /// The llama.cpp model params the runtime options set: n_gpu_layers, load_mode
 /// (or its no_mmap alias), split_mode, main_gpu, tensor_split and the tensor
 /// buffer overrides. Devices and the unified-memory load mode are the caller's.
-llama_model_params buildModelParams(const RuntimeOptions &options, LlamaModelStorage &storage);
+llama_model_params buildModelParams(const RuntimeOptions &options, LlamaModelStorage &storage,
+    std::optional<uint32_t> blockCount=std::nullopt);
+
+/// The fresh-load builder: validate metadata before expanding MoE overrides.
+/// invalidMetadata distinguishes file errors from unsupported runtime options.
+llama_model_params buildModelParams(const RuntimeOptions &options, LlamaModelStorage &storage,
+    const std::string &file);
 
 /// The llama.cpp context params of a context of \p contextSize tokens per
 /// request: n_parallel slots (n_seq_max, n_ctx is contextSize times it),

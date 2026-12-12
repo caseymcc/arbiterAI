@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <regex>
 #include <thread>
@@ -240,6 +241,51 @@ TEST(LlamaParamsTest, MoeOverridesAreUpstreamsPatterns)
     EXPECT_TRUE(std::regex_search("blk.47.ffn_down_exps.weight", std::regex(overrides[2].pattern)));
 }
 
+TEST(LlamaParamsTest, KnownMoeCountsCompressAllLayersAndPreserveOverrideOrder)
+{
+    RuntimeOptions options;
+    options.overrideTensor="blk\\.0=CPU,output=CPU";
+    std::vector<TensorOverride> overrides;
+    std::string error;
+    for(int requested:{0, 1, 2, 256})
+    {
+        SCOPED_TRACE(requested);
+        options.nCpuMoe=requested;
+        ASSERT_TRUE(tensorOverrides(options, overrides, error, 2))<<error;
+        ASSERT_EQ(overrides.size(), requested==0?2u:3u);
+        EXPECT_EQ(overrides[0].pattern, "blk\\.0");
+        EXPECT_EQ(overrides[1].pattern, "output");
+        if(requested>0)
+            EXPECT_EQ(overrides[2].pattern, requested==1?"blk\\.0"+std::string(MoeExpertsPattern):MoeExpertsPattern);
+    }
+    options.cpuMoe=true;
+    options.nCpuMoe=0;
+    ASSERT_TRUE(tensorOverrides(options, overrides, error, 1024))<<error;
+    ASSERT_EQ(overrides.size(), 3u);
+    EXPECT_EQ(overrides[2].pattern, MoeExpertsPattern);
+}
+
+TEST(LlamaParamsTest, UnknownMoeCountsStayBoundedByTheRegistry)
+{
+    RuntimeOptions options;
+    std::vector<TensorOverride> overrides;
+    std::string error;
+    options.nCpuMoe=256;
+    ASSERT_TRUE(tensorOverrides(options, overrides, error))<<error;
+    ASSERT_EQ(overrides.size(), 256u);
+    EXPECT_EQ(overrides.back().pattern, "blk\\.255"+std::string(MoeExpertsPattern));
+    options.nCpuMoe=0;
+    ASSERT_TRUE(tensorOverrides(options, overrides, error))<<error;
+    EXPECT_TRUE(overrides.empty());
+    for(int invalid:{-1, 257})
+    {
+        options.nCpuMoe=invalid;
+        EXPECT_FALSE(tensorOverrides(options, overrides, error));
+        EXPECT_EQ(error, "runtime option 'n_cpu_moe' is out of range");
+        EXPECT_TRUE(overrides.empty());
+    }
+}
+
 TEST(LlamaParamsTest, AMalformedOverrideTensorIsAnError)
 {
     for(const char *value:{"token_embd", "=CPU", "token_embd=", "a=CPU,b"})
@@ -320,6 +366,228 @@ WeightPlacement placementOf(const std::string &file, const RuntimeOptions &optio
 }
 
 } // namespace
+
+namespace
+{
+
+class SyntheticPlacementGguf : public ::testing::Test
+{
+protected:
+    void SetUp() override
+    {
+        m_file=std::filesystem::temp_directory_path()/"arbiterai_checked_placement.gguf";
+        m_metadata.reset(gguf_init_empty());
+        m_tensors.reset(ggml_init({4*ggml_tensor_overhead(), nullptr, true}));
+        gguf_set_val_str(m_metadata.get(), "general.architecture", "llama");
+        gguf_set_val_u32(m_metadata.get(), "llama.block_count", 2);
+    }
+    void TearDown() override { std::filesystem::remove(m_file); }
+    void addTensor(const char *name)
+    {
+        ggml_tensor *tensor=ggml_new_tensor_1d(m_tensors.get(), GGML_TYPE_F32, 16);
+        ggml_set_name(tensor, name);
+        gguf_add_tensor(m_metadata.get(), tensor);
+    }
+    void write() { ASSERT_TRUE(gguf_write_to_file(m_metadata.get(), m_file.string().c_str(), true)); }
+    std::filesystem::path m_file;
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> m_metadata{nullptr, gguf_free};
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> m_tensors{nullptr, ggml_free};
+};
+
+} // namespace
+
+TEST_F(SyntheticPlacementGguf, WrongMetadataTypesReturnKeyDiagnosticsWithoutAborting)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    for(int malformed=0; malformed<3; ++malformed)
+    {
+        SCOPED_TRACE(malformed);
+        if(malformed==0)
+            gguf_set_val_i32(m_metadata.get(), "llama.block_count", 2);
+        else if(malformed==1)
+            gguf_set_val_str(m_metadata.get(), "llama.block_count", "2");
+        else
+            gguf_set_val_u32(m_metadata.get(), "general.architecture", 2);
+        write();
+        const std::string key=malformed==2?"general.architecture":"llama.block_count";
+        EXPECT_EXIT({
+            WeightPlacement placement;
+            std::string error;
+            const bool ok=readWeightPlacement({m_file.string()}, RuntimeOptions(), placement, error);
+            std::cerr<<error;
+            std::_Exit(!ok&&error.find(key)!=std::string::npos&&error.find("expected")!=std::string::npos?0:1);
+        }, ::testing::ExitedWithCode(0), key);
+    }
+}
+
+TEST_F(SyntheticPlacementGguf, MissingMetadataAndUnreadableFilesHaveDiagnostics)
+{
+    for(const char *key:{"llama.block_count", "general.architecture"})
+    {
+        gguf_remove_key(m_metadata.get(), key);
+        write();
+        WeightPlacement placement;
+        std::string error;
+        EXPECT_FALSE(readWeightPlacement({m_file.string()}, RuntimeOptions(), placement, error));
+        EXPECT_NE(error.find(key), std::string::npos)<<error;
+        EXPECT_NE(error.find("missing"), std::string::npos)<<error;
+    }
+    WeightPlacement placement;
+    std::string error;
+    const std::string missing=m_file.string()+".missing";
+    EXPECT_FALSE(readWeightPlacement({missing}, RuntimeOptions(), placement, error));
+    EXPECT_NE(error.find(missing), std::string::npos)<<error;
+    EXPECT_NE(error.find("cannot read"), std::string::npos)<<error;
+    EXPECT_FALSE(readWeightPlacement({}, RuntimeOptions(), placement, error));
+    EXPECT_NE(error.find("no GGUF files"), std::string::npos)<<error;
+}
+
+TEST_F(SyntheticPlacementGguf, Uint32BlockCountsDoNotNarrowOrOverflow)
+{
+    gguf_set_val_u32(m_metadata.get(), "llama.block_count", std::numeric_limits<uint32_t>::max());
+    addTensor("blk.0.attn_q.weight");
+    addTensor("blk.2147483646.attn_q.weight");
+    addTensor("output.weight");
+    write();
+    RuntimeOptions options;
+    options.nGpuLayers=1;
+    WeightPlacement placement;
+    std::string error;
+    ASSERT_TRUE(readWeightPlacement({m_file.string()}, options, placement, error))<<error;
+    EXPECT_EQ(placement.cpuBytes, 128);
+    EXPECT_EQ(placement.gpuBytes, 64);
+    EXPECT_TRUE(placement.layersOffGpu);
+}
+
+TEST_F(SyntheticPlacementGguf, TensorByteTotalsCannotWrap)
+{
+    // Only tensor headers are allocated or written, even for these shapes.
+    for(const char *name:{"blk.0.attn_q.weight", "blk.1.attn_q.weight"})
+    {
+        ggml_tensor *tensor=ggml_new_tensor_1d(m_tensors.get(), GGML_TYPE_F32, int64_t(1)<<60);
+        ggml_set_name(tensor, name);
+        gguf_add_tensor(m_metadata.get(), tensor);
+    }
+    write();
+    WeightPlacement placement;
+    std::string error;
+    EXPECT_FALSE(readWeightPlacement({m_file.string()}, RuntimeOptions(), placement, error));
+    EXPECT_NE(error.find("tensor byte count is out of range"), std::string::npos)<<error;
+    EXPECT_NE(error.find(m_file.string()), std::string::npos)<<error;
+    EXPECT_GE(placement.gpuBytes, 0);
+}
+
+TEST_F(SyntheticPlacementGguf, TensorBlockIndicesAreParsedWithoutThrowing)
+{
+    gguf_set_val_u32(m_metadata.get(), "llama.block_count", std::numeric_limits<uint32_t>::max());
+    addTensor("blk.4294967294.attn_q.weight");
+    write();
+    RuntimeOptions options;
+    options.nGpuLayers=1;
+    WeightPlacement placement;
+    std::string error;
+    bool ok=false;
+    EXPECT_NO_THROW(ok=readWeightPlacement({m_file.string()}, options, placement, error));
+    ASSERT_TRUE(ok)<<error;
+    EXPECT_EQ(placement.cpuBytes, 64);
+    EXPECT_EQ(placement.gpuBytes, 0);
+
+    const char *badName="blk.999999999999999999999999999999.attn_q.weight";
+    addTensor(badName);
+    write();
+    EXPECT_NO_THROW(ok=readWeightPlacement({m_file.string()}, options, placement, error));
+    EXPECT_FALSE(ok);
+    EXPECT_NE(error.find(badName), std::string::npos)<<error;
+    EXPECT_NE(error.find("out-of-range block index"), std::string::npos)<<error;
+}
+
+TEST_F(SyntheticPlacementGguf, FileLoadParamsUseTheCheckedCountBeforeExpandingOverrides)
+{
+    ggml_backend_load_all();
+    addTensor("blk.0.ffn_up_exps.weight");
+    addTensor("blk.1.ffn_up_exps.weight");
+    write();
+    RuntimeOptions options;
+    options.nCpuMoe=256;
+    options.overrideTensor="output=CPU";
+    LlamaModelStorage storage;
+    llama_model_params params=buildModelParams(options, storage, m_file.string());
+    ASSERT_TRUE(storage.error.empty())<<storage.error;
+    EXPECT_FALSE(storage.invalidMetadata);
+    ASSERT_NE(params.tensor_buft_overrides, nullptr);
+    EXPECT_STREQ(params.tensor_buft_overrides[0].pattern, "output");
+    EXPECT_STREQ(params.tensor_buft_overrides[1].pattern, MoeExpertsPattern);
+    EXPECT_EQ(params.tensor_buft_overrides[2].pattern, nullptr);
+    uint32_t count=99;
+    std::string error;
+    ASSERT_TRUE(ggufBlockCount(m_file.string(), count, error))<<error;
+    EXPECT_EQ(count, 2u);
+    options.nCpuMoe=1;
+    params=buildModelParams(options, storage, m_file.string());
+    ASSERT_TRUE(storage.error.empty())<<storage.error;
+    ASSERT_NE(params.tensor_buft_overrides, nullptr);
+    EXPECT_STREQ(params.tensor_buft_overrides[1].pattern, ("blk\\.0"+std::string(MoeExpertsPattern)).c_str());
+}
+
+TEST_F(SyntheticPlacementGguf, FileLoadParamsRejectBadMetadataWithoutAbortingOrExpanding)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    for(int malformed=0; malformed<5; ++malformed)
+    {
+        SCOPED_TRACE(malformed);
+        std::string key="llama.block_count";
+        if(malformed==0)
+            gguf_set_val_i32(m_metadata.get(), key.c_str(), 2);
+        else if(malformed==1)
+            gguf_set_val_str(m_metadata.get(), key.c_str(), "2");
+        else if(malformed==2)
+            gguf_remove_key(m_metadata.get(), key.c_str());
+        else
+        {
+            key="general.architecture";
+            if(malformed==3)
+                gguf_set_val_i32(m_metadata.get(), key.c_str(), 2);
+            else
+                gguf_remove_key(m_metadata.get(), key.c_str());
+        }
+        write();
+        EXPECT_EXIT({
+            RuntimeOptions options;
+            options.nCpuMoe=256;
+            LlamaModelStorage storage;
+            const llama_model_params params=buildModelParams(options, storage, m_file.string());
+            std::cerr<<storage.error;
+            std::_Exit(storage.invalidMetadata&&storage.error.find(key)!=std::string::npos
+                &&storage.overrides.empty()&&params.tensor_buft_overrides==nullptr?0:1);
+        }, ::testing::ExitedWithCode(0), key);
+    }
+    LlamaModelStorage storage;
+    buildModelParams(RuntimeOptions(), storage, m_file.string()+".missing");
+    EXPECT_TRUE(storage.invalidMetadata);
+    EXPECT_NE(storage.error.find(m_file.string()+".missing"), std::string::npos)<<storage.error;
+}
+
+TEST_F(SyntheticPlacementGguf, PlacementUsesPartialAndAllLayerMoePatterns)
+{
+    addTensor("blk.0.ffn_up_exps.weight");
+    addTensor("blk.1.ffn_up_exps.weight");
+    addTensor("output.weight");
+    write();
+    RuntimeOptions options;
+    options.nGpuLayers=-1;
+    WeightPlacement placement;
+    std::string error;
+    for(int requested:{0, 1, 2, 256})
+    {
+        options.nCpuMoe=requested;
+        ASSERT_TRUE(readWeightPlacement({m_file.string()}, options, placement, error))<<error;
+        EXPECT_EQ(placement.cpuBytes, 64*std::min(requested, 2));
+        EXPECT_EQ(placement.cpuBytes+placement.gpuBytes, 192);
+    }
+    options.overrideTensor="blk\\.0=NoSuchGpu";
+    ASSERT_TRUE(readWeightPlacement({m_file.string()}, options, placement, error))<<error;
+    EXPECT_EQ(placement.cpuBytes, 64); // explicit overrides win over generated MoE patterns
+}
 
 // llama.cpp loads every input-layer embedding on the CPU: Qwen4's engram
 // (per_layer_token_embd) is the largest tensor of the model and never VRAM

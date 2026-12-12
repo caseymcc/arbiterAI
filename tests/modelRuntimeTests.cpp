@@ -5,6 +5,9 @@
 #include "arbiterAI/hardwareDetector.h"
 #include "arbiterAI/storageManager.h"
 #include <gtest/gtest.h>
+#include <gguf.h>
+#include <spdlog/spdlog.h>
+#include <spdlog/sinks/ringbuffer_sink.h>
 #include <httplib.h>
 #include <fstream>
 #include <algorithm>
@@ -14,6 +17,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <future>
+#include <iostream>
+#include <memory>
 #include <thread>
 
 namespace arbiterAI
@@ -899,6 +904,71 @@ TEST_F(ModelRuntimeTest, LoadLocalModelInvalidVariantFails)
     ErrorCode result=rt.loadModel("test-local-7b", "INVALID_QUANT");
 
     EXPECT_EQ(result, ErrorCode::ModelNotFound);
+}
+
+namespace
+{
+
+class MetadataLogCapture
+{
+public:
+    MetadataLogCapture():m_sink(std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(200))
+    {
+        m_sink->set_pattern("%v");
+        spdlog::default_logger()->sinks().push_back(m_sink);
+    }
+    ~MetadataLogCapture()
+    {
+        std::vector<spdlog::sink_ptr> &sinks=spdlog::default_logger()->sinks();
+        sinks.erase(std::remove(sinks.begin(), sinks.end(), m_sink), sinks.end());
+    }
+    std::string text() const
+    {
+        std::string result;
+        for(const std::string &line:m_sink->last_formatted())
+            result+=line;
+        return result;
+    }
+private:
+    std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> m_sink;
+};
+
+} // namespace
+
+TEST_F(ModelRuntimeTest, BadGgufMetadataWarnsDuringFitAndFailsLoadRecoverably)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    const std::filesystem::path dir=test::configPath("rt_config/metadata_models");
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path file=dir/"metadata.gguf";
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(gguf_init_empty(), gguf_free);
+    gguf_set_val_str(metadata.get(), "general.architecture", "llama");
+    gguf_set_val_i32(metadata.get(), "llama.block_count", 2);
+    ASSERT_TRUE(gguf_write_to_file(metadata.get(), file.string().c_str(), true));
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson({
+        {"model", "bad-metadata"}, {"provider", "llama"}, {"context_window", 512},
+        {"variants", {{{"quantization", "test"}, {"file_size_mb", 1}, {"min_vram_mb", 0},
+            {"download", {{"url", ""}, {"filename", "metadata.gguf"}}}}}}
+    }, error))<<error;
+    EXPECT_EXIT({
+        MetadataLogCapture log;
+        ModelRuntime &runtime=ModelRuntime::instance();
+        runtime.setModelsDir(dir.string());
+        RuntimeOptions options;
+        options.nCpuMoe=256;
+        options.nGpuLayers=0;
+        const ErrorCode result=runtime.loadModel("bad-metadata", "test", 256, options);
+        const LoadErrorDetail detail=runtime.getLastLoadError();
+        const std::string messages=log.text();
+        std::cerr<<messages<<"reason="<<loadFailureReasonToString(detail.reason)<<" summary="<<detail.summary;
+        const bool recovered=runtime.loadModel("mock-model")==ErrorCode::Success;
+        std::_Exit(result==ErrorCode::ModelLoadError&&detail.reason==LoadFailureReason::FileCorrupt
+            &&detail.recoverable&&detail.action=="redownload"&&recovered
+            &&detail.summary.find("llama.block_count")!=std::string::npos
+            &&detail.summary.find(file.string())!=std::string::npos
+            &&messages.find("the fit check counts every weight on the GPU")!=std::string::npos?0:1);
+    }, ::testing::ExitedWithCode(0), "llama.block_count");
 }
 
 // --- Download concurrency settings ---

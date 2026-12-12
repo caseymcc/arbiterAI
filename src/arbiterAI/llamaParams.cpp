@@ -6,6 +6,8 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <charconv>
+#include <limits>
 #include <map>
 #include <regex>
 #include <sstream>
@@ -131,9 +133,11 @@ std::string deviceWithoutKvCacheType(ggml_type type, ggml_backend_dev_t *devices
 
 const char *const MoeExpertsPattern="\\.ffn_(up|down|gate|gate_up)_(ch|)exps";
 
-bool tensorOverrides(const RuntimeOptions &options, std::vector<TensorOverride> &overrides, std::string &error)
+bool tensorOverrides(const RuntimeOptions &options, std::vector<TensorOverride> &overrides, std::string &error,
+    std::optional<uint32_t> blockCount)
 {
     overrides.clear();
+    error.clear();
     if(options.overrideTensor.has_value())
     {
         std::istringstream list(options.overrideTensor.value());
@@ -160,13 +164,21 @@ bool tensorOverrides(const RuntimeOptions &options, std::vector<TensorOverride> 
         }
     }
 
-    if(options.cpuMoe.value_or(false))
+    const int cpuLayers=options.nCpuMoe.value_or(0);
+    const RuntimeOptionSpec *spec=findRuntimeOption("n_cpu_moe");
+    if(cpuLayers<0||cpuLayers>spec->maximum.value())
+    {
+        error="runtime option 'n_cpu_moe' is out of range";
+        return false;
+    }
+    if(options.cpuMoe.value_or(false)
+        ||(cpuLayers>0&&blockCount.has_value()&&static_cast<uint32_t>(cpuLayers)>=blockCount.value()))
     {
         overrides.push_back({MoeExpertsPattern, "CPU"});
     }
     else
     {
-        for(int layer=0; layer<options.nCpuMoe.value_or(0); ++layer)
+        for(int layer=0; layer<cpuLayers; ++layer)
             overrides.push_back({"blk\\."+std::to_string(layer)+MoeExpertsPattern, "CPU"});
     }
     return true;
@@ -174,6 +186,50 @@ bool tensorOverrides(const RuntimeOptions &options, std::vector<TensorOverride> 
 
 namespace
 {
+
+bool checkedBlockCount(const gguf_context *metadata, uint32_t &blockCount, std::string &error)
+{
+    std::string key="general.architecture";
+    auto hasType=[&](gguf_type expected)
+    {
+        const int64_t index=gguf_find_key(metadata, key.c_str());
+        if(index<0)
+            error="missing GGUF key '"+key+"'";
+        else if(gguf_get_kv_type(metadata, index)!=expected)
+            error="GGUF key '"+key+"' expected "+gguf_type_name(expected)
+                +", got "+gguf_type_name(gguf_get_kv_type(metadata, index));
+        else
+            return true;
+        return false;
+    };
+    if(!hasType(GGUF_TYPE_STRING))
+        return false;
+    key=std::string(gguf_get_val_str(metadata, gguf_find_key(metadata, key.c_str())))+".block_count";
+    if(!hasType(GGUF_TYPE_UINT32))
+        return false;
+    blockCount=gguf_get_val_u32(metadata, gguf_find_key(metadata, key.c_str()));
+    return true;
+}
+
+struct GgufMetadata {
+    ggml_context *tensors=nullptr;
+    gguf_context *metadata=nullptr;
+    ~GgufMetadata()
+    {
+        if(metadata)
+            gguf_free(metadata);
+        if(tensors)
+            ggml_free(tensors);
+    }
+    bool open(const std::string &file, std::string &error, bool tensorTable)
+    {
+        metadata=gguf_init_from_file(file.c_str(), {true, tensorTable?&tensors:nullptr});
+        if(metadata)
+            return true;
+        error="cannot read the GGUF metadata/tensor table of "+file;
+        return false;
+    }
+};
 
 /// The tensors llama.cpp loads as the input layer (LLM_TENSOR_LAYER_INPUT),
 /// which it keeps on the CPU whatever n_gpu_layers is.
@@ -194,12 +250,39 @@ double kvElementBytes(const std::optional<std::string> &name)
 
 } // namespace
 
+bool ggufBlockCount(const std::string &file, uint32_t &blockCount, std::string &error)
+{
+    error.clear();
+    GgufMetadata metadata;
+    if(!metadata.open(file, error, false))
+        return false;
+    if(!checkedBlockCount(metadata.metadata, blockCount, error))
+    {
+        error+=" in "+file;
+        return false;
+    }
+    return true;
+}
+
 bool readWeightPlacement(const std::vector<std::string> &files, const RuntimeOptions &options,
     WeightPlacement &placement, std::string &error)
 {
     placement=WeightPlacement{};
+    // Validate explicit patterns even when the files are unavailable.
     std::vector<TensorOverride> overrides;
-    if(!tensorOverrides(options, overrides, error))
+    RuntimeOptions explicitOptions=options;
+    explicitOptions.cpuMoe.reset();
+    explicitOptions.nCpuMoe.reset();
+    if(!tensorOverrides(explicitOptions, overrides, error))
+        return false;
+    if(files.empty())
+    {
+        error="no GGUF files supplied for weight placement";
+        return false;
+    }
+    uint32_t layerCount=0;
+    if(!ggufBlockCount(files.front(), layerCount, error)
+        ||!tensorOverrides(options, overrides, error, layerCount))
         return false;
     std::vector<std::pair<std::regex, bool>> patterns;
     for(const TensorOverride &item:overrides)
@@ -211,34 +294,23 @@ bool readWeightPlacement(const std::vector<std::string> &files, const RuntimeOpt
     const double valueBytes=kvElementBytes(options.kvCacheTypeV);
     const double f16Bytes=kvElementBytes(std::nullopt);
     const int gpuLayers=options.nGpuLayers.value_or(99);
-    int layerCount=-1;
     for(const std::string &file:files)
     {
         // the metadata context holds the tensors' shapes, no data
-        ggml_context *meta=nullptr;
-        gguf_init_params params={true, &meta};
-        gguf_context *gguf=gguf_init_from_file(file.c_str(), params);
-        if(!gguf)
-        {
-            error="cannot read the GGUF tensor table of "+file;
+        GgufMetadata metadata;
+        if(!metadata.open(file, error, true))
             return false;
-        }
-        if(layerCount<0)
-        {
-            const int64_t archKey=gguf_find_key(gguf, "general.architecture");
-            const int64_t countKey=archKey<0?-1:gguf_find_key(gguf, (std::string(gguf_get_val_str(gguf, archKey))+".block_count").c_str());
-            layerCount=countKey<0?0:static_cast<int>(gguf_get_val_u32(gguf, countKey));
-        }
+        gguf_context *gguf=metadata.metadata;
         // llama.cpp counts the output layer as layer n_layer and offloads the
         // last n_gpu_layers of the n_layer+1
-        const int firstGpuLayer=gpuLayers<0?0:std::max(0, layerCount+1-gpuLayers);
+        const int64_t firstGpuLayer=gpuLayers<0?0:std::max<int64_t>(0, int64_t(layerCount)+1-gpuLayers);
         const bool outputOnGpu=gpuLayers<0||gpuLayers>=1;
         placement.layersOffGpu=placement.layersOffGpu||firstGpuLayer>0;
 
         for(int64_t i=0; i<gguf_get_n_tensors(gguf); ++i)
         {
             const std::string name=gguf_get_tensor_name(gguf, i);
-            const int64_t bytes=static_cast<int64_t>(gguf_get_tensor_size(gguf, i));
+            const size_t bytes=gguf_get_tensor_size(gguf, i);
 
             bool onGpu;
             auto match=std::find_if(patterns.begin(), patterns.end(), [&name](const auto &item) { return std::regex_search(name, item.first); });
@@ -246,16 +318,32 @@ bool readWeightPlacement(const std::vector<std::string> &files, const RuntimeOpt
             if(match!=patterns.end())
                 onGpu=!match->second;
             else if(std::regex_search(name, layer, layerRe))
-                onGpu=std::stoi(layer[1].str())>=firstGpuLayer;
+            {
+                const std::string index=layer[1].str();
+                uint64_t layerIndex=0;
+                const auto parsed=std::from_chars(index.data(), index.data()+index.size(), layerIndex);
+                if(parsed.ec!=std::errc())
+                {
+                    error="GGUF tensor '"+name+"' has an out-of-range block index in "+file;
+                    return false;
+                }
+                onGpu=layerIndex>=static_cast<uint64_t>(firstGpuLayer);
+            }
             else if(isInputLayerTensor(name))
                 onGpu=false; // llama.cpp keeps the input layer on the CPU
             else
                 onGpu=outputOnGpu;
-            (onGpu?placement.gpuBytes:placement.cpuBytes)+=bytes;
+            int64_t &total=onGpu?placement.gpuBytes:placement.cpuBytes;
+            if(bytes>static_cast<uint64_t>(std::numeric_limits<int64_t>::max()-total))
+            {
+                error="GGUF tensor byte count is out of range in "+file;
+                return false;
+            }
+            total+=static_cast<int64_t>(bytes);
 
             // a K or V projection's output width is what the layer caches per token
             std::smatch kv;
-            const ggml_tensor *tensor=meta?ggml_get_tensor(meta, name.c_str()):nullptr;
+            const ggml_tensor *tensor=metadata.tensors?ggml_get_tensor(metadata.tensors, name.c_str()):nullptr;
             if(tensor&&std::regex_search(name, kv, kvRe))
             {
                 const double width=static_cast<double>(tensor->ne[1]);
@@ -263,15 +351,14 @@ bool readWeightPlacement(const std::vector<std::string> &files, const RuntimeOpt
                 placement.kvBytesPerToken+=width*(kv[1].str()=="k"?keyBytes:valueBytes);
             }
         }
-        if(meta)
-            ggml_free(meta);
-        gguf_free(gguf);
     }
     return true;
 }
 
-llama_model_params buildModelParams(const RuntimeOptions &options, LlamaModelStorage &storage)
+llama_model_params buildModelParams(const RuntimeOptions &options, LlamaModelStorage &storage,
+    std::optional<uint32_t> blockCount)
 {
+    storage.invalidMetadata=false;
     llama_model_params params=llama_model_default_params();
     params.n_gpu_layers=options.nGpuLayers.value_or(99);
     params.load_mtp=speculationUsesMtp(options);
@@ -303,7 +390,7 @@ llama_model_params buildModelParams(const RuntimeOptions &options, LlamaModelSto
 
     storage.error.clear();
     storage.bufferOverrides.clear();
-    if(!tensorOverrides(options, storage.overrides, storage.error))
+    if(!tensorOverrides(options, storage.overrides, storage.error, blockCount))
         return params;
     if(!storage.overrides.empty())
     {
@@ -333,6 +420,21 @@ llama_model_params buildModelParams(const RuntimeOptions &options, LlamaModelSto
         params.tensor_buft_overrides=storage.bufferOverrides.data();
     }
     return params;
+}
+
+llama_model_params buildModelParams(const RuntimeOptions &options, LlamaModelStorage &storage,
+    const std::string &file)
+{
+    uint32_t blockCount=0;
+    std::string error;
+    if(!ggufBlockCount(file, blockCount, error))
+    {
+        storage=LlamaModelStorage{};
+        storage.error=error;
+        storage.invalidMetadata=true;
+        return llama_model_default_params();
+    }
+    return buildModelParams(options, storage, std::optional<uint32_t>(blockCount));
 }
 
 llama_context_params buildContextParams(const RuntimeOptions &options, uint32_t contextSize)

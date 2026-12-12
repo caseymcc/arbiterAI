@@ -119,3 +119,215 @@ CPU-build policy.
 
 The full library/dashboard suites and the bounded HTTP invalid-load/follow-up
 check remain scheduled for step 5, after the other validation changes.
+
+# GGUF metadata and MoE placement evidence
+
+Task #1056, step 2, December 12, 2026.
+
+The placement estimator and fresh-load parameter builder now share checked GGUF
+block-count extraction. `general.architecture` must exist and be `STRING`, and
+`<arch>.block_count` must exist and be `UINT32`. Diagnostics include the actual
+key, expected/actual type or missing-key reason, and filename. Metadata owners
+release both GGUF and ggml contexts on every return, including failed opens.
+No weights are read while checking metadata.
+
+The file-aware `buildModelParams` overload is the builder used by
+`ModelRuntime::loadLlamaModel`. It reads the checked count before expanding MoE
+patterns. Missing or malformed metadata yields `FileCorrupt`, a `redownload`
+action and a recoverable error through the existing load-error path. The fit
+caller's conservative warning remains unchanged. Context creation for fresh
+loads and Ready promotion is unchanged.
+
+Known counts covered by a positive `n_cpu_moe` use the single upstream expert
+pattern, like `cpu_moe`. Partial requests retain their per-layer patterns, zero
+is disabled, and explicit overrides still precede generated overrides. Unknown
+counts expand at most the registry's 256 layers; direct C++ values outside the
+registry bounds also fail before expansion. Layer/output arithmetic uses
+`int64_t` without narrowing the `uint32_t` count. Tensor block indices use checked
+unsigned parsing, and tensor-byte totals refuse signed overflow.
+
+## Test-first failures
+
+These three tests ran against unchanged production code individually and then
+as `SyntheticPlacementGguf.*` (three failures). The fixtures are written with
+`gguf_init_empty`, typed setters and `gguf_write_to_file`, without downloads.
+Wrong-type reads run in isolated children: the parent asserts normal exit plus
+the key diagnostic, so a native assertion cannot kill the whole suite.
+
+```text
+test: SyntheticPlacementGguf.WrongMetadataTypesReturnKeyDiagnosticsWithoutAborting
+break: none (test first); original llamaParams.cpp read typed GGUF values without type guards
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='SyntheticPlacementGguf.WrongMetadataTypesReturnKeyDiagnosticsWithoutAborting'
+failed with: expected child exit 0 with offending key and expected-type reason;
+             got signal 6 / GGML_ASSERT for i32 and string block_count and non-string architecture
+also failed: MissingMetadataAndUnreadableFilesHaveDiagnostics, Uint32BlockCountsDoNotNarrowOrOverflow
+```
+
+```text
+test: SyntheticPlacementGguf.MissingMetadataAndUnreadableFilesHaveDiagnostics
+break: none (test first); original placement reader accepted absent metadata and an empty file list
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='SyntheticPlacementGguf.MissingMetadataAndUnreadableFilesHaveDiagnostics'
+failed with: expected false and missing-key diagnostic, got true and no diagnostic;
+             expected false for empty files, got true
+also failed: WrongMetadataTypesReturnKeyDiagnosticsWithoutAborting, Uint32BlockCountsDoNotNarrowOrOverflow
+```
+
+```text
+test: SyntheticPlacementGguf.Uint32BlockCountsDoNotNarrowOrOverflow
+break: none (test first); original placement reader narrowed UINT32_MAX to int
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='SyntheticPlacementGguf.Uint32BlockCountsDoNotNarrowOrOverflow'
+failed with: expected cpuBytes=128/gpuBytes=64/layersOffGpu=true;
+             got cpuBytes=0/gpuBytes=192/layersOffGpu=false
+also failed: WrongMetadataTypesReturnKeyDiagnosticsWithoutAborting, MissingMetadataAndUnreadableFilesHaveDiagnostics
+```
+
+## Narrow falsifications after implementation
+
+Each mutation below compiled successfully, ran its named test individually,
+then ran the containing file or suite with the same mutation. All mutations
+were restored from saved copies of the working files, preserving the intended
+changes. Commands were prefixed with `mm run --lock gpu --`; builds used
+`mm run --lock builder -- cmake --build build/linux_x64_debug --target arbiterai_tests -j 4`.
+The containing-file command for parameter/placement tests was:
+
+```sh
+./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaParamsTest.*:WeightPlacementTest.*:SyntheticPlacementGguf.*'
+```
+
+It ran 25 tests (26 once the tensor-index test was added); three existing tests
+requiring downloaded models skipped. Only failures listed below occurred.
+
+```text
+test: LlamaParamsTest.KnownMoeCountsCompressAllLayersAndPreserveOverrideOrder
+break: src/arbiterAI/llamaParams.cpp:175, tensorOverrides: add false&& to the known-block-count compression condition
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaParamsTest.KnownMoeCountsCompressAllLayersAndPreserveOverrideOrder'
+failed with: n_cpu_moe=2 with two known blocks: expected 3 overrides including two explicit ones, got 4
+also failed: SyntheticPlacementGguf.FileLoadParamsUseTheCheckedCountBeforeExpandingOverrides
+```
+
+```text
+test: SyntheticPlacementGguf.FileLoadParamsUseTheCheckedCountBeforeExpandingOverrides
+break: src/arbiterAI/llamaParams.cpp:175, tensorOverrides: add false&& to the known-block-count compression condition
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='SyntheticPlacementGguf.FileLoadParamsUseTheCheckedCountBeforeExpandingOverrides'
+failed with: expected model tensor_buft_overrides[1] to equal MoeExpertsPattern, got the blk.0-specific pattern;
+             expected overrides[2] to be the null terminator, got another pattern
+also failed: LlamaParamsTest.KnownMoeCountsCompressAllLayersAndPreserveOverrideOrder
+```
+
+```text
+test: LlamaParamsTest.UnknownMoeCountsStayBoundedByTheRegistry
+break: src/arbiterAI/llamaParams.cpp:169, tensorOverrides: cpuLayers<0||cpuLayers>spec->maximum.value()
+       -> cpuLayers< -1||cpuLayers>spec->maximum.value()+1
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaParamsTest.UnknownMoeCountsStayBoundedByTheRegistry'
+failed with: expected false and "runtime option 'n_cpu_moe' is out of range" for -1 and 257;
+             got true and empty error; 257 generated overrides instead of none
+also failed: none
+```
+
+```text
+test: SyntheticPlacementGguf.FileLoadParamsRejectBadMetadataWithoutAbortingOrExpanding
+break: src/arbiterAI/llamaParams.cpp:434, file-aware buildModelParams: storage.invalidMetadata=true -> false on the metadata-error return
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='SyntheticPlacementGguf.FileLoadParamsRejectBadMetadataWithoutAbortingOrExpanding'
+failed with: expected normal child exit 0, got exit 1 for all five malformed/missing-key cases;
+             unreadable-file invalidMetadata expected true, got false
+also failed: none
+```
+
+```text
+test: SyntheticPlacementGguf.PlacementUsesPartialAndAllLayerMoePatterns
+break: src/arbiterAI/llamaParams.cpp:285, readWeightPlacement: pass explicitOptions instead of options to the counted tensorOverrides call
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='SyntheticPlacementGguf.PlacementUsesPartialAndAllLayerMoePatterns'
+failed with: expected CPU bytes 64 for partial and 128 for all layers, got 0;
+             expected 64 with an earlier explicit GPU override, got 0
+also failed: none
+```
+
+```text
+test: ModelRuntimeTest.BadGgufMetadataWarnsDuringFitAndFailsLoadRecoverably
+break: src/arbiterAI/modelRuntime.cpp:2429, loadLlamaModel: buildModelParams(options, modelStorage, filePath)
+       -> buildModelParams(options, modelStorage)
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelRuntimeTest.BadGgufMetadataWarnsDuringFitAndFailsLoadRecoverably'
+failed with: expected child exit 0 with FileCorrupt, redownload, recoverable and filename/key summary;
+             got exit 1 with reason=backend_error and generic loader-failure summary
+also failed: none (measured with --gtest_filter='ModelRuntimeTest.*': 63 tests, 62 passed)
+```
+
+The runtime test also captures and asserts the unchanged conservative fit
+warning and successfully loads a mock model immediately after the failed GGUF
+load. Together with the file-builder pattern test, it covers the actual runtime
+call site and its checked-count parameter construction.
+
+```text
+test: SyntheticPlacementGguf.TensorBlockIndicesAreParsedWithoutThrowing
+break: src/arbiterAI/llamaParams.cpp:330, readWeightPlacement: onGpu=layerIndex>=static_cast<uint64_t>(firstGpuLayer)
+       -> onGpu=std::stoi(index)>=firstGpuLayer
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='SyntheticPlacementGguf.TensorBlockIndicesAreParsedWithoutThrowing'
+failed with: EXPECT_NO_THROW expected no exception, got std::out_of_range with description "stoi";
+             expected successful read, got false
+also failed: none
+```
+
+Raw individual and suite logs are under `$MM_TASK_DIR/step2`, including each
+baseline run and the `compression`, `bound`, `metadata-flag`, `placement`,
+`runtime-callsite` and `tensor-index` falsifications. No repository-scan exception
+is needed for this step: every new test has an observed behavioral failure.
+
+An additional direct type-guard mutation verified the file-load test's isolation,
+beyond the error-classification mutation above:
+
+```text
+test: SyntheticPlacementGguf.FileLoadParamsRejectBadMetadataWithoutAbortingOrExpanding
+break: src/arbiterAI/llamaParams.cpp:198, checkedBlockCount:
+       else if(gguf_get_kv_type(metadata, index)!=expected)
+       -> else if(false&&gguf_get_kv_type(metadata, index)!=expected)
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='SyntheticPlacementGguf.FileLoadParamsRejectBadMetadataWithoutAbortingOrExpanding'
+failed with: parent expected child exit 0 with key diagnostic, got signal 6 / GGML_ASSERT
+             for i32/string block_count and non-string architecture
+also failed: SyntheticPlacementGguf.WrongMetadataTypesReturnKeyDiagnosticsWithoutAborting
+             (containing file: 26 tests, 21 passed, 3 skipped, only these 2 failed)
+```
+
+The `metadata-type-guard` logs contain those runs. The type guard was restored
+before the final normal build and passing validation.
+
+The isolated checks set `death_test_style=threadsafe` so a full-suite process
+with existing worker threads re-executes a child instead of forking its thread
+state. After this harness adjustment, both wrong-type tests were falsified
+individually and in their containing file again with the type guard removed;
+only those two tests failed. The runtime test and its 63-test suite were also
+repeated with the builder call-site mutation; only that test failed. Those logs
+use the `threadsafe-type-guard` and `threadsafe-runtime-callsite` prefixes.
+
+```text
+test: SyntheticPlacementGguf.TensorByteTotalsCannotWrap
+break: src/arbiterAI/llamaParams.cpp:337, readWeightPlacement:
+       if(bytes>static_cast<uint64_t>(std::numeric_limits<int64_t>::max()-total))
+       -> if(false&&bytes>static_cast<uint64_t>(std::numeric_limits<int64_t>::max()-total))
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter='SyntheticPlacementGguf.TensorByteTotalsCannotWrap'
+failed with: expected false plus filename/range diagnostic, got true and empty error;
+             expected gpuBytes>=0, got -9223372036854775808
+also failed: none (containing file: 27 tests, 23 passed, 3 skipped, only this test failed)
+```
+
+This test writes only headers for two large tensor shapes; it never allocates
+or writes their weight data. The `byte-total` logs contain its individual and
+file runs. The byte-total guard was restored afterward.
+
+## Validation after implementation
+
+```sh
+mm run --lock builder -- ./build.sh
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaParamsTest.*:WeightPlacementTest.*:SyntheticPlacementGguf.*:ModelRuntimeTest.*:RuntimeOptionsRegistryTest.*:ModelConfigSchemaTest.*:ModelConfigEnforcementTest.*:LlamaSamplingDefaultsTest.*'
+```
+
+The normal build passed, including the library, proxy, CLI, server, web
+dashboard and native dashboard test target. The final combined run executed
+122 tests across eight suites: 119 passed and three existing downloaded-model
+placement tests skipped (`MOE_MODEL_PATH`/`GPTOSS_MODEL_PATH` unset). Every new
+synthetic and runtime regression ran and passed. No large model, weight-buffer
+allocation, inference or long-lived server was needed. XML and stdout are saved
+as `$MM_TASK_DIR/step2/targeted-final.{xml,log}`. No deliberate break remains.
+
+The full library/dashboard runs, bounded HTTP invalid-load/follow-up check and
+UI evidence remain scheduled for step 5. Step 3 is next; this run changed only
+step 2's GGUF/MoE contract and supporting regressions/evidence.
