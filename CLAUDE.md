@@ -50,6 +50,31 @@ Model/provider configs are JSON, loaded by `ModelManager` (singleton) with schem
 `ArbiterAI::initialize()` takes a list of config directories. The server merges these with runtime-injected
 configs (added/updated/removed via REST without restart) and can persist them via an override path.
 
+Normal library/server initialization keeps sync enabled, using
+`https://github.com/caseymcc/arbiterAI_config.git`, version `main`, and
+`cwd/arbiterAI_config`. `RemoteConfigOptions` (or server `remote_config`) selects
+`enabled`, `url`, `localPath` (`local_path` in JSON), and `version`; an empty path
+resolves at initialization. A regular-file `.git` marks a submodule/worktree:
+ConfigDownloader skips all Git operations there, including later refreshes, and
+reads cached JSON without changing the checkout. Ordinary standalone clones still sync.
+
+`setConfigSync(false)` (or `setDefaultConfigSync(false)` for new managers), a disabled
+source, and server `--self-test` prohibit config Git operations and cache directory creation, while
+allowing existing cache reads. An enabled source cannot override sync-off/self-test.
+Local config paths are additive: remote models first, then local `models/` in path
+order, then model overrides. Remote GPU rules load first; each valid local
+`backends/gpu_backends.json` replaces the complete rule set in path order.
+Reinitialization clears stale rules. Caller paths still supply `connections.json`.
+
+Tests install disabled defaults pointing at a fresh owned temporary cache for each
+case, including after `ModelManager::reset()` and through `ArbiterAI`. Use
+`tests/configTestSupport.h` for owned fixtures; never initialize against the repository
+cache. Tests checking pinned defaults load read-only copies. Deliberate sync tests
+use owned local Git remotes; no GitHub access is required. See
+`docs/config-checkout-test-evidence.md` for regression and falsification evidence.
+Inside a master-mind project container, run the build/test commands directly
+without the `./runDocker.sh` prefix; follow the active skill's hardware lock rules.
+
 ## Architecture
 
 Layered, strategy-pattern core (see `docs/developer.md` for the full API reference):

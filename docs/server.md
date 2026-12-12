@@ -64,10 +64,12 @@ the wrong type (`"port": "abc"`) aborts with the JSON library's message, as a re
 
 It is safe to run next to a live server, in that server's working directory:
 
-- **No network sync of `arbiterAI_config`.** A normal start clones or fetches the
+- **No config synchronization.** A normal start clones or fetches the
   [`arbiterAI_config`](https://github.com/caseymcc/arbiterAI_config) repository into
-  `./arbiterAI_config` in the working directory. The self-test turns that off
-  (`ModelManager::setConfigSync(false)`): it reads the existing checkout as it is, and if there is none it
+  the selected cache (default `./arbiterAI_config` in the working directory), except
+  gitfile-backed submodules/worktrees, which are always read-only. The self-test
+  turns sync off (`ModelManager::setConfigSync(false)`) even with
+  `remote_config.enabled=true`: it reads the selected existing checkout as it is, and if there is none it
   skips the remote configs and relies on `model_config_paths` alone. It never clones, fetches or checks out.
 - **Nothing else is written.** No log files (output goes to stderr only), no `models_dir`,
   `injected_config_dir` or log directory is created, and the storage manager is not initialized.
@@ -82,6 +84,12 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
     "host": "0.0.0.0",
     "port": 8080,
     "model_config_paths": ["config"],
+    "remote_config": {
+        "enabled": true,
+        "url": "https://github.com/caseymcc/arbiterAI_config.git",
+        "local_path": "",
+        "version": "main"
+    },
     "models_dir": "/models",
     "default_model": "",
     "default_variant": "",
@@ -125,7 +133,8 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 |-------|------|---------|-------------|
 | `host` | `string` | `"0.0.0.0"` | Bind address |
 | `port` | `int` | `8080` | HTTP port |
-| `model_config_paths` | `string[]` | `["config"]` | Model config directory paths |
+| `model_config_paths` | `string[]` | `["config"]` | Additional local config directories (`models/`, `backends/gpu_backends.json`, `connections.json`) |
+| `remote_config` | `object` | See below | Remote config source, independent of local paths |
 | `models_dir` | `string` | `"/models"` | Directory for downloaded model files |
 | `default_model` | `string` | `""` | Model to load on startup |
 | `default_variant` | `string` | `""` | Default quantization variant (e.g., `Q4_K_M`) |
@@ -134,6 +143,37 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 | `override_path` | `string` | `""` | Path to write runtime model config overrides |
 | `ram_budget_mb` | `int` | `0` | Ready-model RAM budget in MB (`0` = auto 50%) |
 | `max_concurrent_downloads` | `int` | `2` | Maximum simultaneous model downloads |
+
+**`remote_config` object** (optional):
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `enabled` | `bool` | `true` | Synchronize the selected cache; false permits existing cache reads only |
+| `url` | `string` | `"https://github.com/caseymcc/arbiterAI_config.git"` | Git remote URL |
+| `local_path` | `string` | `""` | Cache root; empty resolves to `cwd/arbiterAI_config` at initialization |
+| `version` | `string` | `"main"` | Branch, tag or commit to select during synchronization |
+
+Omitting the object or individual fields retains these defaults. Relative paths
+resolve from the server's working directory. The cache contains
+`configs/defaults/models/` and `configs/defaults/backends/gpu_backends.json`;
+it is independent of `model_config_paths`. Startup diagnostics name the selected
+URL, path, version and effective sync setting.
+
+A regular-file `<local_path>/.git` identifies a submodule/worktree: initialization
+and every refresh skip all Git operations and use cached JSON read-only.
+Dirty files, HEAD, index and refs are preserved. Standalone `.git`-directory
+caches still synchronize and force-checkout the selected version.
+With `enabled=false`, an absent cache creates nothing; an existing cache can be
+read without Git work or writes, including on reinitialization. `--self-test`
+always disables sync regardless of this object.
+
+For entirely local defaults, set `enabled=false`, select an absent cache, and
+put models and GPU rules under a directory in `model_config_paths`. Models load
+from the cache, then local paths in array order, then overrides; later model
+definitions win. GPU rules load from the cache first, then each valid local
+`backends/gpu_backends.json` replaces the entire rule set in array order.
+Reinitialization clears stale rules. `connections.json` remains loaded from
+the caller's local paths.
 
 **`storage` object:**
 

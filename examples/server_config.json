@@ -6,6 +6,13 @@
         "config"
     ],
 
+    "remote_config": {
+        "enabled": true,
+        "url": "https://github.com/caseymcc/arbiterAI_config.git",
+        "local_path": "",
+        "version": "main"
+    },
+
     "models_dir": "/models",
 
     "default_model": "",

@@ -74,6 +74,7 @@ Components supporting local (llama.cpp) models — see [Local Model Management T
 |--------|-------------|
 | `static ArbiterAI &instance()` | Get the singleton instance |
 | `ErrorCode initialize(const std::vector<path> &configPaths)` | Initialize the library with config directories |
+| `ErrorCode initialize(const std::vector<path> &configPaths, const RemoteConfigOptions &remoteConfig)` | Initialize with an explicitly selected remote config source |
 | `std::shared_ptr<ChatClient> createChatClient(const ChatConfig &config)` | Create a stateful chat session |
 | `std::shared_ptr<ChatClient> createChatClient(const std::string &model)` | Create a chat session with default config |
 | `bool doesModelNeedApiKey(const std::string &model)` | Check if model requires API key |
@@ -732,10 +733,14 @@ Async model downloading:
 
 ### `ConfigDownloader` ([`configDownloader.h`](../src/arbiterAI/configDownloader.h))
 
-Remote configuration fetching (skeleton — being fleshed out for the config repo integration):
-- Git-based clone/pull via libgit2
-- Version/tag pinning
-- Fallback to local cache
+Remote configuration fetching via libgit2:
+
+- Clone/fetch and select a branch, tag or commit in a standalone cache
+- Read-only fallback for submodule/worktree checkouts whose `.git` is a regular file,
+  checked before initialization sync and before every refresh (including the interval check)
+- `FallbackToCache` when cached JSON exists; `NotInitialized` for a gitfile checkout without it
+- `openCached(path)` reads existing JSON without Git work or directory creation and disables
+  later refreshes, even after earlier synchronization
 
 ### `FileVerifier` ([`fileVerifier.h`](../src/arbiterAI/fileVerifier.h))
 
@@ -834,6 +839,94 @@ ai.completion(request, response);
 Models are defined in JSON files validated against [`schemas/model_config.schema.json`](../schemas/model_config.schema.json). See [`examples/model_config_v2.json`](../examples/model_config_v2.json) for an example.
 
 The schema is embedded in the library at build time. Each model entry of a config file is validated on load; an entry that does not match is skipped with a logged reason, and the rest of the file still loads. `addModelFromJson`/`updateModelFromJson` refuse an entry that does not match. The schema's `runtime_options` section must equal what the option registry generates (`runtimeOptionsSchema()` in `src/arbiterAI/runtimeOptions.cpp`); `ModelConfigSchemaTest.SchemaRuntimeOptionsMatchRegistry` fails with the expected section when they differ. Every config in `arbiterAI_config/configs/defaults/models` must validate (`ModelConfigSchemaTest.EveryDefaultConfigValidates`).
+
+### Selecting the Configuration Source
+
+Existing initialize calls retain synchronization enabled with URL
+`https://github.com/caseymcc/arbiterAI_config.git`, version `main`, and cache
+`cwd/arbiterAI_config`. `RemoteConfigOptions` separates this source from the
+additional local `configPaths`:
+
+```cpp
+arbiterAI::RemoteConfigOptions source;
+source.enabled=false;
+source.localPath="/data/config-cache";
+arbiterAI::ArbiterAI::instance().initialize({"/data/local-config"}, source);
+
+// Equivalent ModelManager entry point; the second argument is an override directory.
+arbiterAI::ModelManager::instance().initialize({"/data/local-config"}, {}, source);
+```
+
+The cache layout is `<localPath>/configs/defaults/{models,backends}/`. An empty
+`localPath` resolves to the current working directory's `arbiterAI_config` at
+initialization; explicit relative and absolute paths retain their usual meaning.
+`url` and `version` select the remote and branch/tag/commit when synchronization
+is enabled. `ModelManager::setRemoteConfigOptions(source)` selects options for
+later initialization, including calls through the original signatures.
+
+Synchronization requires both the existing manager sync control and
+`source.enabled`. `setConfigSync(false)` always wins over an enabled source.
+`setDefaultConfigSync(false)` and `setDefaultRemoteConfigOptions(source)` set
+defaults for subsequently constructed managers, including after `reset()`;
+they do not replace the current instance's settings. Reinitialization retains
+the instance's selected source until it is changed.
+
+A disabled source reads an existing selected cache without cloning, fetching,
+checking out or creating directories. This also disables later downloader
+refreshes. For entirely local input, select an absent cache and supply local
+config paths. Server `--self-test` enforces the same read-only behavior even if
+the JSON source is enabled.
+
+A selected checkout with a regular-file `.git` (a submodule or linked worktree)
+is always read-only, even with synchronization enabled. Initialization and
+refresh skip Git intentionally and load existing cached JSON. HEAD, dirty
+tracked files, index and refs remain untouched. Standalone caches with a `.git`
+directory retain normal clone/update/version selection and forced checkout
+repair; keep edits in explicit local config paths.
+
+### Local Paths and Loading Order
+
+Each caller-supplied config directory can contain `models/*.json`,
+`backends/gpu_backends.json`, and `connections.json`. Model definitions load
+additively: selected cache first, then `configPaths` in caller order, then the
+ModelManager override directory. A later definition of the same model wins.
+Do not rely on order among JSON files within one directory. `ArbiterAI` continues
+loading connection settings from the paths supplied by its caller.
+
+GPU rules load from the selected cache first. Each valid local
+`backends/gpu_backends.json` replaces the **whole** rule set in caller path order;
+rules are not merged across files. An empty valid array clears the rules.
+Every initialize clears prior rules before loading, so removing a source cannot
+leave stale rules behind.
+
+### Isolated Test Configuration
+
+`tests/main.cpp` installs `configTestSupport` before running Google Test. Every
+case gets an owned temporary root, disabled sync defaults and an absent selected
+cache; reset and library entry points inherit these settings. Death-test child
+processes install their own defaults too. Tests keep their original cwd, allowing
+explicit relative and absolute path coverage.
+
+Use `test::configPath()` for generated model/config fixtures and
+`test::emptyLocalConfig()` for an empty local input. Ordinary tests define their
+own models. `test::copiedPinnedDefaults()` copies pinned defaults into an isolated
+fixture with read-only files for tests that intentionally check those defaults.
+Never sync or write the source submodule. Downloader sync tests use unique owned
+local Git remotes and real commits; the suite requires no GitHub access.
+
+Run from the repository root:
+
+```sh
+./runDocker.sh ./build.sh
+./runDocker.sh ./build/linux_x64_debug/arbiterai_tests --gtest_filter='ConfigDownloaderTest.*:OwnedLayouts/ConfigDownloaderGitfileTest.*:RemoteConfigTest.*:ModelManager*:ConfigIsolationTest.*:OwnedPaths/ExplicitConfigPathTest.*'
+./runDocker.sh ./build/linux_x64_debug/arbiterai_tests
+```
+
+Inside a master-mind project container, omit `./runDocker.sh` and follow the
+active skill's GPU/build lock requirements. Optional inference tests skip when
+their model files are unavailable. See
+[configuration checkout evidence](config-checkout-test-evidence.md) for named
+falsification recipes, offline validation and before/after Git checks.
 
 ### Environment Variables
 

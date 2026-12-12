@@ -839,3 +839,140 @@ of all 11 working files and 28 Git metadata files. No submodule cleanup/reset or
 update was used. The main worktree contains only task edits. The full suite with
 external egress blocked, final server recheck and public configuration docs are
 left for step 5, per the one-step-per-run instruction.
+
+
+## Step 5: final documentation and offline full-suite validation
+
+December 12, 2026, from `/app`, branch
+`mm/1048-prevent-config-checkout-drift-and-isolat` at production/test commit
+`6049e5b` (this final step changes documentation only).
+`CLAUDE.md`, `docs/developer.md`, `docs/server.md` and
+`examples/server_config.json` now describe retained defaults, source options,
+sync-off/self-test precedence, read-only gitfile checkouts, local model/GPU rule
+loading order and owned test configuration.
+
+The evidence archive attached to task #1048 includes the exact `offline.c`,
+`probe.py`, `server-harness.py`, `snapshot.py` and `audit.py` used below, plus all
+logs and Google Test XML. These scripts are validation artifacts, not product
+code. No new behavioral test was added in this step. The preceding sections
+contain named and containing-file assertion falsifications for all 20 new or
+replaced regression cases and both server harness cases. Existing tests whose
+fixtures/paths were migrated retain their original behavioral assertions; the
+new isolation/default/forwarding tests falsify the shared configuration behavior.
+No added test needs a constant/schema/framework exemption.
+
+### Egress restriction and verification
+
+This container rejects `unshare --user --map-root-user --net true` with
+`Operation not permitted` and has no sudo. The archived x86-64 Linux launcher
+uses ptrace syscall mediation on the command and every fork/clone/exec descendant.
+It blocks IPv4/IPv6 `connect`, `sendto`, `sendmsg` and `sendmmsg` destinations
+outside 127.0.0.0/8, ::1 and mapped IPv4 loopback, returning `ENETUNREACH` before
+the operation. Unix IPC is allowed. `io_uring_setup` is denied to prevent an
+asynchronous network route around those checks. This restriction is scoped to
+the test process tree; it does not change host networking.
+
+```sh
+cc -Wall -Wextra -O2 /mm/task/step5/offline.c -o /mm/task/step5/offline
+/mm/task/step5/offline python3 /mm/task/step5/probe.py
+```
+
+Observed probe result:
+
+```text
+PASS: external IPv4/IPv6 TCP and UDP blocked; loopback works; child process also blocked
+OFFLINE blocked pid=... address=1.1.1.1
+OFFLINE blocked pid=... address=2606:4700:4700::1111
+OFFLINE blocked pid=... address=1.1.1.1
+OFFLINE blocked pid=... address=1.1.1.1
+```
+
+An initial launcher bug rewrote a shell's signal-return result and caused local
+Git fixture setup failures. It was corrected to track only explicitly denied
+syscalls. A nested shell/Git probe, the egress probes, and all focused/full tests
+then passed. That harness failure is not counted as regression falsification.
+
+### Actual commands and results
+
+Commands run directly in the master-mind project container (outside it, use
+`./runDocker.sh` for the project build/test commands):
+
+```sh
+python3 /mm/task/step5/snapshot.py before
+./build.sh
+mm run --lock gpu -- /mm/task/step5/offline ./build/linux_x64_debug/arbiterai_tests --gtest_filter='ConfigDownloaderTest.*:OwnedLayouts/ConfigDownloaderGitfileTest.*:RemoteConfigTest.*:ModelManager*:ConfigIsolationTest.*:OwnedPaths/ExplicitConfigPathTest.*' --gtest_output=xml:/mm/task/step5/focused.xml
+mm run --lock gpu -- /mm/task/step5/offline ./build/linux_x64_debug/arbiterai_tests --gtest_output=xml:/mm/task/step5/full.xml
+mm run --lock gpu -- /mm/task/step5/offline python3 /mm/task/step5/server-harness.py
+python3 /mm/task/step5/snapshot.py after
+python3 /mm/task/step5/audit.py
+python3 -m json.tool examples/server_config.json
+```
+
+All final commands exit 0. Build uses the existing configured debug tree and
+requires no dependency download. The active project skill exempts CPU builds
+from a lock. Runtime commands requested the GPU lock; the worker reports
+`'gpu' is not managed on this host; continuing without it`. Vulkan reports no
+GPU devices; no optional inference model files are available.
+
+Focused run: **56/56 pass**, including existing `ModelManagerConfigSyncTest.*`.
+Full unfiltered suite: **792 tests in 110 suites, 656 passed, 136 skipped,
+zero failures**, 46.566 seconds. Skips cover unavailable inference models,
+unavailable live-server tests and opt-in Hugging Face network tests. The six
+existing live-server connection attempts to `192.168.2.114` were actually
+blocked by the launcher. No config source attempted external synchronization.
+
+Both bounded server cases pass within their 30-second subprocess timeout:
+`selected-cache` and `absent-cache` each exit 0 with exactly one model, forward
+selected URL/path/version, report `sync=false` despite `enabled=true`, perform
+no Git operation, and preserve every fixture file and timestamp. The absent
+case loads explicit local GPU rules and creates no cache, models, injection or
+logging directory. No server remains running.
+
+### Log attribution
+
+The archived `audit.json` records each deliberate Git operation and its current
+Google Test selector. It checks all **277** ModelManager source diagnostics:
+every path is under an owned `/tmp/arbiterai-*` fixture. The only **two**
+`sync=true` diagnostics belong to
+`RemoteConfigTest.EnabledSourceSelectsLocalRemoteAndVersion`, both using its
+owned local remote. All **11** clone/fetch diagnostics belong to local fixtures:
+
+- Two in `RemoteConfigTest.EnabledSourceSelectsLocalRemoteAndVersion`.
+- Four in `ConfigDownloaderTest.StandaloneCacheClonesUpdatesAndSelectsVersions`.
+- One in `ConfigDownloaderTest.OpenCachedDisablesRefreshAfterEarlierSynchronization`.
+- One setup fetch in each submodule/worktree case of
+  `RefreshRechecksConvertedCheckoutWithoutFetching` and
+  `RefreshRechecksConvertedCheckoutBeforeInterval`, before conversion to gitfile.
+
+No ordinary manager/library initialization selected the repository source. A
+blanket rejection of clone/fetch log strings would incorrectly reject this
+positive local-sync and conversion coverage.
+
+### Before/after actual source checkout
+
+The container's worktree gitfiles refer to an unavailable host mount (separately
+reported as issue #1050). Inspection used explicit Git directories without
+rewriting those gitfiles. Each command below ran before and after validation
+with `GIT_OPTIONAL_LOCKS=0`; full outputs are archived:
+
+```sh
+main_git=/home/caseymcc/.local/share/mastermind-native/worker-local/home/arbiter/repo.git/worktrees/slot-3
+GIT_OPTIONAL_LOCKS=0 git --git-dir="$main_git" --work-tree=/app status --short --ignore-submodules=all
+GIT_OPTIONAL_LOCKS=0 git --git-dir="$main_git" --work-tree=/app ls-files --stage arbiterAI_config
+GIT_OPTIONAL_LOCKS=0 git --git-dir="$main_git/modules/arbiterAI_config" --work-tree=/app/arbiterAI_config rev-parse HEAD
+GIT_OPTIONAL_LOCKS=0 git --git-dir="$main_git/modules/arbiterAI_config" --work-tree=/app/arbiterAI_config status --short
+```
+
+Before and after:
+
+```text
+submodule HEAD: 9542a16cf4e251558ca4fd61a720f7c359893be6
+index gitlink:  160000 9542a16cf4e251558ca4fd61a720f7c359893be6 0 arbiterAI_config
+submodule status: empty (clean)
+```
+
+SHA-256 snapshots match for all **11 working files** and **28 Git metadata
+files**, including index, HEAD, refs, reflogs and FETCH_HEAD state. The main
+worktree contains only the intended documentation changes. No submodule
+update/reset/checkout, index repair or cleanup was run before or after tests.
+The originally clean pinned source remains clean at the same pin.
