@@ -13,3 +13,13 @@ log capture sees) by loading these files with libllama on Vulkan (Radeon 8060S):
 ggml-vulkan's own `std::cerr` lines (`ErrorOutOfDeviceMemory`) are not part of
 the captured text. `load_ok.log` drops the debug-level `create_tensor: loading
 tensor` and `llama_graph_n_input_tensors` lines and the teardown lines.
+
+The repeated-model tests in `tests/modelRuntimeTests.cpp` use explicitly
+constructed input derived from `load_ok.log`: they repeat its Vulkan model
+record and rename its host model record to `CPU` or `CPU_Mapped`. These are
+not unedited captures and do not demonstrate a real split-file load.
+The b12977 source in `src/llama-model.cpp`, `llama_model::load_tensors`,
+creates a mapped buffer for each file's tensor range and logs every buffer
+in `pimpl->ctxs_bufs` separately. A small split GGUF loaded on CPU with
+explicit mmap should therefore exercise repeated `CPU_Mapped` records;
+that capture and its provenance are still required.
