@@ -3003,10 +3003,13 @@ TEST_F(LlamaNewArchitectureTest, Lfm3LoadsAndAnswers)
     request.messages={{"user", "What is 2+2? Answer with just the number."}};
     CompletionResponse response;
     ASSERT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+    std::cout<<"lfm3 text: ["<<response.text<<"]\n"
+             <<"lfm3 reasoningContent: ["<<response.reasoningContent<<"]\n"
+             <<"lfm3 finishReason: ["<<response.finishReason<<"]\n"
+             <<"lfm3 completion_tokens: "<<response.usage.completion_tokens<<std::endl;
     size_t thinkEnd=response.text.rfind("</think>");
     std::string answer=thinkEnd==std::string::npos?response.text:response.text.substr(thinkEnd+8);
     EXPECT_NE(answer.find('4'), std::string::npos)<<response.text;
-    std::cout<<"lfm3 answered: "<<response.text<<std::endl;
 }
 
 // ─── the slot engine ────────────────────────────────────────────────────
