@@ -213,6 +213,20 @@ TEST_F(OverviewTest, ModelsTableRowsAndTheirActions)
     EXPECT_EQ(m_data.count("/api/models/gpt-oss-120b/unload", "POST"), 1u);
 }
 
+TEST_F(OverviewTest, MissingAndEmptyVariantsShowADash)
+{
+    nlohmann::json stats=loadFixture("stats.json");
+    stats["models"][0].erase("variant");
+    stats["models"][1]["variant"]="";
+    stats["models"][2]["variant"]="Q4_K_M";
+    m_data.setJson("/api/stats", stats);
+    start();
+    EXPECT_EQ(rowCells(overview().modelsTable(), 0)[1], "-");
+    EXPECT_EQ(rowCells(overview().modelsTable(), 1)[1], "-");
+    EXPECT_EQ(rowCells(overview().modelsTable(), 2)[1], "Q4_K_M");
+    shot("overview-variants");
+}
+
 // a locked model offers Unlock and no Unload; a Loaded one Lock, a Ready one neither
 TEST_F(OverviewTest, ALockedModelOffersUnlockAndNoUnload)
 {

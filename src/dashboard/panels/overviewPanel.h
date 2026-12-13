@@ -84,6 +84,7 @@ public:
     gweni::dialogs::PromptDialog *vramPrompt() const { return m_vram.dialog(); }
 
 private:
+    void setStat(const std::string &name, const std::string &value);
     void renderGpus(const nlohmann::json &gpus);
     void renderModels(const nlohmann::json &models);
     /// a row per slot of each model that has them (its "slots")

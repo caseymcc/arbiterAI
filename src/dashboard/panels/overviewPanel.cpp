@@ -200,32 +200,32 @@ std::string OverviewPanel::stat(const std::string &name) const
     return std::string();
 }
 
+void OverviewPanel::setStat(const std::string &name, const std::string &value)
+{
+    for(const auto &entry:m_stats)
+    {
+        if(entry.first==name)
+            entry.second->setText(value);
+    }
+}
+
 void OverviewPanel::updateStats(const nlohmann::json &stats)
 {
-    auto set=[this](const std::string &name, const std::string &value)
-    {
-        for(auto &entry:m_stats)
-        {
-            if(entry.first==name)
-                entry.second->setText(value);
-        }
-    };
-
     const double promptRate=number(stats, "avg_prompt_tokens_per_second");
     const double generationRate=number(stats, "avg_generation_tokens_per_second");
     const double active=number(stats, "active_requests");
-    set("Prompt Speed", formatRate(promptRate));
-    set("Generation Speed", formatRate(generationRate));
-    set("Active Requests", formatFixed(active, 0));
+    setStat("Prompt Speed", formatRate(promptRate));
+    setStat("Generation Speed", formatRate(generationRate));
+    setStat("Active Requests", formatFixed(active, 0));
 
     if(stats.contains("hardware") && stats["hardware"].is_object())
     {
         const nlohmann::json &hardware=stats["hardware"];
         const double cpu=number(hardware, "cpu_utilization_percent");
-        set("Total RAM", formatMb(number(hardware, "total_ram_mb")));
-        set("Free RAM", formatMb(number(hardware, "free_ram_mb")));
-        set("CPU Cores", formatFixed(number(hardware, "cpu_cores"), 0));
-        set("CPU Usage", formatFixed(cpu, 1)+"%");
+        setStat("Total RAM", formatMb(number(hardware, "total_ram_mb")));
+        setStat("Free RAM", formatMb(number(hardware, "free_ram_mb")));
+        setStat("CPU Cores", formatFixed(number(hardware, "cpu_cores"), 0));
+        setStat("CPU Usage", formatFixed(cpu, 1)+"%");
         m_cpuBar->setProgress(static_cast<float>(std::clamp(cpu/100.0, 0.0, 1.0)));
         if(!m_haveHardware && hardware.contains("gpus"))
             renderGpus(hardware["gpus"]);
@@ -264,11 +264,7 @@ void OverviewPanel::updateHistory(const nlohmann::json &history)
     if(!history.is_array())
         return;
 
-    for(auto &entry:m_stats)
-    {
-        if(entry.first=="Total Inferences")
-            entry.second->setText(std::to_string(history.size()));
-    }
+    setStat("Total Inferences", std::to_string(history.size()));
 
     std::vector<std::vector<std::string>> rows;
     for(size_t i=0; i<history.size() && i<10; ++i)
@@ -299,11 +295,7 @@ void OverviewPanel::updateSwaps(const nlohmann::json &swaps)
     if(!swaps.is_array())
         return;
 
-    for(auto &entry:m_stats)
-    {
-        if(entry.first=="Model Swaps")
-            entry.second->setText(std::to_string(swaps.size()));
-    }
+    setStat("Model Swaps", std::to_string(swaps.size()));
 
     std::vector<std::vector<std::string>> rows;
     for(size_t i=0; i<swaps.size() && i<10; ++i)
@@ -508,7 +500,8 @@ void OverviewPanel::renderModels(const nlohmann::json &models)
 
         gweni::controls::DataTableRow *row=m_models->addRow();
         row->setCellText(0, name);
-        row->setCellText(1, text(model, "variant", "-"));
+        const std::string variant=text(model, "variant");
+        row->setCellText(1, variant.empty()?"-":variant);
         row->setCellText(2, state);
         row->getCell(2)->setTextColor(stateColor(state));
         row->setCellText(3, number(model, "context_size")>0?formatThousands(static_cast<long long>(number(model, "context_size"))):"-");

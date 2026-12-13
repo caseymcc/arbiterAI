@@ -602,3 +602,125 @@ No intentional break remains in source or index. Both matching captures were
 attached Before then After to the task finding. The project-wide build,
 `arbiterai_tests`, connection-header/Overview polish and final independent
 image-review retry remain for the following steps, per one-step-per-run scope.
+
+## Step 4 — first connection and Overview polish
+
+All three tests below were added and built before changing production code.
+The unchanged-production baseline was commit `323b31c`. Each single selector
+ran and failed at its own assertion; these were behavioral failures, with no
+build or collection error. No intentional behavioral break was needed.
+Build and native llvmpipe test commands ran directly in the project container,
+following the mastermind skill's project-specific exemption for builds and CPU
+tests. Persistent artifacts are under `$MM_TASK_DIR=/mm/task`.
+
+```text
+test:        DashboardTest.FirstHeldStatsConnectsFromAMutedConnectingHeader
+break:       none; unchanged DashboardApp constructor called
+             setConnected(false, "connecting...")
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='DashboardTest.FirstHeldStatsConnectsFromAMutedConnectingHeader' --shots /mm/task/shots/step4-before
+failed with: m_app->status(): expected "Connecting...", got "Disconnected: connecting..."
+             status->getTextColor()==palette::muted: expected true, got false
+also failed: DashboardTest.FirstHeldStatsFailureDisconnectsThenRecoversAndRefetchesVersion
+             OverviewTest.MissingAndEmptyVariantsShowADash
+logs:        /mm/task/evidence/step4/connecting-single.log
+```
+
+The test takes its screenshot before releasing any held replies. It then
+releases the original successful stats snapshot and checks connected(), exact
+Connected text, good color and one initial stats request.
+
+```text
+test:        DashboardTest.FirstHeldStatsFailureDisconnectsThenRecoversAndRefetchesVersion
+break:       none; unchanged constructor as above
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='DashboardTest.FirstHeldStatsFailureDisconnectsThenRecoversAndRefetchesVersion' --shots /mm/task/shots/step4-before
+failed with: m_app->status(): expected "Connecting...", got "Disconnected: connecting..."
+             status->getTextColor()==palette::muted: expected true, got false
+also failed: DashboardTest.FirstHeldStatsConnectsFromAMutedConnectingHeader
+             OverviewTest.MissingAndEmptyVariantsShowADash
+logs:        /mm/task/evidence/step4/failure-single.log
+```
+
+The first held stats response is a 503 snapshot with error `server is starting`.
+After delivery the test checks exact Disconnected text, bad color and false
+connected(). A successful poll changes to Connected/good without redundant
+version fetch on the first connection. A later failure/recovery re-fetches the
+version on the following poll and shows v0.1.16 instead of v0.1.15.
+
+```text
+test:        OverviewTest.MissingAndEmptyVariantsShowADash
+break:       none; unchanged renderModels used text(model, "variant", "-")
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='OverviewTest.MissingAndEmptyVariantsShowADash' --shots /mm/task/shots/step4-before
+failed with: rowCells(overview().modelsTable(), 1)[1]: expected "-", got ""
+also failed: DashboardTest.FirstHeldStatsConnectsFromAMutedConnectingHeader
+             DashboardTest.FirstHeldStatsFailureDisconnectsThenRecoversAndRefetchesVersion
+logs:        /mm/task/evidence/step4/variant-single.log
+```
+
+The fixture has one missing variant, one empty variant and one Q4_K_M. The
+missing and nonempty controls pass on the baseline; the empty cell assertion
+fails. The fixed implementation treats missing and empty variants identically.
+
+No existing test was modified in this step. The existing
+`OverviewTest.PerformanceAndMemoryCardsFromStatsHistoryAndSwaps` and table
+assertions remain intact while the duplicated stat-write lookup loops move
+into the private `setStat(name, value)` helper beside `stat()`. Unknown names
+still produce no write; the getter still returns an empty string.
+
+The `also failed` lists above are measured from this unchanged-production
+containing-suite command, not inferred:
+
+```sh
+./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='DashboardTest.*:OverviewTest.*' --shots /mm/task/shots/step4-before
+# Exit 1: 70 tests, 67 passed, precisely the three new tests failed.
+# /mm/task/evidence/step4/baseline-suites.log
+```
+
+### Matched connection and variant captures
+
+Before images were captured before production edits using the new tests on
+the unchanged-production binary. The fixed binary uses the same tests and
+fixtures for After. Both pairs were opened and inspected at the same 1280x800
+viewport; no other input or layout change was observed.
+
+- `/mm/task/shots/step4-before/initial-connection.png` and
+  `/mm/task/shots/step4-after/initial-connection.png`: same first-connection
+  scene, all first replies held, including `/api/stats`. Before has a red
+  Disconnected: connecting... header; After has muted Connecting....
+- `/mm/task/shots/step4-before/overview-variants.png` and
+  `/mm/task/shots/step4-after/overview-variants.png`: same stats fixture with
+  model 0's variant removed, model 1's variant empty and model 2's Q4_K_M.
+  After adds the missing dash for model 1 and preserves the other cells.
+
+Both pairs were attached to task findings Before then After. Independent
+image review was attempted via the installed image-review skill:
+
+```sh
+mm codex-ask 'Review these matched native dashboard fixture screenshots at 1280x800. Images 1/2 are Before/After with all first replies held, including first stats. After must show exactly Connecting... in muted gray at upper right, not red Disconnected: connecting.... Images 3/4 are Before/After of Overview with one missing variant, one empty variant and one Q4_K_M. After must show a dash for both missing/empty variants, preserving Q4_K_M and other layout/values. Look for clipping or unintended changes. Give PASS or FAIL and one thing to fix.' -i /mm/task/shots/step4-before/initial-connection.png -i /mm/task/shots/step4-after/initial-connection.png -i /mm/task/shots/step4-before/overview-variants.png -i /mm/task/shots/step4-after/overview-variants.png
+```
+
+It exited 2 before consultation: `git add -A` failed in `/app`, with
+`Invalid path '/home/caseymcc/.local/share/mastermind-native/worker-local/home/mastermind': No such file or directory`
+and `git status --porcelain=2 failed in submodule arbiterAI_config`.
+This is the same existing issue #1050; the supported-review-route question
+from step 2 remains unanswered (`mm messages` empty this run). No independent
+verdict is claimed. Retry at step 5 final validation; no Git metadata changes
+or review-guard bypass were made.
+
+### Step 4 validation
+
+```sh
+cmake --build build/linux_x64_debug/dashboard/native --target dashboard_tests -j 4
+# Exit 0.
+./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='DashboardTest.*:OverviewTest.*' --shots /mm/task/shots/step4-after
+# Exit 0: all 70 tests from 2 suites passed (92.485 seconds).
+# /mm/task/evidence/step4/green-suites.log
+./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='OverviewTest.MissingAndEmptyVariantsShowADash' --shots /mm/task/shots/step4-after
+# Exit 0; matching variant capture for review while containing suites ran.
+git diff --ignore-submodules --check
+# Exit 0.
+```
+
+No deliberate break was introduced in this step. Production and test diffs
+were inspected before staging, and the staged diff checked before commit.
+The full project build, full dashboard binary and full arbiterai_tests remain
+for step 5, per the one-step-per-run instruction.

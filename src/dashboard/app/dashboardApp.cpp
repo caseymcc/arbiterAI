@@ -150,7 +150,8 @@ DashboardApp::DashboardApp(gweni::controls::Canvas *canvas, DataSource &data, co
     // the first poll below fills the tab the URL opens
     showTab(route.tab);
     tabs->onChanged=[this]() { tabChanged(); };
-    setConnected(false, "connecting...");
+    m_status->setText("Connecting...");
+    m_status->setTextColor(palette::muted);
 
     m_pollTimer=canvas->every(PollSeconds, [this]() { poll(); }, m_root);
     poll();

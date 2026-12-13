@@ -1,6 +1,29 @@
 #include "dashboardTest.h"
+#include "panels/widgets.h"
 
 #include <filesystem>
+
+namespace palette=arbiterAI::dashboard::palette;
+
+namespace
+{
+
+gweni::controls::Label *findLabel(gweni::controls::Base *parent, const std::string &text)
+{
+    if(auto *label=gweni::gweni_cast<gweni::controls::Label>(parent))
+    {
+        if(label->getText()==text)
+            return label;
+    }
+    for(gweni::controls::Base *child:parent->getChildren())
+    {
+        if(gweni::controls::Label *label=findLabel(child, text))
+            return label;
+    }
+    return nullptr;
+}
+
+}//namespace
 
 using arbiterAI::dashboard::Route;
 using arbiterAI::dashboard::Tab;
@@ -43,6 +66,68 @@ TEST_F(DashboardTest, ShowsStatsFromTheServer)
     EXPECT_EQ(m_app->overview().stat("Prompt Speed"), "812.5 t/s");
     EXPECT_EQ(m_app->overview().stat("Generation Speed"), "41.8 t/s");
     EXPECT_EQ(m_app->overview().stat("Active Requests"), "2");
+}
+
+TEST_F(DashboardTest, FirstHeldStatsConnectsFromAMutedConnectingHeader)
+{
+    m_data.hold(true);
+    start();
+    shot("initial-connection");
+    EXPECT_FALSE(m_app->connected());
+    EXPECT_EQ(m_app->status(), "Connecting...");
+    gweni::controls::Label *status=findLabel(m_headless->canvas(), m_app->status());
+    ASSERT_NE(status, nullptr);
+    EXPECT_TRUE(status->getTextColor()==palette::muted);
+
+    m_data.hold(false);
+    while(m_data.heldCount())
+        m_data.answerHeld(0);
+    EXPECT_TRUE(m_app->connected());
+    EXPECT_EQ(m_app->status(), "Connected");
+    EXPECT_TRUE(status->getTextColor()==palette::good);
+    EXPECT_EQ(m_data.count("/api/stats"), 1u);
+}
+
+TEST_F(DashboardTest, FirstHeldStatsFailureDisconnectsThenRecoversAndRefetchesVersion)
+{
+    m_data.setFailure("/api/stats", 503, "server is starting");
+    m_data.hold(true);
+    start();
+    EXPECT_FALSE(m_app->connected());
+    EXPECT_EQ(m_app->status(), "Connecting...");
+    gweni::controls::Label *status=findLabel(m_headless->canvas(), m_app->status());
+    ASSERT_NE(status, nullptr);
+    EXPECT_TRUE(status->getTextColor()==palette::muted);
+
+    m_data.hold(false);
+    while(m_data.heldCount())
+        m_data.answerHeld(0);
+    EXPECT_FALSE(m_app->connected());
+    EXPECT_EQ(m_app->status(), "Disconnected: server is starting");
+    EXPECT_TRUE(status->getTextColor()==palette::bad);
+
+    m_data.setJson("/api/stats", loadFixture("stats.json"));
+    frames(125);
+    EXPECT_TRUE(m_app->connected());
+    EXPECT_EQ(m_app->status(), "Connected");
+    EXPECT_TRUE(status->getTextColor()==palette::good);
+    EXPECT_EQ(m_data.count("/api/version"), 1u);
+
+    m_data.setFailure("/api/stats", 503, "server is restarting");
+    frames(120);
+    EXPECT_FALSE(m_app->connected());
+    EXPECT_EQ(m_app->status(), "Disconnected: server is restarting");
+    EXPECT_TRUE(status->getTextColor()==palette::bad);
+    nlohmann::json version=loadFixture("version.json");
+    version["version"]="0.1.16";
+    m_data.setJson("/api/version", version);
+    m_data.setJson("/api/stats", loadFixture("stats.json"));
+    frames(120);
+    EXPECT_TRUE(m_app->connected());
+    EXPECT_TRUE(status->getTextColor()==palette::good);
+    frames(120);
+    EXPECT_EQ(m_data.count("/api/version"), 2u);
+    EXPECT_EQ(m_app->version(), "v0.1.16   llama.cpp b9204");
 }
 
 TEST_F(DashboardTest, PollsEveryTwoSeconds)
