@@ -1998,6 +1998,53 @@ TEST(LlamaLoadLogParsing, BufferSizesAndGraphSplitsAreFound)
     EXPECT_EQ(gpu.computeBufferMb, 313);
     EXPECT_EQ(gpu.totalMb, 604+448+313);
     EXPECT_EQ(entry.graphSplits, 2);
+    EXPECT_EQ(entry.deviceAllocations.count("Vulkan_Host"), 0u);
+}
+
+TEST(LlamaLoadLogParsing, RepeatedModelBuffersAddUpPerDevice)
+{
+    // Constructed from load_ok.log's model records: duplicate the Vulkan0
+    // record and rename the host record to CPU to exercise a real CPU backend.
+    // This is focused parser input, not a captured split-model load.
+    const std::string log=
+        "load_tensors:      Vulkan0 model buffer size =   604.15 MiB\n"
+        "load_tensors:          CPU model buffer size =   157.65 MiB\n"
+        "load_tensors:      Vulkan0 model buffer size =   604.15 MiB\n";
+    LoadedModel entry;
+    ModelRuntime::instance().parseDeviceAllocations(entry, log);
+
+    ASSERT_EQ(entry.deviceAllocations.count("Vulkan0"), 1u);
+    ASSERT_EQ(entry.deviceAllocations.count("CPU"), 1u);
+    EXPECT_EQ(entry.deviceAllocations.size(), 2u);
+    const DeviceAllocation &gpu=entry.deviceAllocations.at("Vulkan0");
+    EXPECT_EQ(gpu.deviceName, "Vulkan0");
+    EXPECT_EQ(gpu.modelBufferMb, 1208);
+    EXPECT_EQ(gpu.totalMb, 1208);
+    const DeviceAllocation &cpu=entry.deviceAllocations.at("CPU");
+    EXPECT_EQ(cpu.deviceName, "CPU");
+    EXPECT_EQ(cpu.modelBufferMb, 158);
+    EXPECT_EQ(cpu.totalMb, 158);
+    EXPECT_EQ(entry.cpuMappedBufferMb, 0);
+}
+
+TEST(LlamaLoadLogParsing, RepeatedMappedModelBuffersStayOutsideDeviceTotals)
+{
+    // Constructed from load_ok.log's two model records, with the host record
+    // renamed CPU_Mapped and repeated. Per-record rounding is intentional.
+    const std::string log=
+        "load_tensors:   CPU_Mapped model buffer size =   157.65 MiB\n"
+        "load_tensors:      Vulkan0 model buffer size =   604.15 MiB\n"
+        "load_tensors:   CPU_Mapped model buffer size =   157.65 MiB\n";
+    LoadedModel entry;
+    ModelRuntime::instance().parseDeviceAllocations(entry, log);
+
+    EXPECT_EQ(entry.cpuMappedBufferMb, 316);
+    EXPECT_EQ(entry.deviceAllocations.count("CPU_Mapped"), 0u);
+    ASSERT_EQ(entry.deviceAllocations.count("Vulkan0"), 1u);
+    EXPECT_EQ(entry.deviceAllocations.size(), 1u);
+    const DeviceAllocation &gpu=entry.deviceAllocations.at("Vulkan0");
+    EXPECT_EQ(gpu.modelBufferMb, 604);
+    EXPECT_EQ(gpu.totalMb, 604);
 }
 
 TEST_F(ModelRuntimeTest, ProjectorDownloadsWithTheVariantAndItsProgressCoversIt)
