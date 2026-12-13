@@ -6,6 +6,7 @@
 #include <spdlog/spdlog.h>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 
 namespace arbiterAI
 {
@@ -147,11 +148,13 @@ std::string StableDiffusion::resolveModelPath(const ModelInfo &model)
     return resolveDownloadableModelFile(model);
 }
 
-sd_ctx_t *StableDiffusion::acquireContext(const std::string &modelPath, const std::string &modelName)
+sd_ctx_t *StableDiffusion::acquireContext(const std::string &modelPath, const std::string &vaePath,
+    const std::string &modelName)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    auto it=m_contexts.find(modelPath);
+    const ContextKey key{modelPath, vaePath};
+    auto it=m_contexts.find(key);
     if(it!=m_contexts.end())
         return it->second;
 
@@ -160,6 +163,7 @@ sd_ctx_t *StableDiffusion::acquireContext(const std::string &modelPath, const st
     sd_ctx_t *ctx=nullptr;
     if(!params
         || sd_opt_set_string(params, "model_path", modelPath.c_str())!=SD_STATUS_OK
+        || (!vaePath.empty() && sd_opt_set_string(params, "vae_path", vaePath.c_str())!=SD_STATUS_OK)
         || sd_ctx_create(params, &ctx)!=SD_STATUS_OK)
     {
         spdlog::warn("StableDiffusion provider: failed to create a context for '{}': {}", modelPath, sd_get_last_error());
@@ -168,8 +172,8 @@ sd_ctx_t *StableDiffusion::acquireContext(const std::string &modelPath, const st
     }
     sd_opt_free(params);
 
-    m_contexts.emplace(modelPath, ctx);
-    m_contextModelNames.emplace(modelPath, modelName);
+    m_contexts.emplace(key, ctx);
+    m_contextModelNames.emplace(key, modelName);
     notifyModelLoaded(modelName);
     return ctx;
 }
@@ -191,6 +195,18 @@ ErrorCode StableDiffusion::generateImage(const ImageGenerationRequest &request,
     int height=haveOpts ? model.sdOptions.value("height", 512) : 512;
     int defaultSteps=haveOpts ? model.sdOptions.value("steps", 0) : 0;
     std::string sampler=haveOpts ? model.sdOptions.value("sampler", std::string{}) : std::string{};
+    std::filesystem::path vaePath=haveOpts ? model.sdOptions.value("vae_path", std::string{}) : std::string{};
+    if(!vaePath.empty())
+    {
+        if(vaePath.is_relative())
+            vaePath=std::filesystem::path(modelPath).parent_path()/vaePath;
+        std::error_code error;
+        if(!std::filesystem::exists(vaePath, error))
+        {
+            spdlog::warn("StableDiffusion provider: VAE file not found: '{}'", vaePath.string());
+            return ErrorCode::ModelLoadError;
+        }
+    }
 
     // Parse "WIDTHxHEIGHT" if provided (OpenAI-style "size") — overrides the default.
     if(request.size.has_value())
@@ -203,7 +219,7 @@ ErrorCode StableDiffusion::generateImage(const ImageGenerationRequest &request,
         }
     }
 
-    sd_ctx_t *ctx=acquireContext(modelPath, model.model);
+    sd_ctx_t *ctx=acquireContext(modelPath, vaePath.string(), model.model);
     if(!ctx)
         return ErrorCode::ModelLoadError;
 

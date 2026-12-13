@@ -9,6 +9,8 @@
 
 #include "arbiterAI/providers/stableDiffusion.h"
 #include "arbiterAI/modelManager.h"
+#include "arbiterAI/storageManager.h"
+#include "configTestSupport.h"
 
 #include <gtest/gtest.h>
 #include <spdlog/sinks/ringbuffer_sink.h>
@@ -18,6 +20,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -217,6 +220,122 @@ TEST_F(StableDiffusionProviderTest, SamplerChangesImage)
     EXPECT_TRUE(images[1]==images[2]) << "fixed-seed euler_a runs produced different pixels";
     EXPECT_TRUE(images[3]==images[4]) << "absent and empty sampler produced different pixels";
     EXPECT_TRUE(images[3]==images[5]) << "absent and auto sampler produced different pixels";
+}
+
+TEST_F(StableDiffusionProviderTest, MissingVaePathReported)
+{
+    const std::filesystem::path root=test::configTestRoot();
+    const std::filesystem::path weightsDir=root/"resolved-weights";
+    std::filesystem::create_directory(weightsDir);
+    ASSERT_NE(std::filesystem::current_path(), weightsDir);
+    model.filePath=(root/"raw-config"/"nonexistent.gguf").string();
+
+    // A cached primary download wins over the nonexistent raw file_path.
+    struct ModelsDirRestore {
+        std::filesystem::path previous=StorageManager::instance().getModelsDir();
+        ~ModelsDirRestore()
+        {
+            if(previous.empty())
+                StorageManager::reset();
+            else
+                StorageManager::instance().initialize(previous);
+        }
+    } restore;
+    StorageManager::instance().initialize(weightsDir);
+    const std::filesystem::path weights=weightsDir/"cached.gguf";
+    std::ofstream(weights)<<"not real weights";
+    ASSERT_TRUE(std::filesystem::exists(weights));
+    ModelVariant variant;
+    variant.download.url="https://invalid.example/never-downloaded.gguf";
+    variant.download.filename=weights.filename().string();
+    model.variants.push_back(variant);
+
+    ImageGenerationRequest req;
+    req.model=model.model;
+    req.prompt="a red cube";
+    req.size="256x256";
+    req.steps=4;
+    req.seed=42;
+    const std::filesystem::path absolute=root/"missing-absolute.safetensors";
+    for(const std::string &configured:{absolute.string(), std::string("missing-relative.safetensors")})
+    {
+        SCOPED_TRACE(configured);
+        const std::filesystem::path expected=std::filesystem::path(configured).is_absolute()
+            ? std::filesystem::path(configured) : weightsDir/configured;
+        model.sdOptions={{"vae_path", configured}};
+        LogCapture log;
+        ImageGenerationResponse resp;
+        EXPECT_EQ(provider.generateImage(req, model, resp), ErrorCode::ModelLoadError);
+        EXPECT_NE(log.text().find("StableDiffusion provider: VAE file not found: '"+expected.string()+"'"),
+            std::string::npos) << log.text();
+        EXPECT_EQ(log.text().find("loaded model"), std::string::npos) << log.text();
+        EXPECT_TRUE(resp.images.empty());
+    }
+}
+
+TEST_F(StableDiffusionProviderTest, VaePathReachesContext)
+{
+    if(!model.filePath.has_value() || !std::filesystem::exists(model.filePath.value()))
+        GTEST_SKIP() << "SD_MODEL_PATH not set or file missing";
+
+    const std::filesystem::path invalidVae=test::configTestRoot()/"invalid-vae.safetensors";
+    {
+        std::ofstream file(invalidVae, std::ios::binary);
+        // Valid empty safetensors header, with none of the required VAE tensors.
+        const char header[]={2, 0, 0, 0, 0, 0, 0, 0, '{', '}'};
+        file.write(header, sizeof(header));
+        ASSERT_TRUE(file.good());
+    }
+    ASSERT_TRUE(std::filesystem::exists(invalidVae));
+    ASSERT_EQ(std::filesystem::file_size(invalidVae), 10u);
+
+    ModelManager &manager=ModelManager::instance();
+    const std::string nameA="sd-vae-test-a", nameB="sd-vae-test-b";
+    struct InjectedModelsCleanup {
+        ~InjectedModelsCleanup()
+        {
+            ModelManager::instance().removeModel("sd-vae-test-a");
+            ModelManager::instance().removeModel("sd-vae-test-b");
+        }
+    } cleanup;
+    nlohmann::json config={{"model", nameA}, {"provider", "stable-diffusion"},
+        {"mode", "image"}, {"file_path", model.filePath.value()}};
+    std::string error;
+    ASSERT_TRUE(manager.addModelFromJson(config, error)) << error;
+    std::optional<ModelInfo> modelA=manager.getModelInfo(nameA);
+    ASSERT_TRUE(modelA.has_value());
+
+    ImageGenerationRequest req;
+    req.model=nameA;
+    req.prompt="a red cube on a white background";
+    req.size="256x256";
+    req.steps=1;
+    req.seed=42;
+    ImageGenerationResponse bundled;
+    ASSERT_EQ(provider.generateImage(req, modelA.value(), bundled), ErrorCode::Success);
+    ASSERT_EQ(bundled.images.size(), 1u);
+
+    config["model"]=nameB;
+    config["sd_options"]={{"vae_path", invalidVae.string()}};
+    ASSERT_TRUE(manager.addModelFromJson(config, error)) << error;
+    std::optional<ModelInfo> modelB=manager.getModelInfo(nameB);
+    ASSERT_TRUE(modelB.has_value());
+    req.model=nameB;
+    ImageGenerationResponse external;
+    EXPECT_EQ(provider.generateImage(req, modelB.value(), external), ErrorCode::ModelLoadError)
+        << "existing invalid VAE must reach upstream loading, not the bundled context";
+    EXPECT_TRUE(external.images.empty());
+
+    config["model"]=nameA;
+    ASSERT_TRUE(manager.updateModelFromJson(config, error)) << error;
+    modelA=manager.getModelInfo(nameA);
+    ASSERT_TRUE(modelA.has_value());
+    ASSERT_EQ(modelA->sdOptions.value("vae_path", ""), invalidVae.string());
+    req.model=nameA;
+    ImageGenerationResponse updated;
+    EXPECT_EQ(provider.generateImage(req, modelA.value(), updated), ErrorCode::ModelLoadError)
+        << "live VAE update must affect the next request on the same provider";
+    EXPECT_TRUE(updated.images.empty());
 }
 
 // End-to-end generation with a real model.
