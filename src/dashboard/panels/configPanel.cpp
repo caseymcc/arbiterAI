@@ -35,10 +35,55 @@ std::string modelLabel(const std::string &model, const std::string &variant)
     return variant.empty()?model:model+" ("+variant+")";
 }
 
+std::string tokenLabel(int contextSize)
+{
+    return contextSize<1024?std::to_string(contextSize):formatFixed(contextSize/1024.0, 0)+"K";
+}
+
 std::string contextLabel(int contextSize)
 {
-    return contextSize<=0?"Auto":formatFixed(contextSize/1024.0, 0)+"K";
+    return contextSize<=0?"Auto":tokenLabel(contextSize);
 }
+
+// Context presets are Auto, whole 1K steps, and the supported maximum.
+// Gweni's uniform notches and one-unit keyboard steps cannot express that
+// last, possibly partial step.
+class ContextSlider: public gweni::controls::HorizontalSlider {
+    GWENI_CONTROL_INLINE(ContextSlider, gweni::controls::HorizontalSlider) {}
+
+public:
+    bool onKeyRight(bool down) override { return step(down, true); }
+    bool onKeyUp(bool down) override { return step(down, true); }
+    bool onKeyLeft(bool down) override { return step(down, false); }
+    bool onKeyDown(bool down) override { return step(down, false); }
+
+protected:
+    void setValueInternal(float value) override
+    {
+        const float maximum=getMax();
+        const float tokens=std::clamp(value, 0.0f, 1.0f)*maximum;
+        const float lower=std::floor(tokens/1024.0f)*1024.0f;
+        const float upper=std::min(lower+1024.0f, maximum);
+        const float selected=tokens-lower<upper-tokens?lower:upper;
+        // The base updates the thumb and sends the normal onValueChanged event.
+        const bool clamp=m_clampToNotches;
+        m_clampToNotches=false;
+        gweni::controls::HorizontalSlider::setValueInternal(selected/maximum);
+        m_clampToNotches=clamp;
+    }
+
+private:
+    bool step(bool down, bool forward)
+    {
+        if(down)
+        {
+            const int current=static_cast<int>(std::lround(getFloatValue()));
+            const int next=forward?(current/1024+1)*1024:std::max(0, (current-1)/1024)*1024;
+            setFloatValue(std::min(static_cast<float>(next), getMax()), true);
+        }
+        return true;
+    }
+};
 
 /// a label docked at the top of \p parent, \p height units
 gweni::controls::Label *addLine(gweni::controls::Base *parent, const std::string &text, int height,
@@ -304,11 +349,15 @@ ContextFit contextFit(const nlohmann::json &option, double vramMb)
     fit.known=true;
     const double baseMemory=number(option, "base_memory_mb");
     const double baseContext=number(option, "base_context_size");
-    // whole 1K steps, as the slider moves
+    const int maximum=static_cast<int>(number(option, "max_context_size"));
     auto atMemory=[&](double memory)
     {
         const double context=baseContext+(memory-baseMemory)/perThousand*1024.0;
-        return context<=0?0:static_cast<int>(std::floor(context/1024.0))*1024;
+        if(context<=0)
+            return 0;
+        if(maximum>0 && context>=maximum)
+            return maximum;
+        return context<1024?static_cast<int>(std::floor(context)):static_cast<int>(std::floor(context/1024.0))*1024;
     };
     fit.likely=atMemory(0.85*vramMb);
     fit.tight=atMemory(vramMb);
@@ -981,7 +1030,7 @@ int ConfigPanel::limitContext(size_t index)
         const ContextFit fit=contextFit(*option, devicesVram(entry));
         if(fit.tight>0 && fit.tight<maxContext)
         {
-            maxContext=std::max(fit.tight, 1024);
+            maxContext=std::min(maxContext, std::max(fit.tight, 1024));
             if(entry.contextSize>maxContext)
                 entry.contextSize=maxContext;
         }
@@ -998,7 +1047,7 @@ void ConfigPanel::setSliderRange(size_t index)
     // a new range moves the value, which is not an edit
     m_settingSlider=true;
     view.context->setRange(0.0f, static_cast<float>(view.maxContext));
-    view.context->setNotchCount(view.maxContext/1024);
+    view.context->setNotchCount(std::max(1, (view.maxContext+1023)/1024));
     view.context->setClampToNotches(true);
     view.context->setFloatValue(static_cast<float>(std::min(m_models[index].contextSize, view.maxContext)), false);
     m_settingSlider=false;
@@ -1028,7 +1077,7 @@ void ConfigPanel::renderEntryContext(size_t index)
     }
     else if(fit.tight>0)
     {
-        view.fit->setText("Fits comfortably up to "+contextLabel(fit.likely)+", tight up to "+contextLabel(fit.tight)
+        view.fit->setText("Fits comfortably up to "+tokenLabel(fit.likely)+", tight up to "+tokenLabel(fit.tight)
             +" on "+formatMb(vram)+" of VRAM");
         view.fit->setTextColor(entry.contextSize<=fit.likely?palette::good:(entry.contextSize<=fit.tight?palette::warn:palette::bad));
     }
@@ -1108,16 +1157,15 @@ void ConfigPanel::renderModels()
         });
 
         view.contextLabel=addLine(view.box, "", LabelHeight);
-        view.context=view.box->newChild<gweni::controls::HorizontalSlider>();
+        view.context=view.box->newChild<ContextSlider>();
         view.context->setDock(gweni::DockPosition::Top);
         view.context->setHeight(RowHeight);
         view.context->onValueChanged.addCallback(view.context, [this, i](gweni::event::Handler &, gweni::event::Info)
         {
             if(m_settingSlider)
                 return;
-            // a max that is not whole 1K steps: the last notch rounds past it
             const float value=m_entries[i].context->getFloatValue();
-            setContextSize(i, std::min(static_cast<int>(std::lround(value/1024.0f))*1024, m_entries[i].maxContext));
+            setContextSize(i, std::min(static_cast<int>(std::lround(value)), m_entries[i].maxContext));
         });
         view.fit=addLine(view.box, "", LabelHeight);
         height+=LabelHeight+RowHeight+LabelHeight;

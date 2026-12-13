@@ -332,3 +332,273 @@ the existing version, log, update and restart tests.
 
 The project-wide `./build.sh` and `arbiterai_tests` validation remain step 5,
 as specified by the one-step-per-run task plan.
+
+## Step 3: small context controls and keyboard input
+
+Production baseline: `f9b48bd`, with only tests changed first. No framework,
+port pin, REST transport or API changes. Native tests use the existing 1280x800
+surfaceless EGL/llvmpipe harness; the installed mastermind skill exempts
+project builds and these CPU tests from hardware locks. `MM_TASK_DIR=/mm/task`.
+
+Each command below was run separately, before editing production code, and
+exited 1 with assertion failures (no build/collection failure). Raw stdout is
+`/mm/task/evidence/step3/red-N.log`, where N is the listed index. The command
+for the containing suites was also run against that same unchanged behavior:
+
+```sh
+cmake --build build/linux_x64_debug/dashboard/native --target dashboard_tests -j 4
+./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='ConfigTest.*:SmallMaxima/*:AllMaxima/*' --shots /mm/task/shots/step3-before
+```
+
+It ran 55 tests from 3 suites: 43 passed, precisely the 12 selectors below
+failed. Thus, for each single-selector run, `also failed` in the containing
+suites is the other 11 listed selectors, with no other failures. Full log:
+`/mm/task/evidence/step3/red-suite.log`. These are original-behavior
+falsifications, not deliberate breaks.
+
+### Original failure 0
+
+```text
+test:        ConfigTest.ContextNoteShowsTheFitOnTheChosenDevices
+baseline:    f9b48bd src/dashboard/panels/configPanel.cpp, with the test added/updated first
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='ConfigTest.ContextNoteShowsTheFitOnTheChosenDevices' --shots /mm/task/shots/step3-before
+failed with: fit->getText(): expected "Fits comfortably up to 128K, tight up to 128K on 120.0 GB of VRAM", got "Fits comfortably up to 308K, tight up to 452K on 120.0 GB of VRAM".
+also failed: the other 11 selectors in this section (measured 55-test containing-suite run); no others
+log:         /mm/task/evidence/step3/red-0.log
+```
+
+### Original failure 1
+
+```text
+test:        ConfigTest.SmallSupportedLimitsStayBelowTheDeviceFitFloor
+baseline:    f9b48bd src/dashboard/panels/configPanel.cpp, with the test added/updated first
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='ConfigTest.SmallSupportedLimitsStayBelowTheDeviceFitFloor' --shots /mm/task/shots/step3-before
+failed with: contextFit(options["options"][0], 122880).tight: expected 256, got 0; slider finiteness: expected true, got false.
+also failed: the other 11 selectors in this section (measured 55-test containing-suite run); no others
+log:         /mm/task/evidence/step3/red-1.log
+```
+
+### Original failure 2
+
+```text
+test:        SmallMaxima/SmallContextTest.SmallContextsOfferOnlyAutoAndTheSupportedMaximum/0
+baseline:    f9b48bd src/dashboard/panels/configPanel.cpp, with the test added/updated first
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='SmallMaxima/SmallContextTest.SmallContextsOfferOnlyAutoAndTheSupportedMaximum/0' --shots /mm/task/shots/step3-before
+failed with: std::isfinite(entry.context->getFloatValue()): expected true, got false; maximum callback and saved PUT context_size: expected 1, got 0. Initial context label: expected "Context Size  1", got "Context Size  0K".
+also failed: the other 11 selectors in this section (measured 55-test containing-suite run); no others
+log:         /mm/task/evidence/step3/red-2.log
+```
+
+### Original failure 3
+
+```text
+test:        SmallMaxima/SmallContextTest.SmallContextsOfferOnlyAutoAndTheSupportedMaximum/1
+baseline:    f9b48bd src/dashboard/panels/configPanel.cpp, with the test added/updated first
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='SmallMaxima/SmallContextTest.SmallContextsOfferOnlyAutoAndTheSupportedMaximum/1' --shots /mm/task/shots/step3-before
+failed with: std::isfinite(entry.context->getFloatValue()): expected true, got false; maximum callback and saved PUT context_size: expected 511, got 0. Initial context label: expected "Context Size  511", got "Context Size  0K".
+also failed: the other 11 selectors in this section (measured 55-test containing-suite run); no others
+log:         /mm/task/evidence/step3/red-3.log
+```
+
+### Original failure 4
+
+```text
+test:        SmallMaxima/SmallContextTest.SmallContextsOfferOnlyAutoAndTheSupportedMaximum/2
+baseline:    f9b48bd src/dashboard/panels/configPanel.cpp, with the test added/updated first
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='SmallMaxima/SmallContextTest.SmallContextsOfferOnlyAutoAndTheSupportedMaximum/2' --shots /mm/task/shots/step3-before
+failed with: std::isfinite(entry.context->getFloatValue()): expected true, got false; maximum callback and saved PUT context_size: expected 512, got 0. Initial context label: expected "Context Size  512", got "Context Size  0K".
+also failed: the other 11 selectors in this section (measured 55-test containing-suite run); no others
+log:         /mm/task/evidence/step3/red-4.log
+```
+
+### Original failure 5
+
+```text
+test:        SmallMaxima/SmallContextTest.SmallContextsOfferOnlyAutoAndTheSupportedMaximum/3
+baseline:    f9b48bd src/dashboard/panels/configPanel.cpp, with the test added/updated first
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='SmallMaxima/SmallContextTest.SmallContextsOfferOnlyAutoAndTheSupportedMaximum/3' --shots /mm/task/shots/step3-before
+failed with: std::isfinite(entry.context->getFloatValue()): expected true, got false; maximum callback and saved PUT context_size: expected 1023, got 0. Initial context label: expected "Context Size  1023", got "Context Size  1K".
+also failed: the other 11 selectors in this section (measured 55-test containing-suite run); no others
+log:         /mm/task/evidence/step3/red-5.log
+```
+
+### Original failure 6
+
+```text
+test:        AllMaxima/ContextKeyboardTest.ArrowKeysSelectContextsInBothDirectionsAndSaveThem/0
+baseline:    f9b48bd src/dashboard/panels/configPanel.cpp, with the test added/updated first
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='AllMaxima/ContextKeyboardTest.ArrowKeysSelectContextsInBothDirectionsAndSaveThem/0' --shots /mm/task/shots/step3-before
+failed with: After real Headless::key("right"), model contextSize and saved PUT context_size: expected 1, got 0. Slider finiteness: expected true, got false; actual value -nan.
+also failed: the other 11 selectors in this section (measured 55-test containing-suite run); no others
+log:         /mm/task/evidence/step3/red-6.log
+```
+
+### Original failure 7
+
+```text
+test:        AllMaxima/ContextKeyboardTest.ArrowKeysSelectContextsInBothDirectionsAndSaveThem/1
+baseline:    f9b48bd src/dashboard/panels/configPanel.cpp, with the test added/updated first
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='AllMaxima/ContextKeyboardTest.ArrowKeysSelectContextsInBothDirectionsAndSaveThem/1' --shots /mm/task/shots/step3-before
+failed with: After real Headless::key("right"), model contextSize and saved PUT context_size: expected 511, got 0. Slider finiteness: expected true, got false; actual value -nan.
+also failed: the other 11 selectors in this section (measured 55-test containing-suite run); no others
+log:         /mm/task/evidence/step3/red-7.log
+```
+
+### Original failure 8
+
+```text
+test:        AllMaxima/ContextKeyboardTest.ArrowKeysSelectContextsInBothDirectionsAndSaveThem/2
+baseline:    f9b48bd src/dashboard/panels/configPanel.cpp, with the test added/updated first
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='AllMaxima/ContextKeyboardTest.ArrowKeysSelectContextsInBothDirectionsAndSaveThem/2' --shots /mm/task/shots/step3-before
+failed with: After real Headless::key("right"), model contextSize and saved PUT context_size: expected 512, got 0. Slider finiteness: expected true, got false; actual value -nan.
+also failed: the other 11 selectors in this section (measured 55-test containing-suite run); no others
+log:         /mm/task/evidence/step3/red-8.log
+```
+
+### Original failure 9
+
+```text
+test:        AllMaxima/ContextKeyboardTest.ArrowKeysSelectContextsInBothDirectionsAndSaveThem/3
+baseline:    f9b48bd src/dashboard/panels/configPanel.cpp, with the test added/updated first
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='AllMaxima/ContextKeyboardTest.ArrowKeysSelectContextsInBothDirectionsAndSaveThem/3' --shots /mm/task/shots/step3-before
+failed with: After real Headless::key("right"), model contextSize and saved PUT context_size: expected 1023, got 0. Slider finiteness: expected true, got false; actual value -nan.
+also failed: the other 11 selectors in this section (measured 55-test containing-suite run); no others
+log:         /mm/task/evidence/step3/red-9.log
+```
+
+### Original failure 10
+
+```text
+test:        AllMaxima/ContextKeyboardTest.ArrowKeysSelectContextsInBothDirectionsAndSaveThem/4
+baseline:    f9b48bd src/dashboard/panels/configPanel.cpp, with the test added/updated first
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='AllMaxima/ContextKeyboardTest.ArrowKeysSelectContextsInBothDirectionsAndSaveThem/4' --shots /mm/task/shots/step3-before
+failed with: After real Headless::key("right"), model contextSize and saved PUT context_size: expected 1024, got 0. Slider value: expected 1024, got 0.
+also failed: the other 11 selectors in this section (measured 55-test containing-suite run); no others
+log:         /mm/task/evidence/step3/red-10.log
+```
+
+### Original failure 11
+
+```text
+test:        AllMaxima/ContextKeyboardTest.ArrowKeysSelectContextsInBothDirectionsAndSaveThem/5
+baseline:    f9b48bd src/dashboard/panels/configPanel.cpp, with the test added/updated first
+command:     ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='AllMaxima/ContextKeyboardTest.ArrowKeysSelectContextsInBothDirectionsAndSaveThem/5' --shots /mm/task/shots/step3-before
+failed with: After real Headless::key("right"), model contextSize and saved PUT context_size: expected 1024, got 0. Slider value: expected 1024, got 0.
+also failed: the other 11 selectors in this section (measured 55-test containing-suite run); no others
+log:         /mm/task/evidence/step3/red-11.log
+```
+
+The small-control tests call the real slider's setFloatValue(..., true),
+exercising its value-change callback at 0, 25%, 75% and 100% of the track.
+They check that only Auto or the exact maximum is selected, labels and both
+fit limits use raw counts, and both maximum and Auto reach the actual
+PUT /api/server/config request body by clicking Save & Load.
+The keyboard cases focus the slider and dispatch Headless::key through
+gweni's real GLFW input/control path; no direct value assignment substitutes
+for a key. Left/down bounds, right/up bounds, all four directions, normal
+1K steps, the short final step, and saved request bodies are checked.
+
+### Additional low-memory text regression, written before its fix
+
+After the initial fixes passed those 55 tests, a zero-capacity likely-fit
+label still said Auto. Added the text assertion to
+`ConfigTest.SmallSupportedLimitsStayBelowTheDeviceFitFloor` before changing
+formatting; ran that selector alone and the same containing-suite filter.
+Both exited 1; the only failing test was that selector. Exact assertion:
+
+```text
+command: ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='ConfigTest.SmallSupportedLimitsStayBelowTheDeviceFitFloor' --shots /mm/task/shots/step3-after
+failed with: fit->getText(): expected "Fits comfortably up to 0, tight up to 256 on 120.0 GB of VRAM", got "Fits comfortably up to Auto, tight up to 256 on 120.0 GB of VRAM"
+also failed: none (55-test containing-suite run measured)
+logs: /mm/task/evidence/step3/zero-fit-{red,suite-red}.log
+```
+
+The fix separates token-capacity formatting from selected-context formatting:
+0 in the selected context remains Auto, while a fit capacity of 0 is numeric.
+
+### Independent narrow guard checks after the first fixes
+
+Both breaks below were made separately from the fixed source. Before starting,
+its exact bytes were saved to `/mm/task/evidence/step3/configPanel.pre-break.cpp`.
+Each break was built, run alone, then run with the containing-suite filter
+`ConfigTest.*:SmallMaxima/*:AllMaxima/*` (55 tests). The saved bytes were restored
+in `finally`, `cmp` verified equality, and the restored source was rebuilt.
+Neither break remains. To replay, copy the fixed file before editing and restore
+that copy after each run; do not discard unfinished work with git checkout.
+
+```text
+test:        SmallMaxima/SmallContextTest.SmallContextsOfferOnlyAutoAndTheSupportedMaximum/0
+break:       src/dashboard/panels/configPanel.cpp:1168
+             setContextSize(i, std::min(static_cast<int>(std::lround(value)), m_entries[i].maxContext));
+             -> setContextSize(i, std::min(static_cast<int>(std::lround(value/1024.0f))*1024, m_entries[i].maxContext));
+command:     cmake --build build/linux_x64_debug/dashboard/native --target dashboard_tests -j 4
+             ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='SmallMaxima/SmallContextTest.SmallContextsOfferOnlyAutoAndTheSupportedMaximum/0' --shots /mm/task/shots/step3-after
+failed with: models()[0].contextSize and PUT body's context_size: expected 1, got 0 (slider remains finite and holds 1)
+also failed: SmallMaxima/SmallContextTest.SmallContextsOfferOnlyAutoAndTheSupportedMaximum/1
+             AllMaxima/ContextKeyboardTest.ArrowKeysSelectContextsInBothDirectionsAndSaveThem/0
+             AllMaxima/ContextKeyboardTest.ArrowKeysSelectContextsInBothDirectionsAndSaveThem/1
+             No others: 51 passed, 4 failed in the containing-suite run.
+logs:        /mm/task/evidence/step3/rounding-{single,suite}.log
+```
+
+This specifically proves that simply fixing the zero notch count is insufficient:
+the existing rounding still loses contexts below 512 in both pointer/control
+callbacks and keyboard callbacks, including the actual saved request.
+
+```text
+test:        ConfigTest.SmallSupportedLimitsStayBelowTheDeviceFitFloor
+break:       src/dashboard/panels/configPanel.cpp:1033
+             maxContext=std::min(maxContext, std::max(fit.tight, 1024));
+             -> maxContext=std::max(fit.tight, 1024);
+command:     cmake --build build/linux_x64_debug/dashboard/native --target dashboard_tests -j 4
+             ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter='ConfigTest.SmallSupportedLimitsStayBelowTheDeviceFitFloor' --shots /mm/task/shots/step3-after
+failed with: entries()[0].maxContext and slider->getMax(): expected 512, got 1024
+also failed: none (54 passed, only this test failed in the containing-suite run)
+logs:        /mm/task/evidence/step3/floor-{single,suite}.log
+```
+
+### Matched small-context fixture captures
+
+Captured the Before from unchanged production before editing it, using
+`SmallMaxima/SmallContextTest.SmallContextsOfferOnlyAutoAndTheSupportedMaximum/2`.
+The same test captures After. Both are 1280x800, saved context 512, injected
+supported maximum 512, the same fixture hardware/options/runtime catalog,
+one startup model, and the initial Config scroll position. No held responses
+are needed for this view. Both were opened and inspected.
+
+- Before: `/mm/task/shots/step3-before/small-context.png`: label 0K,
+  thumb at the left, unconstrained 308K/452K fit text.
+- After: `/mm/task/shots/step3-after/small-context.png`: label 512,
+  thumb at the right, supported fit limits both 512 in raw token counts.
+
+Image-review skill consultation attempted with:
+
+```sh
+mm codex-ask 'Review these matched 1280x800 native dashboard fixture captures. First is Before, second is After, same model with injected max_context_size=512, saved context_size=512, and sufficient VRAM. Acceptance: After shows Context Size 512 (not 0K), thumb at the maximum, and fit text capped to 512 in raw token counts. All other layout and edits should be preserved. Look for unreadable text, clipping or an incorrect endpoint. Give PASS or FAIL and the one thing to fix.' -i /mm/task/shots/step3-before/small-context.png -i /mm/task/shots/step3-after/small-context.png
+```
+
+It exited 2 before starting consultation: `git add -A` failed because
+`arbiterAI_config` points at inaccessible Git metadata under
+`/home/caseymcc/.local/share/mastermind-native/worker-local/home/mastermind`.
+This is the same existing master-mind issue #1050 and supported-review-route
+question already reported in step 2; no answer was available on retry. No
+independent visual verdict is claimed. Final image review remains for step 5.
+
+### Step 3 validation after exact restoration
+
+```sh
+cmake --build build/linux_x64_debug/dashboard/native --target dashboard_tests -j 4
+./build/linux_x64_debug/dashboard/native/dashboard_tests --shots /mm/task/shots/step3-after
+# 156 tests from 14 suites passed; exit 0 (91.683 seconds).
+cmp src/dashboard/panels/configPanel.cpp /mm/task/evidence/step3/configPanel.pre-break.cpp
+# exit 0: byte-for-byte restored after both independent narrow breaks.
+git diff --ignore-submodules --check
+# exit 0.
+```
+
+Full output: `/mm/task/evidence/step3/dashboard-green.log`. The first focused
+55-test run also passed before adding and fixing the low-memory text assertion.
+No intentional break remains in source or index. Both matching captures were
+attached Before then After to the task finding. The project-wide build,
+`arbiterai_tests`, connection-header/Overview polish and final independent
+image-review retry remain for the following steps, per one-step-per-run scope.

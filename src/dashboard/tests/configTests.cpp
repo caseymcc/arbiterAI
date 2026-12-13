@@ -4,6 +4,8 @@
 #include <gweni/controls/textBox.h>
 #include <gweni/controls/toast.h>
 
+#include <cmath>
+
 using arbiterAI::dashboard::ConfigPanel;
 using arbiterAI::dashboard::ContextFit;
 using arbiterAI::dashboard::StartupModel;
@@ -317,7 +319,7 @@ TEST_F(ConfigTest, ContextNoteShowsTheFitOnTheChosenDevices)
 {
     start("/dashboard/config");
     gweni::controls::Label *fit=config().entries()[0].fit;
-    EXPECT_EQ(fit->getText(), "Fits comfortably up to 308K, tight up to 452K on 120.0 GB of VRAM");
+    EXPECT_EQ(fit->getText(), "Fits comfortably up to 128K, tight up to 128K on 120.0 GB of VRAM");
     EXPECT_TRUE(fit->getTextColor()==palette::good);
 
     // on GPU1 alone (24 GB) the model does not fit at all
@@ -325,6 +327,128 @@ TEST_F(ConfigTest, ContextNoteShowsTheFitOnTheChosenDevices)
     config().setDevice(0, 0, false);
     EXPECT_EQ(fit->getText(), "Does not fit in 24.0 GB of VRAM");
     EXPECT_TRUE(fit->getTextColor()==palette::bad);
+}
+
+class ContextControlTest: public ConfigTest
+{
+protected:
+    void openContext(int maximum, int context=0)
+    {
+        nlohmann::json saved=loadFixture("serverConfig.json");
+        saved["startup_models"].erase(1);
+        saved["startup_models"][0]["context_size"]=context;
+        m_data.setJson("/api/server/config", saved);
+        nlohmann::json options=loadFixture("startupOptionsVulkan.json");
+        options["options"][0]["max_context_size"]=maximum;
+        m_data.setJson("/api/server/startup-options?accelerator=vulkan", options);
+        ok("/api/models/config", "PUT");
+        ok("/api/server/config", "PUT");
+        ok("/api/models/gpt-oss-120b/load", "POST", {{"status", "loaded"}});
+        start("/dashboard/config");
+    }
+
+    void expectSavedContext(int context)
+    {
+        click(config().entries()[0].save);
+        const nlohmann::json *body=lastBody("PUT", "/api/server/config");
+        ASSERT_NE(body, nullptr);
+        EXPECT_EQ((*body)["startup_models"][0]["context_size"], context);
+    }
+};
+
+class SmallContextTest: public ContextControlTest, public ::testing::WithParamInterface<int> {};
+class ContextKeyboardTest: public ContextControlTest, public ::testing::WithParamInterface<int> {};
+
+TEST_P(SmallContextTest, SmallContextsOfferOnlyAutoAndTheSupportedMaximum)
+{
+    const int maximum=GetParam();
+    openContext(maximum, maximum);
+    const ConfigPanel::Entry &entry=config().entries()[0];
+    if(maximum==512)
+        shot("small-context");
+    EXPECT_TRUE(std::isfinite(entry.context->getFloatValue()));
+    EXPECT_EQ(entry.maxContext, maximum);
+    EXPECT_EQ(entry.contextLabel->getText(), "Context Size  "+std::to_string(maximum));
+    EXPECT_EQ(entry.fit->getText(), "Fits comfortably up to "+std::to_string(maximum)
+        +", tight up to "+std::to_string(maximum)+" on 120.0 GB of VRAM");
+
+    // Go through the control's value-change callback, including track positions
+    // between endpoints: there are no smaller context presets.
+    for(const auto &[fraction, expected]:std::vector<std::pair<float, int>>{
+        {0.0f, 0}, {0.25f, 0}, {0.75f, maximum}, {1.0f, maximum}, {0.0f, 0}, {1.0f, maximum}})
+    {
+        entry.context->setFloatValue(maximum*fraction, true);
+        EXPECT_TRUE(std::isfinite(entry.context->getFloatValue()));
+        EXPECT_FLOAT_EQ(entry.context->getFloatValue(), static_cast<float>(expected));
+        EXPECT_EQ(config().models()[0].contextSize, expected);
+    }
+    expectSavedContext(maximum);
+    entry.context->setFloatValue(0.0f, true);
+    EXPECT_EQ(entry.fit->getText(), "Auto: the server picks the largest context that fits the assigned devices' VRAM.");
+    expectSavedContext(0);
+}
+
+TEST_P(ContextKeyboardTest, ArrowKeysSelectContextsInBothDirectionsAndSaveThem)
+{
+    const int maximum=GetParam();
+    openContext(maximum);
+    gweni::controls::HorizontalSlider *slider=config().entries()[0].context;
+    slider->focus();
+    auto key=[&](const std::string &name, int expected)
+    {
+        ASSERT_TRUE(m_headless->key(name));
+        EXPECT_TRUE(std::isfinite(slider->getFloatValue()));
+        EXPECT_FLOAT_EQ(slider->getFloatValue(), static_cast<float>(expected));
+        EXPECT_EQ(config().models()[0].contextSize, expected);
+    };
+    key("left", 0);
+    key("down", 0);
+    const int step=std::min(1024, maximum);
+    key("right", step);
+    expectSavedContext(step);
+    slider->focus();
+    key("left", 0);
+    key("up", step);
+    if(maximum>1024)
+    {
+        key("right", 2048);
+        key("up", maximum);
+    }
+    key("right", maximum);
+    key("up", maximum);
+    expectSavedContext(maximum);
+    slider->focus();
+    key("down", maximum>1024?2048:0);
+    if(maximum>1024)
+    {
+        key("left", 1024);
+        key("down", 0);
+    }
+    key("left", 0);
+    expectSavedContext(0);
+}
+
+INSTANTIATE_TEST_SUITE_P(SmallMaxima, SmallContextTest, ::testing::Values(1, 511, 512, 1023));
+// The same keyboard path also covers ordinary 1K steps and a partial final step.
+INSTANTIATE_TEST_SUITE_P(AllMaxima, ContextKeyboardTest, ::testing::Values(1, 511, 512, 1023, 3072, 2560));
+
+TEST_F(ConfigTest, SmallSupportedLimitsStayBelowTheDeviceFitFloor)
+{
+    start("/dashboard/config");
+    nlohmann::json options=loadFixture("startupOptionsVulkan.json");
+    options["options"][0]["max_context_size"]=512;
+    options["options"][0]["base_context_size"]=0;
+    options["options"][0]["base_memory_mb"]=122752;
+    options["options"][0]["memory_per_1k_context_mb"]=512;
+    // 120 GB supports only 256 tokens; the 1K device-fit floor must not
+    // enlarge a model's supported maximum.
+    config().updateOptions(options);
+    EXPECT_EQ(contextFit(options["options"][0], 122880).tight, 256);
+    EXPECT_EQ(config().entries()[0].maxContext, 512);
+    EXPECT_FLOAT_EQ(config().entries()[0].context->getMax(), 512.0f);
+    EXPECT_TRUE(std::isfinite(config().entries()[0].context->getFloatValue()));
+    EXPECT_EQ(config().entries()[0].fit->getText(),
+        "Fits comfortably up to 0, tight up to 256 on 120.0 GB of VRAM");
 }
 
 TEST_F(ConfigTest, ChoosingAModelTakesItsDefaults)
