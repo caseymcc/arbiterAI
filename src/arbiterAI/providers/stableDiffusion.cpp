@@ -190,6 +190,7 @@ ErrorCode StableDiffusion::generateImage(const ImageGenerationRequest &request,
     int width=haveOpts ? model.sdOptions.value("width", 512) : 512;
     int height=haveOpts ? model.sdOptions.value("height", 512) : 512;
     int defaultSteps=haveOpts ? model.sdOptions.value("steps", 0) : 0;
+    std::string sampler=haveOpts ? model.sdOptions.value("sampler", std::string{}) : std::string{};
 
     // Parse "WIDTHxHEIGHT" if provided (OpenAI-style "size") — overrides the default.
     if(request.size.has_value())
@@ -216,12 +217,14 @@ ErrorCode StableDiffusion::generateImage(const ImageGenerationRequest &request,
         && sd_opt_set_int(gp, "height", height)==SD_STATUS_OK
         && sd_opt_set_int(gp, "batch_count", request.n.value_or(1))==SD_STATUS_OK
         && sd_opt_set_int(gp, "seed", request.seed.value_or(-1))==SD_STATUS_OK
+        && (sampler.empty() || sd_opt_set_string(gp, "sample.method", sampler.c_str())==SD_STATUS_OK)
         && (steps<=0 || sd_opt_set_int(gp, "sample.steps", steps)==SD_STATUS_OK)
         && (!haveOpts || !model.sdOptions.contains("cfg_scale")
             || sd_opt_set_float(gp, "sample.guidance.txt_cfg", model.sdOptions.value("cfg_scale", 0.0))==SD_STATUS_OK);
     if(!set)
     {
-        spdlog::warn("StableDiffusion provider: invalid generation options for '{}': {}", model.model, sd_get_last_error());
+        spdlog::warn("StableDiffusion provider: invalid generation options for '{}' (sampler='{}'): {}",
+            model.model, sampler, sd_get_last_error());
         sd_opt_free(gp);
         return ErrorCode::InvalidRequest;
     }

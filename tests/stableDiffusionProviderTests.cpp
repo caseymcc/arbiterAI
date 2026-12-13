@@ -3,7 +3,7 @@
  * @brief Unit tests for the local stable-diffusion.cpp image provider.
  *
  * Only compiled when ARBITERAI_ENABLE_STABLE_DIFFUSION is on. The end-to-end
- * generation test skips unless SD_MODEL_PATH points at a real model file (SD
+ * generation tests skip unless SD_MODEL_PATH points at a real model file (SD
  * weights + inference are heavy), so the suite stays green without weights.
  */
 
@@ -11,11 +11,14 @@
 #include "arbiterAI/modelManager.h"
 
 #include <gtest/gtest.h>
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <spdlog/spdlog.h>
 #include <zlib.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -24,6 +27,30 @@ namespace arbiterAI
 
 namespace
 {
+
+class LogCapture {
+public:
+    LogCapture():m_sink(std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(100))
+    {
+        m_sink->set_pattern("%v");
+        spdlog::default_logger()->sinks().push_back(m_sink);
+    }
+    ~LogCapture()
+    {
+        std::vector<spdlog::sink_ptr> &sinks=spdlog::default_logger()->sinks();
+        sinks.erase(std::remove(sinks.begin(), sinks.end(), m_sink), sinks.end());
+    }
+    std::string text() const
+    {
+        std::string all;
+        for(const std::string &line:m_sink->last_formatted())
+            all+=line;
+        return all;
+    }
+
+private:
+    std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> m_sink;
+};
 
 std::vector<uint8_t> base64Decode(const std::string &in)
 {
@@ -131,6 +158,65 @@ TEST_F(StableDiffusionProviderTest, MissingModelPathReported)
 
     ImageGenerationResponse resp;
     EXPECT_EQ(provider.generateImage(req, noPath, resp), ErrorCode::ModelNotFound);
+}
+
+TEST_F(StableDiffusionProviderTest, InvalidSamplerRejected)
+{
+    model.filePath="/nonexistent.gguf";
+    ImageGenerationRequest req;
+    req.model=model.model;
+    req.prompt="a red cube on a white background";
+    req.size="256x256";
+    req.steps=4;
+    req.seed=42;
+
+    for(const std::string &sampler:{"not_a_sampler", "bogus", "euler-a"})
+    {
+        SCOPED_TRACE(sampler);
+        model.sdOptions={{"sampler", sampler}};
+        LogCapture log;
+        ImageGenerationResponse resp;
+        EXPECT_EQ(provider.generateImage(req, model, resp), ErrorCode::InvalidRequest);
+        EXPECT_NE(log.text().find(sampler), std::string::npos) << log.text();
+        EXPECT_TRUE(resp.images.empty());
+    }
+}
+
+TEST_F(StableDiffusionProviderTest, SamplerChangesImage)
+{
+    if(!model.filePath.has_value() || !std::filesystem::exists(model.filePath.value()))
+        GTEST_SKIP() << "SD_MODEL_PATH not set or file missing";
+
+    ImageGenerationRequest req;
+    req.model=model.model;
+    req.prompt="a red cube on a white background";
+    req.size="256x256";
+    req.steps=4;
+    req.seed=42;
+
+    std::vector<std::vector<uint8_t>> images;
+    // The final three requests exercise absent, empty and explicit automatic selection.
+    for(const std::string &sampler:{"euler", "euler_a", "euler_a", "<absent>", "", "auto"})
+    {
+        SCOPED_TRACE(sampler);
+        model.sdOptions=nlohmann::json::object();
+        if(sampler!="<absent>")
+            model.sdOptions["sampler"]=sampler;
+        ImageGenerationResponse resp;
+        ASSERT_EQ(provider.generateImage(req, model, resp), ErrorCode::Success);
+        ASSERT_EQ(resp.images.size(), 1u);
+        uint32_t width=0, height=0;
+        std::vector<uint8_t> pixels=decodePngPixels(base64Decode(resp.images[0].b64Json), width, height);
+        ASSERT_FALSE(pixels.empty());
+        ASSERT_EQ(width, 256u);
+        ASSERT_EQ(height, 256u);
+        images.push_back(std::move(pixels));
+    }
+
+    EXPECT_TRUE(images[0]!=images[1]) << "euler and euler_a produced identical pixels";
+    EXPECT_TRUE(images[1]==images[2]) << "fixed-seed euler_a runs produced different pixels";
+    EXPECT_TRUE(images[3]==images[4]) << "absent and empty sampler produced different pixels";
+    EXPECT_TRUE(images[3]==images[5]) << "absent and auto sampler produced different pixels";
 }
 
 // End-to-end generation with a real model.
