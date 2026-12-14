@@ -902,7 +902,7 @@
               },
               "sampler": {
                 "type": "string",
-                "description": "Sampling method (e.g. euler_a, dpm++2m, dpm++2mv2)"
+                "description": "Case-sensitive stable-diffusion.cpp sampling method (e.g. euler, euler_a). auto, empty or absent keeps upstream automatic selection. Unknown names fail image generation with InvalidRequest."
               },
               "width": {
                 "type": "integer",
@@ -916,7 +916,7 @@
               },
               "vae_path": {
                 "type": "string",
-                "description": "Optional path to an external VAE file"
+                "description": "Optional external VAE file. Absolute paths are used as supplied; relative paths resolve against the directory of the resolved model weights file, including downloaded weights. Empty or absent uses the bundled VAE. Missing files fail with ModelLoadError."
               }
             },
             "additionalProperties": false

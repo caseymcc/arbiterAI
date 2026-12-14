@@ -55,6 +55,20 @@ Choose the minimum for the declared version that supports those fields, accounti
 policy above. Continue supplying safe entries to servers through 0.1.17; their missing enforcement cannot
 be repaired by publishing a new compatibility block.
 
+### Stable-diffusion config behavior
+
+The existing `sd_options.sampler` and `sd_options.vae_path` fields now affect image generation; earlier
+providers ignored both. No fields or defaults are added.
+
+- `sampler` accepts stable-diffusion.cpp's case-sensitive names, such as `euler` and `euler_a`.
+  Unknown names fail with `InvalidRequest` and a log naming the rejected value. Absent, empty and `auto`
+  retain upstream automatic selection.
+- `vae_path` selects an external VAE. Absolute paths are used as supplied; relative paths resolve against
+  the directory of the resolved model weights file, including downloaded weights. Absent or empty keeps
+  the bundled VAE. A missing file fails with `ModelLoadError` and a log naming the resolved path.
+  Configs sharing weights can select different VAEs, and an injected VAE update takes effect on the
+  next request.
+
 ## 0.1.17: llama.cpp b9204 → b12977, runtime options from one registry, sampling, chat templates, vision, LoRA adapters, speculative decoding
 
 **llama.cpp build:** b12977 (v1.1.1, 2026-12-04, ggml 1.2.0). VibeVoice is built against the same ggml.
