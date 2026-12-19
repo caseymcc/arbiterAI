@@ -9,6 +9,7 @@
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/providers/llama.h"
 #include "imageHeaderFixtures.h"
+#include "smallImageFixtures.h"
 
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/ringbuffer_sink.h>
@@ -406,6 +407,51 @@ const std::vector<std::string> TinyGemmaImages={"8_cat", "10_airplane", "6_autom
 std::string classOf(const std::string &image)
 {
     return image.substr(image.find('_')+1);
+}
+
+TEST_F(LlamaVisionTest, WideImageCompletionIsRefusedBeforeLoading)
+{
+    if(!useTinyGemma())
+        GTEST_SKIP()<<"TINYGEMMA3_PATH not set or file missing";
+
+    CompletionRequest wide=request(imageFixtures::widePng().imageData);
+    Llama provider;
+    CompletionResponse response;
+    ModelInfo info=ModelManager::instance().getModelInfo(Model).value();
+    EXPECT_EQ(provider.completion(wide, info, response), ErrorCode::InvalidRequest);
+    EXPECT_EQ(provider.lastErrorDetail(), kSideLimitDetail);
+    EXPECT_FALSE(ModelRuntime::instance().getModelState(Model).has_value());
+}
+
+TEST_F(LlamaVisionTest, WideImageStreamingIsRefusedBeforeLoading)
+{
+    if(!useTinyGemma())
+        GTEST_SKIP()<<"TINYGEMMA3_PATH not set or file missing";
+
+    CompletionRequest wide=request(imageFixtures::widePng().imageData);
+    Llama provider;
+    int callbacks=0;
+    EXPECT_EQ(provider.streamingCompletion(wide,
+        [&](const std::string &) { ++callbacks; }), ErrorCode::InvalidRequest);
+    EXPECT_EQ(provider.lastErrorDetail(), kSideLimitDetail);
+    EXPECT_FALSE(ModelRuntime::instance().getModelState(Model).has_value());
+    EXPECT_EQ(callbacks, 0);
+}
+
+TEST_F(LlamaVisionTest, WideImageStreamingWithWaitIsRefusedBeforeLoading)
+{
+    if(!useTinyGemma())
+        GTEST_SKIP()<<"TINYGEMMA3_PATH not set or file missing";
+
+    CompletionRequest wide=request(imageFixtures::widePng().imageData);
+    Llama provider;
+    int callbacks=0, waits=0;
+    EXPECT_EQ(provider.streamingCompletion(wide,
+        [&](const std::string &) { ++callbacks; }, [&]() { ++waits; }), ErrorCode::InvalidRequest);
+    EXPECT_EQ(provider.lastErrorDetail(), kSideLimitDetail);
+    EXPECT_FALSE(ModelRuntime::instance().getModelState(Model).has_value());
+    EXPECT_EQ(callbacks, 0);
+    EXPECT_EQ(waits, 0);
 }
 
 TEST_F(LlamaVisionTest, TheLoadLogShowsTheProjector)
