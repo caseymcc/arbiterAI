@@ -882,3 +882,29 @@ exception. The ordinary repeated-model-buffer capture limitation remains the
 explicitly documented constructed case in the fixture README, alongside the real
 split CPU-mapped capture. No estimates, placement, load policy or input routing
 changed in this task.
+
+## Merge-conflict resolution validation (2026-12-19)
+
+Rebased the four reviewed commits onto `origin/main` at `359d839` after the
+merge worker returned a conflict in `src/dashboard/tests/overviewTests.cpp`.
+The conflict was two adjacent test insertions. Retained upstream
+`OverviewTest.MissingAndEmptyVariantsShowADash` and this task's
+`OverviewTest.RecurrentAllocationAppearsOnlyWhenPositive`, with both bodies and
+assertions unchanged. `git range-diff` confirms that only the insertion context
+of the implementation commit changed; all other task patches are identical.
+The existing mutation recipes and reviewed image pair remain applicable.
+
+Repeated the final validation commands above on the rebased tree, using
+`/mm/task/rebase33434/shots` for dashboard screenshots:
+
+- `./build.sh` under `mm run --lock gpu`: exit 0.
+- Offline allocation parsing/shared serialization: **13/13 passed**.
+- Full core under `mm run --lock gpu`: **962 tests**, **820 passed**,
+  **142 skipped**, **0 failed**.
+- Full dashboard under `mm run --lock gpu`: **162/162 passed**, including
+  **20/20 OverviewTest** cases and both tests involved in the conflict.
+- `git diff --check`: passed; the tree was clean before this evidence update.
+
+No new tests or behavior changes were introduced during conflict resolution.
+The increased suite counts come from the updated main branch. Raw build,
+allocation, core and dashboard stdout/stderr logs are attached to task #1054.
