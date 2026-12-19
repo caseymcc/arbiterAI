@@ -5,6 +5,7 @@
 #include "logBuffer.h"
 #include "updateRoutes.h"
 #include "chatRequest.h"
+#include "chatCompletionResponse.h"
 
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/modelManager.h"
@@ -1486,6 +1487,93 @@ bool isLocalModel(const std::string &modelName)
 
 } // anonymous namespace
 
+nlohmann::json localChatCompletionAccounting(const InferenceJob &job)
+{
+    Usage usage;
+    usage.prompt_tokens=job.promptTokens;
+    usage.completion_tokens=job.completionTokens.load();
+    usage.total_tokens=job.promptTokens+job.completionTokens.load();
+    usage.draft_tokens=job.draftTokens;
+    usage.draft_accepted_tokens=job.draftAcceptedTokens;
+    return {{"usage", nlohmann::json(usage)}, {"timings", jobTimingsJson(job)}};
+}
+
+ErrorCode readLocalChatCompletionStreamResult(const InferenceJob &job,
+    int &promptTokens, int &completionTokens, std::string &finishReason,
+    nlohmann::json &timings)
+{
+    ErrorCode err=ErrorCode::Cancelled;
+    if(job.channel->isDone())
+    {
+        err=job.streamedResult(promptTokens, finishReason);
+        timings=jobTimingsJson(job);
+    }
+    completionTokens=job.completionTokens.load();
+    return err;
+}
+
+bool chatCompletionIncludesUsage(const nlohmann::json &request)
+{
+    bool includeUsage=false;
+    if(request.contains("stream_options") && request.at("stream_options").is_object())
+    {
+        includeUsage=request.at("stream_options").value("include_usage", false);
+    }
+    return includeUsage;
+}
+
+void writeChatCompletionStreamEnd(httplib::DataSink &sink,
+    const std::string &requestId, std::time_t created, const std::string &model,
+    const std::string &finishReason, bool includeUsage, int promptTokens,
+    int completionTokens, const nlohmann::json &timings)
+{
+    // Send final chunk with finish_reason
+    nlohmann::json finishChunk={
+        {"id", requestId},
+        {"object", "chat.completion.chunk"},
+        {"created", created},
+        {"model", model},
+        {"system_fingerprint", nullptr},
+        {"choices", {{
+            {"index", 0},
+            {"delta", nlohmann::json::object()},
+            {"finish_reason", finishReason}
+        }}}
+    };
+    if(!timings.is_null())
+        finishChunk["timings"]=timings;
+    std::string finishLine="data: "+finishChunk.dump()+"\n\n";
+    sink.write(finishLine.c_str(), finishLine.length());
+
+    // Send usage chunk if requested
+    if(includeUsage)
+    {
+        nlohmann::json usageChunk={
+            {"id", requestId},
+            {"object", "chat.completion.chunk"},
+            {"created", created},
+            {"model", model},
+            {"system_fingerprint", nullptr},
+            {"choices", nlohmann::json::array()},
+            {"usage", {
+                {"prompt_tokens", promptTokens},
+                {"completion_tokens", completionTokens},
+                {"total_tokens", promptTokens+completionTokens}
+            }}
+        };
+        if(timings.contains("draft_n"))
+        {
+            usageChunk["usage"]["draft_tokens"]=timings["draft_n"];
+            usageChunk["usage"]["draft_accepted_tokens"]=timings["draft_n_accepted"];
+        }
+        std::string usageLine="data: "+usageChunk.dump()+"\n\n";
+        sink.write(usageLine.c_str(), usageLine.length());
+    }
+
+    std::string done="data: [DONE]\n\n";
+    sink.write(done.c_str(), done.length());
+}
+
 // ========== Override Path ==========
 
 void setServerConfigPath(const std::string &path)
@@ -1824,12 +1912,7 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
     auto created=std::time(nullptr);
     std::string responseModelId=requestJson.at("model").get<std::string>();
 
-    // Check for stream_options.include_usage
-    bool includeUsage=false;
-    if(requestJson.contains("stream_options") && requestJson.at("stream_options").is_object())
-    {
-        includeUsage=requestJson.at("stream_options").value("include_usage", false);
-    }
+    bool includeUsage=chatCompletionIncludesUsage(requestJson);
 
     bool harmonyMode=isHarmonyFormat(arbiterRequest.model);
     bool useScheduler=isLocalModel(arbiterRequest.model)&&InferenceScheduler::instance().isRunning();
@@ -1994,16 +2077,8 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                         }
                     }
 
-                    if(job->channel->isDone())
-                    {
-                        err=job->streamedResult(usagePromptTokens, finishReason);
-                        timings=jobTimingsJson(*job);
-                    }
-                    else
-                    {
-                        err=ErrorCode::Cancelled;
-                    }
-                    usageCompletionTokens=job->completionTokens.load();
+                    err=readLocalChatCompletionStreamResult(*job, usagePromptTokens,
+                        usageCompletionTokens, finishReason, timings);
                 }
                 else
                 {
@@ -2096,51 +2171,8 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                     }
                 }
 
-                // Send final chunk with finish_reason
-                nlohmann::json finishChunk={
-                    {"id", requestId},
-                    {"object", "chat.completion.chunk"},
-                    {"created", created},
-                    {"model", responseModelId},
-                    {"system_fingerprint", nullptr},
-                    {"choices", {{
-                        {"index", 0},
-                        {"delta", nlohmann::json::object()},
-                        {"finish_reason", finishReason}
-                    }}}
-                };
-                if(!timings.is_null())
-                    finishChunk["timings"]=timings;
-                std::string finishLine="data: "+finishChunk.dump()+"\n\n";
-                sink.write(finishLine.c_str(), finishLine.length());
-
-                // Send usage chunk if requested
-                if(includeUsage)
-                {
-                    nlohmann::json usageChunk={
-                        {"id", requestId},
-                        {"object", "chat.completion.chunk"},
-                        {"created", created},
-                        {"model", responseModelId},
-                        {"system_fingerprint", nullptr},
-                        {"choices", nlohmann::json::array()},
-                        {"usage", {
-                            {"prompt_tokens", usagePromptTokens},
-                            {"completion_tokens", usageCompletionTokens},
-                            {"total_tokens", usagePromptTokens+usageCompletionTokens}
-                        }}
-                    };
-                    if(timings.contains("draft_n"))
-                    {
-                        usageChunk["usage"]["draft_tokens"]=timings["draft_n"];
-                        usageChunk["usage"]["draft_accepted_tokens"]=timings["draft_n_accepted"];
-                    }
-                    std::string usageLine="data: "+usageChunk.dump()+"\n\n";
-                    sink.write(usageLine.c_str(), usageLine.length());
-                }
-
-                std::string done="data: [DONE]\n\n";
-                sink.write(done.c_str(), done.length());
+                writeChatCompletionStreamEnd(sink, requestId, created, responseModelId,
+                    finishReason, includeUsage, usagePromptTokens, usageCompletionTokens, timings);
                 sink.done();
                 return true;
             }
@@ -2240,11 +2272,6 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                     arbiterResponse.toolCalls=job->reply.toolCalls;
                     arbiterResponse.provider="llama";
                     arbiterResponse.model=arbiterRequest.model;
-                    arbiterResponse.usage.prompt_tokens=job->promptTokens;
-                    arbiterResponse.usage.completion_tokens=job->completionTokens.load();
-                    arbiterResponse.usage.total_tokens=job->promptTokens+job->completionTokens.load();
-                    arbiterResponse.usage.draft_tokens=job->draftTokens;
-                    arbiterResponse.usage.draft_accepted_tokens=job->draftAcceptedTokens;
                     arbiterResponse.finishReason=job->finishReason.empty()?"stop":job->finishReason;
                 }
 
@@ -2342,10 +2369,9 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
                         {"index", 0},
                         {"message", messageJson},
                         {"finish_reason", finishReason}
-                    }}},
-                    {"usage", nlohmann::json(arbiterResponse.usage)},
-                    {"timings", jobTimingsJson(*job)}
+                    }}}
                 };
+                responseJson.update(localChatCompletionAccounting(*job));
 
                 std::string body=safeDump(responseJson);
                 sink.write(body.c_str(), body.length());

@@ -434,6 +434,7 @@ endif()
         target_sources(arbiterai_tests PRIVATE
             src/server/routes.cpp
             tests/localImageEntryTests.cpp
+            tests/chatCompletionUsageTests.cpp
             tests/modelRuntimeTests.cpp
             tests/llamaParamsTests.cpp
             tests/llamaSamplerTests.cpp
