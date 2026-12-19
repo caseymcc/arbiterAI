@@ -630,6 +630,35 @@ the requests that reused cached tokens. When it
 speculated, `usage` adds `draft_tokens` and `draft_accepted_tokens`, and `timings` adds `draft_n` and
 `draft_n_accepted`: the tokens drafted and those the model kept.
 
+Successful non-streaming local scheduler responses also include the integer
+`usage.prompt_tokens_details.cached_tokens`, equal to the same response's `timings.cache_n`.
+Known zero reuse is reported explicitly as `"cached_tokens": 0`, including a cold prompt or a request
+with `cache_prompt: false`. Cached tokens are already part of `usage.prompt_tokens`; they are neither
+subtracted from the prompt count nor added again to `total_tokens`. For example, a local response
+with 100 prompt tokens, 60 cached tokens and 5 completion tokens contains:
+
+```json
+{
+  "usage": {
+    "prompt_tokens": 100,
+    "completion_tokens": 5,
+    "total_tokens": 105,
+    "prompt_tokens_details": {
+      "cached_tokens": 60
+    }
+  },
+  "timings": {
+    "cache_n": 60,
+    "prompt_n": 40,
+    "predicted_n": 5
+  }
+}
+```
+
+This excerpt omits the other response and timing fields. The server adds this cache detail only
+from a completed local scheduler measurement; it does not invent cache counts for remote providers
+or for a local stream whose final metadata has not been published.
+
 **Streaming response** (`stream: true`):
 
 Returns `text/event-stream` with Server-Sent Events. Each event is a `data:` line containing a JSON chunk:
@@ -644,7 +673,11 @@ data: {"id":"chatcmpl-abc123...","object":"chat.completion.chunk","created":1711
 data: [DONE]
 ```
 
-If `stream_options.include_usage` is `true`, a final chunk with usage statistics is included before `[DONE]`.
+If `stream_options.include_usage` is `true`, a final chunk with usage statistics and `"choices": []`
+is included after the chunk with `finish_reason` and before `[DONE]`. For a completed local scheduler
+request, its `usage.prompt_tokens_details.cached_tokens` equals `timings.cache_n` in that preceding
+finish chunk, including explicit zero reuse. The full-prompt counts and totals follow the local example
+above. Omitting `stream_options` or `include_usage`, or setting `include_usage: false`, emits no usage chunk.
 
 **Image input (vision models):**
 
