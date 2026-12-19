@@ -97,7 +97,8 @@ public:
     int completionTokens() const;
 
     /// Ends the reply once the job ended (after its onFinish, off the
-    /// engine's thread): with Success the writer sends what it held back.
+    /// engine's thread): with Success the writer sends what it held back,
+    /// except for explicit zero-token warming, which has no reply.
     void complete(ErrorCode result);
 
     /// "stop" or "length", once complete(Success) ran.

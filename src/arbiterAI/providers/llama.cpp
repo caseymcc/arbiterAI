@@ -283,6 +283,8 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     const ModelInfo &model,
     CompletionResponse &response)
 {
+    if(!validCompletionOutputLimit(request, "llama"))
+        return ErrorCode::InvalidRequest;
     if(!validateImageParts(request.messages))
         return ErrorCode::InvalidRequest;
 
@@ -373,6 +375,8 @@ ErrorCode Llama::completion(const CompletionRequest &request,
 ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     std::function<void(const std::string &)> callback)
 {
+    if(!validCompletionOutputLimit(request, "llama"))
+        return ErrorCode::InvalidRequest;
     if(!validateImageParts(request.messages))
         return ErrorCode::InvalidRequest;
 
@@ -795,7 +799,7 @@ ErrorCode Llama::runInference(SlotEngine &engine,
         return code;
     }
 
-    reply=chatSession?chatSession->result():rawReply(result, modelInfo);
+    reply=request.max_tokens==0?ChatParseResult{}:(chatSession?chatSession->result():rawReply(result, modelInfo));
     return ErrorCode::Success;
 }
 
@@ -1153,13 +1157,15 @@ struct LlamaGeneration::State {
         std::function<void(const ChatDelta &)> callback, std::unique_ptr<LlamaSampler> sampler):
         callback(std::move(callback)),
         sampler(std::move(sampler)),
-        writer(session, request, modelInfo, result, this->callback)
+        writer(session, request, modelInfo, result, this->callback),
+        warming(request.max_tokens==0)
     {
     }
 
     std::function<void(const ChatDelta &)> callback;
     std::unique_ptr<LlamaSampler> sampler;
     ReplyWriter writer;
+    bool warming;
     int completionTokens=0;
     std::string finishReason;
 };
@@ -1177,7 +1183,8 @@ void LlamaGeneration::complete(ErrorCode result)
 {
     if(result!=ErrorCode::Success)
         return;
-    m_state->writer.finish();
+    if(!m_state->warming)
+        m_state->writer.finish();
     m_state->finishReason=stopped?"stop":"length";
 }
 
@@ -1193,12 +1200,17 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     std::function<bool()> shouldAbort, const MultimodalPrompt *multimodal,
     std::shared_ptr<LlamaGeneration> &generation)
 {
+    if(!validCompletionOutputLimit(request, "llama"))
+    {
+        setLastErrorDetail("max_tokens must be nonnegative");
+        return ErrorCode::InvalidRequest;
+    }
     const llama_vocab *vocab=llama_model_get_vocab(engine.model());
     bool harmonyMode=(modelInfo.apiFormat=="harmony");
 
     int maxOutputTokens=request.max_tokens.value_or(modelInfo.maxOutputTokens);
 
-    if(harmonyMode)
+    if(harmonyMode && request.max_tokens!=0)
     {
         int minHarmonyTokens=std::max(maxOutputTokens*8, 16384);
         maxOutputTokens=std::min(minHarmonyTokens, modelInfo.maxOutputTokens>0?modelInfo.maxOutputTokens:131072);
@@ -1337,6 +1349,8 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     std::function<void(const std::string &)> callback,
     std::function<void()> waitCallback)
 {
+    if(!validCompletionOutputLimit(request, "llama"))
+        return ErrorCode::InvalidRequest;
     if(!validateImageParts(request.messages))
         return ErrorCode::InvalidRequest;
 

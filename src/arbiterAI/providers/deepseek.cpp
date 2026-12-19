@@ -12,6 +12,8 @@ ErrorCode Deepseek::completion(const CompletionRequest &request,
     const ModelInfo &model,
     CompletionResponse &response)
 {
+    if(!validCompletionOutputLimit(request, m_provider))
+        return ErrorCode::InvalidRequest;
     std::string apiKey;
     auto result=getApiKey(request.model, request.api_key, apiKey);
     if(result!=ErrorCode::Success)
@@ -159,6 +161,8 @@ ErrorCode Deepseek::parseResponse(const cpr::Response &rawResponse,
 ErrorCode Deepseek::streamingCompletion(const CompletionRequest &request,
     std::function<void(const std::string &)> callback)
 {
+    if(!validCompletionOutputLimit(request, m_provider))
+        return ErrorCode::InvalidRequest;
     std::string apiKey;
     auto result=getApiKey(request.model, request.api_key, apiKey);
     if(result!=ErrorCode::Success)

@@ -205,6 +205,38 @@ TEST_F(LlamaProviderTest, NegativeLimitRejectsDirectAndScheduledRequests)
     }
 }
 
+TEST_F(LlamaProviderTest, ZeroGenerationDoesNotFlushParserBufferedReply)
+{
+    ASSERT_EQ(ArbiterAI::instance().loadModel(MODEL_NAME, "Q4_K_M", 512), ErrorCode::Success);
+    const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(MODEL_NAME);
+    ASSERT_NE(engine, nullptr);
+    const ModelInfo model=ModelManager::instance().getModelInfo(MODEL_NAME).value();
+    CompletionRequest request;
+    request.model=MODEL_NAME;
+    request.max_tokens=0;
+    request.messages={{"user", "Hello"}};
+    request.stop=std::vector<std::string>{"held suffix"};
+    Llama provider;
+    std::string formatted, result;
+    std::vector<int32_t> tokens;
+    std::shared_ptr<ChatSession> session;
+    ASSERT_EQ(provider.tokenizePrompt(engine->model(), request, model, std::nullopt, tokens, formatted, &session),
+        ErrorCode::Success);
+    ASSERT_NE(session, nullptr);
+    // Model a parser holding a partial stop string: finishing would release it.
+    ASSERT_TRUE(session->feed("held").empty());
+    std::vector<ChatDelta> deltas;
+    std::shared_ptr<LlamaGeneration> generation;
+    ASSERT_EQ(provider.prepareGeneration(*engine, request, model, tokens, std::nullopt, session.get(),
+        result, [&deltas](const ChatDelta &delta) { deltas.push_back(delta); }, nullptr, nullptr, generation),
+        ErrorCode::Success);
+    generation->complete(ErrorCode::Success);
+    EXPECT_TRUE(deltas.empty());
+    EXPECT_TRUE(session->result().content.empty());
+    EXPECT_EQ(generation->finishReason(), "length");
+    EXPECT_EQ(generation->completionTokens(), 0);
+}
+
 TEST(LlamaOutputLimitHttpTest, RejectsInvalidLimitsBeforeSseHeadersAndCloudDispatch)
 {
     ModelRuntime::reset();

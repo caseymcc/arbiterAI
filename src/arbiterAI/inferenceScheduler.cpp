@@ -231,6 +231,14 @@ std::shared_ptr<InferenceJob> InferenceScheduler::submit(const CompletionRequest
         job->channel=std::make_shared<TokenChannel>();
     }
 
+    const std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(request.model);
+    if(!validCompletionOutputLimit(request, modelInfo?modelInfo->provider:""))
+    {
+        job->errorDetail="max_tokens must be nonnegative; zero is supported only by local llama.cpp models";
+        finishJob(job, ErrorCode::InvalidRequest);
+        return job;
+    }
+
     // Track job
     {
         std::lock_guard<std::mutex> lock(m_jobsMutex);
@@ -692,7 +700,8 @@ void InferenceScheduler::completeHanded(AcceleratorQueue &queue, uint64_t jobId,
     {
         generation.complete(code);
         job->finishReason=generation.finishReason();
-        job->reply=job->chatSession?job->chatSession->result():Llama::rawReply(job->resultText, handed.modelInfo);
+        job->reply=job->request.max_tokens==0?ChatParseResult{}:
+            (job->chatSession?job->chatSession->result():Llama::rawReply(job->resultText, handed.modelInfo));
         if(!job->reply.toolCalls.empty())
             job->finishReason="tool_calls";
     }

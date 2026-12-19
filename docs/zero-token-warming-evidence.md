@@ -213,3 +213,92 @@ proof. Do not treat the baseline observations above as those acceptance results.
 Separate issue #1113 records uninitialized default `Usage` counters discovered
 while seeding fixtures. Seeded responses here explicitly use `{}`; no unrelated
 library change was made.
+
+## Step 2 validation and no-output implementation
+
+```text
+test: ArbiterAITest.DirectUnsupportedProvidersRejectLimitsBeforeAuthenticationOrLoading
+break: unchanged-baseline failure; no mutation. src/arbiterAI/providers/openai.cpp:130 (getApiKey before validation); anthropic.cpp:103, deepseek.cpp:16, openrouter.cpp:98 likewise; mock.cpp:23 enters generation. baseProvider.cpp:204 dispatches unvalidated inherited batch items.
+command: env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u DEEPSEEK_API_KEY -u OPENROUTER_API_KEY ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ArbiterAITest.DirectUnsupportedProvidersRejectLimitsBeforeAuthenticationOrLoading
+failed with: cloud completion and both streaming signatures expected InvalidRequest (6), actual ApiKeyNotFound (1), for zero and -1. Mock returned Success (0); chunks expected 0, actual 6; batch model/text empty expected true, actual false.
+also failed (command with --gtest_filter=ArbiterAITest.* under the same env): ArbiterAITest.InvalidOutputLimitsRejectBeforeCacheAndProviderDispatch; ArbiterAITest.LocalWarmCompletionBypassesResponseCacheReadAndWrite.
+ONNX GenAI is compile-disabled on this build; its conditional branch is unexecuted and supplies no runtime evidence. Auth variables removed in the runner; no live provider/network request was made. Other optional non-text providers already return NotImplemented without dispatch and are unchanged.
+```
+
+```text
+test: LlamaProviderTest.ZeroGenerationDoesNotFlushParserBufferedReply
+break: unchanged-baseline failure; no mutation. src/arbiterAI/providers/llama.cpp:1180 m_state->writer.finish() unconditionally finalizes the zero-token reply, releasing parser-held text.
+command: mm run --lock gpu -- env NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf ./build/linux_x64_debug/arbiterai_tests --gtest_filter=LlamaProviderTest.ZeroGenerationDoesNotFlushParserBufferedReply
+failed with: deltas.empty() expected true, actual false; session->result().content.empty() expected true, actual false (tests/llamaProviderTests.cpp:234-235). Session feed deliberately holds partial stop string "held"; no engine job or sample is run by this narrow parser-finalization test.
+also failed (command replacing selector with LlamaProviderTest.*): LlamaProviderTest.ColdWarmRequestCannotBeAcknowledgedByOldEmptyResponse; LlamaProviderTest.HarmonyPreparationPreservesExplicitZeroLimit; LlamaProviderTest.NegativeLimitRejectsDirectAndScheduledRequests. Six existing tests passed; existing ModelSwitching skipped because THINK_MODEL_PATH unset.
+Model/reference: qwen-gguf-reasoning-test, Qwen2.5-1.5B-Instruct Q4_K_M, context512, runtime_options {}, ngl99, Vulkan0 RADV GFX1151, one slot; no speculation or checkpoint overrides. Preparation/parser evidence only, no prefill/reuse claim.
+```
+
+```text
+test: ArbiterAITest.InheritedBatchRejectsInvalidLimitsBeforeDispatch
+break: src/arbiterAI/providers/baseProvider.cpp:202 `if(modelInfo && validCompletionOutputLimit(req, modelInfo->provider))` -> `if(modelInfo)`.
+command: env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u DEEPSEEK_API_KEY -u OPENROUTER_API_KEY ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ArbiterAITest.InheritedBatchRejectsInvalidLimitsBeforeDispatch
+failed with: provider.completionCalls expected 0, actual 1 for zero, 2 after -1. batch.front().model.empty() expected true, actual false for both limits (tests/arbiterAITests.cpp:127-128).
+also failed (same env command with --gtest_filter=ArbiterAITest.*): ArbiterAITest.LocalWarmCompletionBypassesResponseCacheReadAndWrite, which was already red awaiting step 3. Three other tests passed. The mutation introduced only the named batch-counter failure.
+restore: byte-for-byte saved /mm/task/step2-baseProvider.before-mutation.cpp restored; working and staged diffs inspected, no mutation retained. Fixed rebuild/rerun follows.
+```
+
+Step 2 keeps the slot engine unchanged. `CompletionRequest::max_tokens` already
+carries explicitness as `optional<int>`; the shared validator accepts omitted or
+positive limits and accepts zero only for provider `llama`. The facade, session,
+inherited batch, HTTP and scheduler validate before response-cache/provider or
+queue dispatch. HTTP keeps `max_tokens` precedence over the alias and validates
+before requested variant loading or SSE headers. Direct cloud/Mock/ONNX text
+entry points reject invalid limits before authentication/loading. Inherited batch
+uses its existing empty-result convention for invalid/failed items and retains
+metadata for successful empty replies. Harmony's headroom expansion excludes
+only explicit zero. Warm completion skips parser finalization and reply extraction;
+rendering, reasoning configuration, tools, adapters and the engine are unchanged.
+Cache bypass and history mutation fixes remain for steps 3 and 4.
+
+### Restored/fixed validation
+
+The three tests added in this step were each rerun alone and passed after the
+restored build. The direct and inherited-batch exact commands above were reused;
+the parser exact command above was reused under the GPU lock. The inherited batch
+source was byte-compared to its pre-mutation copy after the final affected run;
+working and staged diffs were inspected. No mutation remains. No added/changed
+test lacks falsification evidence.
+
+Final build command (passed, including server, library, tests and dashboard targets):
+
+```sh
+mm run --lock gpu -- ./build.sh
+```
+
+Affected suites command:
+
+```sh
+mm run --lock gpu -- env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u DEEPSEEK_API_KEY -u OPENROUTER_API_KEY NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf ./build/linux_x64_debug/arbiterai_tests --gtest_filter='ArbiterAITest.*:ChatClient*.*:ProviderTest.*:MockProviderTest.*:InferenceScheduler*.*:TokenChannelTest.*:InferenceJobTest.*:ChatFormatTest.*:LocalChatCompletionUsageTest.*:ChatRequest*.*:LlamaProviderTest.*:LlamaOutputLimitHttpTest.*' --gtest_output=xml:/mm/task/step2-affected.xml
+```
+
+Result: **142 tests, 138 passed, four expected failures, no skips**. Remaining red:
+
+* `ArbiterAITest.LocalWarmCompletionBypassesResponseCacheReadAndWrite` (step 3).
+* `LlamaProviderTest.ColdWarmRequestCannotBeAcknowledgedByOldEmptyResponse` (step 3).
+* `ChatClientWarmTest.ZeroOverridePreservesHistoryAndBypassesSessionCache` (step 4).
+* `ChatClientWarmTest.StreamingZeroOverridePreservesHistoryIncludingFailure` (step 4).
+
+Both containing suites of this step's new tests are included. All other selected
+tests pass, including Harmony zero preparation, direct/scheduled negative
+rejection, HTTP zero/negative unsupported rejection for both field names and
+stream modes, ordinary/thinking positive generation, Mock/provider behavior,
+parser/format tests and scheduler/channel lifecycle tests. ModelSwitching ran
+with the thinking fixture supplied. Negative-limit jobs now have promptTokens=0
+and no model engine is loaded by their direct requests; this is rejection proof,
+not successful warming proof.
+
+Model settings for parser/Harmony preparation remain ordinary Q4_K_M, context512,
+ngl99, runtime_options `{}`, one slot, no speculation/checkpoint overrides,
+Vulkan0 RADV GFX1151. Existing positive local cases auto-load context32768; the
+model-switch case additionally uses Qwen3-0.6B Q8_0. No hybrid/speculation/resident
+reuse matrix or real Harmony-model warming is claimed in this step. Those remain
+for step 6; the full test binary remains for step 7 after all intended red tests
+are implemented. ONNX GenAI is disabled in this build and its conditional direct
+case remains unexecuted. The raw step 2 logs, runner and affected-suite XML are
+attached to task #1107.

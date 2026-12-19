@@ -4,6 +4,13 @@
 #include "arbiterAI/cacheManager.h"
 #include "configTestSupport.h"
 #include "completionTestProvider.h"
+#include "arbiterAI/providers/openai.h"
+#include "arbiterAI/providers/anthropic.h"
+#include "arbiterAI/providers/deepseek.h"
+#include "arbiterAI/providers/openrouter.h"
+#ifdef ARBITERAI_ENABLE_ONNX_GENAI
+#include "arbiterAI/providers/onnxGenai.h"
+#endif
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
@@ -56,6 +63,70 @@ TEST_F(ArbiterAITest, InvalidOutputLimitsRejectBeforeCacheAndProviderDispatch)
     }
     EXPECT_EQ(provider->completionCalls, 0);
     EXPECT_EQ(provider->streamCalls, 0);
+}
+
+TEST_F(ArbiterAITest, DirectUnsupportedProvidersRejectLimitsBeforeAuthenticationOrLoading)
+{
+    std::vector<std::unique_ptr<BaseProvider>> providers;
+    providers.push_back(std::make_unique<OpenAI>());
+    providers.push_back(std::make_unique<Anthropic>());
+    providers.push_back(std::make_unique<Deepseek>());
+    providers.push_back(std::make_unique<OpenRouter_LLM>());
+#ifdef ARBITERAI_ENABLE_ONNX_GENAI
+    providers.push_back(std::make_unique<OnnxGenai>());
+#endif
+    providers.push_back(std::make_unique<Mock>());
+    for(const std::unique_ptr<BaseProvider> &provider:providers)
+    {
+        SCOPED_TRACE(provider->getProviderName());
+        ModelInfo model;
+        model.model="owned-direct-"+provider->getProviderName();
+        model.provider=provider->getProviderName();
+        model.apiBase="http://127.0.0.1:1";
+        provider->setApiUrl(model.apiBase.value());
+        ModelManager::instance().addModel(model);
+        for(int limit:{0, -1})
+        {
+            SCOPED_TRACE(limit);
+            CompletionRequest request;
+            request.model=model.model;
+            request.max_tokens=limit;
+            request.messages={{"user", "<echo>must not generate</echo>"}};
+            CompletionResponse response{};
+            EXPECT_EQ(provider->completion(request, model, response), ErrorCode::InvalidRequest);
+            int chunks=0;
+            EXPECT_EQ(provider->streamingCompletion(request, [&chunks](const std::string &) { ++chunks; }),
+                ErrorCode::InvalidRequest);
+            EXPECT_EQ(provider->streamingCompletion(request, [&chunks](const std::string &) { ++chunks; }, []() {}),
+                ErrorCode::InvalidRequest);
+            EXPECT_EQ(chunks, 0);
+            const std::vector<CompletionResponse> batch=provider->batchCompletion({request});
+            ASSERT_EQ(batch.size(), 1u);
+            EXPECT_TRUE(batch.front().model.empty());
+            EXPECT_TRUE(batch.front().text.empty());
+        }
+    }
+}
+
+TEST_F(ArbiterAITest, InheritedBatchRejectsInvalidLimitsBeforeDispatch)
+{
+    ModelInfo model;
+    model.model="owned-batch-cloud";
+    model.provider="openai";
+    ModelManager::instance().addModel(model);
+    test::CompletionTestProvider provider;
+    for(int limit:{0, -1})
+    {
+        SCOPED_TRACE(limit);
+        CompletionRequest request;
+        request.model=model.model;
+        request.max_tokens=limit;
+        request.messages={{"user", "prepare this prompt"}};
+        const std::vector<CompletionResponse> batch=provider.batchCompletion({request});
+        ASSERT_EQ(batch.size(), 1u);
+        EXPECT_TRUE(batch.front().model.empty());
+        EXPECT_EQ(provider.completionCalls, 0);
+    }
 }
 
 TEST_F(ArbiterAITest, LocalWarmCompletionBypassesResponseCacheReadAndWrite)

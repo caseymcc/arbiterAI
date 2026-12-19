@@ -262,6 +262,8 @@ ErrorCode OnnxGenai::completion(const CompletionRequest &request,
     const ModelInfo &model,
     CompletionResponse &response)
 {
+    if(!validCompletionOutputLimit(request, m_provider))
+        return ErrorCode::InvalidRequest;
     LoadedOnnxModel loaded;
     if(!acquireModel(model, loaded))
     {
@@ -299,6 +301,8 @@ ErrorCode OnnxGenai::completion(const CompletionRequest &request,
 ErrorCode OnnxGenai::streamingCompletion(const CompletionRequest &request,
     std::function<void(const std::string &)> callback)
 {
+    if(!validCompletionOutputLimit(request, m_provider))
+        return ErrorCode::InvalidRequest;
     std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(request.model);
     if(!modelInfo)
     {
@@ -321,6 +325,8 @@ ErrorCode OnnxGenai::streamingCompletion(const CompletionRequest &request,
     std::function<void(const std::string &)> callback,
     std::function<void()> waitCallback)
 {
+    if(!validCompletionOutputLimit(request, m_provider))
+        return ErrorCode::InvalidRequest;
     (void)waitCallback;
     return streamingCompletion(request, callback);
 }

@@ -197,12 +197,14 @@ std::vector<CompletionResponse> BaseProvider::batchCompletion(const std::vector<
     {
         futures.emplace_back(std::async(std::launch::async, [this, req]()
             {
-                CompletionResponse resp;
+                CompletionResponse resp{};
                 auto modelInfo=ModelManager::instance().getModelInfo(req.model);
-                if(modelInfo)
+                if(modelInfo && validCompletionOutputLimit(req, modelInfo->provider))
                 {
-                    this->completion(req, *modelInfo, resp);
-                    resp.cost=(resp.usage.prompt_tokens*modelInfo->pricing.prompt_token_cost)+(resp.usage.completion_tokens*modelInfo->pricing.completion_token_cost);
+                    if(this->completion(req, *modelInfo, resp)==ErrorCode::Success)
+                        resp.cost=(resp.usage.prompt_tokens*modelInfo->pricing.prompt_token_cost)+(resp.usage.completion_tokens*modelInfo->pricing.completion_token_cost);
+                    else
+                        resp={};
                 }
                 return resp;
             }));

@@ -579,7 +579,7 @@ struct CompletionRequest
     std::string model;
     std::vector<Message> messages;
     std::optional<double> temperature;
-    std::optional<int> max_tokens;
+    std::optional<int> max_tokens;                     ///< Nonnegative output limit; explicit zero warms local llama prompts.
     std::optional<std::string> api_key;
     std::optional<std::string> provider;
     std::optional<double> top_p;
@@ -627,6 +627,13 @@ struct CompletionRequest
     std::optional<int> speculative_n_max;                       ///< "speculative.n_max": the most tokens a draft holds (local models that speculate; at most the load-time n_max)
     std::optional<int> speculative_n_min;                       ///< "speculative.n_min": a shorter draft is not checked
 };
+
+/// Explicit zero requires local llama inference; omitted limits use the model default.
+inline bool validCompletionOutputLimit(const CompletionRequest &request, const std::string &provider)
+{
+    return !request.max_tokens.has_value() || request.max_tokens.value()>0
+        || (request.max_tokens.value()==0 && provider=="llama");
+}
 
 /// Writes the speculative fields of \p r that are set, under llama-server's
 /// names ("speculative.n_max", "speculative.n_min").

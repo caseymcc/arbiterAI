@@ -75,6 +75,8 @@ ErrorCode ChatClient::completion(const CompletionRequest& request, CompletionRes
 
     // Validate the complete local conversation before a cache or provider sees it.
     CompletionRequest fullRequest = buildRequest(request);
+    if(!validCompletionOutputLimit(fullRequest, m_modelInfo.provider))
+        return ErrorCode::InvalidRequest;
     std::string imageError;
     if(m_modelInfo.provider=="llama" && !checkImageParts(fullRequest.messages, imageError))
     {
@@ -148,6 +150,8 @@ ErrorCode ChatClient::streamingCompletion(const CompletionRequest& request, Stre
     std::lock_guard<std::mutex> lock(m_mutex);
 
     CompletionRequest fullRequest = buildRequest(request);
+    if(!validCompletionOutputLimit(fullRequest, m_modelInfo.provider))
+        return ErrorCode::InvalidRequest;
     std::string imageError;
     if(m_modelInfo.provider=="llama" && !checkImageParts(fullRequest.messages, imageError))
     {

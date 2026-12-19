@@ -99,6 +99,8 @@ ErrorCode Anthropic::completion(const CompletionRequest &request,
     const ModelInfo &model,
     CompletionResponse &response)
 {
+    if(!validCompletionOutputLimit(request, m_provider))
+        return ErrorCode::InvalidRequest;
     std::string apiKey;
     auto result=getApiKey(request.model, request.api_key, apiKey);
     if(result!=ErrorCode::Success)
@@ -129,6 +131,8 @@ ErrorCode Anthropic::completion(const CompletionRequest &request,
 ErrorCode Anthropic::streamingCompletion(const CompletionRequest &request,
     std::function<void(const std::string &)> callback)
 {
+    if(!validCompletionOutputLimit(request, m_provider))
+        return ErrorCode::InvalidRequest;
     std::string apiKey;
     auto result=getApiKey(request.model, request.api_key, apiKey);
     if(result!=ErrorCode::Success)

@@ -1751,6 +1751,24 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
         auto [baseName, requestedVariant]=parseModelVariant(arbiterRequest.model);
         arbiterRequest.model=baseName;
 
+        // Validate the selected limit before variant loading or SSE headers.
+        if(requestJson.contains("max_tokens"))
+            arbiterRequest.max_tokens=requestJson.at("max_tokens").get<int>();
+        else if(requestJson.contains("max_completion_tokens"))
+            arbiterRequest.max_tokens=requestJson.at("max_completion_tokens").get<int>();
+        const std::optional<ModelInfo> limitModel=ModelManager::instance().getModelInfo(baseName);
+        if(!validCompletionOutputLimit(arbiterRequest, limitModel?limitModel->provider:""))
+        {
+            const std::string field=requestJson.contains("max_tokens")?"max_tokens":"max_completion_tokens";
+            const std::string detail=arbiterRequest.max_tokens.value()<0
+                ?field+" must be nonnegative"
+                :field+": 0 is supported only by local llama.cpp models";
+            res.status=400;
+            res.set_content(errorJson(detail, "invalid_request_error", field, "invalid_request").dump(),
+                "application/json");
+            return;
+        }
+
         // Images are checked before a variant is loaded for them
         RequestError messagesError;
         if(!parseChatMessages(requestJson.at("messages"), arbiterRequest.messages, messagesError)
@@ -1784,12 +1802,6 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
             arbiterRequest.temperature=requestJson.at("temperature").get<double>();
         if(requestJson.contains("seed"))
             arbiterRequest.seed=requestJson.at("seed").get<int64_t>();
-
-        // Accept both max_tokens and max_completion_tokens
-        if(requestJson.contains("max_tokens"))
-            arbiterRequest.max_tokens=requestJson.at("max_tokens").get<int>();
-        else if(requestJson.contains("max_completion_tokens"))
-            arbiterRequest.max_tokens=requestJson.at("max_completion_tokens").get<int>();
 
         if(requestJson.contains("top_p"))
             arbiterRequest.top_p=requestJson.at("top_p").get<double>();
