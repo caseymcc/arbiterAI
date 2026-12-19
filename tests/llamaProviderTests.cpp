@@ -1,10 +1,12 @@
 #include "configTestSupport.h"
+#include "completionTestProvider.h"
 #include <gtest/gtest.h>
 #include <thread>
 #include <atomic>
 
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/chatClient.h"
+#include "arbiterAI/cacheManager.h"
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/providers/llama.h"
 #include "arbiterAI/telemetryCollector.h"
@@ -113,6 +115,156 @@ protected:
         TelemetryCollector::reset();
     }
 };
+
+TEST_F(LlamaProviderTest, ColdWarmRequestCannotBeAcknowledgedByOldEmptyResponse)
+{
+    const std::filesystem::path cacheDir=test::configTestRoot()/"cold-warm-cache";
+    ArbiterAI ai(true, cacheDir, std::chrono::hours(1));
+    ai.initialized=true;
+    CompletionRequest request;
+    request.model=MODEL_NAME;
+    request.max_tokens=0;
+    request.messages={{"user", "Remember that the orchard has seven apple trees."}};
+    CompletionResponse old{};
+    old.model=MODEL_NAME;
+    old.provider="llama";
+    old.finishReason="length";
+    CacheManager cache(cacheDir, std::chrono::hours(1));
+    cache.put(request, old);
+    ASSERT_EQ(ModelRuntime::instance().getSlotEngine(MODEL_NAME), nullptr);
+
+    CompletionResponse response;
+    ASSERT_EQ(ai.completion(request, response), ErrorCode::Success);
+    EXPECT_TRUE(response.text.empty());
+    EXPECT_TRUE(response.reasoningContent.empty());
+    EXPECT_TRUE(response.toolCalls.empty());
+    EXPECT_EQ(response.finishReason, "length");
+    EXPECT_EQ(response.usage.completion_tokens, 0);
+    EXPECT_GT(response.usage.prompt_tokens, 0);
+    const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(MODEL_NAME);
+    ASSERT_NE(engine, nullptr)<<"an empty response-cache entry must not acknowledge a cold warm request";
+    EXPECT_FALSE(engine->kvRecord(0).empty());
+    ASSERT_FALSE(engine->slotStatus().empty());
+    const std::chrono::steady_clock::time_point until=std::chrono::steady_clock::now()+std::chrono::seconds(1);
+    while(engine->slotStatus().front().state!="idle" && std::chrono::steady_clock::now()<until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(engine->slotStatus().front().state, "idle");
+}
+
+TEST_F(LlamaProviderTest, HarmonyPreparationPreservesExplicitZeroLimit)
+{
+    ASSERT_EQ(ArbiterAI::instance().loadModel(MODEL_NAME, "Q4_K_M", 512), ErrorCode::Success);
+    const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(MODEL_NAME);
+    ASSERT_NE(engine, nullptr);
+    ModelInfo model=ModelManager::instance().getModelInfo(MODEL_NAME).value();
+    model.apiFormat="harmony";
+    CompletionRequest request;
+    request.model=MODEL_NAME;
+    request.max_tokens=0;
+    request.messages={{"user", "Hello"}};
+    Llama provider;
+    std::string formatted, result;
+    std::vector<int32_t> tokens;
+    ASSERT_EQ(provider.tokenizePrompt(engine->model(), request, model, std::nullopt, tokens, formatted), ErrorCode::Success);
+    ASSERT_FALSE(tokens.empty());
+    std::shared_ptr<LlamaGeneration> generation;
+    ASSERT_EQ(provider.prepareGeneration(*engine, request, model, tokens, std::nullopt, nullptr,
+        result, nullptr, nullptr, nullptr, generation), ErrorCode::Success);
+    ASSERT_NE(generation, nullptr);
+    EXPECT_EQ(generation->maxTokens, 0);
+}
+
+TEST_F(LlamaProviderTest, NegativeLimitRejectsDirectAndScheduledRequests)
+{
+    CompletionRequest request;
+    request.model=MODEL_NAME;
+    request.max_tokens=-1;
+    request.messages={{"user", "Hello"}};
+    Llama provider;
+    const ModelInfo model=ModelManager::instance().getModelInfo(MODEL_NAME).value();
+    CompletionResponse response;
+    EXPECT_EQ(provider.completion(request, model, response), ErrorCode::InvalidRequest);
+    EXPECT_EQ(provider.streamingCompletion(request, [](const std::string &) {}), ErrorCode::InvalidRequest);
+    EXPECT_EQ(provider.streamingCompletion(request, [](const std::string &) {}, []() {}), ErrorCode::InvalidRequest);
+    EXPECT_EQ(ModelRuntime::instance().getSlotEngine(MODEL_NAME), nullptr);
+
+    struct SchedulerCleanup {
+        ~SchedulerCleanup() { InferenceScheduler::instance().shutdown(); }
+    } cleanup;
+    InferenceScheduler &scheduler=InferenceScheduler::instance();
+    scheduler.initialize({});
+    for(bool streaming:{false, true})
+    {
+        SCOPED_TRACE(streaming);
+        const std::shared_ptr<InferenceJob> job=scheduler.submit(request, streaming);
+        std::unique_lock<std::mutex> lock(job->completionMutex);
+        ASSERT_TRUE(job->completionCv.wait_for(lock, std::chrono::seconds(30),
+            [&job]() { return job->complete.load(); }));
+        EXPECT_EQ(job->result, ErrorCode::InvalidRequest);
+        EXPECT_EQ(job->promptTokens, 0);
+    }
+}
+
+TEST(LlamaOutputLimitHttpTest, RejectsInvalidLimitsBeforeSseHeadersAndCloudDispatch)
+{
+    ModelRuntime::reset();
+    ArbiterAI &ai=ArbiterAI::instance();
+    struct ProviderRestore {
+        ArbiterAI &ai;
+        std::unique_ptr<BaseProvider> previous;
+        ~ProviderRestore()
+        {
+            if(previous)
+                ai.providers["openai"]=std::move(previous);
+            else
+                ai.providers.erase("openai");
+        }
+    } restore{ai, std::move(ai.providers["openai"])};
+    ASSERT_EQ(ai.initialize({test::emptyLocalConfig()}), ErrorCode::Success);
+    ModelInfo model;
+    model.model="owned-cloud-output-limits";
+    model.provider="openai";
+    ModelManager::instance().addModel(model);
+    std::unique_ptr<test::CompletionTestProvider> owned=std::make_unique<test::CompletionTestProvider>();
+    test::CompletionTestProvider *provider=owned.get();
+    ai.providers["openai"]=std::move(owned);
+    struct HttpHarness {
+        server::RequestLimitsServer server;
+        std::thread thread;
+        ~HttpHarness()
+        {
+            server.stop();
+            if(thread.joinable())
+                thread.join();
+            InferenceScheduler::instance().shutdown();
+        }
+    } harness;
+    server::registerRoutes(harness.server);
+    const int port=harness.server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    harness.thread=std::thread([&harness]() { harness.server.listen_after_bind(); });
+    harness.server.wait_until_ready();
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(5);
+    for(const std::string field:{"max_tokens", "max_completion_tokens"})
+    {
+        for(int limit:{0, -1})
+        {
+            for(bool stream:{false, true})
+            {
+                SCOPED_TRACE(field+"="+std::to_string(limit)+" stream="+std::to_string(stream));
+                nlohmann::json body={{"model", model.model}, {field, limit}, {"stream", stream},
+                    {"messages", {{{"role", "user"}, {"content", "Hello"}}}}};
+                const httplib::Result response=client.Post("/v1/chat/completions", body.dump(), "application/json");
+                ASSERT_TRUE(response)<<response.error();
+                EXPECT_EQ(response->status, 400)<<response->body;
+                EXPECT_EQ(response->get_header_value("Content-Type"), "application/json");
+            }
+        }
+    }
+    EXPECT_EQ(provider->completionCalls, 0);
+    EXPECT_EQ(provider->streamCalls, 0);
+}
 
 TEST_F(LlamaProviderTest, BasicCompletion)
 {

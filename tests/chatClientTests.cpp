@@ -3,6 +3,7 @@
 #include "arbiterAI/cacheManager.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/providers/mock.h"
+#include "completionTestProvider.h"
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
@@ -151,6 +152,113 @@ TEST_F(ChatClientTest, CompletionRequestWithTools)
     ASSERT_TRUE(request.tools.has_value());
     ASSERT_EQ(request.tools->size(), 1);
     EXPECT_EQ(request.tools->at(0).name, "get_weather");
+}
+
+TEST(ChatClientWarmTest, ZeroOverridePreservesHistoryAndBypassesSessionCache)
+{
+    ChatConfig config;
+    config.model="owned-local";
+    config.systemPrompt="Keep the answer brief.";
+    config.maxTokens=37;
+    config.enableCache=true;
+    ModelInfo model;
+    model.model=config.model;
+    model.provider="llama";
+    std::shared_ptr<test::CompletionTestProvider> provider=std::make_shared<test::CompletionTestProvider>();
+    ChatClient client(config, provider, model);
+    test::SessionCacheCleanup cacheCleanup(client.getSessionId());
+    CompletionRequest request;
+    request.messages={{"user", "new question"}};
+    request.max_tokens=0;
+    ToolDefinition tool;
+    tool.name="lookup";
+    request.tools=std::vector<ToolDefinition>{tool};
+    request.tool_choice="auto";
+    const nlohmann::json history=client.getHistory();
+    CompletionResponse response;
+
+    ASSERT_EQ(client.completion(request, response), ErrorCode::Success);
+    EXPECT_EQ(nlohmann::json(client.getHistory()), history);
+    ASSERT_EQ(client.completion(request, response), ErrorCode::Success);
+    EXPECT_EQ(provider->completionCalls, 2);
+    EXPECT_EQ(nlohmann::json(client.getHistory()), history);
+    ASSERT_EQ(provider->lastRequest.messages.size(), 2u);
+    EXPECT_EQ(provider->lastRequest.max_tokens, 0);
+    ASSERT_TRUE(provider->lastRequest.tools.has_value());
+    ASSERT_EQ(provider->lastRequest.tools->size(), 1u);
+    EXPECT_EQ(provider->lastRequest.tools->front().name, "lookup");
+
+    request.max_tokens.reset();
+    ASSERT_EQ(client.completion(request, response), ErrorCode::Success);
+    EXPECT_EQ(provider->lastRequest.max_tokens, 37);
+    ASSERT_EQ(provider->lastRequest.messages.size(), 2u);
+    EXPECT_EQ(provider->lastRequest.messages.back().content, "new question");
+}
+
+TEST(ChatClientWarmTest, StreamingZeroOverridePreservesHistoryIncludingFailure)
+{
+    ChatConfig config;
+    config.model="owned-local";
+    config.systemPrompt="Keep the answer brief.";
+    config.maxTokens=37;
+    ModelInfo model;
+    model.model=config.model;
+    model.provider="llama";
+    std::shared_ptr<test::CompletionTestProvider> provider=std::make_shared<test::CompletionTestProvider>();
+    ChatClient client(config, provider, model);
+    CompletionRequest request;
+    request.messages={{"user", "new question"}};
+    request.max_tokens=0;
+    const nlohmann::json history=client.getHistory();
+    int doneCount=0;
+    std::string content;
+    const auto callback=[&](const std::string &chunk, bool done)
+    {
+        content+=chunk;
+        if(done)
+            ++doneCount;
+    };
+    ASSERT_EQ(client.streamingCompletion(request, callback), ErrorCode::Success);
+    EXPECT_EQ(doneCount, 1);
+    EXPECT_TRUE(content.empty());
+    EXPECT_EQ(nlohmann::json(client.getHistory()), history);
+    provider->result=ErrorCode::GenerationError;
+    EXPECT_EQ(client.streamingCompletion(request, callback), ErrorCode::GenerationError);
+    EXPECT_EQ(nlohmann::json(client.getHistory()), history);
+    EXPECT_EQ(doneCount, 1);
+
+    provider->result=ErrorCode::Success;
+    request.max_tokens.reset();
+    ASSERT_EQ(client.streamingCompletion(request, callback), ErrorCode::Success);
+    EXPECT_EQ(provider->lastRequest.max_tokens, 37);
+    EXPECT_EQ(provider->lastRequest.messages.size(), 2u);
+}
+
+TEST(ChatClientWarmTest, InvalidLimitsRejectBeforeOwnedProviderDispatch)
+{
+    ChatConfig config;
+    config.model="owned-cloud";
+    config.maxTokens=37;
+    config.enableCache=true;
+    ModelInfo model;
+    model.model=config.model;
+    model.provider="openai";
+    std::shared_ptr<test::CompletionTestProvider> provider=std::make_shared<test::CompletionTestProvider>();
+    ChatClient client(config, provider, model);
+    test::SessionCacheCleanup cacheCleanup(client.getSessionId());
+    CompletionRequest request;
+    request.messages={{"user", "new question"}};
+    CompletionResponse response;
+    for(int limit:{0, -1})
+    {
+        SCOPED_TRACE(limit);
+        request.max_tokens=limit;
+        EXPECT_EQ(client.completion(request, response), ErrorCode::InvalidRequest);
+        EXPECT_EQ(client.streamingCompletion(request, [](const std::string &, bool) {}), ErrorCode::InvalidRequest);
+    }
+    EXPECT_EQ(provider->completionCalls, 0);
+    EXPECT_EQ(provider->streamCalls, 0);
+    EXPECT_TRUE(client.getHistory().empty());
 }
 
 namespace

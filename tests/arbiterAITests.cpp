@@ -1,6 +1,9 @@
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/telemetryCollector.h"
+#include "arbiterAI/cacheManager.h"
+#include "configTestSupport.h"
+#include "completionTestProvider.h"
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
@@ -15,6 +18,86 @@ protected:
         ModelManager::reset();
     }
 };
+
+TEST_F(ArbiterAITest, InvalidOutputLimitsRejectBeforeCacheAndProviderDispatch)
+{
+    const std::filesystem::path cacheDir=test::configTestRoot()/"output-limits";
+    ArbiterAI ai(true, cacheDir, std::chrono::hours(1));
+    ai.initialized=true;
+    ModelInfo model;
+    model.model="owned-cloud";
+    model.provider="openai";
+    ModelManager::instance().addModel(model);
+    std::unique_ptr<test::CompletionTestProvider> owned=std::make_unique<test::CompletionTestProvider>();
+    test::CompletionTestProvider *provider=owned.get();
+    ai.providers["openai"]=std::move(owned);
+    CacheManager cache(cacheDir, std::chrono::hours(1));
+
+    for(int limit:{0, -1})
+    {
+        SCOPED_TRACE(limit);
+        CompletionRequest request;
+        request.model=model.model;
+        request.messages={{"user", "prepare this prompt"}};
+        request.max_tokens=limit;
+        CompletionResponse stale{};
+        stale.model="stale-response";
+        stale.finishReason="length";
+        cache.put(request, stale);
+
+        CompletionResponse response;
+        EXPECT_EQ(ai.completion(request, response), ErrorCode::InvalidRequest);
+        EXPECT_NE(response.model, stale.model);
+        EXPECT_EQ(ai.streamingCompletion(request, [](const std::string &) {}), ErrorCode::InvalidRequest);
+        EXPECT_EQ(ai.streamingCompletion(request, [](const std::string &) {}, []() {}), ErrorCode::InvalidRequest);
+        const std::vector<CompletionResponse> batch=ai.batchCompletion({request});
+        ASSERT_EQ(batch.size(), 1u);
+        EXPECT_TRUE(batch.front().model.empty());
+    }
+    EXPECT_EQ(provider->completionCalls, 0);
+    EXPECT_EQ(provider->streamCalls, 0);
+}
+
+TEST_F(ArbiterAITest, LocalWarmCompletionBypassesResponseCacheReadAndWrite)
+{
+    const std::filesystem::path cacheDir=test::configTestRoot()/"warm-responses";
+    ArbiterAI ai(true, cacheDir, std::chrono::hours(1));
+    ai.initialized=true;
+    ModelInfo model;
+    model.model="owned-local";
+    model.provider="llama";
+    ModelManager::instance().addModel(model);
+    std::unique_ptr<test::CompletionTestProvider> owned=std::make_unique<test::CompletionTestProvider>();
+    test::CompletionTestProvider *provider=owned.get();
+    ai.providers["llama"]=std::move(owned);
+    CacheManager cache(cacheDir, std::chrono::hours(1));
+    CompletionRequest request;
+    request.model=model.model;
+    request.messages={{"user", "prepare this prompt"}};
+    request.max_tokens=0;
+    CompletionResponse stale{};
+    stale.model="stale-response";
+    stale.finishReason="length";
+    cache.put(request, stale);
+
+    CompletionResponse response;
+    ASSERT_EQ(ai.completion(request, response), ErrorCode::Success);
+    EXPECT_EQ(provider->completionCalls, 1);
+    EXPECT_EQ(response.model, model.model);
+    EXPECT_EQ(response.usage.prompt_tokens, 17);
+    cache.clear();
+    ASSERT_EQ(ai.completion(request, response), ErrorCode::Success);
+    EXPECT_EQ(provider->completionCalls, 2);
+    EXPECT_FALSE(cache.get(request).has_value());
+
+    cache.put(request, stale);
+    const std::vector<CompletionResponse> batch=ai.batchCompletion({request});
+    ASSERT_EQ(batch.size(), 1u);
+    EXPECT_EQ(provider->completionCalls, 3);
+    EXPECT_EQ(batch.front().model, model.model);
+    EXPECT_EQ(batch.front().finishReason, "length");
+    EXPECT_EQ(batch.front().usage.prompt_tokens, 17);
+}
 
 TEST(CompletionRequestJson, SeedRoundTrips)
 {
