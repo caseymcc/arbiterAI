@@ -176,7 +176,6 @@ TEST_F(ChatRequestTest, RefusesCountLimitAcrossParsedMessages)
     EXPECT_EQ(error.message, detail);
     EXPECT_EQ(error.message, "Image #33 exceeds the request limit of 32 images");
 }
-#endif
 
 TEST_F(ChatRequestTest, RefusesUnsupportedBytesWithCommonDiagnostic)
 {
@@ -197,6 +196,7 @@ TEST_F(ChatRequestTest, RefusesUnsupportedBytesWithCommonDiagnostic)
         EXPECT_EQ(error.message, "Image #1 has unsupported format: only PNG or JPEG image bytes are allowed");
     }
 }
+#endif
 
 TEST(ChatRequestLora, ParseLoraListReadsIdsAndScales)
 {

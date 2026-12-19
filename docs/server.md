@@ -677,6 +677,8 @@ model's vision encoder:
   `param: messages`) before variant loading, queueing or starting SSE, for both streaming and ordinary
   requests. Diagnostics number images from 1 across all messages. Header validation does not guarantee
   that the complete bitmap will decode.
+- Header checks require a llama-enabled build. Llama-disabled servers retain modality-only checking
+  after data-URI parsing, including `unsupported_content` for text-only models.
 - Sending an otherwise valid image to a model that does not declare `"image"` in `input_modalities` returns
   `400 invalid_request_error` with code `unsupported_content`.
 - Image tokens count toward `usage.prompt_tokens`. A single image can be well over a thousand tokens on
@@ -831,7 +833,8 @@ Headers are validated before any full bitmap decode. It goes to a local (llama) 
 and the prompt is rendered by the model's chat template as for text (reasoning, tools and structured output
 apply). Invalid images in both streaming and ordinary requests are refused with HTTP 400 before variant
 loading or scheduler submission; no SSE stream starts. The error has `type: invalid_request_error` and
-`param: messages`. Image indices below start at 1 across all messages. Refusals:
+`param: messages`. These header checks require a llama-enabled build; llama-disabled servers retain
+modality-only checking after data-URI parsing. Image indices below start at 1 across all messages. Refusals:
 
 | Request | `code` | message |
 |---------|--------|---------|

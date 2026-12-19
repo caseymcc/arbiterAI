@@ -222,6 +222,8 @@ The server uses exactly the same detail in HTTP 400 `invalid_request_error` / `i
 before loading a variant, submitting a job or starting SSE. Cloud-provider behavior is unchanged.
 Header metadata validation does not guarantee that a complete bitmap will subsequently decode.
 Text-only builds remain usable; without llama support the validator refuses image metadata validation.
+In those builds the server retains its modality-only check: text-only models return `unsupported_content`,
+and image-capable model metadata passes that check without a header probe.
 
 ### `ChatConfig` (defined in [`chatClient.h`](../src/arbiterAI/chatClient.h))
 
