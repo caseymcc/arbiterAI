@@ -4813,4 +4813,412 @@ TEST_F(LlamaCheckpointTest, WithoutCheckpointsAFollowUpTurnPrefillsAgain)
     ModelRuntime::instance().unloadModel(Hybrid);
 }
 
+static void expectWarmSlotIdle(const std::shared_ptr<SlotEngine> &engine)
+{
+    const std::chrono::steady_clock::time_point until=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+    while(engine->slotStatus().front().state!="idle"&&std::chrono::steady_clock::now()<until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(engine->slotStatus().front().state, "idle");
+    EXPECT_EQ(engine->slotStatus().front().jobId, 0u);
+}
+
+class LlamaResidentWarmTest : public LlamaCheckpointTest {
+protected:
+    static void expectRetained(const std::shared_ptr<SlotEngine> &engine, const std::shared_ptr<InferenceJob> &job)
+    {
+        ASSERT_EQ(job->result, ErrorCode::Success)<<job->errorDetail;
+        EXPECT_EQ(job->completionTokens.load(), 0);
+        EXPECT_EQ(job->draftTokens, 0);
+        EXPECT_EQ(job->draftAcceptedTokens, 0);
+        EXPECT_EQ(job->finishReason, "length");
+        EXPECT_TRUE(job->resultText.empty());
+        EXPECT_TRUE(job->reply.content.empty());
+        EXPECT_TRUE(job->reply.reasoningContent.empty());
+        EXPECT_TRUE(job->reply.toolCalls.empty());
+        EXPECT_EQ(engine->kvRecord(0), job->tokens);
+        expectWarmSlotIdle(engine);
+    }
+};
+
+TEST_F(LlamaResidentWarmTest, AttentionAndHybridWarmReuseWithAndWithoutSpeculation)
+{
+    if(!useModels({{"NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME}, {"MTP_MODEL_PATH", Hybrid}}))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH and MTP_MODEL_PATH required";
+    for(bool hybrid:{false, true})
+    {
+        const std::string name=hybrid?Hybrid:NOTHINK_MODEL_NAME;
+        for(bool speculate:{false, true})
+        {
+            SCOPED_TRACE(name+" speculate="+std::to_string(speculate));
+            RuntimeOptions options;
+            options.specTypes={speculate?(hybrid?"mtp":"ngram_cache"):"none"};
+            options.ctxCheckpoints=8;
+            auto reload=[&]()
+            {
+                ModelRuntime::instance().unloadModel(name);
+                return ArbiterAI::instance().loadModel(name, "test", 4096, &options);
+            };
+            ASSERT_EQ(reload(), ErrorCode::Success);
+            std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(name);
+            EXPECT_EQ(engine->checkpointing(), hybrid);
+            EXPECT_TRUE(engine->kvRecord(0).empty());
+            CompletionRequest warm=editRequest(name);
+            warm.max_tokens=0;
+            warm.cache_prompt=true;
+            const std::shared_ptr<InferenceJob> warmed=schedule(warm);
+            expectRetained(engine, warmed);
+            EXPECT_EQ(warmed->cachedPromptTokens, 0);
+            EXPECT_GT(warmed->promptTokens, 100);
+            if(hybrid)
+                EXPECT_FALSE(engine->checkpointCells(0).empty());
+            CompletionRequest generate=warm;
+            generate.max_tokens=16;
+            const std::shared_ptr<InferenceJob> reused=schedule(generate);
+            ASSERT_EQ(reused->result, ErrorCode::Success)<<reused->errorDetail;
+            EXPECT_GT(reused->cachedPromptTokens, 0);
+            EXPECT_LT(reused->cachedPromptTokens, reused->promptTokens);
+            EXPECT_GT(reused->completionTokens.load(), 0);
+            ASSERT_EQ(reload(), ErrorCode::Success);
+            const std::shared_ptr<InferenceJob> cold=schedule(generate);
+            ASSERT_EQ(cold->result, ErrorCode::Success)<<cold->errorDetail;
+            EXPECT_EQ(cold->cachedPromptTokens, 0);
+            EXPECT_EQ(reused->resultText, cold->resultText);
+            EXPECT_EQ(reused->completionTokens.load(), cold->completionTokens.load());
+            std::cout<<"WARM_REUSE "<<name<<" speculate="<<speculate<<" warm="<<warmed->promptTokens
+                <<"/"<<warmed->cachedPromptTokens<<"/"<<warmed->completionTokens.load()
+                <<" reuse="<<reused->promptTokens<<"/"<<reused->cachedPromptTokens<<"/"<<reused->completionTokens.load()
+                <<" cold="<<cold->promptTokens<<"/"<<cold->cachedPromptTokens<<"/"<<cold->completionTokens.load()<<std::endl;
+            ModelRuntime::instance().unloadModel(name);
+        }
+    }
+}
+
+TEST_F(LlamaResidentWarmTest, HttpReuseChangedPrefixDisplacementAndVariantReload)
+{
+    const std::filesystem::path file=modelFileFromEnv("NOTHINK_MODEL_PATH");
+    if(file.empty())
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH required";
+    nlohmann::json variants=nlohmann::json::array();
+    for(const std::string quant:{"Q4_K_M", "Q8_0"})
+        variants.push_back({{"quantization", quant}, {"file_size_mb", 1000},
+            {"download", {{"filename", file.filename().string()}, {"url", ""}}}});
+    ASSERT_TRUE(registerModelFile(file, NOTHINK_MODEL_NAME, "Q4_K_M", {{"variants", variants}}));
+    ASSERT_EQ(ArbiterAI::instance().loadModel(NOTHINK_MODEL_NAME, "Q4_K_M", 1024), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(NOTHINK_MODEL_NAME);
+    InferenceScheduler::instance().initialize({});
+    struct Harness {
+        server::RequestLimitsServer server;
+        std::thread thread;
+        ~Harness()
+        {
+            server.stop();
+            if(thread.joinable())
+                thread.join();
+        }
+    } harness;
+    server::registerRoutes(harness.server);
+    const int port=harness.server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    harness.thread=std::thread([&]() { harness.server.listen_after_bind(); });
+    harness.server.wait_until_ready();
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(60);
+    nlohmann::json body={{"model", NOTHINK_MODEL_NAME}, {"temperature", 0}, {"cache_prompt", true},
+        {"max_tokens", 0}, {"messages", {{{"role", "system"}, {"content", "You remember the following Python code: "+SPECULATIVE_CODE}},
+            {{"role", "user"}, {"content", "Say hello."}}}}};
+    auto post=[&](const nlohmann::json &input)
+    {
+        const httplib::Result response=client.Post("/v1/chat/completions", input.dump(), "application/json");
+        EXPECT_TRUE(response);
+        if(!response)
+            return nlohmann::json::object();
+        EXPECT_EQ(response->status, 200)<<response->body;
+        return nlohmann::json::parse(response->body);
+    };
+    const nlohmann::json warmed=post(body);
+    ASSERT_TRUE(warmed.contains("timings"));
+    EXPECT_EQ(warmed["timings"]["cache_n"], 0);
+    EXPECT_GT(warmed["timings"]["prompt_n"].get<int>(), 0);
+    const std::vector<int32_t> record=engine->kvRecord(0);
+    EXPECT_EQ(record.size(), warmed["usage"]["prompt_tokens"].get<size_t>());
+    expectWarmSlotIdle(engine);
+    body["max_tokens"]=8;
+    const nlohmann::json reused=post(body);
+    EXPECT_GT(reused["timings"]["cache_n"].get<int>(), 0);
+    EXPECT_EQ(reused["timings"]["cache_n"].get<int>()+reused["timings"]["prompt_n"].get<int>(),
+        reused["usage"]["prompt_tokens"].get<int>());
+    EXPECT_EQ(reused["usage"]["prompt_tokens_details"]["cached_tokens"], reused["timings"]["cache_n"]);
+    body["max_tokens"]=0;
+    body["messages"][1]["content"]="Say goodbye instead.";
+    const nlohmann::json changed=post(body);
+    EXPECT_GT(changed["timings"]["cache_n"].get<int>(), 0);
+    EXPECT_LT(changed["timings"]["cache_n"].get<int>(), changed["usage"]["prompt_tokens"].get<int>());
+    nlohmann::json displaced=body;
+    displaced["messages"]={{{"role", "user"}, {"content", "Completely unrelated: the ocean is blue."}}};
+    post(displaced);
+    body["max_tokens"]=8;
+    const nlohmann::json fallback=post(body);
+    EXPECT_LT(fallback["timings"]["cache_n"].get<int>(), changed["timings"]["cache_n"].get<int>());
+    ASSERT_EQ(ModelRuntime::instance().unloadModel(NOTHINK_MODEL_NAME), ErrorCode::Success);
+    ASSERT_EQ(ArbiterAI::instance().loadModel(NOTHINK_MODEL_NAME, "Q8_0", 1024), ErrorCode::Success);
+    engine=ModelRuntime::instance().getSlotEngine(NOTHINK_MODEL_NAME);
+    EXPECT_TRUE(engine->kvRecord(0).empty());
+    const nlohmann::json fresh=post(body);
+    EXPECT_EQ(fresh["timings"]["cache_n"], 0);
+    EXPECT_EQ(fallback["choices"], fresh["choices"]);
+    EXPECT_EQ(ModelRuntime::instance().getModelState(NOTHINK_MODEL_NAME)->variant, "Q8_0");
+    std::cout<<"HTTP_REUSE cold="<<warmed["timings"]<<" reused="<<reused["timings"]
+        <<" changed="<<changed["timings"]<<" displaced="<<fallback["timings"]<<" reload="<<fresh["timings"]<<std::endl;
+}
+
+TEST_F(LlamaResidentWarmTest, DirectStreamingAndLocalBatchRetainWarmState)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH required";
+    ASSERT_EQ(LlamaReasoningBudgetTest::load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(NOTHINK_MODEL_NAME);
+    CompletionRequest warm=editRequest(NOTHINK_MODEL_NAME);
+    warm.max_tokens=0;
+    warm.cache_prompt=true;
+    Llama provider;
+    const ModelInfo info=ModelManager::instance().getModelInfo(NOTHINK_MODEL_NAME).value();
+    std::vector<int32_t> tokens;
+    std::string formatted;
+    ASSERT_EQ(provider.tokenizePrompt(engine->model(), warm, info, std::nullopt, tokens, formatted), ErrorCode::Success);
+    for(bool waitCallback:{false, true})
+    {
+        int chunks=0;
+        const auto callback=[&](const std::string &) { ++chunks; };
+        ASSERT_EQ(waitCallback?provider.streamingCompletion(warm, callback, []() {}):
+            provider.streamingCompletion(warm, callback), ErrorCode::Success);
+        EXPECT_EQ(chunks, 0);
+        const std::vector<InferenceStats> history=TelemetryCollector::instance().getHistory(std::chrono::minutes(5));
+        ASSERT_FALSE(history.empty());
+        EXPECT_EQ(history.back().completionTokens, 0);
+        EXPECT_EQ(history.back().draftTokens, 0);
+        EXPECT_EQ(history.back().promptTokens, tokens.size());
+        EXPECT_EQ(engine->kvRecord(0), tokens);
+    }
+    const std::vector<CompletionResponse> responses=ArbiterAI::instance().batchCompletion({warm, warm});
+    ASSERT_EQ(responses.size(), 2u);
+    for(const CompletionResponse &response:responses)
+    {
+        EXPECT_EQ(response.model, NOTHINK_MODEL_NAME);
+        EXPECT_EQ(response.provider, "llama");
+        EXPECT_EQ(response.finishReason, "length");
+        EXPECT_EQ(response.usage.prompt_tokens, tokens.size());
+        EXPECT_EQ(response.usage.completion_tokens, 0);
+        EXPECT_TRUE(response.text.empty());
+        EXPECT_TRUE(response.reasoningContent.empty());
+        EXPECT_TRUE(response.toolCalls.empty());
+    }
+    EXPECT_EQ(engine->kvRecord(0), tokens);
+    expectWarmSlotIdle(engine);
+    CompletionRequest generate=warm;
+    generate.max_tokens=8;
+    const std::shared_ptr<InferenceJob> reused=schedule(generate);
+    EXPECT_EQ(reused->result, ErrorCode::Success);
+    EXPECT_GT(reused->cachedPromptTokens, 0);
+}
+
+TEST_F(LlamaResidentWarmTest, CancelTimeoutContextAndUnloadNeverAcknowledgeWarmSuccess)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH required";
+    ASSERT_EQ(LlamaReasoningBudgetTest::load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(NOTHINK_MODEL_NAME);
+    CompletionRequest warm=editRequest(NOTHINK_MODEL_NAME);
+    warm.max_tokens=0;
+    warm.cache_prompt=true;
+    Llama provider;
+    const ModelInfo info=ModelManager::instance().getModelInfo(NOTHINK_MODEL_NAME).value();
+    // A real rendered long prompt takes more than one n_batch step.
+    warm.messages={{"user", std::string()}};
+    for(int i=0; i<3200; ++i)
+        warm.messages.front().content+=" apple";
+    std::vector<int32_t> tokens;
+    std::string formatted;
+    ASSERT_EQ(provider.tokenizePrompt(engine->model(), warm, info, std::nullopt, tokens, formatted), ErrorCode::Success);
+    ASSERT_GT(tokens.size(), llama_n_batch(engine->context()));
+    CompletionRequest invalidTools=warm;
+    invalidTools.tools=std::vector<ToolDefinition>{cityTool("get_weather", "Get weather")};
+    invalidTools.tool_choice="get_time";
+    CompletionResponse invalidReply;
+    EXPECT_EQ(ArbiterAI::instance().completion(invalidTools, invalidReply), ErrorCode::InvalidRequest);
+    EXPECT_TRUE(engine->kvRecord(0).empty());
+    std::string result;
+    std::shared_ptr<LlamaGeneration> cancelled;
+    std::atomic<int> decoded{0};
+    ASSERT_EQ(provider.prepareGeneration(*engine, warm, info, tokens, std::nullopt, nullptr, result, nullptr,
+        [&]()
+        {
+            decoded=engine->slotStatus().front().tokens;
+            return decoded.load()>0;
+        }, nullptr, cancelled), ErrorCode::Success);
+    const ErrorCode cancelledCode=engine->run(*cancelled);
+    cancelled->complete(cancelledCode);
+    EXPECT_EQ(cancelledCode, ErrorCode::Cancelled);
+    EXPECT_GT(decoded.load(), 0);
+    EXPECT_LT(decoded.load(), tokens.size());
+    EXPECT_EQ(cancelled->completionTokens(), 0);
+    EXPECT_TRUE(result.empty());
+    EXPECT_TRUE(engine->kvRecord(0).empty());
+
+    CompletionRequest tooLong=warm;
+    tooLong.messages.front().content=std::string(50000, 'x');
+    const std::shared_ptr<InferenceJob> contextFailure=schedule(tooLong);
+    EXPECT_NE(contextFailure->result, ErrorCode::Success);
+    EXPECT_EQ(contextFailure->completionTokens.load(), 0);
+    EXPECT_TRUE(contextFailure->finishReason.empty());
+    EXPECT_TRUE(engine->kvRecord(0).empty());
+
+    // Exercise the remaining lifecycle cases with an independent cold prefill.
+    warm.cache_prompt=false;
+    // Hold an active prefill at onStart so the timeout and unload are
+    // deterministic and do not depend on the speed of this GPU.
+    std::promise<void> started;
+    std::promise<void> release;
+    std::shared_future<void> released=release.get_future().share();
+    std::promise<ErrorCode> ended;
+    std::shared_ptr<LlamaGeneration> held;
+    ASSERT_EQ(provider.prepareGeneration(*engine, warm, info, tokens, std::nullopt, nullptr, result, nullptr,
+        nullptr, nullptr, held), ErrorCode::Success);
+    held->onStart=[&]() { started.set_value(); released.wait(); };
+    held->onFinish=[&](ErrorCode code) { ended.set_value(code); };
+    ASSERT_EQ(engine->submit(held), ErrorCode::Success);
+    started.get_future().wait();
+    int promptCount=0, completionCount=0;
+    double promptMs=0, generationMs=0;
+    const ErrorCode timeout=provider.runInferenceWithTokens(*engine, warm, info, tokens, std::nullopt,
+        nullptr, result, promptCount, completionCount, promptMs, generationMs, nullptr, nullptr,
+        nullptr, nullptr, std::chrono::milliseconds(1));
+    EXPECT_EQ(timeout, ErrorCode::ServerOverloaded);
+    EXPECT_EQ(completionCount, 0);
+    std::future<ErrorCode> unload=std::async(std::launch::async, [&]() { return ModelRuntime::instance().unloadModel(NOTHINK_MODEL_NAME); });
+    // stop() rejects submissions before it waits for the active engine step.
+    ErrorCode submitted=ErrorCode::Success;
+    const std::chrono::steady_clock::time_point until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    while(submitted==ErrorCode::Success&&std::chrono::steady_clock::now()<until)
+    {
+        std::shared_ptr<SlotJob> probe=std::make_shared<SlotJob>();
+        probe->promptTokens=&tokens;
+        probe->shouldAbort=[]() { return true; };
+        submitted=engine->submit(probe);
+        if(submitted==ErrorCode::Success)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(submitted, ErrorCode::ModelNotLoaded);
+    release.set_value();
+    const ErrorCode unloaded=ended.get_future().get();
+    held->complete(unloaded);
+    EXPECT_EQ(unloaded, ErrorCode::ModelNotLoaded);
+    EXPECT_EQ(unload.get(), ErrorCode::Success);
+    EXPECT_TRUE(engine->kvRecord(0).empty());
+    EXPECT_TRUE(result.empty());
+    EXPECT_EQ(held->completionTokens(), 0);
+    EXPECT_EQ(ModelRuntime::instance().getSlotEngine(NOTHINK_MODEL_NAME), nullptr);
+    ASSERT_EQ(LlamaReasoningBudgetTest::load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    const std::shared_ptr<InferenceJob> recovered=schedule(editRequest(NOTHINK_MODEL_NAME));
+    EXPECT_EQ(recovered->result, ErrorCode::Success);
+    EXPECT_EQ(recovered->cachedPromptTokens, 0);
+    EXPECT_GT(recovered->completionTokens.load(), 0);
+    std::cout<<"WARM_FAILURES prompt="<<tokens.size()<<" decoded_before_cancel="<<decoded.load()
+        <<" cancel="<<static_cast<int>(cancelledCode)<<" context="<<static_cast<int>(contextFailure->result)
+        <<" timeout="<<static_cast<int>(timeout)<<" unload="<<static_cast<int>(unloaded)<<std::endl;
+}
+
+class LlamaWarmLoraTest : public LlamaLoraTest {};
+
+TEST_F(LlamaWarmLoraTest, WarmAdapterIdentityControlsPrefixReuse)
+{
+    TelemetryCollector::reset();
+    registerModel("warm-lora", 0.0);
+    ASSERT_EQ(ModelRuntime::instance().loadModel("warm-lora", "Q8_0", 256), ErrorCode::Success);
+    const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine("warm-lora");
+    CompletionRequest warm=story("warm-lora");
+    warm.cache_prompt=true;
+    warm.max_tokens=0;
+    CompletionResponse response;
+    ASSERT_EQ(ArbiterAI::instance().completion(warm, response), ErrorCode::Success);
+    EXPECT_FALSE(engine->kvRecord(0).empty());
+    EXPECT_EQ(engine->kvRecord(0).size(), response.usage.prompt_tokens);
+    EXPECT_EQ(response.usage.completion_tokens, 0);
+    EXPECT_TRUE(response.text.empty());
+    EXPECT_EQ(response.finishReason, "length");
+    expectWarmSlotIdle(engine);
+    CompletionRequest adapted=warm;
+    adapted.lora=std::vector<LoraRequest>{{0, 1.0}};
+    ASSERT_EQ(ArbiterAI::instance().completion(adapted, response), ErrorCode::Success);
+    std::vector<InferenceStats> history=TelemetryCollector::instance().getHistory(std::chrono::minutes(5));
+    ASSERT_FALSE(history.empty());
+    EXPECT_EQ(history.back().cachedPromptTokens, 0);
+    EXPECT_EQ(response.usage.completion_tokens, 0);
+    EXPECT_TRUE(response.text.empty());
+    EXPECT_FALSE(engine->kvRecord(0).empty());
+    adapted.max_tokens=8;
+    ASSERT_EQ(ArbiterAI::instance().completion(adapted, response), ErrorCode::Success);
+    history=TelemetryCollector::instance().getHistory(std::chrono::minutes(5));
+    ASSERT_FALSE(history.empty());
+    EXPECT_GT(history.back().cachedPromptTokens, 0);
+    EXPECT_LT(history.back().cachedPromptTokens, history.back().promptTokens);
+    std::cout<<"WARM_LORA same_adapter="<<history.back().promptTokens<<"/"<<history.back().cachedPromptTokens
+        <<"/"<<history.back().completionTokens<<std::endl;
+    EXPECT_GT(response.usage.completion_tokens, 0);
+    adapted.cache_prompt=false;
+    CompletionResponse cold;
+    ASSERT_EQ(ArbiterAI::instance().completion(adapted, cold), ErrorCode::Success);
+    // As in CachePromptDoesNotReuseCellsAnotherAdapterSetMade, tail-only
+    // decoding with this adapter can change greedy text even on the CPU.
+    EXPECT_EQ(response.usage.completion_tokens, cold.usage.completion_tokens);
+    EXPECT_FALSE(cold.text.empty());
+}
+
+class LlamaHarmonyWarmTest : public LlamaGptOssTemplateTest {};
+
+TEST_F(LlamaHarmonyWarmTest, RealHarmonyAndTemplateWarmWithoutReplyAndReuseResidentState)
+{
+    for(const std::string name:{TEMPLATE_NAME, HARMONY_NAME})
+    for(bool speculate:{false, true})
+    {
+        SCOPED_TRACE(name+" speculate="+std::to_string(speculate));
+        nlohmann::json model=ModelManager::modelInfoToJson(ModelManager::instance().getModelInfo(name).value());
+        model["max_output_tokens"]=16;
+        std::string error;
+        ASSERT_TRUE(ModelManager::instance().updateModelFromJson(model, error))<<error;
+        RuntimeOptions options;
+        options.specTypes={speculate?"ngram_cache":"none"};
+        ASSERT_EQ(ArbiterAI::instance().loadModel(name, "Q4_K_M", 4096, &options), ErrorCode::Success);
+        const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(name);
+        CompletionRequest warm=weatherRequest();
+        warm.model=name;
+        warm.max_tokens=0;
+        warm.cache_prompt=true;
+        warm.tool_choice="required";
+        const std::shared_ptr<InferenceJob> warmed=schedule(warm);
+        ASSERT_EQ(warmed->result, ErrorCode::Success)<<warmed->errorDetail;
+        EXPECT_EQ(warmed->completionTokens.load(), 0);
+        EXPECT_EQ(warmed->draftTokens, 0);
+        EXPECT_EQ(warmed->finishReason, "length");
+        EXPECT_TRUE(warmed->resultText.empty());
+        EXPECT_TRUE(warmed->reply.content.empty());
+        EXPECT_TRUE(warmed->reply.reasoningContent.empty());
+        EXPECT_TRUE(warmed->reply.toolCalls.empty());
+        EXPECT_EQ(engine->kvRecord(0), warmed->tokens);
+        expectWarmSlotIdle(engine);
+        EXPECT_EQ(warmed->cachedPromptTokens, 0);
+        EXPECT_GT(warmed->promptTokens, 0);
+        EXPECT_TRUE(streamJob(warm).empty());
+        EXPECT_EQ(engine->kvRecord(0), warmed->tokens);
+        warm.max_tokens=8;
+        const std::shared_ptr<InferenceJob> reused=schedule(warm);
+        EXPECT_EQ(reused->result, ErrorCode::Success);
+        EXPECT_GT(reused->cachedPromptTokens, 0);
+        EXPECT_GT(reused->completionTokens.load(), 0);
+        std::cout<<"HARMONY_WARM "<<name<<" speculate="<<speculate<<" warm="<<warmed->promptTokens<<"/"<<warmed->cachedPromptTokens
+            <<"/"<<warmed->completionTokens.load()<<" reuse="<<reused->promptTokens<<"/"<<reused->cachedPromptTokens
+            <<"/"<<reused->completionTokens.load()<<std::endl;
+        ModelRuntime::instance().unloadModel(name);
+    }
+}
+
 } // namespace arbiterAI

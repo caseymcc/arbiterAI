@@ -606,3 +606,247 @@ step6's remaining model/reuse/lifecycle matrix or step7's documentation and
 full-binary checks. Raw setup, baseline, mutation alone/suite, restored build,
 individual and affected logs/XML, mutation patch and restoration snapshot are
 attached to task #1107.
+
+## Step 6 — resident reuse and lifecycle matrix (2026-12-19)
+
+The durable cases are in `tests/llamaProviderTests.cpp`, reusing isolated
+config support and the existing provider, checkpoint, speculative, LoRA and
+in-process HTTP fixtures. No production changes are needed for these engine
+behaviors. All inference and builds run under `mm run --lock gpu`.
+
+Model inputs acquired this run:
+
+* `qwen-gguf-reasoning-test`: ordinary Qwen2.5-1.5B-Instruct Q4_K_M;
+  `NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf`.
+* `qwen35-0.8b-vision-test`: hybrid/recurrent Qwen3.5-0.8B Q8_0 with its
+  MTP layer, text only; `MTP_MODEL_PATH=/refs/qwen35-0.8b-vision-test/Qwen3.5-0.8B-Q8_0.gguf`.
+* `stories15m-moe-restored` and `stories15m-moe-shakespeare-lora-restored`:
+  `MOE_MODEL_PATH=/refs/stories15m-moe-restored/stories15M_MOE-Q8_0.gguf`,
+  `MOE_LORA_PATH=/refs/stories15m-moe-shakespeare-lora-restored/moe_shakespeare15M.gguf`.
+* Real unsloth GPTOSS-20B Q4_K_M, downloaded using the existing fixture's
+  repository and filename to `GPTOSS_MODEL_PATH=/mm/task/gpt-oss-20b-Q4_K_M.gguf`.
+  SHA-256 matches the fixture:
+  `c27536640e410032865dc68781d80a08b98f8db5e93575919af8ccc0568aeb4f`.
+  Reference search found no suitable Harmony reference. At 11.6 GB this exceeds
+  the reference size limit; the downloaded file stays in the task directory.
+
+Ordinary/hybrid reuse uses variant `test`, context4096, one slot,
+`ctxCheckpoints=8`, temperature0, `cache_prompt=true`, max_tokens0 followed by
+16. Speculation is explicitly `none` versus `ngram_cache` for attention and
+`none` versus `mtp` for the hybrid model. Other load options are default
+(ngl99, batch2048/ubatch512, f16 K/V, flash attention auto, threads32,
+kv_unified false, swa_full true), Vulkan0 RADV GFX1151. The checkpoint
+minimum step remains8192; these short prompts save the near-end checkpoint.
+No prefill-yield policy is overridden. No media projector is loaded.
+
+HTTP uses context1024, one slot, default load options, cache_prompt true,
+temperature0, max_tokens0/8. Q4_K_M and Q8_0 variant aliases deliberately point
+to the same ordinary weights, following the existing variant-replay fixture:
+the check proves variant reload creates an empty engine, and does not claim
+comparison across different quantized weights. LoRA uses actual Q8_0 weights
+and the actual Shakespeare adapter, context256, default runtime options,
+scale0 versus request scale1. Harmony tests keep tools, required tool choice
+and default thinking; they use context4096, the model's GGUF template and
+`api_format=harmony`, each with `none` and `ngram_cache`. Their model output
+cap is16 so subsequent positive requests can demonstrate reuse without a
+long analysis completion. They do not turn thinking off to obtain an empty
+warm reply.
+
+Initial setup exclusions: the first build exposed an inherited helper-name
+collision (`load`), fixed by qualifying the intended helper. The first runtime
+run passed the four attention/hybrid configurations and all lifecycle checks,
+but HTTP incorrectly required more than100 prompt tokens (actual95), and the
+direct-stream test incorrectly read `lastFinishReason()` from the outer Llama
+instead of the private per-call generation object. Those assertions were
+corrected before falsification; they supply no warming falsification evidence.
+The getter discrepancy is separately filed as issue1114 with the raw log.
+Known issue1068 documents that idle status snapshots can lag the completion
+callback; new tests wait for publication without changing the engine.
+
+Observed functional counts (prompt / cached / generated):
+
+| Model/options | Cold warm | Generation after warm | Cold generation reference |
+|---|---|---|---|
+| Qwen2.5, none | 128 / 0 / 0 | 128 / 127 / 16 | 128 / 0 / 16 |
+| Qwen2.5, ngram_cache | 128 / 0 / 0 | 128 / 127 / 16 | 128 / 0 / 16 |
+| Qwen3.5, none, checkpoints8 | 114 / 0 / 0 | 114 / 110 / 16 | 114 / 0 / 16 |
+| Qwen3.5, mtp, checkpoints8 | 114 / 0 / 0 | 114 / 110 / 16 | 114 / 0 / 16 |
+| GPTOSS template, none | 134 / 0 / 0 | 134 / 133 / 8 | not compared |
+| GPTOSS template, ngram_cache | 134 / 0 / 0 | 134 / 133 / 8 | not compared |
+| GPTOSS Harmony, none | 143 / 0 / 0 | 143 / 142 / 16 | not compared |
+| GPTOSS Harmony, ngram_cache | 143 / 0 / 0 | 143 / 142 / 16 | not compared |
+
+The ordinary and hybrid reused raw completions equal their cold references
+exactly, with equal generated counts, for all four configurations. Active
+speculation controls logged n-gram10 accepted /12 drafted and MTP12/12;
+all warm counts were0/0. Hybrid reuse explicitly logs checkpoint restoration
+at110 cells (113 shared), and its successful warm retains checkpoint cells.
+Every warm's kvRecord equals the full rendered token vector and its slot is
+idle/unowned before real work continues. GPTOSS warm is also repeated through
+the streaming channel with no deltas and an unchanged full prompt record.
+The positive Harmony8 request correctly follows existing expansion and the
+model's output cap16; it is not asserted to generate8 tokens.
+
+HTTP timing counts (`cache_n` / `prompt_n` / `predicted_n`): cold warm
+0/95/0; same-prompt generation94/1/8; changed final user message88/8/0;
+after displacement by unrelated warm4/92/8; variant unload/reload0/96/8.
+Usage cached tokens equals cache_n, and cache_n+prompt_n equals prompt_tokens.
+Displaced and fully cold replies are equal. Four shared template cells after
+displacement are compatible reuse; cold fallback need not have zero reuse
+until the engine is unloaded. Variant reload has an empty record and cache_n0.
+
+Lifecycle: rendered warm prompt3229 cells, cancelled after2048 decoded cells;
+Cancelled16, context GenerationError8 (6279 cells versus4096 context), queued
+ServerOverloaded15 and active-unload ModelNotLoaded10. No generated reply,
+successful finish marker or reusable successful record survives those failed
+warm attempts. The next actual generation after reload is successful and cold.
+The timeout waits behind an onStart-held active warm prefill; the unloader
+stops that same active job before its full prompt can finish. No latency
+threshold is asserted.
+
+The LoRA fixture's initial eight-token cold text comparison also differed
+(`Of the brave fair foe, the` versus `Of the brave fair foe,\n`). The existing
+`CachePromptDoesNotReuseCellsAnotherAdapterSetMade` documents this adapter's
+tail-only decode numerical behavior on CPU as well. It is excluded from proof
+and removed as an unsupported equality assumption. The final test keeps
+actual adapter-set rejection, same-adapter prefix reuse, warm retention/idle,
+zero output and equal positive completion counts. Exact deterministic cold
+comparisons remain in the ordinary/hybrid matrix above.
+
+### Narrow retention mutation evidence
+
+```text
+Step6 retention falsification (mutation built successfully; actual assertions, no fixture failures). Common environment/model settings are recorded in docs/zero-token-warming-evidence.md; step6-run.py directly launches the test binary and is included in the evidence archive.
+
+test: LlamaResidentWarmTest.AttentionAndHybridWarmReuseWithAndWithoutSpeculation
+break: src/arbiterAI/slotEngine.cpp:1144 `if(result==ErrorCode::Success)` -> `if(result==ErrorCode::Success&&job.maxTokens!=0)`
+command: mm run --lock gpu -- python3 /mm/task/step6-run.py retention-attention 'LlamaResidentWarmTest.AttentionAndHybridWarmReuseWithAndWithoutSpeculation'
+child command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=LlamaResidentWarmTest.AttentionAndHybridWarmReuseWithAndWithoutSpeculation --gtest_output=xml:/mm/task/step6-retention-attention.xml
+failed with: retained record expected full128/114-token prompt, actual empty; cachedPromptTokens expected >0, actual0 in all four model/speculation cases.
+also failed: LlamaResidentWarmTest.HttpReuseChangedPrefixDisplacementAndVariantReload, LlamaResidentWarmTest.DirectStreamingAndLocalBatchRetainWarmState. Lifecycle test passed.
+
+test: LlamaResidentWarmTest.HttpReuseChangedPrefixDisplacementAndVariantReload
+break: src/arbiterAI/slotEngine.cpp:1144 `if(result==ErrorCode::Success)` -> `if(result==ErrorCode::Success&&job.maxTokens!=0)`
+command: mm run --lock gpu -- python3 /mm/task/step6-run.py retention-http 'LlamaResidentWarmTest.HttpReuseChangedPrefixDisplacementAndVariantReload'
+child command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=LlamaResidentWarmTest.HttpReuseChangedPrefixDisplacementAndVariantReload --gtest_output=xml:/mm/task/step6-retention-http.xml
+failed with: record.size expected95, actual0; HTTP timings.cache_n expected >0 after warm, actual0 (prompt_n95).
+also failed: LlamaResidentWarmTest.AttentionAndHybridWarmReuseWithAndWithoutSpeculation, LlamaResidentWarmTest.DirectStreamingAndLocalBatchRetainWarmState. Lifecycle test passed.
+
+test: LlamaResidentWarmTest.DirectStreamingAndLocalBatchRetainWarmState
+break: src/arbiterAI/slotEngine.cpp:1144 `if(result==ErrorCode::Success)` -> `if(result==ErrorCode::Success&&job.maxTokens!=0)`
+command: mm run --lock gpu -- python3 /mm/task/step6-run.py retention-direct 'LlamaResidentWarmTest.DirectStreamingAndLocalBatchRetainWarmState'
+child command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=LlamaResidentWarmTest.DirectStreamingAndLocalBatchRetainWarmState --gtest_output=xml:/mm/task/step6-retention-direct.xml
+failed with: both direct streaming overloads and batch final record expected128 tokens, actual empty; subsequent cachedPromptTokens expected >0, actual0.
+also failed: LlamaResidentWarmTest.AttentionAndHybridWarmReuseWithAndWithoutSpeculation, LlamaResidentWarmTest.HttpReuseChangedPrefixDisplacementAndVariantReload. Lifecycle test passed.
+
+Measured suite command: mm run --lock gpu -- python3 /mm/task/step6-run.py retention-resident-suite 'LlamaResidentWarmTest.*' (four tests, exactly the three named retention tests failed).
+```
+
+```text
+Step6 Harmony retention falsification and exact restoration:
+
+test: LlamaHarmonyWarmTest.RealHarmonyAndTemplateWarmWithoutReplyAndReuseResidentState
+break: src/arbiterAI/slotEngine.cpp:1144 `if(result==ErrorCode::Success)` -> `if(result==ErrorCode::Success&&job.maxTokens!=0)`
+command: mm run --lock gpu -- python3 /mm/task/step6-run.py retention-harmony 'LlamaHarmonyWarmTest.RealHarmonyAndTemplateWarmWithoutReplyAndReuseResidentState'
+child command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=LlamaHarmonyWarmTest.RealHarmonyAndTemplateWarmWithoutReplyAndReuseResidentState --gtest_output=xml:/mm/task/step6-retention-harmony.xml
+failed with: retained record expected full134 template /143 Harmony prompt tokens, actual empty, for nonstream and stream warming with speculation none/ngram_cache. Subsequent cachedPromptTokens expected >0, actual0 in all four cases. Status still Success, generation0.
+also failed: none. Measured family suite command: mm run --lock gpu -- python3 /mm/task/step6-run.py retention-harmony-suite 'LlamaHarmonyWarmTest.*:LlamaGptOssTemplateTest.*'. All three existing positive GPTOSS tests passed (ReasoningAndAnswerMatchHarmony, ToolCallMatchesHarmony, StreamedDeltasJoinToTheWholeReply); only new warm test failed.
+
+Restored src/arbiterAI/slotEngine.cpp from exact saved pre-mutation copy; cmp passed. Engine working diff0 bytes; entire staged diff0 bytes. Only tests/evidence docs remain in working diff. No mutation committed. Restored full ./build.sh queued, then fixed all-six rerun before further mutations. LoRA test now reads actual cachedPromptTokens telemetry rather than log text; lifecycle cases independently cold-prefill after the cancel/context checks so a deliberately corrupted cancelled record cannot contaminate the timeout/unload phases.
+```
+
+Retention restoration: `cp /mm/task/step6-slotEngine.before-mutation.cpp
+src/arbiterAI/slotEngine.cpp`, `cmp` passed, engine working diff and entire
+staged diff each0 bytes. Full `mm run --lock gpu -- ./build.sh` passed
+(`/mm/task/step6-retention-restored-build.log`). Fixed test command:
+
+```bash
+mm run --lock gpu -- python3 /mm/task/step6-run.py retention-restored-all 'LlamaResidentWarmTest.*:LlamaWarmLoraTest.*:LlamaHarmonyWarmTest.*'
+```
+
+The runner directly invokes `./build/linux_x64_debug/arbiterai_tests` with
+that exact filter and `--gtest_output=xml:/mm/task/step6-retention-restored-all.xml`,
+using the environment paths above. All six tests passed, no skips. All matrix
+counts reproduced; LoRA telemetry reports same-adapter32/31/8, while its
+changed-adapter warm has cachedPromptTokens0. Warm failure codes and decoded
+cells reproduced. The LoRA check now uses actual telemetry rather than
+relying on reuse log wording. Timeout/unload use an independent cold prefill
+after the cancellation/context assertions, preventing a deliberate bad
+cancel-success mutation from contaminating those other lifecycle cases.
+
+### Narrow adapter mutation evidence
+
+```text
+Step6 adapter-identity falsification:
+
+test: LlamaWarmLoraTest.WarmAdapterIdentityControlsPrefixReuse
+break: src/arbiterAI/slotEngine.cpp:373 `if(!job.cachePrompt||slot.record.empty()||slot.recordLora!=job.lora)` -> `if(!job.cachePrompt||slot.record.empty())`
+command: mm run --lock gpu -- python3 /mm/task/step6-run.py adapter-alone 'LlamaWarmLoraTest.WarmAdapterIdentityControlsPrefixReuse'
+child command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=LlamaWarmLoraTest.WarmAdapterIdentityControlsPrefixReuse --gtest_output=xml:/mm/task/step6-adapter-alone.xml
+failed with: tests/llamaProviderTests.cpp:5154 history.back().cachedPromptTokens expected0 for changed adapter (scale0 -> scale1), actual31. Actual zero-output warm request otherwise succeeds.
+also failed: LlamaLoraTest.CachePromptDoesNotReuseCellsAnotherAdapterSetMade (adapted generated text differs from cold adapter reference; reuse log found at58, expected npos). Measured family command: mm run --lock gpu -- python3 /mm/task/step6-run.py adapter-suite 'LlamaWarmLoraTest.*:LlamaLoraTest.*'; 13 tests ran, exactly those two failed,11 passed, no skips.
+
+Restored exact saved engine source with cp/cmp. Working engine diff0 bytes and entire staged diff0 bytes; only tests/evidence docs otherwise changed. Full restored ./build.sh queued; fixed LoRA family rerun next. Earlier retention restoration already passed all six new tests without skips, including the corrected telemetry-based LoRA test. No mutation committed.
+```
+
+Adapter restoration: exact saved source restored with `cp`/`cmp`; working
+engine diff and entire staged diff0 bytes. Full `mm run --lock gpu -- ./build.sh`
+passed (`step6-adapter-restored-build.log`), then:
+
+```bash
+mm run --lock gpu -- python3 /mm/task/step6-run.py adapter-restored-suite 'LlamaWarmLoraTest.*:LlamaLoraTest.*'
+```
+
+All13 tests passed, no skips, including the new warm case and the existing
+cross-adapter cache regression. XML: `step6-adapter-restored-suite.xml`.
+
+### Narrow cancellation mutation evidence
+
+```text
+Step6 cancellation falsification:
+
+test: LlamaResidentWarmTest.CancelTimeoutContextAndUnloadNeverAcknowledgeWarmSuccess
+break: src/arbiterAI/slotEngine.cpp:819 `finish(slot, ErrorCode::Cancelled);` -> `finish(slot, ErrorCode::Success);`
+command: mm run --lock gpu -- python3 /mm/task/step6-run.py cancel-alone 'LlamaResidentWarmTest.CancelTimeoutContextAndUnloadNeverAcknowledgeWarmSuccess'
+child command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=LlamaResidentWarmTest.CancelTimeoutContextAndUnloadNeverAcknowledgeWarmSuccess --gtest_output=xml:/mm/task/step6-cancel-alone.xml
+failed with: tests/llamaProviderTests.cpp:5060 cancelledCode expected Cancelled16 (hex10), actual Success0; :5065 and :5073 engine->kvRecord(0).empty expected true, actual false. The callback had observed2048 decoded cells of the real3229-cell rendered prompt, so this is active partial prefill, not queued cancellation. Context8/timeout15/unload10 cases still reject successfully and recovery generates cold.
+also failed: none. Measured containing command: mm run --lock gpu -- python3 /mm/task/step6-run.py cancel-suite 'LlamaResidentWarmTest.*'; all other three tests passed and only this test failed. Both runs execute actual assertions; no build/fixture/crash evidence substituted.
+
+Restored exact original engine file with cp/cmp; engine working diff0 bytes and entire staged diff0 bytes. No mutation retained. Final full ./build.sh queued, then affected final regression run including all six new tests and original checkpoint/speculation/LoRA/Harmony/lifecycle/public/cache/HTTP suites. Every new test has an observed compiling mutation failure alone and in its measured containing suite; no unfalsifiable-test exceptions are needed.
+```
+
+### Step 6 final validation
+
+After the final cancellation mutation, exact saved engine restoration passed
+`cmp`; the engine working diff and whole staged diff were both0 bytes.
+`mm run --lock gpu -- ./build.sh` passed (`step6-final-build.log`). The final
+functional selection passed178/178 tests across26 suites, with no errors,
+failures, disabled tests or skips (`step6-final-affected.log` and XML).
+
+Exact child command, under `mm run --lock gpu` via the attached
+`step6-run.py` runner (API-key variables removed, model paths above):
+
+```bash
+./build/linux_x64_debug/arbiterai_tests --gtest_filter='ArbiterAITest.*:ChatClient*.*:ProviderTest.*:MockProviderTest.*:InferenceScheduler*.*:TokenChannelTest.*:InferenceJobTest.*:ChatFormatTest.*:LocalChatCompletionUsageTest.*:ChatRequest*.*:LlamaProviderTest.*:LlamaOutputLimitHttpTest.*:LlamaWarmIntegrationTest.*:LlamaResidentWarmTest.*:LlamaWarmLoraTest.*:LlamaHarmonyWarmTest.*:LlamaCheckpointTest.*:LlamaGptOssTemplateTest.*:LlamaLoraTest.*:LlamaSpeculativeTest.EachNgramTypeWritesWhatTheModelWritesAlone:LlamaSpeculativeTest.MtpWritesWhatTheModelWritesAlone:LlamaSlotEngineTest.*:LlamaParallelSlotsTest.AFollowUpTurnReusesItsSlotsPrefix:LlamaParallelSlotsTest.AReloadedModelStartsFromEmptySlots:LlamaParallelSlotsTest.ADisconnectFreesItsSlotForAQueuedRequest' --gtest_output=xml:/mm/task/step6-final-affected.xml
+```
+
+This covers all six new tests, prior cache/dispatch/history/HTTP/protocol/
+scheduler tests, actual ordinary and thinking provider controls, and original
+LoRA, GPTOSS positive formats/tools/streaming, checkpoint, n-gram/MTP, unload,
+shutdown/cancellation/timeout, slot-release/reload and compatible-prefix reuse
+cases. Every selected model case executed. No benchmark or latency threshold
+was added. The whole test binary and public server/developer documentation are
+reserved for step7; this is the completed step6 affected validation.
+
+Each of the six added tests has an assertion failure under a narrow compiling
+mutation, run alone and in its measured containing suite/family. None requires
+an unfalsifiable-test exception. `step6-manifest.json` indexes the XML failure
+sets and restored results. Raw baseline/setup exclusions, builds, all mutation
+patches, the exact original engine snapshot, restoration diff checks, model
+options/counters, runner/filter and logs/XML are attached to task1107. No
+mutation is retained: production source is unchanged in this step; the working
+and staged diffs were inspected before committing only tests and this evidence.
+
+Out-of-scope getter discrepancy1114 remains filed separately; no dependency
+or fix was added. Existing slot snapshot publication issue1068 is handled by
+waiting for idle publication in the new tests, without an engine change.
