@@ -32,6 +32,8 @@
 #include <regex>
 #include <set>
 #include <string>
+#include <cmath>
+#include <limits>
 
 namespace arbiterAI
 {
@@ -720,6 +722,14 @@ protected:
         ASSERT_NE(base, styled);
     }
 
+    static std::vector<double> invalidScales()
+    {
+        const double limit=std::numeric_limits<float>::max();
+        const double infinity=std::numeric_limits<double>::infinity();
+        return {std::numeric_limits<double>::quiet_NaN(), infinity, -infinity, 1e300, -1e300,
+            std::nextafter(limit, infinity), std::nextafter(-limit, -infinity)};
+    }
+
     std::filesystem::path m_modelFile;
     std::filesystem::path m_loraFile;
     std::filesystem::path m_dir;
@@ -791,6 +801,108 @@ TEST_F(LlamaLoraTest, LiveScalesChangeWithoutAReload)
 
     EXPECT_EQ(ModelRuntime::instance().setLoraScales("lora-live", {{3, 1.0}}, error), ErrorCode::InvalidRequest);
     EXPECT_NE(error.find("lora id 3"), std::string::npos)<<error;
+}
+
+TEST_F(LlamaLoraTest, InvalidRequestScalesAreRejectedBeforeSubmissionAndValidWorkContinues)
+{
+    registerModel("lora-invalid-request", 0.0);
+    ModelRuntime &runtime=ModelRuntime::instance();
+    ASSERT_EQ(runtime.loadModel("lora-invalid-request", "Q8_0", 256), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=runtime.getSlotEngine("lora-invalid-request");
+    ASSERT_NE(engine, nullptr);
+    const ModelInfo model=ModelManager::instance().getModelInfo("lora-invalid-request").value();
+    Llama provider;
+    const std::vector<int32_t> tokens={1};
+    for(double value:invalidScales())
+    {
+        SCOPED_TRACE(fmt::format("scale {}", value));
+        CompletionRequest request=story(model.model, std::vector<LoraRequest>{{0, value}});
+        std::string result;
+        std::shared_ptr<LlamaGeneration> generation;
+        // Never submit the invalid job, even when testing the old resolver:
+        // its NaN set can otherwise prevent the engine from making progress.
+        ASSERT_EQ(provider.prepareGeneration(*engine, request, model, tokens, std::nullopt, nullptr,
+            result, nullptr, nullptr, nullptr, generation), ErrorCode::InvalidRequest);
+        EXPECT_EQ(generation, nullptr);
+        EXPECT_NE(provider.lastErrorDetail().find("lora id 0"), std::string::npos)<<provider.lastErrorDetail();
+        EXPECT_NE(provider.lastErrorDetail().find(fmt::format("{}", value)), std::string::npos)<<provider.lastErrorDetail();
+        EXPECT_NE(provider.lastErrorDetail().find("finite"), std::string::npos)<<provider.lastErrorDetail();
+        EXPECT_NE(provider.lastErrorDetail().find("float range"), std::string::npos)<<provider.lastErrorDetail();
+        CompletionResponse response;
+        EXPECT_EQ(provider.completion(request, model, response), ErrorCode::InvalidRequest);
+        EXPECT_NE(provider.lastErrorDetail().find(fmt::format("{}", value)), std::string::npos)<<provider.lastErrorDetail();
+    }
+    EXPECT_FALSE(generate(story(model.model, std::vector<LoraRequest>{{0, 0.0}})).empty());
+    EXPECT_EQ(runtime.getSlotEngine(model.model), engine);
+}
+
+TEST_F(LlamaLoraTest, InvalidLiveScalesLeaveAllDefaultsUnchangedAndValidWorkContinues)
+{
+    const std::string name="lora-invalid-live";
+    nlohmann::json adapters=nlohmann::json::array();
+    for(const std::string &adapter:{"first", "second"})
+        adapters.push_back({{"name", adapter}, {"scale", adapter=="first"?0.5:0.0},
+            {"download", {{"url", ""}, {"filename", m_loraFile.filename().string()}}}});
+    ASSERT_TRUE(registerModelFile(m_dir/m_modelFile.filename(), name, "Q8_0", {{"lora_adapters", adapters}}));
+    ModelRuntime &runtime=ModelRuntime::instance();
+    ASSERT_EQ(runtime.loadModel(name, "Q8_0", 256), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=runtime.getSlotEngine(name);
+    const std::string expected=generate(story(name));
+    ASSERT_FALSE(expected.empty());
+    for(double value:invalidScales())
+    {
+        SCOPED_TRACE(fmt::format("scale {}", value));
+        for(const std::vector<LoraRequest> &update:{
+            std::vector<LoraRequest>{{0, value}}, std::vector<LoraRequest>{{0, -1.5}, {1, value}}})
+        {
+            std::string error;
+            ASSERT_EQ(runtime.setLoraScales(name, update, error), ErrorCode::InvalidRequest)<<error;
+            EXPECT_NE(error.find("lora id "+std::to_string(update.back().id)), std::string::npos)<<error;
+            EXPECT_NE(error.find(fmt::format("{}", value)), std::string::npos)<<error;
+            EXPECT_NE(error.find("finite"), std::string::npos)<<error;
+            EXPECT_NE(error.find("float range"), std::string::npos)<<error;
+            const std::vector<LoadedLora> stored=runtime.getLoraAdapters(name).value();
+            ASSERT_EQ(stored.size(), 2u);
+            EXPECT_EQ(stored[0].scale, 0.5f);
+            EXPECT_EQ(stored[1].scale, 0.0f);
+        }
+    }
+    EXPECT_EQ(generate(story(name)), expected);
+    EXPECT_EQ(runtime.getSlotEngine(name), engine);
+}
+
+TEST_F(LlamaLoraTest, RequestAndLiveScalesAcceptNegativeFractionalZeroAndInclusiveFloatBounds)
+{
+    registerModel("lora-valid-scales", 0.0);
+    ModelRuntime &runtime=ModelRuntime::instance();
+    ASSERT_EQ(runtime.loadModel("lora-valid-scales", "Q8_0", 256), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=runtime.getSlotEngine("lora-valid-scales");
+    ASSERT_NE(engine, nullptr);
+    const ModelInfo model=ModelManager::instance().getModelInfo("lora-valid-scales").value();
+    const double limit=std::numeric_limits<float>::max();
+    const std::vector<int32_t> tokens={1};
+    Llama provider;
+    for(double value:{-limit, -1.5, -0.1, 0.0, 0.1, 0.5, limit})
+    {
+        SCOPED_TRACE(value);
+        CompletionRequest request=story(model.model, std::vector<LoraRequest>{{0, value}});
+        std::string result;
+        std::shared_ptr<LlamaGeneration> generation;
+        ASSERT_EQ(provider.prepareGeneration(*engine, request, model, tokens, std::nullopt, nullptr,
+            result, nullptr, nullptr, nullptr, generation), ErrorCode::Success)<<provider.lastErrorDetail();
+        ASSERT_NE(generation, nullptr);
+        const std::vector<float> expected=value==0.0?std::vector<float>{}:std::vector<float>{static_cast<float>(value)};
+        EXPECT_EQ(generation->lora.scales, expected);
+
+        std::string error;
+        ASSERT_EQ(runtime.setLoraScales(model.model, {{0, value}}, error), ErrorCode::Success)<<error;
+        EXPECT_EQ(runtime.getLoraAdapters(model.model).value().at(0).scale, static_cast<float>(value));
+        CompletionRequest defaults=story(model.model);
+        std::shared_ptr<LlamaGeneration> defaultGeneration;
+        ASSERT_EQ(provider.prepareGeneration(*engine, defaults, model, tokens, std::nullopt, nullptr,
+            result, nullptr, nullptr, nullptr, defaultGeneration), ErrorCode::Success)<<provider.lastErrorDetail();
+        EXPECT_EQ(defaultGeneration->lora, generation->lora);
+    }
 }
 
 TEST_F(LlamaLoraTest, CachePromptDoesNotReuseCellsAnotherAdapterSetMade)
