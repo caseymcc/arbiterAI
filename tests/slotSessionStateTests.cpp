@@ -23,7 +23,7 @@ protected:
     SessionCache m_cache{512*1024*1024};
     SessionCache::Scope m_scope=SessionCache::newGeneration();
 
-    void load(const char *variable, const std::string &speculation="none")
+    void load(const char *variable, const std::string &speculation="none", int slots=4, bool automatic=false)
     {
         const char *path=std::getenv(variable);
         if(!path||!std::filesystem::is_regular_file(path))
@@ -36,7 +36,7 @@ protected:
         ASSERT_NE(m_model, nullptr);
         llama_context_params params=llama_context_default_params();
         params.n_ctx=2048;
-        params.n_seq_max=4;
+        params.n_seq_max=slots;
         params.n_rs_seq=speculation=="mtp"?4:0;
         params.n_batch=256;
         params.n_ubatch=64;
@@ -50,7 +50,7 @@ protected:
         RuntimeOptions options;
         options.specTypes=std::vector<std::string>{speculation};
         options.specNMax=3;
-        options.nParallel=4;
+        options.nParallel=slots;
         options.nThreads=4;
         options.nThreadsBatch=4;
         options.nBatch=256;
@@ -68,7 +68,8 @@ protected:
         CheckpointConfig checkpoints;
         checkpoints.minStep=16;
         m_engine=std::make_unique<SlotEngine>(m_model.get(), context, m_inference,
-            std::move(speculative), checkpoints);
+            std::move(speculative), checkpoints, 0,
+            automatic?std::shared_ptr<SessionCache>(&m_cache, [](SessionCache *) {}):nullptr);
     }
 
     std::vector<int32_t> prompt()
@@ -398,6 +399,176 @@ protected:
         });
     }
 
+    int runPrompt(const std::vector<int32_t> &tokens, bool reuse=true)
+    {
+        SlotJob job;
+        job.promptTokens=&tokens;
+        job.cachePrompt=reuse;
+        EXPECT_EQ(m_engine->run(job), ErrorCode::Success)<<job.errorDetail;
+        EXPECT_EQ(job.promptCells, static_cast<int>(tokens.size()));
+        return job.cachedCells;
+    }
+
+    void automaticDisplacement()
+    {
+        load("NOTHINK_MODEL_PATH", "none", 1, true);
+        if(!m_engine)
+            return;
+        auto a=prompt(), b=a;
+        b[0]=b.back();
+        ASSERT_EQ(runPrompt(a), 0);
+        ASSERT_EQ(runPrompt(b), 0);
+        EXPECT_GT(m_cache.snapshot().retainedBytes, 0u);
+        // Only the incoming payload plus small restore bookkeeping fits. Saving
+        // outgoing B must not evict A between selection and restoration.
+        m_cache.setCap(m_cache.snapshot().retainedBytes+4096);
+        a.push_back(a.back());
+        EXPECT_EQ(runPrompt(a), static_cast<int>(a.size())-1);
+        EXPECT_EQ(m_cache.snapshot().hits, 1u);
+        a.push_back(a.back());
+        EXPECT_EQ(runPrompt(a, false), 0);
+        EXPECT_EQ(m_cache.snapshot().hits, 1u);
+        EXPECT_EQ(m_engine->kvRecord(0), a);
+        m_cache.setCap(0);
+        ASSERT_EQ(runPrompt(b), 0);
+        EXPECT_EQ(runPrompt(a), 0);
+        EXPECT_EQ(m_cache.snapshot().entries, 0u);
+        EXPECT_EQ(m_cache.snapshot().retainedBytes, 0u);
+    }
+
+    void automaticPartialAdmission()
+    {
+        load("NOTHINK_MODEL_PATH", "none", 1, true);
+        if(!m_engine)
+            return;
+        auto a=prompt(), divergent=a;
+        const int common=static_cast<int>(a.size())-12;
+        divergent[common]++;
+        ASSERT_EQ(runPrompt(a), 0);
+        EXPECT_EQ(runPrompt(divergent), common);
+        a.push_back(a.back());
+        EXPECT_EQ(runPrompt(a), static_cast<int>(a.size())-1);
+        EXPECT_EQ(m_cache.snapshot().hits, 1u);
+    }
+
+    void automaticDecoy()
+    {
+        load("NOTHINK_MODEL_PATH", "none", 4, true);
+        if(!m_engine)
+            return;
+        auto a=prompt(), b=a;
+        b[12]++;
+        const int original=completePrompt(a);
+        ASSERT_GE(original, 0);
+        ASSERT_EQ(runPrompt(b), 12);
+        ASSERT_EQ(m_engine->kvRecord(original), b);
+        a.push_back(a.back());
+        EXPECT_EQ(runPrompt(a), static_cast<int>(a.size())-1);
+        EXPECT_EQ(m_engine->kvRecord(original), b);
+        int destination=-1;
+        for(int i=0; i<4; ++i)
+        {
+            if(m_engine->kvRecord(i)==a)
+                destination=i;
+        }
+        EXPECT_GE(destination, 0);
+        EXPECT_NE(destination, original);
+        EXPECT_EQ(m_cache.snapshot().hits, 1u);
+    }
+
+    void automaticFallback()
+    {
+        load("NOTHINK_MODEL_PATH", "none", 1, true);
+        if(!m_engine)
+            return;
+        auto a=prompt(), shorter=a, b=a;
+        shorter.resize(a.size()-20);
+        b[0]=b.back();
+        ASSERT_EQ(runPrompt(a), 0);
+        ASSERT_EQ(runPrompt(shorter), static_cast<int>(shorter.size())-1);
+        ASSERT_EQ(runPrompt(b), 0);
+        a.push_back(a.back());
+        {
+            auto pin=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0, a.data(), a.size(),
+                [this](const SessionCache::Entry &entry, size_t cells)
+                { return m_engine->sessionReuseLength(entry, cells); });
+            ASSERT_TRUE(pin);
+            ASSERT_EQ(pin.cells(), a.size()-1);
+            const_cast<SessionCache::Entry *>(pin.entry())->target.size=0;
+        }
+        EXPECT_EQ(runPrompt(a), static_cast<int>(shorter.size()));
+        EXPECT_EQ(m_cache.snapshot().restoreFailures, 1u);
+        EXPECT_EQ(m_cache.snapshot().hits, 1u);
+        EXPECT_EQ(m_engine->kvRecord(0), a);
+    }
+
+    void automaticHybridRanking()
+    {
+        load("MTP_MODEL_PATH", "mtp", 4, true);
+        if(!m_engine)
+            return;
+        auto a=prompt(), b=a;
+        const int source=completePrompt(a);
+        ASSERT_GE(source, 0);
+        exclusive([&]()
+        {
+            ASSERT_TRUE(m_engine->saveSession(m_engine->m_slots[source], m_cache, m_engine->m_sessionScope));
+            // A resident with a long verified prefix but no reachable recurrent
+            // anchor must not hide the cached version of the same conversation.
+            m_engine->m_slots[source].checkpoints.clear();
+        });
+        const int shared=static_cast<int>(a.size())-12;
+        b[shared]++;
+        auto pin=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0, b.data(), b.size(),
+            [this](const SessionCache::Entry &entry, size_t cells)
+            { return m_engine->sessionReuseLength(entry, cells); });
+        ASSERT_TRUE(pin);
+        const int expected=static_cast<int>(pin.cells());
+        ASSERT_GT(expected, 0);
+        ASSERT_LT(expected, shared);
+        EXPECT_EQ(runPrompt(b), expected);
+        EXPECT_EQ(m_cache.snapshot().hits, 1u);
+        EXPECT_EQ(m_engine->kvRecord(source), a);
+    }
+
+    void automaticEmbeddingAdmission()
+    {
+        load("NOTHINK_MODEL_PATH", "none", 1, true);
+        if(!m_engine)
+            return;
+        auto a=prompt();
+        ASSERT_EQ(runPrompt(a), 0);
+        // Request embeddings from the same context; their exclusive clear is
+        // destructive even when an embedding head is unavailable.
+        std::vector<float> embedding;
+        std::string error;
+        m_engine->embed({a.front(), a.back()}, embedding, error);
+        EXPECT_TRUE(m_engine->kvRecord(0).empty());
+        EXPECT_GT(m_cache.snapshot().entries, 0u);
+        a.push_back(a.back());
+        EXPECT_EQ(runPrompt(a), static_cast<int>(a.size())-1);
+        EXPECT_EQ(m_cache.snapshot().hits, 1u);
+    }
+
+    void zeroCapResidentAnchor()
+    {
+        m_cache.setCap(0);
+        load("MTP_MODEL_PATH", "none", 4, true);
+        if(!m_engine)
+            return;
+        auto a=prompt();
+        const int source=completePrompt(a);
+        ASSERT_GE(source, 0);
+        const auto anchors=m_engine->checkpointCells(source);
+        ASSERT_FALSE(anchors.empty());
+        const int expected=anchors.back();
+        ASSERT_GT(expected, 0);
+        ASSERT_LT(expected, static_cast<int>(a.size())-1);
+        EXPECT_EQ(runPrompt(a), expected);
+        EXPECT_EQ(m_cache.snapshot().entries, 0u);
+        EXPECT_EQ(m_cache.snapshot().hits, 0u);
+        EXPECT_EQ(m_cache.snapshot().misses, 0u);
+    }
 };
 
 TEST_F(SlotSessionStateTest, AttentionRestoresCompletedStateToAnotherSequence)
@@ -451,6 +622,41 @@ TEST_F(SlotSessionStateTest, WindowAnchorEligibilityKeepsItsDecodedBoundary)
 TEST_F(SlotSessionStateTest, IneligibleAndOversizedSessionsNeverPublish)
 {
     proveIneligible();
+}
+
+TEST_F(SlotSessionStateTest, AutomaticDisplacementRestoresAndCachePromptFalseBypasses)
+{
+    automaticDisplacement();
+}
+
+TEST_F(SlotSessionStateTest, AutomaticPartialResidentReuseAdmitsOriginalBeforeTruncation)
+{
+    automaticPartialAdmission();
+}
+
+TEST_F(SlotSessionStateTest, AutomaticCachedContinuationBeatsResidentDecoyAndChangesSequence)
+{
+    automaticDecoy();
+}
+
+TEST_F(SlotSessionStateTest, AutomaticFailedBestCandidateRetriesShorterState)
+{
+    automaticFallback();
+}
+
+TEST_F(SlotSessionStateTest, AutomaticHybridRankingUsesReachableMtpAnchors)
+{
+    automaticHybridRanking();
+}
+
+TEST_F(SlotSessionStateTest, AutomaticEmbeddingsAdmitBeforeExclusiveClear)
+{
+    automaticEmbeddingAdmission();
+}
+
+TEST_F(SlotSessionStateTest, ZeroCapHybridRepeatStillReusesResidentAnchor)
+{
+    zeroCapResidentAnchor();
 }
 
 } // namespace arbiterAI

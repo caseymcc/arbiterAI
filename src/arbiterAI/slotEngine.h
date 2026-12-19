@@ -158,9 +158,11 @@ public:
     /// \p gpuLock is held for each step (ModelRuntime's inference mutex);
     /// \p prefillYield is the percentage of the time the other requests get
     /// while a long prompt yields to them (yieldingPrompts); 0: it never does.
+    /// Optional shared host allowance; null or a zero cap disables admission
+    /// and host reuse. Entries belong to this engine's unique generation.
     SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock,
         std::unique_ptr<LlamaSpeculative> speculative=nullptr, const CheckpointConfig &checkpoints=CheckpointConfig(),
-        int prefillYield=0);
+        int prefillYield=0, std::shared_ptr<SessionCache> sessionCache=nullptr);
     ~SlotEngine();
 
     SlotEngine(const SlotEngine &)=delete;
@@ -345,6 +347,11 @@ private:
     /// How many cells of \p slot's record \p job keeps with cache_prompt
     /// (kvPrefixReuseLength, multimodalReuseLength with images); 0 without.
     int reuseLength(const Slot &slot, const SlotJob &job) const;
+    /// Metadata eligibility first; keepResident performs and validates rollback.
+    int residentReuseLength(const Slot &slot, const SlotJob &job) const;
+    int keepResident(Slot &slot, const SlotJob &job, int cells);
+    Slot &replacementSlot();
+    bool assign(const std::shared_ptr<SlotJob> &job);
 
     /// The idle slot for \p job: the one whose record it continues (it keeps
     /// the record's whole prompt, as a follow-up turn does), else an empty
@@ -355,7 +362,7 @@ private:
     /// Places \p job on \p slot: keeps the KV prefix cache_prompt allows and
     /// clears the rest of the slot's sequence.  A prompt larger than a slot's
     /// context ends the job (GenerationError) instead: false.
-    bool start(Slot &slot, const std::shared_ptr<SlotJob> &job);
+    bool start(Slot &slot, const std::shared_ptr<SlotJob> &job, int preparedCells=-1);
 
     /// Drops \p seq's cells from \p p0 to \p p1 (-1: the end), from the
     /// draft context too; false when the context cannot.
@@ -455,6 +462,8 @@ private:
     LoraSet m_lora;    // the set on the context
     uint64_t m_steps=0;
     detail::ActiveRequestCycle m_activeCycle;
+    std::shared_ptr<SessionCache> m_sessionCache;
+    SessionCache::Scope m_sessionScope;
     std::timed_mutex &m_gpuLock;
     std::vector<Slot> m_slots; // the engine's thread's alone
 

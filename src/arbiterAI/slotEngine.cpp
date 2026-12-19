@@ -41,13 +41,16 @@ std::vector<bool> yieldingPrompts(const std::vector<int> &remaining, bool genera
 }
 
 SlotEngine::SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock,
-    std::unique_ptr<LlamaSpeculative> speculative, const CheckpointConfig &checkpoints, int prefillYield):
+    std::unique_ptr<LlamaSpeculative> speculative, const CheckpointConfig &checkpoints, int prefillYield,
+    std::shared_ptr<SessionCache> sessionCache):
     m_model(model),
     m_ctx(ctx),
     m_speculative(std::move(speculative)),
     m_batch(llama_batch_ext_init(ctx)),
     m_prefillYield(std::clamp(prefillYield, 0, 90)),
     m_checkpointConfig(checkpoints),
+    m_sessionCache(std::move(sessionCache)),
+    m_sessionScope(m_sessionCache?SessionCache::newGeneration():nullptr),
     m_gpuLock(gpuLock)
 {
     const bool recurrent=llama_model_is_recurrent(model)||llama_model_is_hybrid(model);
@@ -198,6 +201,8 @@ void SlotEngine::stop()
     if(!m_thread.joinable()||m_thread.get_id()==std::this_thread::get_id())
         return;
     m_thread.join();
+    if(m_sessionCache)
+        m_sessionCache->invalidate(m_sessionScope);
 
     // the context goes now, while its model still exists: a request may
     // hold the engine after its model is freed
@@ -320,7 +325,7 @@ void SlotEngine::workerLoop()
                     finishQueued(job, ErrorCode::Cancelled);
                     return false;
                 }
-                if(!start(chooseSlot(*job), job))
+                if(!assign(job))
                     return false;
                 if(job->onStart)
                     job->onStart();
@@ -388,6 +393,132 @@ int SlotEngine::reuseLength(const Slot &slot, const SlotJob &job) const
     return kvPrefixReuseLength(slot.record, *job.promptTokens);
 }
 
+int SlotEngine::residentReuseLength(const Slot &slot, const SlotJob &job) const
+{
+    int cells=reuseLength(slot, job);
+    const bool multimodal=job.multimodal&&job.multimodal->valid();
+    if(m_speculative&&!multimodal&&!slot.draftInSync)
+        return 0;
+    if(cells<=0||!m_limitedRollback||multimodal||rollbackReaches(slot.id, cells))
+        return cells;
+    if(!m_checkpointing)
+        return 0;
+    const int threshold=std::max(0, m_swaReuse>0?cells-m_swaReuse+2:cells);
+    for(auto it=slot.checkpoints.rbegin(); it!=slot.checkpoints.rend(); ++it)
+    {
+        if(it->cells<=cells&&it->posMax<=cells&&(it->posMin<threshold||it->posMin==0))
+            return it->cells;
+    }
+    return 0;
+}
+
+int SlotEngine::keepResident(Slot &slot, const SlotJob &job, int cells)
+{
+    if(cells<=0)
+        return 0;
+    const bool multimodal=job.multimodal&&job.multimodal->valid();
+    bool kept=false;
+    if(!m_limitedRollback||multimodal||rollbackReaches(slot.id, cells))
+        kept=removeCells(slot.id, cells, -1);
+    else
+    {
+        cells=restoreCheckpoint(slot, cells);
+        kept=cells>0;
+        if(kept)
+            spdlog::info("[llama] cache_prompt: restored the context checkpoint at {} cells on slot {}", cells, slot.id);
+    }
+    if(!kept||(!multimodal
+        &&(llama_memory_seq_pos_max(llama_get_memory(m_ctx), slot.id)!=cells-1
+            ||(m_speculative&&!m_speculative->sessionSynchronized(slot.id)))))
+    {
+        discardSession(slot);
+        return 0;
+    }
+    return cells;
+}
+
+SlotEngine::Slot &SlotEngine::replacementSlot()
+{
+    Slot *oldest=nullptr;
+    for(Slot &slot:m_slots)
+    {
+        if(slot.state!=SlotState::Idle)
+            continue;
+        if(slot.record.empty())
+            return slot;
+        if(!oldest||slot.lastUsed<oldest->lastUsed)
+            oldest=&slot;
+    }
+    return *oldest;
+}
+
+bool SlotEngine::assign(const std::shared_ptr<SlotJob> &job)
+{
+    const bool multimodal=job->multimodal&&job->multimodal->valid();
+    if(!m_sessionCache||m_sessionCache->snapshot().capBytes==0||!job->cachePrompt||multimodal
+        ||job->promptTokens->size()>static_cast<size_t>(m_slotContext))
+        return start(chooseSlot(*job), job);
+
+    if(job->lora.adapters.size()!=job->lora.scales.size()
+        ||job->lora.adapters.size()>std::numeric_limits<size_t>::max()/sizeof(SessionCache::Adapter))
+        return start(chooseSlot(*job), job);
+    SessionCache::Workspace keyScratch=m_sessionCache->workspace(
+        job->lora.adapters.size()*sizeof(SessionCache::Adapter));
+    if(!keyScratch)
+        return start(chooseSlot(*job), job);
+    std::vector<SessionCache::Adapter> adapters;
+    try
+    {
+        adapters.resize(job->lora.adapters.size());
+    }
+    catch(const std::bad_alloc &)
+    {
+        return start(chooseSlot(*job), job);
+    }
+    for(size_t i=0; i<job->lora.adapters.size(); ++i)
+        adapters[i]={reinterpret_cast<uintptr_t>(job->lora.adapters[i]), job->lora.scales[i]};
+    for(;;)
+    {
+        Slot *resident=nullptr;
+        int residentCells=0;
+        for(Slot &slot:m_slots)
+        {
+            if(slot.state!=SlotState::Idle)
+                continue;
+            const int cells=residentReuseLength(slot, *job);
+            if(cells>residentCells)
+            {
+                resident=&slot;
+                residentCells=cells;
+            }
+        }
+        // The pin survives outgoing admission, which can evict any other entry.
+        SessionCache::Pin incoming=m_sessionCache->findBest(m_sessionScope, adapters.data(), adapters.size(),
+            job->promptTokens->data(), job->promptTokens->size(),
+            [this](const SessionCache::Entry &entry, size_t cells) { return sessionReuseLength(entry, cells); });
+        if(resident&&static_cast<size_t>(residentCells)>=incoming.cells())
+        {
+            saveSession(*resident, *m_sessionCache, m_sessionScope);
+            const int kept=keepResident(*resident, *job, residentCells);
+            if(kept>0)
+                return start(*resident, job, kept);
+            continue;
+        }
+        Slot &destination=replacementSlot();
+        if(!incoming)
+            return start(destination, job);
+        saveSession(destination, *m_sessionCache, m_sessionScope);
+        const int kept=restoreSession(destination, *incoming.entry(), incoming.cells(), *m_sessionCache);
+        if(kept>0)
+        {
+            incoming.restored();
+            spdlog::info("[llama] cache_prompt: restored host session at {} cells on slot {}", kept, destination.id);
+            return start(destination, job, kept);
+        }
+        incoming.failed();
+    }
+}
+
 SlotEngine::Slot &SlotEngine::chooseSlot(const SlotJob &job)
 {
     const int promptCells=static_cast<int>(job.multimodal&&job.multimodal->valid()
@@ -401,8 +532,8 @@ SlotEngine::Slot &SlotEngine::chooseSlot(const SlotJob &job)
         if(slot.state!=SlotState::Idle)
             continue;
         // a reuse always leaves the prompt's last cell to decode
-        int reused=reuseLength(slot, job);
-        if(reused>continuedLength&&reused>=std::min(slot.recordPromptCells, promptCells-1))
+        int reused=residentReuseLength(slot, job);
+        if(reused>continuedLength&&reuseLength(slot, job)>=std::min(slot.recordPromptCells, promptCells-1))
         {
             continued=&slot;
             continuedLength=reused;
@@ -417,7 +548,7 @@ SlotEngine::Slot &SlotEngine::chooseSlot(const SlotJob &job)
     return empty?*empty:*oldest;
 }
 
-bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
+bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared, int preparedCells)
 {
     SlotJob &job=*shared;
     const bool multimodal=job.multimodal&&job.multimodal->valid();
@@ -434,36 +565,19 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
         return false;
     }
 
-    int reused=reuseLength(slot, job);
-    // the draft context holds a slot's cells only after jobs that speculate
     const bool speculating=m_speculative&&!multimodal;
-    if(speculating&&(!slot.draftInSync||!m_speculative->valid(slot.id)))
-        reused=0;
-
-    const int sharedCells=reused;
-    bool kept=false;
-    bool restored=false;
-    if(reused>0)
+    const int sharedCells=reuseLength(slot, job);
+    int reused=preparedCells;
+    if(preparedCells<0)
     {
-        const bool rewindDrafter=speculating&&m_speculative->requiresBoundaryState()
-            &&reused<static_cast<int>(slot.record.size());
-        if(!rewindDrafter&&(!m_limitedRollback||multimodal||rollbackReaches(slot.id, reused)))
-            kept=removeCells(slot.id, reused, -1);
-        else if(m_checkpointing)
-        {
-            reused=restoreCheckpoint(slot, reused);
-            kept=restored=reused>0;
-        }
+        if(m_sessionCache&&m_sessionCache->snapshot().capBytes>0)
+            saveSession(slot, *m_sessionCache, m_sessionScope);
+        reused=keepResident(slot, job, residentReuseLength(slot, job));
     }
-
+    const bool kept=reused>0;
     if(kept)
     {
-        if(restored)
-        {
-            spdlog::info("[llama] cache_prompt: restored the context checkpoint at {} cells; reusing {} of {} prompt tokens on slot {} ({} shared)",
-                reused, reused, prompt.size(), slot.id, sharedCells);
-        }
-        else if(multimodal)
+        if(multimodal)
         {
             const std::vector<ImageSpan> &spans=job.multimodal->imageSpans();
             size_t imagesReused=std::count_if(spans.begin(), spans.end(),
@@ -478,12 +592,10 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
     }
     else
     {
-        if(sharedCells>0&&m_checkpointing&&!multimodal)
-            spdlog::info("[llama] cache_prompt: no context checkpoint within the {} shared cells on slot {} — full prefill",
+        if(sharedCells>0)
+            spdlog::info("[llama] cache_prompt: no reachable state within {} shared cells on slot {} — full prefill",
                 sharedCells, slot.id);
-        else if(sharedCells>0)
-            spdlog::warn("[llama] cache_prompt: partial KV erase unsupported — full prefill");
-        else if(multimodal&&job.cachePrompt)
+        if(multimodal&&job.cachePrompt)
             spdlog::info("[llama] cache_prompt: no KV prefix to reuse for this multimodal prompt");
         spdlog::debug("[llama] clearing slot {}'s KV cells, prompt cells={}", slot.id, prompt.size());
         // alone, the slot takes the whole cache: its prompt starts at cell 0
@@ -492,6 +604,8 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
             clearCells();
         else
             removeCells(slot.id, -1, -1);
+        if(m_speculative)
+            m_speculative->clearSequence(slot.id);
         reused=0;
     }
 
@@ -695,11 +809,9 @@ int SlotEngine::restoreCheckpoint(Slot &slot, int cells)
     for(auto it=slot.checkpoints.rbegin(); it!=slot.checkpoints.rend(); ++it)
     {
         const Checkpoint &checkpoint=*it;
-        if(checkpoint.posMax>cells||(checkpoint.posMin>=threshold&&checkpoint.posMin!=0))
+        if(checkpoint.cells>cells||checkpoint.posMax>cells||(checkpoint.posMin>=threshold&&checkpoint.posMin!=0))
             continue;
-        const int keep=std::min(cells, std::max(checkpoint.posMin+1, checkpoint.posMax));
-        if(slot.draftInSync&&m_speculative&&m_speculative->requiresBoundaryState()&&keep!=checkpoint.cells)
-            continue;
+        const int keep=std::min(cells, checkpoint.cells);
         if(keep<=0)
             return 0;
         if(llama_state_seq_set_data_ext(m_ctx, checkpoint.context.data(), checkpoint.context.size(), slot.id,
@@ -1587,6 +1699,11 @@ void SlotEngine::invalidateRecords()
 
 ErrorCode SlotEngine::embedNow(const std::vector<int32_t> &tokens, std::vector<float> &embedding, std::string &errorDetail)
 {
+    if(m_sessionCache&&m_sessionCache->snapshot().capBytes>0)
+    {
+        for(Slot &slot:m_slots)
+            saveSession(slot, *m_sessionCache, m_sessionScope);
+    }
     // the embedding batches overwrite the cells the slots' records describe
     invalidateRecords();
     clearCells();
