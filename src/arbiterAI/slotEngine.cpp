@@ -485,13 +485,14 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
 
     // an error or a cancel leaves the record empty: the next request on the
     // slot starts from clean cells
-    dropCheckpoints(slot, kept?sharedCells:0);
+    dropCheckpoints(slot, reused);
     {
         std::lock_guard<std::mutex> lock(m_recordMutex);
         slot.record.clear();
     }
     slot.recordPromptCells=0;
     slot.promptRecord=prompt;
+    slot.confirmed.reset(reused);
     slot.nPast=reused;
     slot.chunk=0;
     slot.chunkPos=reused;
@@ -563,10 +564,12 @@ bool SlotEngine::evalImages(Slot &slot, int nBatch)
             break;
 
         llama_pos newPast=0;
+        slot.confirmed.attemptedPromptCells=static_cast<int>(mtmd_input_chunk_get_n_tokens(chunk));
         int32_t evaluated=mtmd_helper_eval_chunk_single(job.multimodal->context(), m_ctx, chunk, slot.nPast, slot.id,
             nBatch, slot.chunk+1==chunkCount, &newPast);
         if(evaluated!=0)
         {
+            slot.confirmed.invalidate();
             slot.job->errorDetail="the image encoder or llama_decode failed on an image (mtmd_helper_eval_chunk_single result="
                 +std::to_string(evaluated)+", "+std::to_string(mtmd_input_chunk_get_n_tokens(chunk))
                 +" image tokens at position "+std::to_string(slot.nPast)+")";
@@ -574,6 +577,7 @@ bool SlotEngine::evalImages(Slot &slot, int nBatch)
             finish(slot, ErrorCode::GenerationError);
             return false;
         }
+        slot.confirmed.confirmPrompt();
         slot.nPast=static_cast<int>(newPast);
         ++slot.chunk;
         slot.chunkPos=0;
@@ -628,6 +632,7 @@ int SlotEngine::addPrefill(Slot &slot, int budget)
         ++slot.nPast;
         ++slot.chunkPos;
         ++added;
+        ++slot.confirmed.attemptedPromptCells;
     }
 
     if(multimodal&&slot.chunkPos>=nTokens)
@@ -726,7 +731,7 @@ void SlotEngine::saveCheckpoint(Slot &slot)
 {
     llama_memory_t memory=llama_get_memory(m_ctx);
     Checkpoint checkpoint;
-    checkpoint.cells=slot.nPast;
+    checkpoint.cells=slot.confirmed.promptCells;
     checkpoint.posMin=llama_memory_seq_pos_min(memory, slot.id);
     checkpoint.posMax=llama_memory_seq_pos_max(memory, slot.id);
     checkpoint.jobSerial=slot.jobSerial;
@@ -937,6 +942,7 @@ void SlotEngine::step()
     {
         for(Slot *slot:decoded)
         {
+            slot->confirmed.invalidate();
             if(slot->state==SlotState::Prefill)
             {
                 slot->job->errorDetail="llama backend failed to process the prompt (llama_process result="
@@ -963,6 +969,7 @@ void SlotEngine::step()
         {
             if(!slot->speculating)
                 continue;
+            slot->confirmed.invalidate();
             slot->job->errorDetail="the draft model failed to decode the batch (at position "+std::to_string(slot->nPast-1)+")";
             spdlog::error("[llama] slot {}: {}", slot->id, slot->job->errorDetail);
             finish(*slot, ErrorCode::GenerationError);
@@ -980,6 +987,8 @@ void SlotEngine::step()
     {
         if(slot->state==SlotState::Idle)
             continue;
+        if(slot->state==SlotState::Prefill)
+            slot->confirmed.confirmPrompt();
         if(slot->state==SlotState::Generating&&!slot->draft.empty())
         {
             verifyDraft(*slot);
@@ -1141,10 +1150,11 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
         spdlog::info("[llama] slot {}: speculative decoding kept {} of {} drafted tokens", slot.id,
             job.acceptedTokens, job.draftTokens);
 
-    if(result==ErrorCode::Success)
+    if(result==ErrorCode::Success&&slot.confirmed.valid)
     {
         // what now sits in the slot's KV cells, for the next cache_prompt request
-        slot.recordPromptCells=static_cast<int>(slot.promptRecord.size());
+        slot.recordPromptCells=slot.confirmed.promptCells;
+        slot.promptRecord.resize(slot.confirmed.promptCells);
         std::vector<int32_t> record=std::move(slot.promptRecord);
         record.insert(record.end(), slot.generatedInKv.begin(), slot.generatedInKv.end());
         std::lock_guard<std::mutex> lock(m_recordMutex);
@@ -1152,6 +1162,7 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
         slot.recordLora=job.lora;
     }
     slot.promptRecord.clear();
+    slot.confirmed.attemptedPromptCells=0;
     slot.generatedInKv.clear();
     slot.history.clear();
     slot.draft.clear();

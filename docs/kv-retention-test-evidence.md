@@ -293,10 +293,192 @@ Qwen3 suite above supplies the executed inference evidence. Both step-1
 builds completed successfully; build stdout is retained under
 `$MM_TASK_DIR/step1/build-repro.log` and `build-restored.log`.
 
+## Step 2: confirmed-progress accounting
+
+Started from clean `05a128db70bb5b49dd03108e25006348bea139b6`;
+origin/main remains `9f9ee317e86aead135a76445172e53765a77962f`.
+The installed/link-selected llama package remains the b12977 package described
+above. Reused the reference through `mm ref search qwen3` and
+`mm ref get qwen-gguf-reasoning-test` in this run.
+
+Each slot now has a private `KvProgress` ledger: confirmed prompt record
+cells, the current batch's attempted prompt cells, and explicit validity.
+`start` resets it to the boundary actually kept/restored, after any fallback.
+Text assembly stages contributions without advancing the confirmed count.
+After successful target processing and applicable draft catch-up, the engine
+confirms those contributions before generating or saving a checkpoint.
+Each successfully completed image confirms its whole record-cell count,
+independently of the helper's model-position result. `generatedInKv` remains
+the separate list of decoded/verified generated tokens; sampling alone never
+appends to it. Successful finalization consumes the confirmed prompt count.
+
+Failures conservatively invalidate the ledger for now. Step 4 will distinguish
+known-safe target failures from uncertain mutations and handle checkpoint
+invalidation. Cancellation/error publication remains unchanged in this step;
+the two step-1 cancellation regressions are still for step 3. Step 5 must
+finish checking speculative removal/auxiliary state. No cache API or KV copy
+was introduced.
+
+Checkpoint trimming at start now uses actual retained cells, including when a
+restore reaches an earlier boundary than requested. New checkpoints label their
+record boundary with the confirmed count, rather than an attempted cursor.
+
+The private friend test accessor reads live slots only on the engine thread,
+from existing callbacks. It adds no runtime callback or public cache surface.
+The two `SlotKvProgressTest` tests run without a GGUF. Their synthetic image
+contribution checks accounting units only; it is not vision-backend evidence.
+The two new `LlamaSlotEngineTest` tests run real inference: one warms 64 cells,
+then inspects 64/96/128 confirmed cells on a longer prompt's successive step
+boundaries; the other inspects the full prompt plus 0/1/2 committed generated
+tokens while three tokens are sampled, with the third left pending. Prefill
+synchronization uses `onStart`, deterministic polls, a future and bounded waits.
+Neither test relies on sleep timing.
+
+The initial build and focused selection passed **4 tests, 0 failed, 0 skipped**:
+
+```sh
+mm run --lock gpu -- env \
+  THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf \
+  ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='SlotKvProgressTest.*:LlamaSlotEngineTest.Confirmed*' \
+  --gtest_output=xml:/mm/task/step2/focused.xml
+```
+
+The initial and first three mutation builds followed the host skill's exemption
+for builds, without a hardware lock. The task's explicit build-lock instruction
+takes precedence: subsequent builds and the final restored build use
+`mm run --lock gpu -- ./build.sh`. All inference runs use the GPU lock.
+
+### Falsification recipes
+
+Each mutation below is applied separately to the implementation in this step.
+Every mutated version is built with `./build.sh` before execution, and both
+the named single test and its containing suite run with that same mutation.
+Backups under `$MM_TASK_DIR/step2/slotEngine.{h,cpp}.good` are restored with
+`cp` and verified with `cmp` between mutations. No mutation is kept.
+
+```text
+test: SlotKvProgressTest.ConfirmsContributionsWithoutUsingAttemptedPositions
+break: src/arbiterAI/slotEngine.h:222
+       `promptCells+=attemptedPromptCells;` -> `promptCells=attemptedPromptCells;`
+command:
+  ./build/linux_x64_debug/arbiterai_tests \
+    --gtest_filter='SlotKvProgressTest.ConfirmsContributionsWithoutUsingAttemptedPositions'
+failed with:
+  promptCells expected 22, got 5; expected 150, got 128;
+  a second confirmation with no attempted work expected 150, got 0.
+also failed:
+  SlotKvProgressTest.InvalidStateCannotConfirmUntilResetToRetainedBoundary
+  (expected 12, got 4).
+  Measured by --gtest_filter='SlotKvProgressTest.*':
+  0 passed, 2 failed, 0 skipped.
+logs: $MM_TASK_DIR/step2/m1-{single,suite}.{log,xml}
+```
+
+```text
+test: SlotKvProgressTest.InvalidStateCannotConfirmUntilResetToRetainedBoundary
+break: src/arbiterAI/slotEngine.h:221 `if(valid)` -> `if(true)`
+command:
+  ./build/linux_x64_debug/arbiterai_tests \
+    --gtest_filter='SlotKvProgressTest.InvalidStateCannotConfirmUntilResetToRetainedBoundary'
+failed with:
+  promptCells expected 17, got 20 after confirming an invalid ledger.
+also failed:
+  none; measured by --gtest_filter='SlotKvProgressTest.*':
+  1 passed, 1 failed, 0 skipped.
+logs: $MM_TASK_DIR/step2/m2-{single,suite}.{log,xml}
+```
+
+```text
+test: LlamaSlotEngineTest.ConfirmedPrefillIncludesReusedAndCompletedBatches
+break: src/arbiterAI/slotEngine.cpp:495
+       `slot.confirmed.reset(reused);` -> `slot.confirmed.reset(0);`
+command:
+  mm run --lock gpu -- env \
+    THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf \
+    ./build/linux_x64_debug/arbiterai_tests \
+    --gtest_filter='LlamaSlotEngineTest.ConfirmedPrefillIncludesReusedAndCompletedBatches'
+failed with:
+  confirmed prompt expected 64/96/128 on successive step polls,
+  actual 0/32/64. cachedCells was still 64.
+also failed:
+  none; measured with the same lock/environment and
+  --gtest_filter='LlamaSlotEngineTest.*': 5 passed, 1 failed, 0 skipped.
+logs: $MM_TASK_DIR/step2/m3-{single,suite}.{log,xml}
+```
+
+```text
+test: LlamaSlotEngineTest.ConfirmedGenerationExcludesSampledPendingToken
+break: src/arbiterAI/slotEngine.cpp:1047 insert
+       `slot.generatedInKv.push_back(token);` before `slot.pending=token;`
+       in sample(), falsely committing an undecoded sample.
+command:
+  mm run --lock gpu -- env \
+    THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf \
+    ./build/linux_x64_debug/arbiterai_tests \
+    --gtest_filter='LlamaSlotEngineTest.ConfirmedGenerationExcludesSampledPendingToken'
+failed with:
+  committed generated cells expected 1/2 during later samples, got 2/4.
+  At cancellation expected 2, got 5 while the third sample was pending.
+also failed:
+  none; measured with the same lock/environment and
+  --gtest_filter='LlamaSlotEngineTest.*': 5 passed, 1 failed, 0 skipped.
+logs: $MM_TASK_DIR/step2/m4-{single,suite}.{log,xml}
+```
+
+All four new tests have assertion-level falsification, including independently
+breaking pending exclusion rather than relying on an empty record to fail it.
+No new test is exempted as non-falsifiable.
+
+### Restored validation
+
+Both source files were restored byte-for-byte against their saved good copies
+after the final mutation (`cmp` on each); `git diff --check` passed.
+`mm run --lock gpu -- ./build.sh` passed with the restored implementation.
+
+```sh
+mm run --lock gpu -- env \
+  THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf \
+  NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf \
+  ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='SlotKvProgressTest.*:LlamaSlotEngineTest.*:LlamaParallelSlotsTest.*:LlamaLoraTest.*:LlamaSpeculativeTest.*:LlamaCheckpointTest.*' \
+  --gtest_output=xml:/mm/task/step2/affected-restored.xml
+```
+
+Result: **45 tests, 23 passed, 0 failed, 22 skipped** (44.028 s).
+Executed: two model-independent ledger tests; all six slot-engine tests; nine
+parallel-slot tests; six speculative tests, including five n-gram strategies'
+normal output-equivalence comparisons, four-slot generation, draft bounds,
+schema behavior and telemetry. This validates existing successful paths, not
+yet cancellation-retained retries.
+
+Skipped: all 12 adapter tests (MOE/LoRA fixture variables unset); the MTP
+long-prompt yielding test; two opt-in benchmarks; three draft-model tests;
+two MTP speculative tests; and both limited-rollback checkpoint tests.
+Those model-dependent skips are not execution evidence. Image backends were
+not exercised in this step. Compatibility/fault coverage belongs to steps 4–5.
+
+The required full binary was then run without GGUF fixture environment variables:
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_output=xml:/mm/task/step2/full-restored.xml
+```
+
+Result: **974 tests from 128 suites, 828 passed, 0 failed, 146 skipped**
+(127.854 s). The model-dependent skips are separate from the executed Qwen
+selection above. Both the affected selection and full binary exited 0.
+Build stdout, every mutation's single/suite stdout and XML, the initial focused
+run, restored validation, and byte-matched source backups are kept under
+`$MM_TASK_DIR/step2` and in task attachment **4175**, `step2-evidence.tar.gz`
+(185301 bytes, SHA-256
+`30b3b5795a0304345483b452efdf9d74387a953b2681d96f31d1bafecce9d902`).
+Retrieve it with `mm attachment 4175`.
+
 ## Coverage still required
 
-Step 1 is source investigation and baseline reproduction only. It does not
+Steps 1–2 provide source investigation, baseline reproduction and accounting. They do not
 claim executed target/draft/image fault recovery, adapter isolation, limited
 rollback retention, scheduler telemetry equivalence, or full-feature final
-validation. Those belong to steps 2–7. Model-dependent skips will be listed
+validation. Those belong to steps 3–7. Model-dependent skips will be listed
 separately from execution evidence.

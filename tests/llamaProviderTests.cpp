@@ -3557,6 +3557,65 @@ TEST_F(LlamaNewArchitectureTest, Lfm3AnswersWithoutThinking)
 // THINK_MODEL_PATH: each loaded model's SlotEngine runs its requests on its
 // own thread; the tests below need a generation long enough to act on.
 
+struct SlotEngineTestAccess {
+    using Progress=SlotEngine::KvProgress;
+
+    struct Snapshot {
+        int prompt;
+        int attempted;
+        int generated;
+        int position;
+        bool pending;
+        bool valid;
+    };
+
+    // Called only by callbacks on the engine thread.
+    static Snapshot progress(const SlotEngine &engine)
+    {
+        const SlotEngine::Slot &slot=engine.m_slots[0];
+        return {slot.confirmed.promptCells, slot.confirmed.attemptedPromptCells,
+            static_cast<int>(slot.generatedInKv.size()), slot.nPast, slot.hasPending, slot.confirmed.valid};
+    }
+};
+
+TEST(SlotKvProgressTest, ConfirmsContributionsWithoutUsingAttemptedPositions)
+{
+    SlotEngineTestAccess::Progress progress;
+    progress.reset(17);
+    progress.attemptedPromptCells=5;
+    EXPECT_EQ(progress.promptCells, 17);
+    progress.confirmPrompt();
+    EXPECT_EQ(progress.promptCells, 22);
+    EXPECT_EQ(progress.attemptedPromptCells, 0);
+    // A whole image contributes record cells independently of its M-RoPE positions.
+    progress.attemptedPromptCells=128;
+    progress.confirmPrompt();
+    EXPECT_EQ(progress.promptCells, 150);
+    progress.confirmPrompt();
+    EXPECT_EQ(progress.promptCells, 150);
+}
+
+TEST(SlotKvProgressTest, InvalidStateCannotConfirmUntilResetToRetainedBoundary)
+{
+    SlotEngineTestAccess::Progress progress;
+    progress.reset(17);
+    progress.attemptedPromptCells=5;
+    progress.invalidate();
+    EXPECT_FALSE(progress.valid);
+    EXPECT_EQ(progress.attemptedPromptCells, 0);
+    EXPECT_EQ(progress.promptCells, 17);
+    progress.attemptedPromptCells=3;
+    progress.confirmPrompt();
+    EXPECT_EQ(progress.promptCells, 17);
+    progress.reset(8);
+    EXPECT_TRUE(progress.valid);
+    EXPECT_EQ(progress.promptCells, 8);
+    EXPECT_EQ(progress.attemptedPromptCells, 0);
+    progress.attemptedPromptCells=4;
+    progress.confirmPrompt();
+    EXPECT_EQ(progress.promptCells, 12);
+}
+
 class LlamaSlotEngineTest : public LlamaReasoningBudgetTest {
 protected:
     /// A request that generates \p tokens tokens whatever the model says.
@@ -3589,6 +3648,101 @@ protected:
         return job->completionCv.wait_for(lock, timeout, [&job]() { return job->complete.load(); });
     }
 };
+
+TEST_F(LlamaSlotEngineTest, ConfirmedPrefillIncludesReusedAndCompletedBatches)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    RuntimeOptions options;
+    options.nBatch=32;
+    options.nUbatch=16;
+    ASSERT_EQ(ArbiterAI::instance().loadModel(THINK_MODEL_NAME, "test", 512, &options), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME);
+    ASSERT_NE(engine, nullptr);
+    std::vector<int32_t> one(16);
+    ASSERT_EQ(llama_tokenize(llama_model_get_vocab(engine->model()), " hello", 6, one.data(), one.size(), false, false), 1);
+    std::vector<int32_t> prompt(160, one.front());
+    std::vector<int32_t> prefix(prompt.begin(), prompt.begin()+64);
+    SlotJob warm;
+    warm.promptTokens=&prefix;
+    ASSERT_EQ(engine->run(warm), ErrorCode::Success);
+
+    std::shared_ptr<SlotJob> job=std::make_shared<SlotJob>();
+    job->promptTokens=&prompt;
+    job->cachePrompt=true;
+    int polls=0;
+    bool started=false;
+    job->onStart=[&]() { started=true; };
+    job->shouldAbort=[&]()
+    {
+        if(!started)
+            return false;
+        SlotEngineTestAccess::Snapshot progress=SlotEngineTestAccess::progress(*engine);
+        EXPECT_EQ(progress.prompt, 64+32*polls);
+        EXPECT_EQ(progress.attempted, 0);
+        EXPECT_TRUE(progress.valid);
+        return ++polls==3;
+    };
+    std::promise<ErrorCode> finished;
+    std::future<ErrorCode> result=finished.get_future();
+    job->onFinish=[&](ErrorCode code) { finished.set_value(code); };
+    ASSERT_EQ(engine->submit(job), ErrorCode::Success);
+    if(result.wait_for(std::chrono::seconds(30))!=std::future_status::ready)
+        engine->stop();
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    EXPECT_EQ(result.get(), ErrorCode::Cancelled);
+    EXPECT_EQ(job->cachedCells, 64);
+    EXPECT_EQ(polls, 3);
+}
+
+TEST_F(LlamaSlotEngineTest, ConfirmedGenerationExcludesSampledPendingToken)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME);
+    ASSERT_NE(engine, nullptr);
+    std::vector<int32_t> prompt(64);
+    const std::string text="Write a story about a lighthouse.";
+    const int count=llama_tokenize(llama_model_get_vocab(engine->model()), text.c_str(), text.size(),
+        prompt.data(), prompt.size(), true, false);
+    ASSERT_GT(count, 0);
+    prompt.resize(count);
+    CompletionRequest request;
+    request.temperature=0.0;
+    RuntimeOptions options;
+    LlamaSampler sampler(engine->model(), request, options, nullptr, std::nullopt);
+    ASSERT_TRUE(sampler.valid())<<sampler.error();
+    for(int32_t token:prompt)
+        sampler.accept(token, false);
+    SlotJob job;
+    job.promptTokens=&prompt;
+    job.sampler=&sampler;
+    job.maxTokens=8;
+    int sampled=0;
+    job.onToken=[&](int32_t)
+    {
+        SlotEngineTestAccess::Snapshot progress=SlotEngineTestAccess::progress(*engine);
+        EXPECT_EQ(progress.prompt, static_cast<int>(prompt.size()));
+        EXPECT_EQ(progress.attempted, 0);
+        EXPECT_EQ(progress.generated, sampled);
+        EXPECT_TRUE(progress.valid);
+        ++sampled;
+        return false;
+    };
+    job.shouldAbort=[&]()
+    {
+        if(sampled<3)
+            return false;
+        SlotEngineTestAccess::Snapshot progress=SlotEngineTestAccess::progress(*engine);
+        EXPECT_EQ(progress.generated, 2);
+        EXPECT_EQ(progress.position, static_cast<int>(prompt.size())+2);
+        EXPECT_TRUE(progress.pending);
+        return true;
+    };
+    EXPECT_EQ(engine->run(job), ErrorCode::Cancelled);
+    EXPECT_EQ(sampled, 3);
+}
 
 TEST_F(LlamaSlotEngineTest, UnloadingTheModelEndsItsRunningRequest)
 {

@@ -201,6 +201,35 @@ public:
     std::vector<int> checkpointCells(int slot) const;
 
 private:
+    friend struct SlotEngineTestAccess;
+
+    // Record cells, not model positions: an image may advance these differently.
+    struct KvProgress {
+        int promptCells=0;
+        int attemptedPromptCells=0;
+        bool valid=true;
+
+        void reset(int retained)
+        {
+            promptCells=retained;
+            attemptedPromptCells=0;
+            valid=true;
+        }
+
+        void confirmPrompt()
+        {
+            if(valid)
+                promptCells+=attemptedPromptCells;
+            attemptedPromptCells=0;
+        }
+
+        void invalidate()
+        {
+            valid=false;
+            attemptedPromptCells=0;
+        }
+    };
+
     enum class SlotState {
         Idle,
         Prefill,
@@ -229,6 +258,7 @@ private:
         std::vector<int32_t> promptRecord;  // the record the prompt leaves behind it
         int recordPromptCells=0;            // how much of record is the last prompt
         LoraSet recordLora;                 // the adapters record was decoded with
+        KvProgress confirmed;              // completed prompt work; generatedInKv holds committed output
 
         // prefill: the next chunk (multimodal) and the next token in it
         size_t chunk=0;
