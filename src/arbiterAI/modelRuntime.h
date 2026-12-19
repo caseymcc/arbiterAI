@@ -81,6 +81,7 @@ struct DeviceAllocation {
     std::string deviceName;
     int modelBufferMb=0;
     int kvCacheBufferMb=0;
+    int recurrentStateBufferMb=0;
     int computeBufferMb=0;
     int totalMb=0;
 };

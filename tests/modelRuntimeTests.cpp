@@ -1997,10 +1997,94 @@ TEST(LlamaLoadLogParsing, BufferSizesAndGraphSplitsAreFound)
     const DeviceAllocation &gpu=entry.deviceAllocations.at("Vulkan0");
     EXPECT_EQ(gpu.modelBufferMb, 604);
     EXPECT_EQ(gpu.kvCacheBufferMb, 448);
+    EXPECT_EQ(gpu.recurrentStateBufferMb, 0);
     EXPECT_EQ(gpu.computeBufferMb, 313);
     EXPECT_EQ(gpu.totalMb, 604+448+313);
     EXPECT_EQ(entry.graphSplits, 2);
     EXPECT_EQ(entry.deviceAllocations.count("Vulkan_Host"), 0u);
+}
+
+TEST(LlamaLoadLogParsing, IswaKvBuffersAddUp)
+{
+    LoadedModel entry;
+    ModelRuntime::instance().parseDeviceAllocations(entry, capturedLlamaLog("lfm3_iswa"));
+
+    ASSERT_EQ(entry.deviceAllocations.count("Vulkan0"), 1u);
+    const DeviceAllocation &gpu=entry.deviceAllocations.at("Vulkan0");
+    EXPECT_EQ(gpu.modelBufferMb, 1041);
+    EXPECT_EQ(gpu.kvCacheBufferMb, 48+40);
+    EXPECT_EQ(gpu.recurrentStateBufferMb, 1);
+    EXPECT_EQ(gpu.computeBufferMb, 274);
+    EXPECT_EQ(gpu.totalMb, 1041+48+40+1+274);
+    EXPECT_EQ(entry.deviceAllocations.size(), 1u);
+    EXPECT_EQ(entry.deviceAllocations.count("Vulkan_Host"), 0u);
+    EXPECT_EQ(entry.cpuMappedBufferMb, 0);
+    EXPECT_EQ(entry.graphSplits, 2);
+}
+
+TEST(LlamaLoadLogParsing, HybridRecurrentBuffersContributeToTotal)
+{
+    LoadedModel entry;
+    ModelRuntime::instance().parseDeviceAllocations(entry, capturedLlamaLog("qwen35_recurrent"));
+
+    ASSERT_EQ(entry.deviceAllocations.count("Vulkan0"), 1u);
+    const DeviceAllocation &gpu=entry.deviceAllocations.at("Vulkan0");
+    EXPECT_EQ(gpu.modelBufferMb, 764);
+    EXPECT_EQ(gpu.kvCacheBufferMb, 48);
+    EXPECT_EQ(gpu.recurrentStateBufferMb, 19);
+    EXPECT_EQ(gpu.computeBufferMb, 497);
+    EXPECT_EQ(gpu.totalMb, 764+48+19+497);
+    EXPECT_EQ(entry.deviceAllocations.size(), 1u);
+    EXPECT_EQ(entry.deviceAllocations.count("Vulkan_Host"), 0u);
+    EXPECT_EQ(entry.cpuMappedBufferMb, 0);
+    EXPECT_EQ(entry.graphSplits, 2);
+}
+
+TEST(LlamaLoadLogParsing, SplitMappedCaptureAddsEachMappingOutsideDeviceTotals)
+{
+    LoadedModel entry;
+    ModelRuntime::instance().parseDeviceAllocations(entry, capturedLlamaLog("lfm3_split_mmap"));
+
+    EXPECT_EQ(entry.cpuMappedBufferMb, 569+471);
+    EXPECT_EQ(entry.deviceAllocations.count("CPU_Mapped"), 0u);
+    EXPECT_EQ(entry.deviceAllocations.count("Vulkan_Host"), 0u);
+    ASSERT_EQ(entry.deviceAllocations.count("CPU"), 1u);
+    ASSERT_EQ(entry.deviceAllocations.count("Vulkan0"), 1u);
+    EXPECT_EQ(entry.deviceAllocations.size(), 2u);
+    const DeviceAllocation &cpu=entry.deviceAllocations.at("CPU");
+    EXPECT_EQ(cpu.deviceName, "CPU");
+    EXPECT_EQ(cpu.modelBufferMb, 0);
+    EXPECT_EQ(cpu.kvCacheBufferMb, 48+40);
+    EXPECT_EQ(cpu.recurrentStateBufferMb, 1);
+    EXPECT_EQ(cpu.computeBufferMb, 0);
+    EXPECT_EQ(cpu.totalMb, 48+40+1);
+    const DeviceAllocation &gpu=entry.deviceAllocations.at("Vulkan0");
+    EXPECT_EQ(gpu.deviceName, "Vulkan0");
+    EXPECT_EQ(gpu.modelBufferMb, 0);
+    EXPECT_EQ(gpu.kvCacheBufferMb, 0);
+    EXPECT_EQ(gpu.recurrentStateBufferMb, 0);
+    EXPECT_EQ(gpu.computeBufferMb, 475);
+    EXPECT_EQ(gpu.totalMb, 475);
+    EXPECT_EQ(entry.graphSplits, 324);
+}
+
+TEST(LlamaLoadLogParsing, RecurrentOnlyBackendIsReported)
+{
+    // Constructed: the real split-mmap capture's RS record in isolation.
+    const std::string log=
+        "llama_memory_recurrent:        CPU RS buffer size =     0.61 MiB\n";
+    LoadedModel entry;
+    ModelRuntime::instance().parseDeviceAllocations(entry, log);
+
+    ASSERT_EQ(entry.deviceAllocations.count("CPU"), 1u);
+    EXPECT_EQ(entry.deviceAllocations.size(), 1u);
+    const DeviceAllocation &cpu=entry.deviceAllocations.at("CPU");
+    EXPECT_EQ(cpu.deviceName, "CPU");
+    EXPECT_EQ(cpu.modelBufferMb, 0);
+    EXPECT_EQ(cpu.kvCacheBufferMb, 0);
+    EXPECT_EQ(cpu.recurrentStateBufferMb, 1);
+    EXPECT_EQ(cpu.computeBufferMb, 0);
+    EXPECT_EQ(cpu.totalMb, 1);
 }
 
 TEST(LlamaLoadLogParsing, RepeatedModelBuffersAddUpPerDevice)
