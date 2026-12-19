@@ -819,7 +819,8 @@ void SlotEngine::step()
         finish(slot, ErrorCode::Cancelled);
     }
 
-    // this step's adapters: those of the slot that waited longest for a decode
+    // This step's adapters: those of the slot that waited longest for a decode.
+    // Equality must keep that job eligible against this copy, even with NaNs.
     const Slot *longest=nullptr;
     for(const Slot &slot:m_slots)
     {

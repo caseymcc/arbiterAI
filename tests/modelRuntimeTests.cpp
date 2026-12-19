@@ -2263,6 +2263,52 @@ TEST(LoraScales, RejectsNonFiniteAndOutOfFloatRangeBeforeConversion)
     }
 }
 
+TEST(LoraScales, NaNSetsMatchCopiesAndStayEligibleForBatching)
+{
+    const float nan=std::nanf("1");
+    const float otherNan=-std::nanf("123");
+    ASSERT_TRUE(std::isnan(nan));
+    ASSERT_TRUE(std::isnan(otherNan));
+    ASSERT_NE(std::signbit(nan), std::signbit(otherNan));
+    const LoraSet selected{{reinterpret_cast<llama_adapter_lora *>(0x1000),
+        reinterpret_cast<llama_adapter_lora *>(0x2000), reinterpret_cast<llama_adapter_lora *>(0x3000),
+        reinterpret_cast<llama_adapter_lora *>(0x4000)}, {nan, otherNan, -1.5f, 0.0f}};
+    const LoraSet batch=selected; // step copies the longest-waiting job's set
+    EXPECT_TRUE(selected==selected);
+    EXPECT_FALSE(selected!=selected);
+    auto expectEqual=[&selected](const LoraSet &candidate, bool equal)
+    {
+        EXPECT_EQ(selected==candidate, equal);
+        EXPECT_EQ(candidate==selected, equal);
+        EXPECT_EQ(selected!=candidate, !equal);
+        EXPECT_EQ(candidate!=selected, !equal);
+    };
+    expectEqual(batch, true);
+    EXPECT_FALSE(selected!=batch)<<"the selected job must pass step's batch filter";
+
+    LoraSet candidate=batch;
+    candidate.scales={otherNan, nan, -1.5f, -0.0f};
+    expectEqual(candidate, true); // NaN payload/sign and signed zero do not separate batches
+    candidate=batch;
+    std::swap(candidate.adapters[0], candidate.adapters[1]);
+    expectEqual(candidate, false);
+    candidate=batch;
+    candidate.adapters[0]=reinterpret_cast<llama_adapter_lora *>(0x5000);
+    expectEqual(candidate, false);
+    candidate=batch;
+    candidate.adapters.pop_back();
+    expectEqual(candidate, false);
+    candidate=batch;
+    candidate.scales.pop_back();
+    expectEqual(candidate, false);
+    candidate=batch;
+    candidate.scales[2]=-0.5f;
+    expectEqual(candidate, false);
+    candidate=batch;
+    candidate.scales[0]=1.0f;
+    expectEqual(candidate, false);
+}
+
 TEST(LoraScales, AcceptsNegativeFractionalZeroAndInclusiveFloatBounds)
 {
     const double limit=std::numeric_limits<float>::max();

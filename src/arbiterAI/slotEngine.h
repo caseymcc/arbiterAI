@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -43,7 +44,19 @@ struct LoraSet {
     std::vector<llama_adapter_lora *> adapters;
     std::vector<float> scales;
 
-    bool operator==(const LoraSet &other) const { return adapters==other.adapters&&scales==other.scales; }
+    /// A selected job must match its copied batch set, even with NaN scales,
+    /// so it remains eligible to advance or finish.
+    bool operator==(const LoraSet &other) const
+    {
+        if(adapters!=other.adapters||scales.size()!=other.scales.size())
+            return false;
+        for(size_t i=0; i<scales.size(); ++i)
+        {
+            if(!(scales[i]==other.scales[i]||(std::isnan(scales[i])&&std::isnan(other.scales[i]))))
+                return false;
+        }
+        return true;
+    }
     bool operator!=(const LoraSet &other) const { return !(*this==other); }
 };
 

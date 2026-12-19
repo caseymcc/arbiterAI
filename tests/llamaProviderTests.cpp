@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <sstream>
 #include <iostream>
@@ -925,6 +926,53 @@ TEST_F(LlamaLoraTest, CachePromptDoesNotReuseCellsAnotherAdapterSetMade)
     // batch moves the greedy text some tokens in, on the CPU too)
     generate(adapted);
     EXPECT_NE(log.text().find("cache_prompt: reusing 31 of 32 prompt tokens"), std::string::npos)<<log.text();
+}
+
+TEST_F(LlamaLoraTest, DirectNaNJobDecodesAndCompletesThenValidWorkCompletesOnTheSameEngine)
+{
+    const std::string name="lora-direct-nan";
+    registerModel(name, 1.0);
+    ModelRuntime &runtime=ModelRuntime::instance();
+    ASSERT_EQ(runtime.loadModel(name, "Q8_0", 256), ErrorCode::Success);
+    const std::shared_ptr<SlotEngine> engine=runtime.getSlotEngine(name);
+    ASSERT_NE(engine, nullptr);
+    ASSERT_EQ(engine->slotCount(), 1);
+    const std::optional<std::vector<LoadedLora>> adapters=runtime.getLoraAdapters(name);
+    ASSERT_TRUE(adapters.has_value());
+    ASSERT_EQ(adapters->size(), 1u);
+    const llama_vocab *vocab=llama_model_get_vocab(engine->model());
+
+    for(bool withNaN:{true, false})
+    {
+        SCOPED_TRACE(withNaN?"direct NaN job":"subsequent valid job on the same engine");
+        const std::string text=withNaN?"Once upon a time":"Another story begins";
+        std::vector<int32_t> prompt(64);
+        const int count=llama_tokenize(vocab, text.c_str(), static_cast<int>(text.size()),
+            prompt.data(), static_cast<int>(prompt.size()), true, false);
+        ASSERT_GT(count, 0);
+        ASSERT_LE(count, static_cast<int>(prompt.size()));
+        prompt.resize(count);
+
+        const std::shared_ptr<SlotJob> job=std::make_shared<SlotJob>();
+        job->promptTokens=&prompt;
+        // Bypass resolveLoraScales deliberately. Prefill decodes the NaN-bearing
+        // set without sampling from its activations.
+        job->lora={{adapters->at(0).adapter},
+            {withNaN?std::numeric_limits<float>::quiet_NaN():-1.5f}};
+        job->maxTokens=0;
+        const std::shared_ptr<std::promise<ErrorCode>> finished=std::make_shared<std::promise<ErrorCode>>();
+        std::future<ErrorCode> result=finished->get_future();
+        job->onFinish=[finished](ErrorCode code) { finished->set_value(code); };
+        ASSERT_EQ(engine->submit(job), ErrorCode::Success);
+        const bool completed=result.wait_for(std::chrono::seconds(5))==std::future_status::ready;
+        if(!completed)
+            engine->stop(); // join before the prompt/callback lifetimes end, even with broken equality
+        ASSERT_TRUE(completed)<<"the selected job was excluded from its copied batch set";
+        ASSERT_EQ(result.get(), ErrorCode::Success)<<job->errorDetail;
+        EXPECT_EQ(job->promptCells, count);
+        EXPECT_EQ(job->cachedCells, 0);
+        EXPECT_EQ(engine->kvRecord(0), prompt)<<"success must include actual prompt decode";
+    }
 }
 
 TEST_F(LlamaLoraTest, TwoConcurrentRequestsWithDifferentSetsEachGetTheirOwn)
