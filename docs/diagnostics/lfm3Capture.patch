@@ -1,0 +1,33 @@
+diff --git a/tests/llamaProviderTests.cpp b/tests/llamaProviderTests.cpp
+index f3efabf..1128f51 100644
+--- a/tests/llamaProviderTests.cpp
++++ b/tests/llamaProviderTests.cpp
+@@ -3054,8 +3054,28 @@ TEST_F(LlamaNewArchitectureTest, Lfm3AnswersWithoutThinking)
+     EXPECT_FALSE(session->generationPromptOpensReasoning())
+         <<"generationPrompt: ["<<session->generationPrompt()<<"]";
+
++    llama_model *diagnosticModel=ModelRuntime::instance().getLlamaModel(NEW_ARCH_MODEL_NAME);
++    RuntimeOptions diagnosticOptions=ModelRuntime::instance().getActiveOptions(NEW_ARCH_MODEL_NAME);
++    nlohmann::json diagnostic={
++        {"prompt", formatted}, {"prompt_tokens", tokens},
++        {"generation_prompt", session->generationPrompt()},
++        {"template", ModelRuntime::instance().getChatFormat(NEW_ARCH_MODEL_NAME)->source()},
++        {"runtime_options", runtimeOptionsToJson(diagnosticOptions)},
++        {"gguf_sampling", runtimeOptionsToJson(ggufSamplingDefaults(diagnosticModel))},
++        {"sampling_defaults", llamaSamplingDefaults()},
++        {"context", describeContextParams(buildContextParams(diagnosticOptions, 4096))}
++    };
++    std::cout<<"LFM3_DIAGNOSTIC_PROMPT="<<diagnostic.dump()<<std::endl;
+     CompletionResponse response;
+     ErrorCode completed=ArbiterAI::instance().completion(request, response);
++    diagnostic["text"]=response.text;
++    diagnostic["reasoningContent"]=response.reasoningContent;
++    diagnostic["finishReason"]=response.finishReason;
++    diagnostic["usage"]=response.usage;
++    diagnostic["fromCache"]=response.fromCache;
++    std::cout<<"LFM3_DIAGNOSTIC_RESPONSE="<<diagnostic.dump()<<std::endl;
++    if(const char *output=std::getenv("LFM3_DIAGNOSTIC_OUTPUT"))
++        std::ofstream(output)<<diagnostic.dump(2)<<std::endl;
+     SCOPED_TRACE(::testing::Message()<<"text: ["<<response.text<<"]\n"
+         <<"reasoningContent: ["<<response.reasoningContent<<"]\n"
+         <<"finishReason: ["<<response.finishReason<<"]\n"

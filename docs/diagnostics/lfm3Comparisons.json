@@ -1,0 +1,1108 @@
+{
+  "gguf_sha256": "3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4",
+  "llama_cpp": "b12977, custom port version 1",
+  "max_tokens": 256,
+  "diagnostic_source_sha256": "d5f5863dd33d065a05d83ad44d3e9cef67270f21a796d0e931d4882fcf65946c",
+  "note": "cpu is the historical filename for zero GPU weight layers with operation offload still enabled; cpu-only disables all offload. budget-final repeats the fixed matched run after adding the CPU-only switch.",
+  "cases": [
+    {
+      "case": "budget",
+      "mode": "budget",
+      "thinking": false,
+      "gpu_layers": 99,
+      "load_mode": "none",
+      "context": {
+        "flash_attn": -1,
+        "kv_unified": false,
+        "n_batch": 2048,
+        "n_ctx": 4096,
+        "n_rs_seq": 0,
+        "n_seq_max": 1,
+        "n_threads": 32,
+        "n_threads_batch": 32,
+        "n_ubatch": 512,
+        "type_k": 1,
+        "type_v": 1
+      },
+      "sampling": {
+        "generation_prompt": "<|im_start|>assistant\n<think></think>",
+        "grammar": "",
+        "min_p": 0.05000000074505806,
+        "reasoning_budget_tokens": 0,
+        "repeat_penalty": 1.100000023841858,
+        "seed": 4294967295,
+        "temperature": 0.0,
+        "top_k": 50,
+        "top_p": 0.949999988079071
+      },
+      "raw": "2",
+      "text": "2",
+      "reasoningContent": "",
+      "finishReason": "stop",
+      "usage": {
+        "completion_tokens": 1,
+        "prompt_tokens": 24,
+        "total_tokens": 25
+      },
+      "cpu_only": false,
+      "equals_arbiter": {
+        "template": true,
+        "prompt": true,
+        "generation_prompt": true,
+        "prompt_tokens": true,
+        "text": true,
+        "reasoningContent": true,
+        "finishReason": true,
+        "usage": true
+      },
+      "prompt_tokens": [
+        124894,
+        124899,
+        5922,
+        207,
+        2992,
+        355,
+        229,
+        26,
+        19,
+        26,
+        39,
+        41774,
+        415,
+        1303,
+        278,
+        1579,
+        22,
+        124900,
+        207,
+        124899,
+        63514,
+        207,
+        124901,
+        124902
+      ],
+      "generated_tokens": [
+        26,
+        124900
+      ],
+      "first_step": {
+        "argmax": 26,
+        "eog": false,
+        "id": 26,
+        "piece": "2",
+        "top": [
+          {
+            "id": 26,
+            "logit": 23.897640228271484,
+            "piece": "2"
+          },
+          {
+            "id": 124901,
+            "logit": 17.354961395263672,
+            "piece": "<think>"
+          },
+          {
+            "id": 25,
+            "logit": 16.91856575012207,
+            "piece": "1"
+          },
+          {
+            "id": 28,
+            "logit": 15.890711784362793,
+            "piece": "4"
+          },
+          {
+            "id": 597,
+            "logit": 15.612942695617676,
+            "piece": "The"
+          }
+        ]
+      },
+      "last_step": {
+        "argmax": 124900,
+        "eog": true,
+        "id": 124900,
+        "piece": "<|im_end|>",
+        "top": [
+          {
+            "id": 124900,
+            "logit": 22.85875701904297,
+            "piece": "<|im_end|>"
+          },
+          {
+            "id": 19,
+            "logit": 18.925403594970703,
+            "piece": "+"
+          },
+          {
+            "id": 124902,
+            "logit": 18.053380966186523,
+            "piece": "</think>"
+          },
+          {
+            "id": 1510,
+            "logit": 15.092964172363281,
+            "piece": " +"
+          },
+          {
+            "id": 8,
+            "logit": 14.80295467376709,
+            "piece": "\n\n"
+          }
+        ]
+      }
+    },
+    {
+      "case": "common",
+      "mode": "common",
+      "thinking": false,
+      "gpu_layers": 99,
+      "load_mode": "none",
+      "context": {
+        "flash_attn": -1,
+        "kv_unified": false,
+        "n_batch": 2048,
+        "n_ctx": 4096,
+        "n_rs_seq": 0,
+        "n_seq_max": 1,
+        "n_threads": 32,
+        "n_threads_batch": 32,
+        "n_ubatch": 512,
+        "type_k": 1,
+        "type_v": 1
+      },
+      "sampling": {
+        "generation_prompt": "<|im_start|>assistant\n<think></think>",
+        "grammar": "",
+        "min_p": 0.05000000074505806,
+        "reasoning_budget_tokens": -1,
+        "repeat_penalty": 1.100000023841858,
+        "seed": 4294967295,
+        "temperature": 0.0,
+        "top_k": 50,
+        "top_p": 0.949999988079071
+      },
+      "raw": "2",
+      "text": "2",
+      "reasoningContent": "",
+      "finishReason": "stop",
+      "usage": {
+        "completion_tokens": 1,
+        "prompt_tokens": 24,
+        "total_tokens": 25
+      },
+      "cpu_only": false,
+      "equals_arbiter": {
+        "template": true,
+        "prompt": true,
+        "generation_prompt": true,
+        "prompt_tokens": true,
+        "text": true,
+        "reasoningContent": true,
+        "finishReason": true,
+        "usage": true
+      },
+      "prompt_tokens": [
+        124894,
+        124899,
+        5922,
+        207,
+        2992,
+        355,
+        229,
+        26,
+        19,
+        26,
+        39,
+        41774,
+        415,
+        1303,
+        278,
+        1579,
+        22,
+        124900,
+        207,
+        124899,
+        63514,
+        207,
+        124901,
+        124902
+      ],
+      "generated_tokens": [
+        26,
+        124900
+      ],
+      "first_step": {
+        "argmax": 26,
+        "eog": false,
+        "id": 26,
+        "piece": "2",
+        "top": [
+          {
+            "id": 26,
+            "logit": 23.897640228271484,
+            "piece": "2"
+          },
+          {
+            "id": 124901,
+            "logit": 17.354961395263672,
+            "piece": "<think>"
+          },
+          {
+            "id": 25,
+            "logit": 16.91856575012207,
+            "piece": "1"
+          },
+          {
+            "id": 28,
+            "logit": 15.890711784362793,
+            "piece": "4"
+          },
+          {
+            "id": 597,
+            "logit": 15.612942695617676,
+            "piece": "The"
+          }
+        ]
+      },
+      "last_step": {
+        "argmax": 124900,
+        "eog": true,
+        "id": 124900,
+        "piece": "<|im_end|>",
+        "top": [
+          {
+            "id": 124900,
+            "logit": 22.85875701904297,
+            "piece": "<|im_end|>"
+          },
+          {
+            "id": 19,
+            "logit": 18.925403594970703,
+            "piece": "+"
+          },
+          {
+            "id": 124902,
+            "logit": 18.053380966186523,
+            "piece": "</think>"
+          },
+          {
+            "id": 1510,
+            "logit": 15.092964172363281,
+            "piece": " +"
+          },
+          {
+            "id": 8,
+            "logit": 14.80295467376709,
+            "piece": "\n\n"
+          }
+        ]
+      }
+    },
+    {
+      "case": "greedy",
+      "mode": "greedy",
+      "thinking": false,
+      "gpu_layers": 99,
+      "load_mode": "none",
+      "context": {
+        "flash_attn": -1,
+        "kv_unified": false,
+        "n_batch": 2048,
+        "n_ctx": 4096,
+        "n_rs_seq": 0,
+        "n_seq_max": 1,
+        "n_threads": 32,
+        "n_threads_batch": 32,
+        "n_ubatch": 512,
+        "type_k": 1,
+        "type_v": 1
+      },
+      "sampling": {
+        "generation_prompt": "<|im_start|>assistant\n<think></think>",
+        "grammar": "",
+        "min_p": 0.05000000074505806,
+        "reasoning_budget_tokens": -1,
+        "repeat_penalty": 1.100000023841858,
+        "seed": 4294967295,
+        "temperature": 0.0,
+        "top_k": 50,
+        "top_p": 0.949999988079071
+      },
+      "raw": "2",
+      "text": "2",
+      "reasoningContent": "",
+      "finishReason": "stop",
+      "usage": {
+        "completion_tokens": 1,
+        "prompt_tokens": 24,
+        "total_tokens": 25
+      },
+      "cpu_only": false,
+      "equals_arbiter": {
+        "template": true,
+        "prompt": true,
+        "generation_prompt": true,
+        "prompt_tokens": true,
+        "text": true,
+        "reasoningContent": true,
+        "finishReason": true,
+        "usage": true
+      },
+      "prompt_tokens": [
+        124894,
+        124899,
+        5922,
+        207,
+        2992,
+        355,
+        229,
+        26,
+        19,
+        26,
+        39,
+        41774,
+        415,
+        1303,
+        278,
+        1579,
+        22,
+        124900,
+        207,
+        124899,
+        63514,
+        207,
+        124901,
+        124902
+      ],
+      "generated_tokens": [
+        26,
+        124900
+      ],
+      "first_step": {
+        "argmax": 26,
+        "eog": false,
+        "id": 26,
+        "piece": "2",
+        "top": [
+          {
+            "id": 26,
+            "logit": 23.897640228271484,
+            "piece": "2"
+          },
+          {
+            "id": 124901,
+            "logit": 17.354961395263672,
+            "piece": "<think>"
+          },
+          {
+            "id": 25,
+            "logit": 16.91856575012207,
+            "piece": "1"
+          },
+          {
+            "id": 28,
+            "logit": 15.890711784362793,
+            "piece": "4"
+          },
+          {
+            "id": 597,
+            "logit": 15.612942695617676,
+            "piece": "The"
+          }
+        ]
+      },
+      "last_step": {
+        "argmax": 124900,
+        "eog": true,
+        "id": 124900,
+        "piece": "<|im_end|>",
+        "top": [
+          {
+            "id": 124900,
+            "logit": 22.85875701904297,
+            "piece": "<|im_end|>"
+          },
+          {
+            "id": 19,
+            "logit": 18.925403594970703,
+            "piece": "+"
+          },
+          {
+            "id": 124902,
+            "logit": 18.053380966186523,
+            "piece": "</think>"
+          },
+          {
+            "id": 1510,
+            "logit": 15.092964172363281,
+            "piece": " +"
+          },
+          {
+            "id": 8,
+            "logit": 14.80295467376709,
+            "piece": "\n\n"
+          }
+        ]
+      }
+    },
+    {
+      "case": "thinking",
+      "mode": "budget",
+      "thinking": true,
+      "gpu_layers": 99,
+      "load_mode": "none",
+      "context": {
+        "flash_attn": -1,
+        "kv_unified": false,
+        "n_batch": 2048,
+        "n_ctx": 4096,
+        "n_rs_seq": 0,
+        "n_seq_max": 1,
+        "n_threads": 32,
+        "n_threads_batch": 32,
+        "n_ubatch": 512,
+        "type_k": 1,
+        "type_v": 1
+      },
+      "sampling": {
+        "generation_prompt": "<|im_start|>assistant\n<think>",
+        "grammar": "",
+        "min_p": 0.05000000074505806,
+        "reasoning_budget_tokens": -1,
+        "repeat_penalty": 1.100000023841858,
+        "seed": 4294967295,
+        "temperature": 0.0,
+        "top_k": 50,
+        "top_p": 0.949999988079071
+      },
+      "raw": "The user asks: \"What is 2+2? Answer with just the number.\" So we need to output just the number, i.e., \"4\". The instruction says answer with just the number. So I should respond with \"4\". No extra text. Ensure no punctuation or explanation. Just \"4\".</think>4",
+      "text": "4",
+      "reasoningContent": "The user asks: \"What is 2+2? Answer with just the number.\" So we need to output just the number, i.e., \"4\". The instruction says answer with just the number. So I should respond with \"4\". No extra text. Ensure no punctuation or explanation. Just \"4\".",
+      "finishReason": "stop",
+      "usage": {
+        "completion_tokens": 66,
+        "prompt_tokens": 23,
+        "total_tokens": 89
+      },
+      "cpu_only": false,
+      "equals_arbiter": {
+        "template": true,
+        "prompt": false,
+        "generation_prompt": false,
+        "prompt_tokens": false,
+        "text": false,
+        "reasoningContent": false,
+        "finishReason": true,
+        "usage": false
+      },
+      "prompt_tokens": [
+        124894,
+        124899,
+        5922,
+        207,
+        2992,
+        355,
+        229,
+        26,
+        19,
+        26,
+        39,
+        41774,
+        415,
+        1303,
+        278,
+        1579,
+        22,
+        124900,
+        207,
+        124899,
+        63514,
+        207,
+        124901
+      ],
+      "generated_tokens": [
+        597,
+        4695,
+        20589,
+        34,
+        496,
+        2992,
+        355,
+        229,
+        26,
+        19,
+        26,
+        39,
+        41774,
+        415,
+        1303,
+        278,
+        1579,
+        2426,
+        1672,
+        522,
+        1094,
+        310,
+        6159,
+        1303,
+        278,
+        1579,
+        20,
+        723,
+        3624,
+        1348,
+        496,
+        28,
+        2784,
+        440,
+        10996,
+        2997,
+        5141,
+        415,
+        1303,
+        278,
+        1579,
+        22,
+        1672,
+        358,
+        1252,
+        6119,
+        415,
+        496,
+        28,
+        2784,
+        2752,
+        4666,
+        2803,
+        22,
+        47269,
+        794,
+        61049,
+        432,
+        13816,
+        22,
+        5446,
+        496,
+        28,
+        2784,
+        124902,
+        28,
+        124900
+      ],
+      "first_step": {
+        "argmax": 597,
+        "eog": false,
+        "id": 597,
+        "piece": "The",
+        "top": [
+          {
+            "id": 597,
+            "logit": 24.93890953063965,
+            "piece": "The"
+          },
+          {
+            "id": 2083,
+            "logit": 24.487056732177734,
+            "piece": "We"
+          },
+          {
+            "id": 8914,
+            "logit": 19.375900268554688,
+            "piece": "User"
+          },
+          {
+            "id": 31827,
+            "logit": 15.64621639251709,
+            "piece": "Simple"
+          },
+          {
+            "id": 9077,
+            "logit": 13.214359283447266,
+            "piece": "First"
+          }
+        ]
+      },
+      "last_step": {
+        "argmax": 124900,
+        "eog": true,
+        "id": 124900,
+        "piece": "<|im_end|>",
+        "top": [
+          {
+            "id": 124900,
+            "logit": 30.209806442260742,
+            "piece": "<|im_end|>"
+          },
+          {
+            "id": 101,
+            "logit": 13.995627403259277,
+            "piece": "}"
+          },
+          {
+            "id": 10,
+            "logit": 13.925539016723633,
+            "piece": "\""
+          },
+          {
+            "id": 69,
+            "logit": 13.75700855255127,
+            "piece": "]"
+          },
+          {
+            "id": 17,
+            "logit": 13.374077796936035,
+            "piece": ")"
+          }
+        ]
+      }
+    },
+    {
+      "case": "cpu",
+      "mode": "budget",
+      "thinking": false,
+      "gpu_layers": 0,
+      "load_mode": "none",
+      "context": {
+        "flash_attn": -1,
+        "kv_unified": false,
+        "n_batch": 2048,
+        "n_ctx": 4096,
+        "n_rs_seq": 0,
+        "n_seq_max": 1,
+        "n_threads": 32,
+        "n_threads_batch": 32,
+        "n_ubatch": 512,
+        "type_k": 1,
+        "type_v": 1
+      },
+      "sampling": {
+        "generation_prompt": "<|im_start|>assistant\n<think></think>",
+        "grammar": "",
+        "min_p": 0.05000000074505806,
+        "reasoning_budget_tokens": 0,
+        "repeat_penalty": 1.100000023841858,
+        "seed": 4294967295,
+        "temperature": 0.0,
+        "top_k": 50,
+        "top_p": 0.949999988079071
+      },
+      "raw": "2",
+      "text": "2",
+      "reasoningContent": "",
+      "finishReason": "stop",
+      "usage": {
+        "completion_tokens": 1,
+        "prompt_tokens": 24,
+        "total_tokens": 25
+      },
+      "cpu_only": false,
+      "equals_arbiter": {
+        "template": true,
+        "prompt": true,
+        "generation_prompt": true,
+        "prompt_tokens": true,
+        "text": true,
+        "reasoningContent": true,
+        "finishReason": true,
+        "usage": true
+      },
+      "prompt_tokens": [
+        124894,
+        124899,
+        5922,
+        207,
+        2992,
+        355,
+        229,
+        26,
+        19,
+        26,
+        39,
+        41774,
+        415,
+        1303,
+        278,
+        1579,
+        22,
+        124900,
+        207,
+        124899,
+        63514,
+        207,
+        124901,
+        124902
+      ],
+      "generated_tokens": [
+        26,
+        124900
+      ],
+      "first_step": {
+        "argmax": 26,
+        "eog": false,
+        "id": 26,
+        "piece": "2",
+        "top": [
+          {
+            "id": 26,
+            "logit": 23.789649963378906,
+            "piece": "2"
+          },
+          {
+            "id": 124901,
+            "logit": 18.728662490844727,
+            "piece": "<think>"
+          },
+          {
+            "id": 25,
+            "logit": 16.761905670166016,
+            "piece": "1"
+          },
+          {
+            "id": 28,
+            "logit": 15.647682189941406,
+            "piece": "4"
+          },
+          {
+            "id": 597,
+            "logit": 14.969730377197266,
+            "piece": "The"
+          }
+        ]
+      },
+      "last_step": {
+        "argmax": 124900,
+        "eog": true,
+        "id": 124900,
+        "piece": "<|im_end|>",
+        "top": [
+          {
+            "id": 124900,
+            "logit": 22.92343521118164,
+            "piece": "<|im_end|>"
+          },
+          {
+            "id": 19,
+            "logit": 19.292951583862305,
+            "piece": "+"
+          },
+          {
+            "id": 124902,
+            "logit": 18.068571090698242,
+            "piece": "</think>"
+          },
+          {
+            "id": 1510,
+            "logit": 15.323091506958008,
+            "piece": " +"
+          },
+          {
+            "id": 8,
+            "logit": 15.07132625579834,
+            "piece": "\n\n"
+          }
+        ]
+      }
+    },
+    {
+      "case": "cpu-only",
+      "mode": "budget",
+      "thinking": false,
+      "gpu_layers": 0,
+      "load_mode": "none",
+      "context": {
+        "flash_attn": -1,
+        "kv_unified": false,
+        "n_batch": 2048,
+        "n_ctx": 4096,
+        "n_rs_seq": 0,
+        "n_seq_max": 1,
+        "n_threads": 32,
+        "n_threads_batch": 32,
+        "n_ubatch": 512,
+        "offload_kqv": false,
+        "op_offload": false,
+        "swa_full": true,
+        "type_k": 1,
+        "type_v": 1
+      },
+      "sampling": {
+        "generation_prompt": "<|im_start|>assistant\n<think></think>",
+        "grammar": "",
+        "min_p": 0.05000000074505806,
+        "reasoning_budget_tokens": 0,
+        "repeat_penalty": 1.100000023841858,
+        "seed": 4294967295,
+        "temperature": 0.0,
+        "top_k": 50,
+        "top_p": 0.949999988079071
+      },
+      "raw": "2",
+      "text": "2",
+      "reasoningContent": "",
+      "finishReason": "stop",
+      "usage": {
+        "completion_tokens": 1,
+        "prompt_tokens": 24,
+        "total_tokens": 25
+      },
+      "cpu_only": true,
+      "equals_arbiter": {
+        "template": true,
+        "prompt": true,
+        "generation_prompt": true,
+        "prompt_tokens": true,
+        "text": true,
+        "reasoningContent": true,
+        "finishReason": true,
+        "usage": true
+      },
+      "prompt_tokens": [
+        124894,
+        124899,
+        5922,
+        207,
+        2992,
+        355,
+        229,
+        26,
+        19,
+        26,
+        39,
+        41774,
+        415,
+        1303,
+        278,
+        1579,
+        22,
+        124900,
+        207,
+        124899,
+        63514,
+        207,
+        124901,
+        124902
+      ],
+      "generated_tokens": [
+        26,
+        124900
+      ],
+      "first_step": {
+        "argmax": 26,
+        "eog": false,
+        "id": 26,
+        "piece": "2",
+        "top": [
+          {
+            "id": 26,
+            "logit": 23.973045349121094,
+            "piece": "2"
+          },
+          {
+            "id": 124901,
+            "logit": 17.689258575439453,
+            "piece": "<think>"
+          },
+          {
+            "id": 25,
+            "logit": 16.924102783203125,
+            "piece": "1"
+          },
+          {
+            "id": 597,
+            "logit": 15.8326997756958,
+            "piece": "The"
+          },
+          {
+            "id": 28,
+            "logit": 15.416790008544922,
+            "piece": "4"
+          }
+        ]
+      },
+      "last_step": {
+        "argmax": 124900,
+        "eog": true,
+        "id": 124900,
+        "piece": "<|im_end|>",
+        "top": [
+          {
+            "id": 124900,
+            "logit": 22.75754165649414,
+            "piece": "<|im_end|>"
+          },
+          {
+            "id": 19,
+            "logit": 18.84909439086914,
+            "piece": "+"
+          },
+          {
+            "id": 124902,
+            "logit": 18.38397216796875,
+            "piece": "</think>"
+          },
+          {
+            "id": 1510,
+            "logit": 15.197668075561523,
+            "piece": " +"
+          },
+          {
+            "id": 8,
+            "logit": 14.64332389831543,
+            "piece": "\n\n"
+          }
+        ]
+      }
+    },
+    {
+      "case": "budget-final",
+      "mode": "budget",
+      "thinking": false,
+      "gpu_layers": 99,
+      "load_mode": "none",
+      "context": {
+        "flash_attn": -1,
+        "kv_unified": false,
+        "n_batch": 2048,
+        "n_ctx": 4096,
+        "n_rs_seq": 0,
+        "n_seq_max": 1,
+        "n_threads": 32,
+        "n_threads_batch": 32,
+        "n_ubatch": 512,
+        "offload_kqv": true,
+        "op_offload": true,
+        "swa_full": true,
+        "type_k": 1,
+        "type_v": 1
+      },
+      "sampling": {
+        "generation_prompt": "<|im_start|>assistant\n<think></think>",
+        "grammar": "",
+        "min_p": 0.05000000074505806,
+        "reasoning_budget_tokens": 0,
+        "repeat_penalty": 1.100000023841858,
+        "seed": 4294967295,
+        "temperature": 0.0,
+        "top_k": 50,
+        "top_p": 0.949999988079071
+      },
+      "raw": "2",
+      "text": "2",
+      "reasoningContent": "",
+      "finishReason": "stop",
+      "usage": {
+        "completion_tokens": 1,
+        "prompt_tokens": 24,
+        "total_tokens": 25
+      },
+      "cpu_only": false,
+      "equals_arbiter": {
+        "template": true,
+        "prompt": true,
+        "generation_prompt": true,
+        "prompt_tokens": true,
+        "text": true,
+        "reasoningContent": true,
+        "finishReason": true,
+        "usage": true
+      },
+      "prompt_tokens": [
+        124894,
+        124899,
+        5922,
+        207,
+        2992,
+        355,
+        229,
+        26,
+        19,
+        26,
+        39,
+        41774,
+        415,
+        1303,
+        278,
+        1579,
+        22,
+        124900,
+        207,
+        124899,
+        63514,
+        207,
+        124901,
+        124902
+      ],
+      "generated_tokens": [
+        26,
+        124900
+      ],
+      "first_step": {
+        "argmax": 26,
+        "eog": false,
+        "id": 26,
+        "piece": "2",
+        "top": [
+          {
+            "id": 26,
+            "logit": 23.897640228271484,
+            "piece": "2"
+          },
+          {
+            "id": 124901,
+            "logit": 17.354961395263672,
+            "piece": "<think>"
+          },
+          {
+            "id": 25,
+            "logit": 16.91856575012207,
+            "piece": "1"
+          },
+          {
+            "id": 28,
+            "logit": 15.890711784362793,
+            "piece": "4"
+          },
+          {
+            "id": 597,
+            "logit": 15.612942695617676,
+            "piece": "The"
+          }
+        ]
+      },
+      "last_step": {
+        "argmax": 124900,
+        "eog": true,
+        "id": 124900,
+        "piece": "<|im_end|>",
+        "top": [
+          {
+            "id": 124900,
+            "logit": 22.85875701904297,
+            "piece": "<|im_end|>"
+          },
+          {
+            "id": 19,
+            "logit": 18.925403594970703,
+            "piece": "+"
+          },
+          {
+            "id": 124902,
+            "logit": 18.053380966186523,
+            "piece": "</think>"
+          },
+          {
+            "id": 1510,
+            "logit": 15.092964172363281,
+            "piece": " +"
+          },
+          {
+            "id": 8,
+            "logit": 14.80295467376709,
+            "piece": "\n\n"
+          }
+        ]
+      }
+    }
+  ]
+}

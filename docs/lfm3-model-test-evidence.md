@@ -306,3 +306,12 @@ the production diff against `32f8379` is empty, `git diff --check` passes, and
 no deliberate break is present in the final source or index. The only remaining
 failure is the explicitly retained budget-zero correct-answer regression; this
 task makes no claim that #1111 has been diagnosed or fixed.
+
+## Separate investigation (#1111)
+
+The retained budget-zero arithmetic failure was reproduced independently of
+arbiter-ai with the same GGUF and real template. Complete prompt/token capture,
+controlled sampler/backend comparisons, supported diagnosis and its limits are
+recorded in [the investigation report](lfm3-budget-zero-investigation.md).
+#1111 does not change these tests or introduce a production fix; the correct-answer
+assertion remains intact.
