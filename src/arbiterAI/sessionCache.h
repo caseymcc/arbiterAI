@@ -1,0 +1,177 @@
+#ifndef _ARBITERAI_SESSIONCACHE_H_
+#define _ARBITERAI_SESSIONCACHE_H_
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+
+namespace arbiterAI
+{
+
+/// Host sequence snapshots, independent of llama.cpp and its response cache.
+/// Callers never hold the cache mutex while saving, restoring or running inference.
+class SessionCache {
+    struct Impl;
+public:
+    /// Owned by an engine. Invalidated before its context/adapters are destroyed.
+    struct Generation {
+    private:
+        friend class SessionCache;
+        friend struct Impl;
+        std::atomic<bool> m_valid{true};
+    };
+    using Scope=std::shared_ptr<Generation>;
+
+    struct Adapter {
+        uintptr_t identity=0;
+        float scale=0;
+        bool operator==(const Adapter &other) const;
+    };
+    struct Blob {
+        size_t offset=0;
+        size_t size=0;
+    };
+    struct Anchor {
+        size_t cells=0;
+        int posMin=0;
+        int posMax=0;
+        uint64_t jobSerial=0;
+        Blob target;
+        Blob draft;
+        Blob drafter;
+    };
+    struct Layout {
+        size_t tokens=0;
+        size_t adapters=0;
+        size_t anchors=0;
+        /// All final and anchor blobs, packed by the serializer.
+        size_t stateBytes=0;
+    };
+    struct Snapshot {
+        size_t capBytes=0;
+        size_t retainedBytes=0; // includes pinned entries retired from lookup
+        size_t reservedBytes=0; // allocations in progress, including invalidated reservations
+        size_t peakOwnedBytes=0;
+        size_t entries=0;       // searchable entries only
+        size_t hits=0;          // confirmed restorations, never candidate matches
+        size_t misses=0;        // lookups with no eligible candidate
+        size_t evictions=0;     // capacity/LRU removals, excluding invalidation/failure
+        size_t saveFailures=0;
+        size_t restoreFailures=0;
+    };
+    static constexpr size_t ChunkTokens=64;
+    using Hash=uint64_t (*)(const int32_t *, size_t);
+
+    /// Arrays have exact sizes, no spare vector capacity. Metadata and index
+    /// storage are included in ownedBytes(); there is no separately allocated index.
+    class Entry {
+    public:
+        const Layout &layout() const { return m_layout; }
+        size_t ownedBytes() const { return m_ownedBytes; }
+        int32_t *tokens() { return m_tokens.get(); }
+        const int32_t *tokens() const { return m_tokens.get(); }
+        Adapter *adapters() { return m_adapters.get(); }
+        const Adapter *adapters() const { return m_adapters.get(); }
+        Anchor *anchors() { return m_anchors.get(); }
+        const Anchor *anchors() const { return m_anchors.get(); }
+        uint8_t *state() { return m_state.get(); }
+        const uint8_t *state() const { return m_state.get(); }
+
+        size_t promptCells=0;
+        int posMin=0;
+        int posMax=0;
+        Blob target;
+        Blob draft;
+        Blob drafter;
+
+    private:
+        friend class SessionCache;
+        friend struct Impl;
+        Layout m_layout;
+        Scope m_scope;
+        size_t m_ownedBytes=0;
+        std::unique_ptr<int32_t[]> m_tokens;
+        std::unique_ptr<Adapter[]> m_adapters;
+        std::unique_ptr<Anchor[]> m_anchors;
+        std::unique_ptr<uint64_t[]> m_hashes;
+        std::unique_ptr<uint8_t[]> m_state;
+        Entry *m_previous=nullptr;
+        Entry *m_next=nullptr;
+        size_t m_pins=0;
+        bool m_searchable=false;
+    };
+
+    class Reservation {
+    public:
+        Reservation()=default;
+        ~Reservation();
+        Reservation(Reservation &&other) noexcept;
+        Reservation &operator=(Reservation &&other) noexcept;
+        explicit operator bool() const { return m_entry!=nullptr; }
+        Entry *entry() { return m_entry.get(); }
+        /// Publishes an immutable entry and consumes the reservation, including on failure.
+        bool commit();
+        /// Serializer failed; consumes the reservation and records a save failure.
+        void fail();
+    private:
+        friend class SessionCache;
+        Reservation(std::shared_ptr<Impl> impl, std::unique_ptr<Entry> entry);
+        void release(bool failure);
+        std::shared_ptr<Impl> m_impl;
+        std::unique_ptr<Entry> m_entry;
+    };
+
+    class Pin {
+    public:
+        Pin()=default;
+        ~Pin();
+        Pin(Pin &&other) noexcept;
+        Pin &operator=(Pin &&other) noexcept;
+        explicit operator bool() const { return entry()!=nullptr; }
+        const Entry *entry() const;
+        size_t cells() const { return entry()?m_cells:0; }
+        /// Only after target, draft and rollback restoration all succeeded.
+        void restored();
+        /// Retires this unusable candidate so another lookup can try the next.
+        void failed();
+    private:
+        friend class SessionCache;
+        Pin(std::shared_ptr<Impl> impl, Entry *entry, size_t cells);
+        void release();
+        std::shared_ptr<Impl> m_impl;
+        Entry *m_entry=nullptr;
+        size_t m_cells=0;
+        bool m_reported=false;
+    };
+
+    /// The engine determines actual rollback eligibility from the saved memory
+    /// and anchors. Return 0 to reject, or a prefix no longer than verifiedCells.
+    /// Called under the cache mutex: pure metadata inspection, no cache/engine
+    /// locks, inference, allocation or state restoration.
+    using Eligibility=std::function<size_t(const Entry &, size_t verifiedCells)>;
+
+    /// A custom hash must be deterministic, thread-safe and nonthrowing.
+    explicit SessionCache(size_t capBytes=0, Hash hash=nullptr);
+    ~SessionCache();
+    SessionCache(const SessionCache &)=delete;
+    SessionCache &operator=(const SessionCache &)=delete;
+    static Scope newGeneration();
+    /// Returns 0 for arithmetic overflow or an empty layout.
+    static size_t ownedBytes(const Layout &layout);
+    Reservation reserve(const Scope &scope, const Layout &layout);
+    Pin findBest(const Scope &scope, const Adapter *adapters, size_t adapterCount,
+        const int32_t *prompt, size_t promptTokens, const Eligibility &eligible);
+    void invalidate(const Scope &scope);
+    /// Evicts unpinned entries immediately. Existing pins/reservations remain
+    /// charged until released; admissions cannot increase an excess after shrink.
+    void setCap(size_t bytes);
+    Snapshot snapshot() const;
+
+private:
+    std::shared_ptr<Impl> m_impl;
+};
+
+} // namespace arbiterAI
+#endif

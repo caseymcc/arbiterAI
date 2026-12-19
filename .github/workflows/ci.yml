@@ -109,9 +109,9 @@ jobs:
       env:
         VCPKG_CACHE_PATH: ${{ github.workspace }}/vcpkg_cache
 
-    - name: Run sequence-state contract tests
+    - name: Run host-session cache and sequence-state contract tests
       # Real-model cases skip unless their documented GGUF fixture variables are set.
-      run: ./runDocker.sh --ci ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaSequenceStateTest.*'
+      run: ./runDocker.sh --ci ./build/linux_x64_debug/arbiterai_tests --gtest_filter='SessionCacheTest.*:LlamaSequenceStateTest.*'
 
     - name: Run dashboard tests
       # the web dashboard rendered headless from fixtures (llvmpipe, no GPU)

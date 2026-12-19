@@ -160,6 +160,8 @@ set(arbiterai_src
     ./src/arbiterAI/chatClient.cpp
     ./src/arbiterAI/cacheManager.h
     ./src/arbiterAI/cacheManager.cpp
+    ./src/arbiterAI/sessionCache.h
+    ./src/arbiterAI/sessionCache.cpp
     ./src/arbiterAI/costManager.h
     ./src/arbiterAI/costManager.cpp
     ./src/arbiterAI/modelManager.h
@@ -422,6 +424,7 @@ endif()
         tests/autoUpdateTests.cpp
         tests/processEndTests.cpp
         tests/contentPartsTests.cpp
+        tests/sessionCacheTests.cpp
         tests/imagePartsTests.cpp
         tests/chatRequestTests.cpp
         src/server/drainController.cpp

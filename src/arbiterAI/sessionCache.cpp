@@ -1,0 +1,411 @@
+#include "arbiterAI/sessionCache.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <mutex>
+#include <new>
+#include <utility>
+
+namespace arbiterAI
+{
+namespace
+{
+size_t chunkCount(size_t tokens)
+{
+    return tokens/SessionCache::ChunkTokens+(tokens%SessionCache::ChunkTokens!=0);
+}
+
+uint64_t tokenHash(const int32_t *tokens, size_t count)
+{
+    uint64_t result=14695981039346656037ULL;
+    for(size_t i=0; i<count; ++i)
+    {
+        result^=static_cast<uint32_t>(tokens[i]);
+        result*=1099511628211ULL;
+    }
+    return result;
+}
+
+bool addArray(size_t &bytes, size_t count, size_t element)
+{
+    if(count>(std::numeric_limits<size_t>::max()-bytes)/element)
+        return false;
+    bytes+=count*element;
+    return true;
+}
+
+bool validBlob(SessionCache::Blob blob, size_t bytes)
+{
+    return blob.offset<=bytes&&blob.size<=bytes-blob.offset;
+}
+}
+
+bool SessionCache::Adapter::operator==(const Adapter &other) const
+{
+    return identity==other.identity&&(scale==other.scale||(std::isnan(scale)&&std::isnan(other.scale)));
+}
+
+struct SessionCache::Impl {
+    mutable std::mutex mutex;
+    Snapshot stats;
+    Hash hash;
+    Entry *first=nullptr;
+    Entry *last=nullptr;
+
+    explicit Impl(size_t cap, Hash hashFunction):hash(hashFunction?hashFunction:tokenHash)
+    {
+        stats.capBytes=cap;
+    }
+    ~Impl()
+    {
+        while(first)
+        {
+            Entry *entry=first;
+            first=entry->m_next;
+            delete entry;
+        }
+    }
+    void unlink(Entry *entry)
+    {
+        if(entry->m_previous)
+            entry->m_previous->m_next=entry->m_next;
+        else
+            first=entry->m_next;
+        if(entry->m_next)
+            entry->m_next->m_previous=entry->m_previous;
+        else
+            last=entry->m_previous;
+    }
+    void append(Entry *entry)
+    {
+        entry->m_previous=last;
+        entry->m_next=nullptr;
+        if(last)
+            last->m_next=entry;
+        else
+            first=entry;
+        last=entry;
+    }
+    void destroy(Entry *entry)
+    {
+        unlink(entry);
+        stats.retainedBytes-=entry->m_ownedBytes;
+        delete entry;
+    }
+    void retire(Entry *entry)
+    {
+        if(entry->m_searchable)
+        {
+            entry->m_searchable=false;
+            --stats.entries;
+        }
+        if(entry->m_pins==0)
+            destroy(entry);
+    }
+    bool makeRoom(size_t bytes)
+    {
+        // Subtraction avoids overflow even for a size_t-max budget.
+        auto fits=[&]()
+        {
+            return bytes<=stats.capBytes&&stats.retainedBytes<=stats.capBytes-bytes
+                &&stats.reservedBytes<=stats.capBytes-bytes-stats.retainedBytes;
+        };
+        if(bytes>stats.capBytes)
+            return false;
+        for(Entry *entry=first; !fits()&&entry;)
+        {
+            Entry *next=entry->m_next;
+            if(entry->m_pins==0)
+            {
+                ++stats.evictions;
+                retire(entry);
+            }
+            entry=next;
+        }
+        return fits();
+    }
+    void peak()
+    {
+        stats.peakOwnedBytes=std::max(stats.peakOwnedBytes, stats.retainedBytes+stats.reservedBytes);
+    }
+    bool valid(const Entry &entry) const
+    {
+        if(entry.target.size==0||entry.promptCells>entry.m_layout.tokens
+            ||!validBlob(entry.target, entry.m_layout.stateBytes)
+            ||!validBlob(entry.draft, entry.m_layout.stateBytes)
+            ||!validBlob(entry.drafter, entry.m_layout.stateBytes))
+            return false;
+        for(size_t i=0; i<entry.m_layout.anchors; ++i)
+        {
+            const Anchor &anchor=entry.m_anchors[i];
+            if(anchor.cells==0||anchor.cells>entry.m_layout.tokens||anchor.target.size==0
+                ||!validBlob(anchor.target, entry.m_layout.stateBytes)
+                ||!validBlob(anchor.draft, entry.m_layout.stateBytes)
+                ||!validBlob(anchor.drafter, entry.m_layout.stateBytes))
+                return false;
+        }
+        return true;
+    }
+    size_t commonPrefix(const Entry &entry, const int32_t *prompt, size_t limit, size_t bestCells) const
+    {
+        size_t upperBound=limit;
+        for(size_t offset=0; offset+ChunkTokens<=limit; offset+=ChunkTokens)
+        {
+            if(entry.m_hashes[offset/ChunkTokens]!=hash(prompt+offset, ChunkTokens))
+            {
+                upperBound=offset+ChunkTokens;
+                break;
+            }
+        }
+        // Skip token verification only when this candidate cannot beat the
+        // current winner. Collisions can inflate this bound, never the result.
+        if(upperBound<=bestCells)
+            return 0;
+        size_t common=0;
+        while(common<upperBound&&entry.m_tokens[common]==prompt[common])
+            ++common;
+        return common;
+    }
+};
+
+SessionCache::SessionCache(size_t capBytes, Hash hash):m_impl(std::make_shared<Impl>(capBytes, hash)) {}
+SessionCache::~SessionCache()=default;
+
+SessionCache::Scope SessionCache::newGeneration()
+{
+    return std::make_shared<Generation>();
+}
+
+size_t SessionCache::ownedBytes(const Layout &layout)
+{
+    size_t bytes=sizeof(Entry);
+    if(layout.tokens==0||layout.stateBytes==0
+        ||!addArray(bytes, layout.tokens, sizeof(int32_t))
+        ||!addArray(bytes, layout.adapters, sizeof(Adapter))
+        ||!addArray(bytes, layout.anchors, sizeof(Anchor))
+        ||!addArray(bytes, chunkCount(layout.tokens), sizeof(uint64_t))
+        ||!addArray(bytes, layout.stateBytes, sizeof(uint8_t))
+        ||bytes>static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()))
+        return 0;
+    return bytes;
+}
+
+SessionCache::Reservation SessionCache::reserve(const Scope &scope, const Layout &layout)
+{
+    const size_t bytes=ownedBytes(layout);
+    if(!scope||!scope->m_valid||bytes==0)
+        return {};
+    {
+        std::lock_guard<std::mutex> lock(m_impl->mutex);
+        if(!scope->m_valid||!m_impl->makeRoom(bytes))
+            return {};
+        m_impl->stats.reservedBytes+=bytes;
+        m_impl->peak();
+    }
+    // Charge before any entry/payload allocation. No copies or temporary index.
+    std::unique_ptr<Entry> entry(new(std::nothrow) Entry);
+    if(entry)
+    {
+        entry->m_layout=layout;
+        entry->m_scope=scope;
+        entry->m_ownedBytes=bytes;
+        entry->m_tokens.reset(new(std::nothrow) int32_t[layout.tokens]());
+        if(layout.adapters)
+            entry->m_adapters.reset(new(std::nothrow) Adapter[layout.adapters]());
+        if(layout.anchors)
+            entry->m_anchors.reset(new(std::nothrow) Anchor[layout.anchors]());
+        entry->m_hashes.reset(new(std::nothrow) uint64_t[chunkCount(layout.tokens)]());
+        entry->m_state.reset(new(std::nothrow) uint8_t[layout.stateBytes]);
+    }
+    if(!entry||!entry->m_tokens||!entry->m_hashes||!entry->m_state
+        ||(layout.adapters&&!entry->m_adapters)||(layout.anchors&&!entry->m_anchors))
+    {
+        // Free partially allocated arrays before releasing their charge.
+        entry.reset();
+        std::lock_guard<std::mutex> lock(m_impl->mutex);
+        m_impl->stats.reservedBytes-=bytes;
+        ++m_impl->stats.saveFailures;
+        return {};
+    }
+    return Reservation(m_impl, std::move(entry));
+}
+
+SessionCache::Reservation::Reservation(std::shared_ptr<Impl> impl, std::unique_ptr<Entry> entry)
+    :m_impl(std::move(impl)), m_entry(std::move(entry)) {}
+SessionCache::Reservation::~Reservation() { release(false); }
+SessionCache::Reservation::Reservation(Reservation &&other) noexcept=default;
+SessionCache::Reservation &SessionCache::Reservation::operator=(Reservation &&other) noexcept
+{
+    if(this!=&other)
+    {
+        release(false);
+        m_impl=std::move(other.m_impl);
+        m_entry=std::move(other.m_entry);
+    }
+    return *this;
+}
+void SessionCache::Reservation::release(bool failure)
+{
+    if(!m_entry)
+        return;
+    const size_t bytes=m_entry->m_ownedBytes;
+    m_entry.reset();
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    m_impl->stats.reservedBytes-=bytes;
+    if(failure)
+        ++m_impl->stats.saveFailures;
+}
+void SessionCache::Reservation::fail() { release(true); }
+bool SessionCache::Reservation::commit()
+{
+    if(!m_entry)
+        return false;
+    if(!m_impl->valid(*m_entry))
+    {
+        fail();
+        return false;
+    }
+    for(size_t i=0; i<m_entry->m_layout.tokens; i+=ChunkTokens)
+        m_entry->m_hashes[i/ChunkTokens]=m_impl->hash(m_entry->m_tokens.get()+i,
+            std::min(ChunkTokens, m_entry->m_layout.tokens-i));
+    {
+        std::lock_guard<std::mutex> lock(m_impl->mutex);
+        if(m_entry->m_scope->m_valid
+            &&m_impl->stats.retainedBytes<=m_impl->stats.capBytes
+            &&m_impl->stats.reservedBytes<=m_impl->stats.capBytes-m_impl->stats.retainedBytes)
+        {
+            Entry *entry=m_entry.release();
+            m_impl->stats.reservedBytes-=entry->m_ownedBytes;
+            m_impl->stats.retainedBytes+=entry->m_ownedBytes;
+            entry->m_searchable=true;
+            ++m_impl->stats.entries;
+            m_impl->append(entry);
+            return true;
+        }
+    }
+    release(false);
+    return false;
+}
+
+SessionCache::Pin SessionCache::findBest(const Scope &scope, const Adapter *adapters, size_t adapterCount,
+    const int32_t *prompt, size_t promptTokens, const Eligibility &eligible)
+{
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    Entry *best=nullptr;
+    size_t bestCells=0;
+    if(m_impl->stats.capBytes>0&&scope&&scope->m_valid&&prompt&&promptTokens>1&&eligible)
+    {
+        for(Entry *entry=m_impl->last; entry; entry=entry->m_previous)
+        {
+            if(!entry->m_searchable||entry->m_scope!=scope||entry->m_layout.adapters!=adapterCount)
+                continue;
+            if(adapterCount&&(!adapters||!std::equal(adapters, adapters+adapterCount, entry->adapters())))
+                continue;
+            const size_t common=m_impl->commonPrefix(*entry, prompt,
+                std::min(promptTokens-1, entry->m_layout.tokens), bestCells);
+            if(common<=bestCells)
+                continue;
+            const size_t cells=eligible(*entry, common);
+            if(cells>bestCells&&cells<=common)
+            {
+                best=entry;
+                bestCells=cells;
+            }
+        }
+    }
+    if(!best)
+    {
+        ++m_impl->stats.misses;
+        return {};
+    }
+    ++best->m_pins;
+    return Pin(m_impl, best, bestCells);
+}
+
+SessionCache::Pin::Pin(std::shared_ptr<Impl> impl, Entry *entry, size_t cells)
+    :m_impl(std::move(impl)), m_entry(entry), m_cells(cells) {}
+SessionCache::Pin::~Pin() { release(); }
+SessionCache::Pin::Pin(Pin &&other) noexcept
+    :m_impl(std::move(other.m_impl)), m_entry(std::exchange(other.m_entry, nullptr)),
+    m_cells(other.m_cells), m_reported(other.m_reported) {}
+SessionCache::Pin &SessionCache::Pin::operator=(Pin &&other) noexcept
+{
+    if(this!=&other)
+    {
+        release();
+        m_impl=std::move(other.m_impl);
+        m_entry=std::exchange(other.m_entry, nullptr);
+        m_cells=other.m_cells;
+        m_reported=other.m_reported;
+    }
+    return *this;
+}
+const SessionCache::Entry *SessionCache::Pin::entry() const
+{
+    return m_entry&&m_entry->m_scope->m_valid?m_entry:nullptr;
+}
+void SessionCache::Pin::release()
+{
+    if(!m_entry)
+        return;
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    --m_entry->m_pins;
+    if(m_entry->m_pins==0&&(!m_entry->m_searchable
+        ||m_impl->stats.retainedBytes>m_impl->stats.capBytes))
+    {
+        if(m_entry->m_searchable)
+            ++m_impl->stats.evictions;
+        m_impl->retire(m_entry);
+    }
+    m_entry=nullptr;
+}
+void SessionCache::Pin::restored()
+{
+    if(!m_entry||m_reported)
+        return;
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    if(m_entry->m_searchable&&m_entry->m_scope->m_valid)
+    {
+        ++m_impl->stats.hits;
+        m_impl->unlink(m_entry);
+        m_impl->append(m_entry);
+    }
+    m_reported=true;
+}
+void SessionCache::Pin::failed()
+{
+    if(!m_entry||m_reported)
+        return;
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    ++m_impl->stats.restoreFailures;
+    m_impl->retire(m_entry);
+    m_reported=true;
+}
+
+void SessionCache::invalidate(const Scope &scope)
+{
+    if(!scope)
+        return;
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    scope->m_valid=false;
+    for(Entry *entry=m_impl->first; entry;)
+    {
+        Entry *next=entry->m_next;
+        if(entry->m_scope==scope)
+            m_impl->retire(entry);
+        entry=next;
+    }
+}
+void SessionCache::setCap(size_t bytes)
+{
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    m_impl->stats.capBytes=bytes;
+    m_impl->makeRoom(0);
+}
+SessionCache::Snapshot SessionCache::snapshot() const
+{
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    return m_impl->stats;
+}
+} // namespace arbiterAI
