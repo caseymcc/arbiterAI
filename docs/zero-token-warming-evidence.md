@@ -386,3 +386,82 @@ matrix (step 5), real Harmony/hybrid/speculation/compatibility/lifecycle and
 warm-to-generation reuse matrices (step 6), documentation and final full test
 binary (step 7) remain open. No skip or owned stub is claimed as those matrices'
 inference evidence.
+
+## Step 4 non-mutating ChatClient warming
+
+```text
+test: ChatClientWarmTest.SeededSessionResponseCannotAcknowledgeWarmConversation
+break: unchanged production baseline566020e; no mutation. src/arbiterAI/chatClient.cpp:95 if(m_cache) permits warm cache reads; :139 if(m_cache) inserts fresh warm replies; :117/:191 m_history.push_back(msg) appends request messages for zero.
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ChatClientWarmTest.SeededSessionResponseCannotAcknowledgeWarmConversation
+failed with: provider->completionCalls expected1 actual0; response.model expected owned-local actual old-empty-warm; fromCache expected false actual true; stats.cachedResponses expected0 actual1. After cache.clear(), cache.get(built).has_value expected false actual true, history expected3 messages actual5. Streaming full request expected5 messages actual7; subsequent positive full request expected5 actual9.
+also failed (./build/linux_x64_debug/arbiterai_tests --gtest_filter=ChatClientWarmTest.*): ChatClientWarmTest.ZeroOverridePreservesHistoryAndBypassesSessionCache and ChatClientWarmTest.StreamingZeroOverridePreservesHistoryIncludingFailure. ChatClientWarmTest.InvalidLimitsRejectBeforeOwnedProviderDispatch passed. Four tests ran; no skips.
+```
+
+The full baseline `mm run --lock gpu -- ./build.sh` passed. The two existing
+history tests were also rerun individually with these exact commands and
+reproduced their step 1 assertion failures:
+
+```sh
+./build/linux_x64_debug/arbiterai_tests --gtest_filter=ChatClientWarmTest.ZeroOverridePreservesHistoryAndBypassesSessionCache
+./build/linux_x64_debug/arbiterai_tests --gtest_filter=ChatClientWarmTest.StreamingZeroOverridePreservesHistoryIncludingFailure
+```
+
+Completion history was expected to contain only the system message, but contained
+one and then two copies of the new user message. Its subsequent full request
+contained3 messages instead of2. Streaming history likewise retained the user
+message after success and the subsequent error; its next full request contained3
+messages instead of2. The containing suite's other failures are the seeded-cache
+test and the other history test, as observed in the same baseline suite run.
+These tests are unchanged from step 1. No mutation was needed or retained.
+
+The new test uses an owned `CompletionTestProvider`, without model loading,
+inference, network or credentials. It seeds an old empty response for the exact
+built request: system plus prior user/assistant history, new user input and an
+assistant generation prefix, session tools, tool choice, adapter id3/scale0.5 and
+cache_prompt=true. It checks warm read/write bypass, unchanged history on both
+success and error in both modes, streaming done/content, session tool and adapter
+forwarding, explicit positive override, persistent positive default, rejection by
+setMaxTokens(0/-1), and continued positive response-cache get/put. The existing
+warm tests check the omitted next request uses the session default37 and sees
+each input once; the completion test also covers request-level tools. Existing
+limit validation remains before the session cache and provider, covered by the
+previously falsified invalid-limit test. Cache formats and buildRequest are
+unchanged.
+
+The implementation guards both session cache accesses and both history updates
+for explicit zero, after building/validating the full request. Successful warm
+calls still update statistics and streaming completion still signals done.
+This is ChatClient dispatch/history/cache evidence, not additional resident-state
+or reuse evidence; those model matrices remain step 6.
+
+### Step 4 fixed validation
+
+The full fixed build passed under the lock:
+
+```sh
+mm run --lock gpu -- ./build.sh
+```
+
+The new test and both existing warm history tests passed individually using the
+exact selections above. The containing file's suites all passed (14 tests,
+zero skips):
+
+```sh
+./build/linux_x64_debug/arbiterai_tests --gtest_filter='ChatClient*.*' --gtest_output=xml:/mm/task/step4-chatclient.xml
+```
+
+The affected library/protocol/scheduler suites all passed (133 tests, zero skips,
+zero failures):
+
+```sh
+env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u DEEPSEEK_API_KEY -u OPENROUTER_API_KEY ./build/linux_x64_debug/arbiterai_tests --gtest_filter='ArbiterAITest.*:ChatClient*.*:ProviderTest.*:MockProviderTest.*:InferenceScheduler*.*:TokenChannelTest.*:InferenceJobTest.*:ChatFormatTest.*:LocalChatCompletionUsageTest.*:ChatRequest*.*:LlamaOutputLimitHttpTest.*' --gtest_output=xml:/mm/task/step4-affected.xml
+```
+
+This run acquired no model references and performed no model inference. The
+scheduler cases in this selection use missing/owned model configurations and
+CPU queues. The HTTP case uses the in-process harness and an owned unsupported
+provider. This avoids claiming any new model matrix evidence from this step.
+Full model/inference integration and final full-binary checks remain steps 5–7.
+All step 4 logs/XML are attached to task #1107; working and staged diffs were
+checked and contain no mutation. The only new test has the baseline assertion
+failure recorded above; no existing tests were changed.

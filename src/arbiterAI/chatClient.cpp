@@ -92,7 +92,8 @@ ErrorCode ChatClient::completion(const CompletionRequest& request, CompletionRes
     }
 
     // Check cache first if enabled
-    if (m_cache)
+    const bool warming=fullRequest.max_tokens==0;
+    if (m_cache && !warming)
     {
         auto cached = m_cache->get(fullRequest);
         if (cached.has_value())
@@ -109,34 +110,37 @@ ErrorCode ChatClient::completion(const CompletionRequest& request, CompletionRes
 
     if (result == ErrorCode::Success)
     {
-        // Add user messages to history if they were in the request
-        for (const auto& msg : request.messages)
+        if(!warming)
         {
-            if (msg.role != "system")  // Don't duplicate system messages
+            // Add user messages to history if they were in the request
+            for (const auto& msg : request.messages)
             {
-                m_history.push_back(msg);
+                if (msg.role != "system")  // Don't duplicate system messages
+                {
+                    m_history.push_back(msg);
+                }
             }
-        }
 
-        // Add assistant response to history
-        // Must include tool_calls when present so tool results can reference them
-        if (!response.text.empty() || !response.toolCalls.empty())
-        {
-            Message assistantMsg;
-            assistantMsg.role = "assistant";
-            assistantMsg.content = response.text;
-            if (!response.toolCalls.empty())
+            // Add assistant response to history
+            // Must include tool_calls when present so tool results can reference them
+            if (!response.text.empty() || !response.toolCalls.empty())
             {
-                assistantMsg.toolCalls = response.toolCalls;
+                Message assistantMsg;
+                assistantMsg.role = "assistant";
+                assistantMsg.content = response.text;
+                if (!response.toolCalls.empty())
+                {
+                    assistantMsg.toolCalls = response.toolCalls;
+                }
+                m_history.push_back(assistantMsg);
             }
-            m_history.push_back(assistantMsg);
         }
 
         // Update statistics
         updateStats(response);
 
         // Cache the response if enabled
-        if (m_cache)
+        if (m_cache && !warming)
         {
             m_cache->put(fullRequest, response);
         }
@@ -183,22 +187,25 @@ ErrorCode ChatClient::streamingCompletion(const CompletionRequest& request, Stre
         // Signal completion
         callback("", true);
 
-        // Add user messages to history
-        for (const auto& msg : request.messages)
+        if(fullRequest.max_tokens!=0)
         {
-            if (msg.role != "system")
+            // Add user messages to history
+            for (const auto& msg : request.messages)
             {
-                m_history.push_back(msg);
+                if (msg.role != "system")
+                {
+                    m_history.push_back(msg);
+                }
             }
-        }
 
-        // Add assistant response to history
-        if (!fullResponse.empty())
-        {
-            Message assistantMsg;
-            assistantMsg.role = "assistant";
-            assistantMsg.content = fullResponse;
-            m_history.push_back(assistantMsg);
+            // Add assistant response to history
+            if (!fullResponse.empty())
+            {
+                Message assistantMsg;
+                assistantMsg.role = "assistant";
+                assistantMsg.content = fullResponse;
+                m_history.push_back(assistantMsg);
+            }
         }
 
         // Update basic stats (token counts may not be accurate for streaming)

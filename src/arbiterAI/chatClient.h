@@ -136,6 +136,8 @@ public:
      *
      * If request.messages is empty, uses the current conversation history.
      * The response is automatically added to history.
+     * A local llama request with max_tokens=0 warms history plus request messages,
+     * bypasses response caching, and leaves history and the session limit unchanged.
      */
     ErrorCode completion(const CompletionRequest& request, CompletionResponse& response);
 
@@ -144,6 +146,9 @@ public:
      * @param request Completion parameters
      * @param callback Function called for each chunk
      * @return ErrorCode indicating success or failure
+     *
+     * A local llama request with max_tokens=0 warms the full conversation without
+     * changing history or the session limit; success still signals callback completion.
      */
     ErrorCode streamingCompletion(const CompletionRequest& request, StreamCallback callback);
 

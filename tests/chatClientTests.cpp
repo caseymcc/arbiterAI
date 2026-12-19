@@ -234,6 +234,115 @@ TEST(ChatClientWarmTest, StreamingZeroOverridePreservesHistoryIncludingFailure)
     EXPECT_EQ(provider->lastRequest.messages.size(), 2u);
 }
 
+TEST(ChatClientWarmTest, SeededSessionResponseCannotAcknowledgeWarmConversation)
+{
+    ChatConfig config;
+    config.model="owned-local";
+    config.systemPrompt="Keep the answer brief.";
+    config.maxTokens=37;
+    config.cachePrompt=true;
+    config.enableCache=true;
+    ModelInfo model;
+    model.model=config.model;
+    model.provider="llama";
+    std::shared_ptr<test::CompletionTestProvider> provider=std::make_shared<test::CompletionTestProvider>();
+    ChatClient client(config, provider, model);
+    test::SessionCacheCleanup cacheCleanup(client.getSessionId());
+    ASSERT_EQ(client.addMessage({"user", "earlier question"}), ErrorCode::Success);
+    ASSERT_EQ(client.addMessage({"assistant", "earlier answer"}), ErrorCode::Success);
+    ToolDefinition tool;
+    tool.name="lookup";
+    ASSERT_EQ(client.setTools({tool}), ErrorCode::Success);
+
+    CompletionRequest request;
+    request.messages={{"user", "new question"}, {"assistant", "Answer prefix:"}};
+    request.max_tokens=0;
+    request.tool_choice="auto";
+    request.lora=std::vector<LoraRequest>{{3, 0.5}};
+    const std::vector<Message> history=client.getHistory();
+    CompletionRequest built=request;
+    built.model=config.model;
+    built.messages=history;
+    built.messages.insert(built.messages.end(), request.messages.begin(), request.messages.end());
+    built.tools=std::vector<ToolDefinition>{tool};
+    built.cache_prompt=true;
+    CacheManager cache(std::filesystem::temp_directory_path()/"arbiterai_cache"/client.getSessionId(),
+        config.cacheTTL);
+    CompletionResponse stale;
+    stale.model="old-empty-warm";
+    stale.finishReason="length";
+    stale.usage={0, 0, 0};
+    cache.put(built, stale);
+
+    CompletionResponse response;
+    ASSERT_EQ(client.completion(request, response), ErrorCode::Success);
+    EXPECT_EQ(provider->completionCalls, 1);
+    EXPECT_EQ(response.model, config.model);
+    EXPECT_FALSE(response.fromCache);
+    EXPECT_EQ(nlohmann::json(client.getHistory()), nlohmann::json(history));
+    UsageStats stats;
+    ASSERT_EQ(client.getUsageStats(stats), ErrorCode::Success);
+    EXPECT_EQ(stats.cachedResponses, 0);
+    ASSERT_TRUE(cache.get(built).has_value());
+    EXPECT_EQ(cache.get(built)->model, stale.model);
+
+    cache.clear();
+    ASSERT_EQ(client.completion(request, response), ErrorCode::Success);
+    EXPECT_EQ(provider->completionCalls, 2);
+    EXPECT_FALSE(cache.get(built).has_value());
+    EXPECT_EQ(nlohmann::json(client.getHistory()), nlohmann::json(history));
+    int doneCount=0;
+    std::string content;
+    const auto callback=[&](const std::string &chunk, bool done)
+    {
+        content+=chunk;
+        if(done)
+            ++doneCount;
+    };
+    ASSERT_EQ(client.streamingCompletion(request, callback), ErrorCode::Success);
+    EXPECT_EQ(provider->streamCalls, 1);
+    EXPECT_EQ(doneCount, 1);
+    EXPECT_TRUE(content.empty());
+    EXPECT_EQ(nlohmann::json(provider->lastRequest.messages), nlohmann::json(built.messages));
+    ASSERT_TRUE(provider->lastRequest.tools.has_value());
+    ASSERT_EQ(provider->lastRequest.tools->size(), 1u);
+    EXPECT_EQ(provider->lastRequest.tools->front().name, "lookup");
+    EXPECT_EQ(provider->lastRequest.tool_choice, request.tool_choice);
+    ASSERT_TRUE(provider->lastRequest.lora.has_value());
+    ASSERT_EQ(provider->lastRequest.lora->size(), 1u);
+    EXPECT_EQ(provider->lastRequest.lora->front().id, 3);
+    EXPECT_EQ(provider->lastRequest.lora->front().scale, 0.5);
+    EXPECT_EQ(provider->lastRequest.cache_prompt, true);
+    EXPECT_FALSE(cache.get(built).has_value());
+
+    provider->result=ErrorCode::GenerationError;
+    EXPECT_EQ(client.completion(request, response), ErrorCode::GenerationError);
+    EXPECT_EQ(client.streamingCompletion(request, callback), ErrorCode::GenerationError);
+    EXPECT_EQ(doneCount, 1);
+    EXPECT_EQ(nlohmann::json(client.getHistory()), nlohmann::json(history));
+    EXPECT_FALSE(cache.get(built).has_value());
+    EXPECT_EQ(client.setMaxTokens(0), ErrorCode::InvalidRequest);
+    EXPECT_EQ(client.setMaxTokens(-1), ErrorCode::InvalidRequest);
+    EXPECT_EQ(client.getMaxTokens(), 37);
+
+    provider->result=ErrorCode::Success;
+    request.max_tokens=5;
+    ASSERT_EQ(client.completion(request, response), ErrorCode::Success);
+    EXPECT_EQ(provider->lastRequest.max_tokens, 5);
+    EXPECT_EQ(nlohmann::json(provider->lastRequest.messages), nlohmann::json(built.messages));
+    const CompletionRequest positive=provider->lastRequest;
+    ASSERT_TRUE(cache.get(positive).has_value());
+    EXPECT_EQ(cache.get(positive)->text, "reply");
+    const int calls=provider->completionCalls;
+    client.clearHistory();
+    client.addMessage(history[1]);
+    client.addMessage(history[2]);
+    ASSERT_EQ(client.completion(request, response), ErrorCode::Success);
+    EXPECT_TRUE(response.fromCache);
+    EXPECT_EQ(provider->completionCalls, calls);
+    EXPECT_EQ(client.getMaxTokens(), 37);
+}
+
 TEST(ChatClientWarmTest, InvalidLimitsRejectBeforeOwnedProviderDispatch)
 {
     ChatConfig config;
