@@ -475,10 +475,346 @@ run, restored validation, and byte-matched source backups are kept under
 `30b3b5795a0304345483b452efdf9d74387a953b2681d96f31d1bafecce9d902`).
 Retrieve it with `mm attachment 4175`.
 
+## Step 3: cancellation publication and lifecycle boundaries
+
+Started from clean `6221ebbb3a0479bb5c6b24e925b7bcee92fa9742`;
+origin/main remains `9f9ee317e86aead135a76445172e53765a77962f`.
+The installed receipt still selects llama-cpp 12977#1 with the ABI above.
+Retrieved `qwen-gguf-reasoning-test` again after `mm ref search qwen3`.
+All builds and inference in this step use `mm run --lock gpu --`.
+Environment: Linux x64 debug in the master-mind project container, GCC 13.3.0,
+Vulkan on AMD Radeon Graphics / RADV GFX1151 (Strix Halo), llama-cpp b12977.
+The slot-engine focused run and first two mutations set THINK_MODEL_PATH;
+the status mutation sets NOTHINK_MODEL_PATH for Qwen2.5. The final affected
+selection sets both. No speculative, adapter or vision fixture is enabled by
+the five new tests.
+
+`finish` now publishes confirmed prompt cells plus `generatedInKv` on Success
+or Cancelled when the ledger is valid. It publishes the record, prompt count,
+producing LoRA set and checkpoint trimming together under `m_recordMutex`,
+before `onFinish`. Empty/invalid records carry no producing adapters. Only
+checkpoints within the published record survive. Temporary prompt, pending,
+generation, draft and checkpoint-planning state is discarded after publication.
+No pending sampled token is appended to the record. Normal status publication
+still happens after completion; this does not change #1068.
+
+A shared private invalidation helper clears records, prompt counts, producing
+adapter metadata, draft alignment and checkpoints before embedding overwrites
+or shutdown callbacks. This includes idle neighbours of running jobs. The
+shutdown thread then finishes running jobs with ModelNotLoaded, publishes
+empty idle status, and joins before freeing the context. Direct engine stop
+and runtime unload retain no detached records even when callers retain the
+engine. Reload starts cold. Runtime reset and backend reinitialization use
+`ModelRuntime::freeLlamaModel` / `SlotEngine::stop`; this step executes direct
+stop and unload/reload, rather than claiming separate runtime-reset coverage.
+Safe-error retention and checked speculative cleanup remain steps 4–5.
+
+Five tests were added before changing production code. Four observed their
+assertions fail against the unchanged `6221ebb` executable. The containing
+suite used the same byte-identical executable (SHA-256 checked before/after);
+source implementation began after those four individual failures, without a
+rebuild until the old containing suite completed. The fifth test protects
+existing embedding invalidation and requires a narrow mutation, below.
+
+### Test-first falsification
+
+Each single-test command below is prefixed by:
+
+```sh
+mm run --lock gpu -- env \
+  THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf
+```
+
+The suite command is the same prefix plus:
+
+```sh
+./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='LlamaSlotEngineTest.*' \
+  --gtest_output=xml:/mm/task/step3/old-suite.xml
+```
+
+It ran **11 tests, 7 passed, 4 failed, 0 skipped** (16.354 s). Only the four
+new cancellation/shutdown tests below failed. All six existing tests and the
+new embedding-overwrite test passed. Each single test ran **0 passed, 1 failed,
+0 skipped**, failing on its assertions, not setup or compilation.
+
+```text
+test: LlamaSlotEngineTest.CancelledPrefillRetainsConfirmedPrefixIncludingReuse
+break: unchanged 6221ebb src/arbiterAI/slotEngine.cpp:1153,
+       finish publishes only Success.
+command: ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='LlamaSlotEngineTest.CancelledPrefillRetainsConfirmedPrefixIncludingReuse'
+failed with: atFinish expected64/128 confirmed cells, actual{};
+  recordPromptCells expected64/128, actual0;
+  retry.cachedCells expected64/128, actual0;
+  processed prompt cells expected96/32, actual160.
+also failed (same suite run above):
+  LlamaSlotEngineTest.CancelledGenerationPublishesCommittedTokensBeforeCompletion
+  LlamaSlotEngineTest.StoppedAndUnloadedEnginesCannotExposeDetachedRecords
+  LlamaSlotEngineTest.StopInvalidatesIdleRecordsBeforeRunningCompletion
+logs: $MM_TASK_DIR/step3/old-CancelledPrefillRetainsConfirmedPrefixIncludingReuse.{log,xml}
+```
+
+Four deterministic cases cover `(reused cells, newly decoded batches)`:
+`(0,0)`, `(0,2)`, `(64,0)`, `(64,2)`, with n_batch=32/n_ubatch=16 and
+160 prompt cells. Expected retained counts are 0,64,64,128; the zero-progress
+case already passed on old behavior. Running-step polls begin after `onStart`.
+A different first token clears the previous iteration; an optional 64-cell
+warm request supplies actual reuse. Each callback checks the published record
+and prompt count before releasing a bounded future. Retry checks only the
+retained work is skipped; a second identical request still decodes one prompt
+cell for fresh logits, and cache_prompt:false decodes all cells.
+
+```text
+test: LlamaSlotEngineTest.CancelledGenerationPublishesCommittedTokensBeforeCompletion
+break: same unchanged Success-only finalization at slotEngine.cpp:1153.
+command: ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='LlamaSlotEngineTest.CancelledGenerationPublishesCommittedTokensBeforeCompletion'
+failed with: expected8 prompt +2 committed generated cells, actual{};
+  recordPromptCells expected8, actual0; continuation retry.cachedCells expected9, actual0.
+also failed (same suite run above):
+  LlamaSlotEngineTest.CancelledPrefillRetainsConfirmedPrefixIncludingReuse
+  LlamaSlotEngineTest.StoppedAndUnloadedEnginesCannotExposeDetachedRecords
+  LlamaSlotEngineTest.StopInvalidatesIdleRecordsBeforeRunningCompletion
+logs: $MM_TASK_DIR/step3/old-CancelledGenerationPublishesCommittedTokensBeforeCompletion.{log,xml}
+```
+
+The third sampled token is pending when cancellation occurs. Expected record
+content contains exactly the first two generated tokens, not that third sample.
+The test checks Cancelled, exactly-one completion, `kvRecord` inside and after
+`onFinish`, consistent prompt count, and a new request continuing the retained
+cells with its final cell decoded again. A separate record-publication mutation
+below falsifies pending exclusion independently of missing-record behavior.
+
+```text
+test: LlamaSlotEngineTest.StoppedAndUnloadedEnginesCannotExposeDetachedRecords
+break: unchanged 6221ebb slotEngine.cpp:326, shutdown omits idle-record invalidation.
+command: ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='LlamaSlotEngineTest.StoppedAndUnloadedEnginesCannotExposeDetachedRecords'
+failed with: record.empty expectedtrue, actualfalse; prompt count and status.tokens
+  expected0, actual64, for both engine stop and runtime unload.
+also failed (same suite run above):
+  LlamaSlotEngineTest.CancelledPrefillRetainsConfirmedPrefixIncludingReuse
+  LlamaSlotEngineTest.CancelledGenerationPublishesCommittedTokensBeforeCompletion
+  LlamaSlotEngineTest.StopInvalidatesIdleRecordsBeforeRunningCompletion
+logs: $MM_TASK_DIR/step3/old-StoppedAndUnloadedEnginesCannotExposeDetachedRecords.{log,xml}
+```
+
+The retained engine has a null context and rejects further jobs with
+ModelNotLoaded. After runtime unload, a new engine starts with an empty record
+and cache_prompt:true reports zero cached cells. Repeated stop is harmless.
+
+```text
+test: LlamaSlotEngineTest.StopInvalidatesIdleRecordsBeforeRunningCompletion
+break: same unchanged missing shutdown invalidation at slotEngine.cpp:326.
+command: ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='LlamaSlotEngineTest.StopInvalidatesIdleRecordsBeforeRunningCompletion'
+failed with: onFinish sees idle slot0 record.empty=false instead oftrue,
+  prompt count64 instead of0; final idle status.tokens64 instead of0.
+also failed (same suite run above):
+  LlamaSlotEngineTest.CancelledPrefillRetainsConfirmedPrefixIncludingReuse
+  LlamaSlotEngineTest.CancelledGenerationPublishesCommittedTokensBeforeCompletion
+  LlamaSlotEngineTest.StoppedAndUnloadedEnginesCannotExposeDetachedRecords
+logs: $MM_TASK_DIR/step3/old-StopInvalidatesIdleRecordsBeforeRunningCompletion.{log,xml}
+```
+
+A two-slot engine first warms idle slot0, then starts a multi-batch prompt on
+empty slot1. `onStart` calls stop on the engine thread (request shutdown without
+self-join); shutdown completes the running job ModelNotLoaded exactly once.
+Its `onFinish` must see both records invalidated, including the idle neighbour.
+External stop joins and the final status has zero cells on both slots. This is
+shutdown invalidation coverage, not the healthy-neighbour cancellation case
+required in step 6.
+
+### Observed avoided prefill
+
+The initial restored implementation selection passed **5 tests, 0 failed,
+0 skipped** (21.868 s), `focused.{log,xml}` in `$MM_TASK_DIR/step3`:
+
+```sh
+mm run --lock gpu -- env \
+  THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf \
+  ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='LlamaSlotEngineTest.Cancelled*:LlamaSlotEngineTest.StoppedAndUnloaded*:LlamaSlotEngineTest.StopInvalidates*:LlamaSlotEngineTest.EmbeddingOverwrite*' \
+  --gtest_output=xml:/mm/task/step3/focused.xml
+```
+
+| Cancelled prefill boundary | Retained cells | Retry cached cells | Retry processed prompt cells | Cold processed cells |
+|---|---:|---:|---:|---:|
+| No reuse, no decoded batch | 0 | 0 | 160 | 160 |
+| No reuse, two decoded batches | 64 | 64 | 96 | 160 |
+| 64 reused cells, no new batch | 64 | 64 | 96 | 160 |
+| 64 reused cells, two decoded batches | 128 | 128 | 32 | 160 |
+
+These counts come from exact record assertions, `SlotJob::cachedCells`,
+`promptCells-cachedCells`, and existing cache_prompt logs (including
+`reusing 64 of 160` and `reusing 128 of 160`). Controls with cache_prompt:false
+report zero cached cells. After successful retry, an identical 160-cell prompt
+caches159 and processes1 for fresh logits. The generated continuation retains
+10 cells (8 prompt +2 generated), caches9 and processes1. This is avoided
+prefill evidence, without a timing threshold or a new benchmark. Output
+comparison and inference telemetry integration remain step 6.
+
+### Embedding-invalidation mutation
+
+```text
+test: LlamaSlotEngineTest.EmbeddingOverwriteInvalidatesRetainedRecords
+break: src/arbiterAI/slotEngine.cpp:1224 delete only `invalidateRecords();`
+       inside embedNow(), keeping physical clear/decode and shutdown invalidation.
+command: mm run --lock gpu -- env \
+  THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf \
+  ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='LlamaSlotEngineTest.EmbeddingOverwriteInvalidatesRetainedRecords'
+failed with: kvRecord.empty expectedtrue, actualfalse;
+  recordPromptCells expected0, actual64.
+  The stale record claims63/64 reused cells after the embedding write;
+  the retry returns GenerationError instead ofSuccess (inconsistent positions).
+also failed: none, measured with the same lock/env and
+  --gtest_filter='LlamaSlotEngineTest.*':10 passed,1 failed,0 skipped (31.625s).
+logs: $MM_TASK_DIR/step3/m1-{single,suite}.{log,xml}, build-m1.log, m1.patch
+```
+
+The single test ran **0 passed, 1 failed, 0 skipped** (2.047 s). Its direct
+invalidation assertions failed before the later retry error. The mutation
+compiled with locked `./build.sh`. Restored `slotEngine.cpp` from its good
+backup and compared both cpp and header byte-for-byte with `cmp` before the
+next mutation; restoration SHA-256s are in `m1-restored.sha256`. Embedding
+invalidation is required even if the generation context does not return an
+embedding: it must happen before the first overwrite, including failure exits.
+This dense-model fixture has no checkpoints; the empty-checkpoint assertion
+is a lifecycle guard and does not claim limited-rollback execution.
+
+### Published pending-token mutation
+
+```text
+test: LlamaSlotEngineTest.CancelledGenerationPublishesCommittedTokensBeforeCompletion
+break: src/arbiterAI/slotEngine.cpp:1162 insert
+  `if(slot.hasPending) record.push_back(slot.pending);`
+  after appending generatedInKv in finish(), leaving the ledger unchanged.
+command: mm run --lock gpu -- env \
+  THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf \
+  ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='LlamaSlotEngineTest.CancelledGenerationPublishesCommittedTokensBeforeCompletion'
+failed with: expected10 record cells (8 prompt +2 decoded generated tokens),
+  actual11, with undecoded pending token57909 appended.
+  Both onFinish and post-completion kvRecord assertions fail.
+also failed: none, measured with the same lock/env and
+  --gtest_filter='LlamaSlotEngineTest.*':10 passed,1 failed,0 skipped (35.245s).
+logs: $MM_TASK_DIR/step3/m2-{single,suite}.{log,xml}, build-m2.log, m2.patch
+```
+
+The single test ran **0 passed, 1 failed, 0 skipped** (1.833 s). This separate
+mutation tests published record content, independently of the step-2 mutation
+of the committed-generation ledger. The mutation compiled with locked
+`./build.sh`. Restored the saved good cpp and compared cpp/header byte-for-byte
+before the final restored build; hashes are in `m2-restored.sha256`.
+All five new tests have assertion-level falsification. No test is exempted.
+
+### Existing status-test compatibility
+
+The first restored affected selection ran **50 tests: 27 passed, 1 failed,
+22 skipped** (50.025 s), `affected-restored.{log,xml}`. The sole failure was
+`LlamaParallelSlotsTest.TheLoadedModelShowsItsSlots`: it expected the maximum
+idle record count to equal the newest short reply's47 cells, but a cancelled
+request now legitimately retained49 cells. The old assertion assumed cancelled
+slots were empty. This is a test expectation made obsolete by this feature,
+not evidence of #1068 or a production status bug.
+
+The existing test now captures both cancelled records at completion, checks
+that a later request preserves them while using an empty slot, and compares
+each idle status count with its own record. Exactly one previously empty slot
+must contain the short reply. It waits boundedly for eventual idle status,
+without changing the completion/status publication order. Because this test
+changed, it also requires its own narrow compiling falsification, below.
+
+```text
+test: LlamaParallelSlotsTest.TheLoadedModelShowsItsSlots
+break: src/arbiterAI/slotEngine.cpp:368 in publishStatus(), replace
+  `slot.state==SlotState::Idle?static_cast<int>(slot.record.size()):slot.nPast`
+  with `slot.state==SlotState::Idle?0:slot.nPast`.
+command: mm run --lock gpu -- env \
+  NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf \
+  ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='LlamaParallelSlotsTest.TheLoadedModelShowsItsSlots'
+failed with: status.tokens expected49/48/47 (the slots' actual records),
+  actual0/0/0; reply slots expected1, actual0.
+also failed: none, measured with the same lock/env and
+  --gtest_filter='LlamaParallelSlotsTest.*':8 passed,1 failed,2 skipped (13.741s).
+logs: $MM_TASK_DIR/step3/m3-{single,suite}.{log,xml}, build-m3.log, m3.patch
+```
+
+The single test ran **0 passed, 1 failed, 0 skipped** (1.088 s). The two suite
+skips are the MTP-dependent long-prompt yielding fixture and opt-in throughput
+benchmark. The mutation compiled with locked `./build.sh`. Restored cpp from
+the saved good copy and compared cpp/header byte-for-byte before the final
+build; restoration hashes are in `m3-restored.sha256`. Five added tests and
+this one changed existing test all have assertion-level falsification and
+measured containing-suite collateral results.
+
+### Final restored validation
+
+After m3, cpp and header again matched their saved good versions byte-for-byte
+(`cmp` and `sha256sum -c m3-restored.sha256`). `git diff --check` passed, and
+both implementation/test diffs were inspected. The final locked build passed:
+
+```sh
+mm run --lock gpu -- ./build.sh
+```
+
+The earlier restored build had passed before the first affected run exposed the
+obsolete max-across-slots assertion. The final build includes that test-only
+compatibility update, with every production mutation removed.
+
+```sh
+mm run --lock gpu -- env \
+  THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf \
+  NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf \
+  ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='SlotKvProgressTest.*:LlamaSlotEngineTest.*:LlamaParallelSlotsTest.*:LlamaLoraTest.*:LlamaSpeculativeTest.*:LlamaCheckpointTest.*' \
+  --gtest_output=xml:/mm/task/step3/affected-final.xml
+```
+
+Result: **50 tests, 28 passed, 0 failed, 22 skipped** (49.631 s).
+Executed: both model-independent accounting tests; all eleven slot-engine
+cases including the five new cancellation/lifecycle tests; nine parallel-slot
+cases including the updated retained-idle-status check; and six existing
+speculative cases, including normal n-gram strategies/output equivalence,
+parallel generation, bounds, schema handling and telemetry. These existing
+speculative successes do not establish cancelled-speculation recovery.
+
+The 22 skips remain: twelve adapter/MOE tests (fixture variables unset), the
+MTP long-prompt yielding test, two opt-in benchmarks, three draft-model tests,
+two MTP speculative tests and two limited-rollback checkpoint tests. No vision
+backend ran in this step. Skips are not evidence for those paths; steps 4–5
+must retrieve and exercise their supported fixtures or document unavailability.
+
+The required full test binary then ran without GGUF fixture variables:
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_output=xml:/mm/task/step3/full-final.xml
+```
+
+Result: **979 tests from 128 suites, 828 passed, 0 failed, 151 skipped**
+(126.099 s). The five new model-dependent tests skip in this run; their
+executed evidence is the focused and affected model selections above.
+No production file changed after the final restored build. Final staged and
+unstaged diffs were inspected before committing, with no mutation left behind.
+
+All step-3 builds, single-test and containing-suite logs/XML, old executable
+checksum, exact test-first and mutation patches, restoration hashes and good
+source copies are in task attachment **4178**, `step3-evidence.tar.gz`.
+SHA-256: `8095b3449cc9a56d2eb25ba30bd7ccf53b06fdcd03559617775e5113d44039d5`.
+Retrieve with `mm attachment 4178`; same-host artifacts are under
+`$MM_TASK_DIR/step3`. `results.txt` summarizes every suite result, including the
+initial affected compatibility failure. The archive's `final.patch` predates
+only this attachment-reference paragraph. All evidence is retained; failing
+mutation versions are never committed.
+
 ## Coverage still required
 
-Steps 1–2 provide source investigation, baseline reproduction and accounting. They do not
-claim executed target/draft/image fault recovery, adapter isolation, limited
-rollback retention, scheduler telemetry equivalence, or full-feature final
-validation. Those belong to steps 3–7. Model-dependent skips will be listed
-separately from execution evidence.
+Steps 1–3 provide source investigation, accounting, cancellation retention and
+lifecycle validation. They do not claim executed target/draft/image fault
+recovery, adapter isolation, limited-rollback retention, scheduler telemetry
+equivalence, or full-feature final validation. Those belong to steps 4–7.
+Model-dependent skips will be listed separately from execution evidence.

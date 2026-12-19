@@ -323,6 +323,8 @@ void SlotEngine::workerLoop()
         publishStatus();
     }
 
+    // No completion may expose records detached from the stopping context.
+    invalidateRecords();
     // stopping: every job ends, those on a slot after the step they were in
     for(Slot &slot:m_slots)
     {
@@ -483,14 +485,13 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
         reused=0;
     }
 
-    // an error or a cancel leaves the record empty: the next request on the
-    // slot starts from clean cells
     dropCheckpoints(slot, reused);
     {
         std::lock_guard<std::mutex> lock(m_recordMutex);
         slot.record.clear();
+        slot.recordPromptCells=0;
+        slot.recordLora=LoraSet();
     }
-    slot.recordPromptCells=0;
     slot.promptRecord=prompt;
     slot.confirmed.reset(reused);
     slot.nPast=reused;
@@ -1150,24 +1151,37 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
         spdlog::info("[llama] slot {}: speculative decoding kept {} of {} drafted tokens", slot.id,
             job.acceptedTokens, job.draftTokens);
 
-    if(result==ErrorCode::Success&&slot.confirmed.valid)
+    const bool retain=(result==ErrorCode::Success||result==ErrorCode::Cancelled)&&slot.confirmed.valid;
+    std::vector<int32_t> record;
+    const int promptCells=retain?slot.confirmed.promptCells:0;
+    if(retain)
     {
-        // what now sits in the slot's KV cells, for the next cache_prompt request
-        slot.recordPromptCells=slot.confirmed.promptCells;
-        slot.promptRecord.resize(slot.confirmed.promptCells);
-        std::vector<int32_t> record=std::move(slot.promptRecord);
+        slot.promptRecord.resize(promptCells);
+        record=std::move(slot.promptRecord);
         record.insert(record.end(), slot.generatedInKv.begin(), slot.generatedInKv.end());
+    }
+    {
         std::lock_guard<std::mutex> lock(m_recordMutex);
         slot.record.swap(record);
-        slot.recordLora=job.lora;
+        slot.recordPromptCells=promptCells;
+        slot.recordLora=slot.record.empty()?LoraSet():job.lora;
+        const int cells=static_cast<int>(slot.record.size());
+        slot.checkpoints.erase(std::remove_if(slot.checkpoints.begin(), slot.checkpoints.end(),
+            [retain, cells](const Checkpoint &checkpoint) { return !retain||checkpoint.cells>cells; }), slot.checkpoints.end());
     }
+    if(!retain)
+        slot.draftInSync=false;
     slot.promptRecord.clear();
-    slot.confirmed.attemptedPromptCells=0;
+    slot.confirmed.reset(0);
+    slot.confirmed.invalidate();
     slot.generatedInKv.clear();
     slot.history.clear();
     slot.draft.clear();
     slot.draftIndices.clear();
+    slot.checkpointAt.clear();
     slot.hasPending=false;
+    slot.pending=-1;
+    slot.outputIndex=-1;
     slot.state=SlotState::Idle;
 
     std::shared_ptr<SlotJob> ended=std::move(slot.job);
@@ -1190,19 +1204,24 @@ ErrorCode SlotEngine::embed(const std::vector<int32_t> &tokens, std::vector<floa
     return code;
 }
 
+void SlotEngine::invalidateRecords()
+{
+    std::lock_guard<std::mutex> lock(m_recordMutex);
+    for(Slot &slot:m_slots)
+    {
+        slot.record.clear();
+        slot.recordPromptCells=0;
+        slot.recordLora=LoraSet();
+        slot.confirmed.invalidate();
+        slot.draftInSync=false;
+        slot.checkpoints.clear();
+    }
+}
+
 ErrorCode SlotEngine::embedNow(const std::vector<int32_t> &tokens, std::vector<float> &embedding, std::string &errorDetail)
 {
     // the embedding batches overwrite the cells the slots' records describe
-    {
-        std::lock_guard<std::mutex> lock(m_recordMutex);
-        for(Slot &slot:m_slots)
-        {
-            slot.record.clear();
-            slot.recordPromptCells=0;
-            slot.draftInSync=true;
-            slot.checkpoints.clear();
-        }
-    }
+    invalidateRecords();
     clearCells();
     applyLora(LoraSet());
 

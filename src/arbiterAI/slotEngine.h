@@ -183,8 +183,9 @@ public:
     /// jobs after it.
     void stop();
 
-    /// A copy of the tokens \p slot's KV cells hold, an image's as
-    /// MultimodalPrompt records it; empty for a slot that does not exist.
+    /// A copy of the confirmed cells the idle slot keeps for cache_prompt, including after
+    /// cancellation; an image's as MultimodalPrompt records it. Empty while
+    /// the slot is running, after stop(), or for a slot that does not exist.
     std::vector<int32_t> kvRecord(int slot) const;
 
     /// The embedding of \p tokens, decoded on sequence 0 after every slot's
@@ -375,6 +376,9 @@ private:
     void beginGeneration(Slot &slot);
 
     void finish(Slot &slot, ErrorCode result);
+
+    /// Invalidates every record and checkpoint before context teardown or overwrite.
+    void invalidateRecords();
 
     /// embed's work, on the engine's thread under the GPU lock.
     ErrorCode embedNow(const std::vector<int32_t> &tokens, std::vector<float> &embedding, std::string &errorDetail);

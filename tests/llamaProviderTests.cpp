@@ -3576,6 +3576,12 @@ struct SlotEngineTestAccess {
         return {slot.confirmed.promptCells, slot.confirmed.attemptedPromptCells,
             static_cast<int>(slot.generatedInKv.size()), slot.nPast, slot.hasPending, slot.confirmed.valid};
     }
+
+    static int recordPromptCells(const SlotEngine &engine)
+    {
+        std::lock_guard<std::mutex> lock(engine.m_recordMutex);
+        return engine.m_slots[0].recordPromptCells;
+    }
 };
 
 TEST(SlotKvProgressTest, ConfirmsContributionsWithoutUsingAttemptedPositions)
@@ -3742,6 +3748,255 @@ TEST_F(LlamaSlotEngineTest, ConfirmedGenerationExcludesSampledPendingToken)
     };
     EXPECT_EQ(engine->run(job), ErrorCode::Cancelled);
     EXPECT_EQ(sampled, 3);
+}
+
+TEST_F(LlamaSlotEngineTest, CancelledPrefillRetainsConfirmedPrefixIncludingReuse)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    RuntimeOptions options;
+    options.nBatch=32;
+    options.nUbatch=16;
+    ASSERT_EQ(ArbiterAI::instance().loadModel(THINK_MODEL_NAME, "test", 512, &options), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME);
+    ASSERT_NE(engine, nullptr);
+    std::vector<int32_t> one(16);
+    ASSERT_EQ(llama_tokenize(llama_model_get_vocab(engine->model()), " hello", 6, one.data(), one.size(), false, false), 1);
+    const std::vector<int32_t> prompt(160, one.front());
+    for(const std::pair<int, int> &boundary:std::vector<std::pair<int, int>>{{0, 0}, {0, 2}, {64, 0}, {64, 2}})
+    {
+        SCOPED_TRACE("reused="+std::to_string(boundary.first)+", decoded batches="+std::to_string(boundary.second));
+        // A different first token prevents the previous iteration from supplying a prefix.
+        std::vector<int32_t> clearPrompt{one.front()+1};
+        SlotJob clear;
+        clear.promptTokens=&clearPrompt;
+        ASSERT_EQ(engine->run(clear), ErrorCode::Success);
+        if(boundary.first>0)
+        {
+            std::vector<int32_t> prefix(prompt.begin(), prompt.begin()+boundary.first);
+            SlotJob warm;
+            warm.promptTokens=&prefix;
+            ASSERT_EQ(engine->run(warm), ErrorCode::Success);
+        }
+        std::shared_ptr<SlotJob> job=std::make_shared<SlotJob>();
+        job->promptTokens=&prompt;
+        job->cachePrompt=true;
+        bool started=false;
+        int polls=0;
+        int finishes=0;
+        std::vector<int32_t> atFinish;
+        int promptCellsAtFinish=-1;
+        job->onStart=[&]() { started=true; };
+        job->shouldAbort=[&]() { return started&&++polls>boundary.second; };
+        std::promise<ErrorCode> finished;
+        std::future<ErrorCode> result=finished.get_future();
+        job->onFinish=[&](ErrorCode code)
+        {
+            ++finishes;
+            atFinish=engine->kvRecord(0);
+            promptCellsAtFinish=SlotEngineTestAccess::recordPromptCells(*engine);
+            finished.set_value(code);
+        };
+        ASSERT_EQ(engine->submit(job), ErrorCode::Success);
+        if(result.wait_for(std::chrono::seconds(30))!=std::future_status::ready)
+            engine->stop();
+        ASSERT_EQ(result.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+        EXPECT_EQ(result.get(), ErrorCode::Cancelled);
+        EXPECT_EQ(finishes, 1);
+        EXPECT_EQ(job->cachedCells, boundary.first);
+        const int retained=boundary.first+32*boundary.second;
+        EXPECT_EQ(atFinish, std::vector<int32_t>(prompt.begin(), prompt.begin()+retained));
+        EXPECT_EQ(promptCellsAtFinish, retained);
+        EXPECT_EQ(engine->kvRecord(0), atFinish);
+        SlotJob retry;
+        retry.promptTokens=&prompt;
+        retry.cachePrompt=true;
+        ASSERT_EQ(engine->run(retry), ErrorCode::Success);
+        EXPECT_EQ(retry.cachedCells, retained);
+        EXPECT_EQ(retry.promptCells-retry.cachedCells, 160-retained);
+        // Even a fully retained prompt needs a fresh final decode for logits.
+        SlotJob same;
+        same.promptTokens=&prompt;
+        same.cachePrompt=true;
+        ASSERT_EQ(engine->run(same), ErrorCode::Success);
+        EXPECT_EQ(same.cachedCells, 159);
+        SlotJob cold;
+        cold.promptTokens=&prompt;
+        cold.cachePrompt=false;
+        ASSERT_EQ(engine->run(cold), ErrorCode::Success);
+        EXPECT_EQ(cold.cachedCells, 0);
+    }
+}
+
+TEST_F(LlamaSlotEngineTest, CancelledGenerationPublishesCommittedTokensBeforeCompletion)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME);
+    ASSERT_NE(engine, nullptr);
+    std::vector<int32_t> prompt(64);
+    const std::string text="Write a story about a lighthouse.";
+    const int count=llama_tokenize(llama_model_get_vocab(engine->model()), text.c_str(), text.size(),
+        prompt.data(), prompt.size(), true, false);
+    ASSERT_GT(count, 0);
+    prompt.resize(count);
+    CompletionRequest request;
+    request.temperature=0.0;
+    RuntimeOptions options;
+    LlamaSampler sampler(engine->model(), request, options, nullptr, std::nullopt);
+    ASSERT_TRUE(sampler.valid())<<sampler.error();
+    for(int32_t token:prompt)
+        sampler.accept(token, false);
+    std::shared_ptr<SlotJob> job=std::make_shared<SlotJob>();
+    job->promptTokens=&prompt;
+    job->sampler=&sampler;
+    job->maxTokens=8;
+    std::vector<int32_t> samples;
+    job->onToken=[&](int32_t token) { samples.push_back(token); return false; };
+    job->shouldAbort=[&]() { return samples.size()==3; };
+    int finishes=0;
+    std::vector<int32_t> atFinish;
+    int promptCellsAtFinish=-1;
+    std::promise<ErrorCode> finished;
+    std::future<ErrorCode> result=finished.get_future();
+    job->onFinish=[&](ErrorCode code)
+    {
+        ++finishes;
+        atFinish=engine->kvRecord(0);
+        promptCellsAtFinish=SlotEngineTestAccess::recordPromptCells(*engine);
+        finished.set_value(code);
+    };
+    ASSERT_EQ(engine->submit(job), ErrorCode::Success);
+    if(result.wait_for(std::chrono::seconds(30))!=std::future_status::ready)
+        engine->stop();
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    EXPECT_EQ(result.get(), ErrorCode::Cancelled);
+    EXPECT_EQ(finishes, 1);
+    ASSERT_EQ(samples.size(), 3);
+    std::vector<int32_t> expected=prompt;
+    expected.insert(expected.end(), samples.begin(), samples.begin()+2);
+    EXPECT_EQ(atFinish, expected);
+    EXPECT_EQ(promptCellsAtFinish, count);
+    EXPECT_EQ(engine->kvRecord(0), expected);
+    // Continue the retained cells as a new request; the final cell is decoded again.
+    SlotJob retry;
+    retry.promptTokens=&expected;
+    retry.cachePrompt=true;
+    ASSERT_EQ(engine->run(retry), ErrorCode::Success);
+    EXPECT_EQ(retry.cachedCells, static_cast<int>(expected.size())-1);
+}
+
+TEST_F(LlamaSlotEngineTest, StoppedAndUnloadedEnginesCannotExposeDetachedRecords)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    for(bool unload:{false, true})
+    {
+        SCOPED_TRACE(unload?"runtime unload":"engine stop");
+        ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+        std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME);
+        ASSERT_NE(engine, nullptr);
+        const std::vector<int32_t> prompt(64, 100);
+        SlotJob warm;
+        warm.promptTokens=&prompt;
+        ASSERT_EQ(engine->run(warm), ErrorCode::Success);
+        ASSERT_EQ(engine->kvRecord(0), prompt);
+        if(unload)
+            ASSERT_EQ(ModelRuntime::instance().unloadModel(THINK_MODEL_NAME), ErrorCode::Success);
+        else
+            engine->stop();
+        EXPECT_EQ(engine->context(), nullptr);
+        EXPECT_TRUE(engine->kvRecord(0).empty());
+        EXPECT_EQ(SlotEngineTestAccess::recordPromptCells(*engine), 0);
+        EXPECT_TRUE(engine->checkpointCells(0).empty());
+        ASSERT_EQ(engine->slotStatus().size(), 1);
+        EXPECT_EQ(engine->slotStatus()[0].tokens, 0);
+        SlotJob retry;
+        retry.promptTokens=&prompt;
+        retry.cachePrompt=true;
+        EXPECT_EQ(engine->run(retry), ErrorCode::ModelNotLoaded);
+        engine->stop();
+        // A reloaded context cannot inherit the previous engine's record.
+        ASSERT_EQ(ModelRuntime::instance().unloadModel(THINK_MODEL_NAME), ErrorCode::Success);
+        ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+        std::shared_ptr<SlotEngine> reloaded=ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME);
+        ASSERT_NE(reloaded, engine);
+        ASSERT_TRUE(reloaded->kvRecord(0).empty());
+        ASSERT_EQ(reloaded->run(retry), ErrorCode::Success);
+        EXPECT_EQ(retry.cachedCells, 0);
+        ASSERT_EQ(ModelRuntime::instance().unloadModel(THINK_MODEL_NAME), ErrorCode::Success);
+    }
+}
+
+TEST_F(LlamaSlotEngineTest, EmbeddingOverwriteInvalidatesRetainedRecords)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME);
+    ASSERT_NE(engine, nullptr);
+    const std::vector<int32_t> prompt(64, 100);
+    SlotJob warm;
+    warm.promptTokens=&prompt;
+    ASSERT_EQ(engine->run(warm), ErrorCode::Success);
+    ASSERT_EQ(engine->kvRecord(0), prompt);
+    std::vector<float> embedding;
+    std::string error;
+    // The generation context may not emit embeddings; invalidation must precede even that failure.
+    engine->embed({101, 102}, embedding, error);
+    EXPECT_TRUE(engine->kvRecord(0).empty());
+    EXPECT_EQ(SlotEngineTestAccess::recordPromptCells(*engine), 0);
+    EXPECT_TRUE(engine->checkpointCells(0).empty());
+    SlotJob retry;
+    retry.promptTokens=&prompt;
+    retry.cachePrompt=true;
+    ASSERT_EQ(engine->run(retry), ErrorCode::Success);
+    EXPECT_EQ(retry.cachedCells, 0);
+}
+
+TEST_F(LlamaSlotEngineTest, StopInvalidatesIdleRecordsBeforeRunningCompletion)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    RuntimeOptions options;
+    options.nParallel=2;
+    options.nBatch=32;
+    options.nUbatch=16;
+    ASSERT_EQ(ArbiterAI::instance().loadModel(THINK_MODEL_NAME, "test", 512, &options), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME);
+    ASSERT_NE(engine, nullptr);
+    const std::vector<int32_t> warmPrompt(64, 100);
+    SlotJob warm;
+    warm.promptTokens=&warmPrompt;
+    ASSERT_EQ(engine->run(warm), ErrorCode::Success);
+    ASSERT_EQ(engine->kvRecord(0), warmPrompt);
+    const std::vector<int32_t> prompt(160, 101);
+    std::shared_ptr<SlotJob> job=std::make_shared<SlotJob>();
+    job->promptTokens=&prompt;
+    // stop() on the engine thread requests shutdown and returns without joining itself.
+    job->onStart=[&]() { engine->stop(); };
+    int finishes=0;
+    std::promise<ErrorCode> finished;
+    std::future<ErrorCode> result=finished.get_future();
+    job->onFinish=[&](ErrorCode code)
+    {
+        ++finishes;
+        EXPECT_TRUE(engine->kvRecord(0).empty());
+        EXPECT_TRUE(engine->kvRecord(1).empty());
+        EXPECT_EQ(SlotEngineTestAccess::recordPromptCells(*engine), 0);
+        finished.set_value(code);
+    };
+    ASSERT_EQ(engine->submit(job), ErrorCode::Success);
+    if(result.wait_for(std::chrono::seconds(30))!=std::future_status::ready)
+        engine->stop();
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    EXPECT_EQ(result.get(), ErrorCode::ModelNotLoaded);
+    EXPECT_EQ(finishes, 1);
+    engine->stop();
+    ASSERT_EQ(engine->slotStatus().size(), 2);
+    EXPECT_EQ(engine->slotStatus()[0].tokens, 0);
+    EXPECT_EQ(engine->slotStatus()[1].tokens, 0);
 }
 
 TEST_F(LlamaSlotEngineTest, UnloadingTheModelEndsItsRunningRequest)
@@ -4236,16 +4491,35 @@ TEST_F(LlamaParallelSlotsTest, TheLoadedModelShowsItsSlots)
     for(const std::shared_ptr<InferenceJob> &job:running)
         ASSERT_TRUE(waitForJob(job, std::chrono::seconds(30)));
 
-    // an idle slot keeps its last request's cells
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(NOTHINK_MODEL_NAME);
+    ASSERT_NE(engine, nullptr);
+    std::vector<std::vector<int32_t>> cancelled;
+    for(int id=0; id<engine->slotCount(); ++id)
+        cancelled.push_back(engine->kvRecord(id));
+    EXPECT_EQ(std::count_if(cancelled.begin(), cancelled.end(),
+        [](const std::vector<int32_t> &record) { return !record.empty(); }), 2);
+
+    // Completion precedes the eventual status snapshot (#1068).
     CompletionResponse reply;
     ASSERT_EQ(ArbiterAI::instance().completion(repeatRequest("4817"), reply), ErrorCode::Success);
-    int kept=0;
+    ASSERT_TRUE(waitFor([&]()
+    {
+        const std::vector<SlotStatus> current=slots();
+        return std::all_of(current.begin(), current.end(),
+            [](const SlotStatus &slot) { return slot.state=="idle"; });
+    }, std::chrono::seconds(5)));
+    int replies=0;
     for(const SlotStatus &slot:slots())
     {
         EXPECT_EQ(slot.state, "idle")<<slot.id;
-        kept=std::max(kept, slot.tokens);
+        const std::vector<int32_t> record=engine->kvRecord(slot.id);
+        EXPECT_EQ(slot.tokens, static_cast<int>(record.size()))<<slot.id;
+        if(!cancelled[slot.id].empty())
+            EXPECT_EQ(record, cancelled[slot.id])<<slot.id;
+        else if(slot.tokens==reply.usage.prompt_tokens+reply.usage.completion_tokens)
+            ++replies;
     }
-    EXPECT_EQ(kept, reply.usage.prompt_tokens+reply.usage.completion_tokens);
+    EXPECT_EQ(replies, 1);
 }
 
 // a slot that fills its context ends alone: its neighbour, generating in the
