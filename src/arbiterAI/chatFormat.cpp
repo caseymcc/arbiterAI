@@ -323,7 +323,7 @@ ChatParseResult ChatSession::result() const
 
     ChatParseResult result;
     result.content=message.content+m_unparsed;
-    // Deliberate falsification: omit the parsed reasoning from the result.
+    result.reasoningContent=message.reasoning_content;
 
     for(const common_chat_tool_call &call:message.tool_calls)
     {
