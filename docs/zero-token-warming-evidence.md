@@ -302,3 +302,87 @@ for step 6; the full test binary remains for step 7 after all intended red tests
 are implemented. ONNX GenAI is disabled in this build and its conditional direct
 case remains unexecuted. The raw step 2 logs, runner and affected-suite XML are
 attached to task #1107.
+
+## Step 3 response-cache bypass and batch success
+
+```text
+test: ArbiterAITest.MixedWarmBatchRetainsMetadataAndAccountsForEmptySuccess
+break: unchanged production baseline (41cefb0); no mutation. src/arbiterAI/arbiterAI.cpp:402 if(m_cacheManager) permits warm cache reads; :485 if(providerResponses[i].text!="") skips successful empty warm cost accounting.
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ArbiterAITest.MixedWarmBatchRetainsMetadataAndAccountsForEmptySuccess
+failed with: provider->completionCalls expected1 actual0; batch[1].model expected owned-mixed-local actual old-empty-warm; provider expected llama actual empty; prompt/total usage expected17 actual0; response cost and persisted cost expected4.25 actual0. After clearing the cache, an uncached warm dispatch still left persisted cost at0 instead of8.5. Later positive-path call counts were one below their expected3/4 because the first warm was never dispatched.
+also failed (./build/linux_x64_debug/arbiterai_tests --gtest_filter=ArbiterAITest.*): ArbiterAITest.LocalWarmCompletionBypassesResponseCacheReadAndWrite. Four other tests passed; no skips.
+```
+
+The baseline build used `mm run --lock gpu -- ./build.sh` and passed. The existing
+`ArbiterAITest.LocalWarmCompletionBypassesResponseCacheReadAndWrite` was also
+rerun alone against step 2 production and failed with the previously recorded
+stale model, skipped provider call and inserted warm response assertions. The
+new test was written and run before changing production; it needs no mutation.
+The owned provider has no network/model load and returns prompt=17,
+completion=0, total=17, provider=llama and finish=length for warming. Pricing in
+this test is synthetic (prompt=0.25, output=0.5) to expose cost accounting.
+
+Single and batch facade cache get/put now exclude explicit zero. Limit validation
+still precedes the cache. Batch grouping uses the existing pending-request map
+rather than response text. The existing inherited-provider empty-result failure
+convention is unchanged: a local warm response with model/provider/length metadata
+counts as a successful empty result for cost accounting; failed results remain
+empty and unaccounted. Responses retain their full metadata. There is no new
+batch API, cache format or inference-state policy.
+
+The mixed-batch regression also checks that seeded warm entries are not
+overwritten, fresh warm replies are not inserted, positive batch replies are
+inserted and read by a subsequent single completion, positive single completions
+still insert, and failed warm entries neither cache nor incur cost. Existing
+streaming facade overloads have no response-cache path. ChatClient's separate
+session cache is step 4.
+
+### Step 3 fixed validation
+
+The fixed full build passed:
+
+```sh
+mm run --lock gpu -- ./build.sh
+```
+
+Each of these exact selections passed individually:
+
+```sh
+./build/linux_x64_debug/arbiterai_tests --gtest_filter=ArbiterAITest.MixedWarmBatchRetainsMetadataAndAccountsForEmptySuccess
+./build/linux_x64_debug/arbiterai_tests --gtest_filter=ArbiterAITest.LocalWarmCompletionBypassesResponseCacheReadAndWrite
+mm run --lock gpu -- env NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf ./build/linux_x64_debug/arbiterai_tests --gtest_filter=LlamaProviderTest.ColdWarmRequestCannotBeAcknowledgedByOldEmptyResponse
+```
+
+The cold-cache test starts with no engine and a seeded old empty response, then
+reports **prompt=39, generated=0** after real inference; its assertions verify
+nonempty resident `kvRecord(0)` and the released/idle slot. It does not submit a
+subsequent generation or claim a measured reuse count. Settings: reference
+`qwen-gguf-reasoning-test` acquired this run through `mm ref get`, ordinary
+Qwen2.5-1.5B-Instruct Q4_K_M, Vulkan0 RADV GFX1151, runtime_options `{}`,
+context32768, ngl99, batch2048, ubatch512, threads32, threads_batch32,
+flash_attn=auto, K/V=f16, one slot, kv_unified=false. No speculation or checkpoint
+settings were overridden. The old response reports zero usage; its existence
+can no longer acknowledge this cold request.
+
+Affected suites (including both new/existing containing suites) were run with:
+
+```sh
+mm run --lock gpu -- env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u DEEPSEEK_API_KEY -u OPENROUTER_API_KEY NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf ./build/linux_x64_debug/arbiterai_tests --gtest_filter='ArbiterAITest.*:ChatClient*.*:ProviderTest.*:MockProviderTest.*:InferenceScheduler*.*:TokenChannelTest.*:InferenceJobTest.*:ChatFormatTest.*:LocalChatCompletionUsageTest.*:ChatRequest*.*:LlamaProviderTest.*:LlamaOutputLimitHttpTest.*' --gtest_output=xml:/mm/task/step3-affected.xml
+```
+
+Result: **143 tests, 141 passed, exactly two expected step 4 failures, no skips**:
+`ChatClientWarmTest.ZeroOverridePreservesHistoryAndBypassesSessionCache` and
+`ChatClientWarmTest.StreamingZeroOverridePreservesHistoryIncludingFailure`.
+All facade/provider/local/scheduler/HTTP selections passed. Positive single/batch
+caching, both warm cache regressions, metadata/cost handling and failed warm
+handling passed. Thinking-model switching also ran with Qwen3-0.6B Q8_0 supplied.
+There were no unexpected failures. Working and staged diffs were checked; no
+mutation was used or retained. This step adds one test, whose baseline failure
+is recorded above. Raw build/baseline/fixed logs and affected XML are attached
+to the task.
+
+This completes step 3 only. Session cache/history (step 4), the fuller HTTP
+matrix (step 5), real Harmony/hybrid/speculation/compatibility/lifecycle and
+warm-to-generation reuse matrices (step 6), documentation and final full test
+binary (step 7) remain open. No skip or owned stub is claimed as those matrices'
+inference evidence.

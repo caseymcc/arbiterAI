@@ -2,6 +2,7 @@
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/telemetryCollector.h"
 #include "arbiterAI/cacheManager.h"
+#include "arbiterAI/costManager.h"
 #include "configTestSupport.h"
 #include "completionTestProvider.h"
 #include "arbiterAI/providers/openai.h"
@@ -168,6 +169,89 @@ TEST_F(ArbiterAITest, LocalWarmCompletionBypassesResponseCacheReadAndWrite)
     EXPECT_EQ(batch.front().model, model.model);
     EXPECT_EQ(batch.front().finishReason, "length");
     EXPECT_EQ(batch.front().usage.prompt_tokens, 17);
+}
+
+TEST_F(ArbiterAITest, MixedWarmBatchRetainsMetadataAndAccountsForEmptySuccess)
+{
+    const std::filesystem::path cacheDir=test::configTestRoot()/"mixed-warm-batch";
+    const std::filesystem::path costFile=test::configTestRoot()/"mixed-warm-cost.json";
+    ArbiterAI ai(true, cacheDir, std::chrono::hours(1), 100.0, costFile);
+    ai.initialized=true;
+    ModelInfo model;
+    model.model="owned-mixed-local";
+    model.provider="llama";
+    model.pricing.prompt_token_cost=0.25;
+    model.pricing.completion_token_cost=0.5;
+    ModelManager::instance().addModel(model);
+    std::unique_ptr<test::CompletionTestProvider> owned=std::make_unique<test::CompletionTestProvider>();
+    test::CompletionTestProvider *provider=owned.get();
+    ai.providers["llama"]=std::move(owned);
+    CacheManager cache(cacheDir, std::chrono::hours(1));
+    CompletionRequest warm;
+    warm.model=model.model;
+    warm.messages={{"user", "prepare this prompt"}};
+    warm.max_tokens=0;
+    CompletionRequest cached=warm;
+    cached.max_tokens=2;
+    CompletionResponse old{};
+    old.model="old-empty-warm";
+    old.finishReason="length";
+    cache.put(warm, old);
+    CompletionResponse positive{};
+    positive.model="cached-positive";
+    positive.text="cached reply";
+    positive.finishReason="stop";
+    cache.put(cached, positive);
+
+    const std::vector<CompletionResponse> batch=ai.batchCompletion({cached, warm});
+    ASSERT_EQ(batch.size(), 2u);
+    EXPECT_EQ(batch[0].model, positive.model);
+    EXPECT_EQ(batch[0].text, positive.text);
+    EXPECT_EQ(provider->completionCalls, 1);
+    EXPECT_EQ(batch[1].model, model.model);
+    EXPECT_EQ(batch[1].provider, "llama");
+    EXPECT_TRUE(batch[1].text.empty());
+    EXPECT_TRUE(batch[1].reasoningContent.empty());
+    EXPECT_TRUE(batch[1].toolCalls.empty());
+    EXPECT_EQ(batch[1].finishReason, "length");
+    EXPECT_EQ(batch[1].usage.prompt_tokens, 17);
+    EXPECT_EQ(batch[1].usage.completion_tokens, 0);
+    EXPECT_EQ(batch[1].usage.total_tokens, 17);
+    EXPECT_DOUBLE_EQ(batch[1].cost, 4.25);
+    EXPECT_DOUBLE_EQ(CostManager(costFile, 100.0).getTotalCost(), 4.25);
+    ASSERT_TRUE(cache.get(warm).has_value());
+    EXPECT_EQ(cache.get(warm)->model, old.model);
+
+    cache.clear();
+    const std::vector<CompletionResponse> fresh=ai.batchCompletion({warm});
+    ASSERT_EQ(fresh.size(), 1u);
+    EXPECT_EQ(fresh[0].model, model.model);
+    EXPECT_FALSE(cache.get(warm).has_value());
+    EXPECT_DOUBLE_EQ(CostManager(costFile, 100.0).getTotalCost(), 8.5);
+
+    // Positive batch and single completions still populate and consume the cache.
+    const std::vector<CompletionResponse> generated=ai.batchCompletion({cached});
+    ASSERT_EQ(generated.size(), 1u);
+    EXPECT_EQ(generated[0].text, "reply");
+    EXPECT_EQ(provider->completionCalls, 3);
+    ASSERT_TRUE(cache.get(cached).has_value());
+    CompletionResponse response{};
+    EXPECT_EQ(ai.completion(cached, response), ErrorCode::Success);
+    EXPECT_EQ(response.text, "reply");
+    EXPECT_EQ(provider->completionCalls, 3);
+    cache.clear();
+    EXPECT_EQ(ai.completion(cached, response), ErrorCode::Success);
+    EXPECT_EQ(provider->completionCalls, 4);
+    EXPECT_TRUE(cache.get(cached).has_value());
+
+    provider->result=ErrorCode::GenerationError;
+    const double beforeFailure=CostManager(costFile, 100.0).getTotalCost();
+    const std::vector<CompletionResponse> failed=ai.batchCompletion({warm});
+    ASSERT_EQ(failed.size(), 1u);
+    EXPECT_TRUE(failed[0].model.empty());
+    EXPECT_TRUE(failed[0].finishReason.empty());
+    EXPECT_FALSE(cache.get(warm).has_value());
+    EXPECT_DOUBLE_EQ(CostManager(costFile, 100.0).getTotalCost(), beforeFailure);
 }
 
 TEST(CompletionRequestJson, SeedRoundTrips)

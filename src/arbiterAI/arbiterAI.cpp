@@ -274,7 +274,7 @@ ErrorCode ArbiterAI::completion(const CompletionRequest &request, CompletionResp
     if(modelInfo && modelInfo->provider=="llama" && !checkImageParts(request.messages, imageError))
         return ErrorCode::InvalidRequest;
 
-    if(m_cacheManager)
+    if(m_cacheManager && request.max_tokens!=0)
     {
         auto cachedResponse=m_cacheManager->get(request);
         if(cachedResponse)
@@ -320,7 +320,7 @@ ErrorCode ArbiterAI::completion(const CompletionRequest &request, CompletionResp
 
     if(result==ErrorCode::Success)
     {
-        if(m_cacheManager)
+        if(m_cacheManager && request.max_tokens!=0)
         {
             m_cacheManager->put(request, response);
         }
@@ -399,7 +399,7 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
         if(modelInfo && modelInfo->provider=="llama" && !checkImageParts(requests[i].messages, imageError))
             continue;
 
-        if(m_cacheManager)
+        if(m_cacheManager && requests[i].max_tokens!=0)
         {
             auto cachedResponse=m_cacheManager->get(requests[i]);
             if(cachedResponse)
@@ -449,8 +449,7 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
 
     for(size_t i=0; i<requests.size(); ++i)
     {
-        // If the response for this index is not yet filled (i.e., not from cache and passed cost check)
-        if(allResponses[i].text.empty()&&uncachedRequestIndexMap.count(i))
+        if(uncachedRequestIndexMap.count(i))
         {
             requestsByModel[requests[i].model].push_back(requests[i]);
             originalIndicesByModel[requests[i].model].push_back(i);
@@ -482,9 +481,13 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
         {
             int originalIndex=originalIdxs[i];
             allResponses[originalIndex]=providerResponses[i];
-            if(providerResponses[i].text!="") // Assuming empty text indicates an error
+            const bool warming=requests[originalIndex].max_tokens==0;
+            // Inherited batch dispatch returns an empty result on failure.
+            const bool warmed=warming && !providerResponses[i].model.empty()
+                && providerResponses[i].provider=="llama" && providerResponses[i].finishReason=="length";
+            if(!providerResponses[i].text.empty() || warmed)
             {
-                if(m_cacheManager)
+                if(m_cacheManager && !warming)
                 {
                     m_cacheManager->put(requests[originalIndex], providerResponses[i]);
                 }
