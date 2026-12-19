@@ -95,7 +95,9 @@
                 "scale": {
                   "type": "number",
                   "description": "The scale a request applies the adapter at unless its lora field gives one (--lora-scaled). 0 leaves it out.",
-                  "default": 1.0
+                  "default": 1.0,
+                  "minimum": -3.4028234663852886e38,
+                  "maximum": 3.4028234663852886e38
                 }
               },
               "required": ["download"],

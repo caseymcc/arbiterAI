@@ -5,6 +5,9 @@
 #include <gweni/controls/toast.h>
 
 #include <cmath>
+#include <iomanip>
+#include <limits>
+#include <sstream>
 
 using arbiterAI::dashboard::ConfigPanel;
 using arbiterAI::dashboard::ContextFit;
@@ -627,6 +630,83 @@ TEST_F(ConfigTest, AnInvalidLoraScaleIsNotStoredAndAnAdapterWithoutAFileIsNotSav
     EXPECT_EQ(writes(), std::vector<std::string>({"PUT /api/models/config"}));
     EXPECT_EQ(config().entries()[0].status->getText(), "Failed to save the LoRA adapters: adapter 2 has no file name");
     EXPECT_TRUE(config().entries()[0].status->getTextColor()==palette::bad);
+}
+
+TEST_F(ConfigTest, NonFiniteAndOutOfRangeLoraEditsLeaveTheDefaultAndEditStateUnchanged)
+{
+    nlohmann::json modelConfig={{"model", "gpt-oss-120b"}, {"provider", "llama"},
+        {"lora_adapters", loadFixture("startupOptionsVulkan.json")["options"][0]["lora_adapters"]}};
+    ok("/api/models/config/gpt-oss-120b", "GET", modelConfig);
+    ok("/api/models/config", "PUT");
+    ok("/api/server/config", "PUT", loadFixture("serverConfig.json"));
+    ok("/api/models/gpt-oss-120b/load", "POST", {{"status", "loaded"}});
+    start("/dashboard/config");
+    gweni::controls::TextBox *scale=config().entries()[0].lora[0].scale;
+    const gweni::Color normal=scale->getTextColor();
+    scale->setText("1e300");
+    frames(2);
+    const int top=scale->localPosToCanvas(gweni::Point(0, 0)).y-config().scroll()->localPosToCanvas(gweni::Point(0, 0)).y;
+    config().scroll()->setVerticalScrollOffset(top-260);
+    frames(4);
+    shot("lora-invalid-default");
+
+    const double limit=std::numeric_limits<float>::max();
+    std::vector<std::string> invalid={"nan", "inf", "-inf", "1e300", "-1e300"};
+    for(double value:{std::nextafter(limit, INFINITY), std::nextafter(-limit, -INFINITY)})
+    {
+        std::ostringstream text;
+        text<<std::setprecision(17)<<value;
+        invalid.push_back(text.str());
+    }
+    for(const std::string &value:invalid)
+    {
+        SCOPED_TRACE(value);
+        scale->setText(value);
+        frames(2);
+        EXPECT_TRUE(scale->getTextColor()==palette::bad);
+        EXPECT_EQ(scale->getToolTipText(), "The scale must be a number");
+        EXPECT_EQ(config().models()[0].loraAdapters[0]["scale"], 1.0);
+        EXPECT_FALSE(config().models()[0].loraEdited);
+    }
+    scale->setText("-1.5");
+    frames(2);
+    EXPECT_TRUE(scale->getTextColor()==normal);
+    EXPECT_TRUE(scale->getToolTipText().empty());
+    EXPECT_EQ(config().models()[0].loraAdapters[0]["scale"], -1.5);
+    EXPECT_TRUE(config().models()[0].loraEdited);
+    config().scroll()->setVerticalScrollOffset(0);
+    frames(2);
+    click(config().entries()[0].save);
+    ASSERT_NE(lastBody("PUT", "/api/models/config"), nullptr);
+    EXPECT_EQ((*lastBody("PUT", "/api/models/config"))["lora_adapters"][0]["scale"], -1.5);
+    EXPECT_EQ(config().entries()[0].status->getText(), "Model loaded successfully.");
+}
+
+TEST_F(ConfigTest, NegativeFractionalZeroAndInclusiveFloatBoundsAreSavedAsLoraDefaults)
+{
+    nlohmann::json modelConfig={{"model", "gpt-oss-120b"}, {"provider", "llama"},
+        {"lora_adapters", loadFixture("startupOptionsVulkan.json")["options"][0]["lora_adapters"]}};
+    ok("/api/models/config/gpt-oss-120b", "GET", modelConfig);
+    ok("/api/models/config", "PUT");
+    ok("/api/server/config", "PUT", loadFixture("serverConfig.json"));
+    ok("/api/models/gpt-oss-120b/load", "POST", {{"status", "loaded"}});
+    start("/dashboard/config");
+    const double limit=std::numeric_limits<float>::max();
+    for(double value:{-1.5, 0.0, 0.25, -limit, limit})
+    {
+        SCOPED_TRACE(value);
+        std::ostringstream text;
+        text<<std::setprecision(17)<<value;
+        gweni::controls::TextBox *scale=config().entries()[0].lora[0].scale;
+        scale->setText(text.str());
+        frames(2);
+        EXPECT_FALSE(scale->getTextColor()==palette::bad);
+        EXPECT_TRUE(scale->getToolTipText().empty());
+        EXPECT_EQ(config().models()[0].loraAdapters[0]["scale"], value);
+        click(config().entries()[0].save);
+        ASSERT_NE(lastBody("PUT", "/api/models/config"), nullptr);
+        EXPECT_EQ((*lastBody("PUT", "/api/models/config"))["lora_adapters"][0]["scale"], value);
+    }
 }
 
 TEST_F(ConfigTest, ReasoningBudgetShowsTheSavedPreset)

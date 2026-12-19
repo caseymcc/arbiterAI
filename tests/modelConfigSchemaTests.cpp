@@ -9,6 +9,8 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <cmath>
+#include <limits>
 
 namespace arbiterAI
 {
@@ -169,6 +171,18 @@ TEST(ModelConfigSchemaTest, SnakeCaseClientBoundsRequireNumericTriples)
     }
 }
 
+TEST(ModelConfigSchemaTest, LoraDefaultsAcceptNegativeFractionalZeroAndInclusiveFloatBounds)
+{
+    const double limit=std::numeric_limits<float>::max();
+    for(double scale:{-1.5, 0.0, 0.25, -limit, limit})
+    {
+        SCOPED_TRACE(scale);
+        std::string error;
+        EXPECT_TRUE(ModelManager::validateConfig(envelope({{"model", "lora"}, {"provider", "llama"},
+            {"lora_adapters", {{{"download", {{"url", ""}, {"filename", "adapter.gguf"}}}, {"scale", scale}}}}}), error))<<error;
+    }
+}
+
 TEST(ModelConfigSchemaTest, ValidationNeedsNoSchemaFileOnDisk)
 {
     std::filesystem::path cwd=std::filesystem::current_path();
@@ -290,6 +304,37 @@ TEST_F(ModelConfigEnforcementTest, UnreadableFileWarnsAndOtherFilesStillLoad)
     std::vector<std::string> warnings=logs.forFile(path);
     ASSERT_EQ(warnings.size(), 1u);
     EXPECT_EQ(warnings.front(), "Cannot load model config "+path.string()+": cannot open file for reading\n");
+}
+
+TEST_F(ModelConfigEnforcementTest, OutOfRangeLoraDefaultsAreSkippedWithSchemaErrorsAndValidSiblingsLoad)
+{
+    nlohmann::json models=nlohmann::json::array({{{"model", "valid-sibling"}, {"provider", "mock"}}});
+    const double limit=std::numeric_limits<float>::max();
+    int index=0;
+    for(double scale:{1e300, -1e300, std::nextafter(limit, INFINITY), std::nextafter(-limit, -INFINITY)})
+    {
+        models.push_back({{"model", "invalid-lora-"+std::to_string(index++)}, {"provider", "llama"},
+            {"lora_adapters", {{{"download", {{"url", ""}, {"filename", "adapter.gguf"}}}, {"scale", scale}}}}});
+    }
+    std::ofstream(test::configPath("schema_enforce_cfg/models/models.json"))<<nlohmann::json({{"models", models}});
+    std::shared_ptr<spdlog::logger> previous=spdlog::default_logger();
+    std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> sink=std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(100);
+    spdlog::set_default_logger(std::make_shared<spdlog::logger>("lora-schema", sink));
+    const bool initialized=ModelManager::instance().initialize({test::configPath("schema_enforce_cfg")});
+    spdlog::set_default_logger(previous);
+    EXPECT_TRUE(initialized);
+    EXPECT_TRUE(ModelManager::instance().getModelInfo("valid-sibling").has_value());
+    std::string log;
+    for(const std::string &line:sink->last_formatted())
+        log+=line;
+    for(int i=0; i<index; ++i)
+    {
+        const std::string name="invalid-lora-"+std::to_string(i);
+        EXPECT_FALSE(ModelManager::instance().getModelInfo(name).has_value());
+        EXPECT_NE(log.find("Skipping model '"+name+"'"), std::string::npos)<<log;
+    }
+    EXPECT_NE(log.find("does not match the schema"), std::string::npos)<<log;
+    EXPECT_NE(log.find("scale"), std::string::npos)<<log;
 }
 
 TEST_F(ModelConfigEnforcementTest, AddModelFromJsonRefusesSchemaViolation)

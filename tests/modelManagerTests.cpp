@@ -9,6 +9,8 @@
 #include <nlohmann/json.hpp>
 #include <set>
 #include <string>
+#include <cmath>
+#include <limits>
 
 namespace arbiterAI
 {
@@ -739,6 +741,27 @@ TEST_F(ModelManagerConfigInjectionTest, AddModelFromJson_ValidModel)
     auto provider=ModelManager::instance().getProvider("new-model");
     ASSERT_TRUE(provider.has_value());
     EXPECT_EQ(provider.value(), "mock");
+}
+
+TEST_F(ModelManagerConfigInjectionTest, OutOfRangeLoraDefaultsAreRejectedWithoutChangingExistingModels)
+{
+    ModelManager &manager=ModelManager::instance();
+    const nlohmann::json previous=ModelManager::modelInfoToJson(manager.getModelInfo("existing-model").value());
+    const double limit=std::numeric_limits<float>::max();
+    for(double scale:{1e300, -1e300, std::nextafter(limit, INFINITY), std::nextafter(-limit, -INFINITY)})
+    {
+        SCOPED_TRACE(scale);
+        nlohmann::json model={{"model", "existing-model"}, {"provider", "mock"}, {"ranking", 99},
+            {"lora_adapters", {{{"download", {{"url", ""}, {"filename", "adapter.gguf"}}}, {"scale", scale}}}}};
+        std::string error;
+        EXPECT_FALSE(manager.updateModelFromJson(model, error));
+        EXPECT_NE(error.find("schema"), std::string::npos)<<error;
+        EXPECT_NE(error.find("scale"), std::string::npos)<<error;
+        EXPECT_EQ(ModelManager::modelInfoToJson(manager.getModelInfo("existing-model").value()), previous);
+        model["model"]="invalid-new";
+        EXPECT_FALSE(manager.addModelFromJson(model, error));
+        EXPECT_FALSE(manager.getModelInfo("invalid-new").has_value());
+    }
 }
 
 TEST_F(ModelManagerConfigInjectionTest, DefaultContextIsReadWrittenAndMerged)

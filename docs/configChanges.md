@@ -69,6 +69,14 @@ providers ignored both. No fields or defaults are added.
   Configs sharing weights can select different VAEs, and an injected VAE update takes effect on the
   next request.
 
+### LoRA default scale validation
+
+`lora_adapters[].scale` must be within the inclusive float range
+[-3.4028234663852886e38, 3.4028234663852886e38]. Negative and fractional scales remain valid; the default
+is still 1 and 0 leaves the adapter out. Startup skips an invalid model with a schema error while loading
+valid siblings; config injection refuses an invalid update and keeps the existing model unchanged.
+Replace out-of-range defaults with finite values in this range before updating.
+
 ## 0.1.17: llama.cpp b9204 → b12977, runtime options from one registry, sampling, chat templates, vision, LoRA adapters, speculative decoding
 
 **llama.cpp build:** b12977 (v1.1.1, 2026-12-04, ggml 1.2.0). VibeVoice is built against the same ggml.

@@ -748,6 +748,9 @@ adapters (its config's `lora_adapters`, by index; `GET /api/models/:name/lora` l
 only. Adapters the list leaves out get 0, so `[]` turns them all off; without the field the request takes the
 model's current scales. An `id` that is not one of the model's adapters, or an entry that is not
 `{id: integer, scale: number}`, is refused with 400. Cloud providers ignore it.
+Scales must be finite and within the inclusive float range
+[-3.4028234663852886e38, 3.4028234663852886e38]; negative and fractional scales are allowed.
+An invalid scale returns 400 with the adapter id, supplied value and range requirement.
 
 ```bash
 curl -X POST http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
@@ -1401,6 +1404,10 @@ Set a loaded model's adapter scales live, without a reload (llama-server's `POST
 `[{"id": 0, "scale": 0.5}, …]` (or the same list under `"lora"`); adapters it leaves out get 0. The scales hold
 until the model unloads (a pinned model's move to `Ready` keeps them); a reload starts from the config's again.
 A request's `lora` field still wins for that request.
+Scales must be finite and within the inclusive float range
+[-3.4028234663852886e38, 3.4028234663852886e38]; negative and fractional scales are allowed.
+An invalid scale returns 400 with the adapter id, supplied value and range requirement, leaving all live
+scales unchanged.
 
 ```bash
 curl -X POST http://localhost:8080/api/models/stories15m-moe/lora -H 'Content-Type: application/json' \
@@ -1408,7 +1415,8 @@ curl -X POST http://localhost:8080/api/models/stories15m-moe/lora -H 'Content-Ty
 ```
 
 **Response (200):** the `GET` body with the new scales. **Response (400):** a body that is not such a list, or an
-`id` that is not one of the model's adapters. **Response (404):** not in the catalog. **Response (409):** the
+`id` that is not one of the model's adapters, or a scale outside the finite float range.
+**Response (404):** not in the catalog. **Response (409):** the
 model is not loaded.
 
 ---

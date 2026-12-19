@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <sstream>
 
 namespace arbiterAI
@@ -886,7 +887,7 @@ std::string ConfigPanel::setLoraField(size_t index, size_t adapter, const std::s
     {
         char *end=nullptr;
         const double parsed=std::strtod(value.c_str(), &end);
-        if(value.empty() || *end!='\0')
+        if(value.empty() || *end!='\0' || !std::isfinite(parsed) || std::fabs(parsed)>std::numeric_limits<float>::max())
             return "a number";
         lora["scale"]=parsed;
     }

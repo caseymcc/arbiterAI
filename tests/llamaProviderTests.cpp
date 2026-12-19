@@ -13,6 +13,7 @@
 #include "arbiterAI/llamaParams.h"
 #include "arbiterAI/llamaSampler.h"
 #include "arbiterAI/slotEngine.h"
+#include "server/routes.h"
 
 #include <llama.h>
 #include <ggml-backend.h>
@@ -752,6 +753,67 @@ TEST_F(LlamaLoraTest, TheConfigScaleAppliesTheAdapter)
     EXPECT_NE(styled, base);
     EXPECT_NE(log.text().find("Model 'lora-scale-1' LoRA adapters loaded: 'shakespeare' ("+(m_dir/m_loraFile.filename()).string()+", scale 1)"),
         std::string::npos)<<log.text();
+}
+
+TEST_F(LlamaLoraTest, InvalidHttpScalesReturn400AndPreserveLiveAndConfigDefaults)
+{
+    const std::string model="lora-http";
+    registerModel(model, 0.5);
+    ASSERT_EQ(ModelRuntime::instance().loadModel(model, "Q8_0", 256), ErrorCode::Success);
+    const nlohmann::json previousConfig=ModelManager::modelInfoToJson(ModelManager::instance().getModelInfo(model).value());
+    struct HttpHarness {
+        httplib::Server server;
+        std::thread thread;
+        ~HttpHarness()
+        {
+            server.stop();
+            if(thread.joinable())
+                thread.join();
+            InferenceScheduler::instance().shutdown();
+        }
+    } harness;
+    server::registerRoutes(harness.server);
+    const int port=harness.server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    harness.thread=std::thread([&harness]() { harness.server.listen_after_bind(); });
+    harness.server.wait_until_ready();
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(2);
+    client.set_read_timeout(5);
+    client.set_write_timeout(2);
+
+    const auto expectRuntimeError=[](const httplib::Result &result)
+    {
+        ASSERT_TRUE(result)<<result.error();
+        EXPECT_EQ(result->status, 400)<<result->body;
+        const nlohmann::json body=nlohmann::json::parse(result->body);
+        const std::string error=body["error"]["message"];
+        EXPECT_NE(error.find("id 0"), std::string::npos)<<error;
+        EXPECT_NE(error.find("1e+300"), std::string::npos)<<error;
+        EXPECT_NE(error.find("finite"), std::string::npos)<<error;
+        EXPECT_NE(error.find("float range"), std::string::npos)<<error;
+    };
+    expectRuntimeError(client.Post("/api/models/"+model+"/lora", R"([{"id":0,"scale":1e300}])", "application/json"));
+    ASSERT_TRUE(ModelRuntime::instance().getLoraAdapters(model).has_value());
+    ASSERT_EQ(ModelRuntime::instance().getLoraAdapters(model)->size(), 1u);
+    EXPECT_FLOAT_EQ(ModelRuntime::instance().getLoraAdapters(model)->at(0).scale, 0.5f);
+
+    nlohmann::json request={{"model", model}, {"stream", false}, {"max_tokens", 0},
+        {"messages", {{{"role", "user"}, {"content", "Once upon a time"}}}},
+        {"lora", {{{"id", 0}, {"scale", 1e300}}}}};
+    InferenceScheduler::instance().initialize({});
+    expectRuntimeError(client.Post("/v1/chat/completions", request.dump(), "application/json"));
+    EXPECT_FLOAT_EQ(ModelRuntime::instance().getLoraAdapters(model)->at(0).scale, 0.5f);
+
+    nlohmann::json invalidConfig=previousConfig;
+    invalidConfig["lora_adapters"][0]["scale"]=-1e300;
+    httplib::Result result=client.Put("/api/models/config", invalidConfig.dump(), "application/json");
+    ASSERT_TRUE(result)<<result.error();
+    EXPECT_EQ(result->status, 400)<<result->body;
+    EXPECT_NE(result->body.find("schema"), std::string::npos)<<result->body;
+    EXPECT_NE(result->body.find("scale"), std::string::npos)<<result->body;
+    EXPECT_EQ(ModelManager::modelInfoToJson(ModelManager::instance().getModelInfo(model).value()), previousConfig);
+    EXPECT_FLOAT_EQ(ModelRuntime::instance().getLoraAdapters(model)->at(0).scale, 0.5f);
 }
 
 TEST_F(LlamaLoraTest, TheRequestLoraFieldAppliesToThatRequestOnly)
