@@ -123,8 +123,22 @@ budget-zero path; it does not identify whether the cause is model behavior or a
 runtime defect. Full stdout is task attachment 4110 and
 `$MM_TASK_DIR/logs/lfm3-step2-suite.stdout.log`.
 
-Work stopped for scope agreement at this failure. The failing assertion is
-preserved, with no runtime repair or weakened expectation. Step 2 remains open.
-Deliberate behavior mutations and the full validation matrix belong to step 3;
-they have not been performed. Qwen references and suites, skip-path checks and
-the whole test binary have not been run in this implementation session.
+Work stopped for scope agreement at this failure. On 2026-12-19, the user
+answered: "Scope a separate investigation, retaining the failing regression".
+Task **#1111**, "Investigate LFM3 budget-zero arithmetic failure with the real
+GGUF template", was filed in triage with the reproduction command, observations,
+evidence attachment IDs and acceptance criteria for distinguishing model
+behavior from a runtime defect. No cause or production fix is assumed.
+
+Step 2's test and documentation implementation is complete under that decision.
+The failing regression remains unchanged; no runtime repair, disabled test or
+weakened expectation was introduced. The configured LFM3 suite is still known
+to fail the budget-zero final-answer assertion, so the original green-suite
+acceptance criterion has **not** been met.
+
+Deliberate behavior mutations and the full validation matrix remain step 3;
+they have not been performed. That step must report the existing budget-zero
+failure separately from failures induced by mutations, preserve the regression,
+and restore every temporary production edit. Qwen references and suites,
+skip-path checks and the whole test binary have not yet been run. This scope
+handoff changed only this evidence document and did not repeat the model runs.
