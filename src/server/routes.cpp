@@ -1004,6 +1004,14 @@ nlohmann::json jobTimingsJson(const InferenceJob &job)
     return j;
 }
 
+void addCachedPromptTokens(nlohmann::json &usage, const nlohmann::json &timings)
+{
+    if(timings.contains("cache_n"))
+    {
+        usage["prompt_tokens_details"]={{"cached_tokens", timings.at("cache_n")}};
+    }
+}
+
 nlohmann::json swapEventToJson(const SwapEvent &e)
 {
     return {
@@ -1495,7 +1503,9 @@ nlohmann::json localChatCompletionAccounting(const InferenceJob &job)
     usage.total_tokens=job.promptTokens+job.completionTokens.load();
     usage.draft_tokens=job.draftTokens;
     usage.draft_accepted_tokens=job.draftAcceptedTokens;
-    return {{"usage", nlohmann::json(usage)}, {"timings", jobTimingsJson(job)}};
+    nlohmann::json accounting={{"usage", nlohmann::json(usage)}, {"timings", jobTimingsJson(job)}};
+    addCachedPromptTokens(accounting["usage"], accounting.at("timings"));
+    return accounting;
 }
 
 ErrorCode readLocalChatCompletionStreamResult(const InferenceJob &job,
@@ -1561,6 +1571,7 @@ void writeChatCompletionStreamEnd(httplib::DataSink &sink,
                 {"total_tokens", promptTokens+completionTokens}
             }}
         };
+        addCachedPromptTokens(usageChunk["usage"], timings);
         if(timings.contains("draft_n"))
         {
             usageChunk["usage"]["draft_tokens"]=timings["draft_n"];
