@@ -4,6 +4,7 @@
 snapshots. This step does not yet connect it to slot assignment, llama.cpp
 serialization, runtime lifecycle or server configuration. The default cap is zero.
 The cache is separate from `CacheManager`, the completion-response cache.
+The subsequent serialization layer is described in [session-cache-plumbing.md](session-cache-plumbing.md).
 
 ## Ownership and budget contract
 

@@ -4,6 +4,7 @@
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/requestScheduling.h"
 #include "arbiterAI/slotBatch.h"
+#include "arbiterAI/sessionCache.h"
 
 #include <atomic>
 #include <chrono>
@@ -263,6 +264,7 @@ private:
 
     // Internal synchronization seam: called only after successful backend work.
     std::function<void(bool mixed, bool priorityTurn, const std::vector<ServiceObservation> &)> m_serviceObserver;
+    friend class SlotSessionStateTest;
 
     enum class SlotState {
         Idle,
@@ -293,6 +295,7 @@ private:
         std::vector<int32_t> record;        // the tokens the slot's KV cells hold; written under m_recordMutex
         std::vector<int32_t> promptRecord;  // the record the prompt leaves behind it
         int recordPromptCells=0;            // how much of record is the last prompt
+        bool recordText=false;             // successful text only; images never enter the host cache
         LoraSet recordLora;                 // the adapters record was decoded with
         KvProgress confirmed;              // completed prompt work; generatedInKv holds committed output
 
@@ -376,6 +379,16 @@ private:
     void planCheckpoints(Slot &slot, int promptCells);
     /// Saves the state of \p slot's sequence as it is now, after its first nPast cells.
     void saveCheckpoint(Slot &slot);
+
+    /// Engine-thread-only host-state plumbing; callers hold the inference mutex.
+    bool saveSession(Slot &slot, SessionCache &cache, const SessionCache::Scope &scope);
+    int sessionReuseLength(const SessionCache::Entry &entry, size_t verifiedCells) const;
+    static int sessionReuseLength(const SessionCache::Entry &entry, size_t verifiedCells,
+        int slotContext, bool limitedRollback, int swaReuse);
+    /// Restores full state and an eligible rollback anchor, then publishes metadata.
+    /// Failure clears only the idle destination, including all reuse bookkeeping.
+    int restoreSession(Slot &slot, const SessionCache::Entry &entry, size_t cells, SessionCache &cache);
+    void discardSession(Slot &slot);
 
     /// Splits \p lora's slots between the yielding prompts and the rest: a
     /// step decodes one or the other.  Sets each slot's yielding; returns the

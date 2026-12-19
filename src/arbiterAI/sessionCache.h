@@ -123,6 +123,22 @@ public:
         std::unique_ptr<Entry> m_entry;
     };
 
+    /// Charges serializer scratch before allocation; owns no payload itself.
+    class Workspace {
+    public:
+        Workspace()=default;
+        ~Workspace();
+        Workspace(Workspace &&other) noexcept;
+        Workspace &operator=(Workspace &&other) noexcept;
+        explicit operator bool() const { return m_impl!=nullptr; }
+    private:
+        friend class SessionCache;
+        Workspace(std::shared_ptr<Impl> impl, size_t bytes);
+        void release();
+        std::shared_ptr<Impl> m_impl;
+        size_t m_bytes=0;
+    };
+
     class Pin {
     public:
         Pin()=default;
@@ -161,6 +177,7 @@ public:
     /// Returns 0 for arithmetic overflow or an empty layout.
     static size_t ownedBytes(const Layout &layout);
     Reservation reserve(const Scope &scope, const Layout &layout);
+    Workspace workspace(size_t bytes);
     Pin findBest(const Scope &scope, const Adapter *adapters, size_t adapterCount,
         const int32_t *prompt, size_t promptTokens, const Eligibility &eligible);
     void invalidate(const Scope &scope);

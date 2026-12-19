@@ -333,3 +333,22 @@ TEST_F(SessionCacheTest, ConcurrentEnginesCannotOverreserveTheSharedBudget)
     EXPECT_EQ(cache.snapshot().reservedBytes, 0u);
 }
 }
+
+TEST(SessionCacheWorkspaceTest, ScratchReservationsCompeteWithEntriesAndSurviveCapReduction)
+{
+    arbiterAI::SessionCache cache(100);
+    auto first=cache.workspace(60);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(cache.snapshot().reservedBytes, 60u);
+    EXPECT_FALSE(cache.workspace(41));
+    auto second=cache.workspace(40);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(cache.snapshot().peakOwnedBytes, 100u);
+    cache.setCap(0);
+    EXPECT_FALSE(cache.workspace(1));
+    EXPECT_EQ(cache.snapshot().reservedBytes, 100u);
+    first=std::move(second);
+    EXPECT_EQ(cache.snapshot().reservedBytes, 40u);
+    first={};
+    EXPECT_EQ(cache.snapshot().reservedBytes, 0u);
+}

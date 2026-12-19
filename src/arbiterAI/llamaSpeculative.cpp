@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <cstring>
 #include <map>
 #include <stdexcept>
 
@@ -230,18 +231,22 @@ std::unique_ptr<LlamaSpeculative> LlamaSpeculative::create(const RuntimeOptions 
     }
     spdlog::info("[llama] speculative decoding: {} (at most {} tokens drafted per step)",
         common_speculative_type_name_str(params.types), common_speculative_n_max(speculative));
-    return std::unique_ptr<LlamaSpeculative>(new LlamaSpeculative(speculative, ctx, draftCtx, maxDraft, usesMtp));
+    return std::unique_ptr<LlamaSpeculative>(new LlamaSpeculative(speculative, ctx, draftCtx, maxDraft,
+        usesMtp?static_cast<size_t>(llama_model_n_embd_out(model))*sizeof(float):0));
 }
 
 LlamaSpeculative::LlamaSpeculative(common_speculative *speculative, llama_context *target, llama_context *draft,
-    int maxDraft, bool requiresDrafterState):
+    int maxDraft, size_t drafterBytes):
     m_speculative(speculative),
+    m_targetCtx(target),
     m_draftCtx(draft),
     m_maxDraft(maxDraft),
+    m_drafterBytes(drafterBytes),
+    m_emptyDrafter(drafterBytes, 0),
     m_batch(std::make_unique<common_batch>(target)),
     m_valid(llama_n_seq_max(target), true),
     m_inBatch(llama_n_seq_max(target), false),
-    m_requiresDrafterState(requiresDrafterState)
+    m_requiresDrafterState(drafterBytes>0)
 {
 }
 
@@ -401,6 +406,84 @@ bool LlamaSpeculative::loadState(int seq, const std::vector<uint8_t> &context, c
         }
     }
     return true;
+}
+
+bool LlamaSpeculative::sessionSizes(int seq, size_t &contextBytes, size_t &drafterBytes) const
+{
+    contextBytes=m_draftCtx?llama_state_seq_get_size_ext(m_draftCtx, seq, LLAMA_STATE_SEQ_FLAGS_NONE):0;
+    drafterBytes=m_drafterBytes;
+    if(!sessionSynchronized(seq))
+        return false;
+    return !m_draftCtx||contextBytes>0;
+}
+
+bool LlamaSpeculative::sessionSynchronized(int seq) const
+{
+    return !m_draftCtx
+        ||llama_memory_seq_pos_max(llama_get_memory(m_targetCtx), seq)
+            ==llama_memory_seq_pos_max(llama_get_memory(m_draftCtx), seq);
+}
+
+bool LlamaSpeculative::saveSession(int seq, uint8_t *context, size_t contextBytes,
+    uint8_t *drafter, size_t drafterBytes) const
+{
+    size_t expectedContext=0, expectedDrafter=0;
+    if(!sessionSizes(seq, expectedContext, expectedDrafter)
+        ||contextBytes!=expectedContext||drafterBytes!=expectedDrafter)
+        return false;
+    if(m_draftCtx&&llama_state_seq_get_data_ext(m_draftCtx, context, contextBytes, seq,
+        LLAMA_STATE_SEQ_FLAGS_NONE)!=contextBytes)
+        return false;
+    if(drafterBytes)
+    {
+        std::vector<uint8_t> state(drafterBytes);
+        if(!common_speculative_get_state(m_speculative, seq, state)||state.size()!=drafterBytes)
+            return false;
+        std::memcpy(drafter, state.data(), drafterBytes);
+    }
+    return true;
+}
+
+bool LlamaSpeculative::loadPayload(int seq, const uint8_t *context, size_t contextBytes,
+    const uint8_t *drafter, size_t drafterBytes, bool partial)
+{
+    if((m_draftCtx?contextBytes==0:contextBytes!=0)||drafterBytes!=m_drafterBytes)
+        return false;
+    if(m_draftCtx&&llama_state_seq_set_data_ext(m_draftCtx, context, contextBytes, seq,
+        partial?LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY:LLAMA_STATE_SEQ_FLAGS_NONE)!=contextBytes)
+        return false;
+    if(drafterBytes)
+    {
+        std::vector<uint8_t> state(drafter, drafter+drafterBytes);
+        common_speculative_set_state(m_speculative, seq, state);
+        std::vector<uint8_t> restored(drafterBytes);
+        if(!common_speculative_get_state(m_speculative, seq, restored)||restored!=state)
+            return false;
+    }
+    return true;
+}
+
+bool LlamaSpeculative::loadSession(int seq, const uint8_t *context, size_t contextBytes,
+    const uint8_t *drafter, size_t drafterBytes)
+{
+    return loadPayload(seq, context, contextBytes, drafter, drafterBytes, false)&&sessionSynchronized(seq);
+}
+
+bool LlamaSpeculative::loadCheckpoint(int seq, const uint8_t *context, size_t contextBytes,
+    const uint8_t *drafter, size_t drafterBytes)
+{
+    return loadPayload(seq, context, contextBytes, drafter, drafterBytes, true);
+}
+
+void LlamaSpeculative::clearSequence(int seq)
+{
+    removeCells(seq, -1, -1);
+    common_speculative_get_draft_params(m_speculative, seq)=common_speculative_draft_params{};
+    common_speculative_begin(m_speculative, seq, {});
+    if(m_drafterBytes)
+        common_speculative_set_state(m_speculative, seq, m_emptyDrafter);
+    m_requested.erase(std::remove_if(m_requested.begin(), m_requested.end(),
+        [seq](const std::pair<int, int> &request) { return request.first==seq; }), m_requested.end());
 }
 
 } // namespace arbiterAI

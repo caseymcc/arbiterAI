@@ -231,6 +231,41 @@ SessionCache::Reservation SessionCache::reserve(const Scope &scope, const Layout
     return Reservation(m_impl, std::move(entry));
 }
 
+SessionCache::Workspace SessionCache::workspace(size_t bytes)
+{
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    if(!m_impl->makeRoom(bytes))
+        return {};
+    m_impl->stats.reservedBytes+=bytes;
+    m_impl->peak();
+    return Workspace(m_impl, bytes);
+}
+SessionCache::Workspace::Workspace(std::shared_ptr<Impl> impl, size_t bytes)
+    :m_impl(std::move(impl)), m_bytes(bytes) {}
+SessionCache::Workspace::~Workspace() { release(); }
+SessionCache::Workspace::Workspace(Workspace &&other) noexcept
+    :m_impl(std::move(other.m_impl)), m_bytes(other.m_bytes) {}
+SessionCache::Workspace &SessionCache::Workspace::operator=(Workspace &&other) noexcept
+{
+    if(this!=&other)
+    {
+        release();
+        m_impl=std::move(other.m_impl);
+        m_bytes=other.m_bytes;
+    }
+    return *this;
+}
+void SessionCache::Workspace::release()
+{
+    if(!m_impl)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(m_impl->mutex);
+        m_impl->stats.reservedBytes-=m_bytes;
+    }
+    m_impl.reset();
+}
+
 SessionCache::Reservation::Reservation(std::shared_ptr<Impl> impl, std::unique_ptr<Entry> entry)
     :m_impl(std::move(impl)), m_entry(std::move(entry)) {}
 SessionCache::Reservation::~Reservation() { release(false); }

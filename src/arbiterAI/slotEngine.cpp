@@ -11,6 +11,9 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cstring>
+#include <limits>
+#include <new>
 
 namespace arbiterAI
 {
@@ -499,6 +502,7 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
         slot.recordPromptCells=0;
         slot.recordLora=LoraSet();
     }
+    slot.recordText=false;
     slot.promptRecord=prompt;
     slot.confirmed.reset(reused);
     slot.nPast=reused;
@@ -783,6 +787,270 @@ void SlotEngine::saveCheckpoint(Slot &slot)
         bytes+=kept.bytes();
     spdlog::debug("[llama] slot {}: context checkpoint at {} cells ({:.1f} MiB; {} kept, {:.1f} MiB)", slot.id,
         list.back().cells, list.back().bytes()/1048576.0, list.size(), bytes/1048576.0);
+}
+
+bool SlotEngine::saveSession(Slot &slot, SessionCache &cache, const SessionCache::Scope &scope)
+{
+    if(slot.state!=SlotState::Idle||slot.record.empty()||!slot.recordText
+        ||(m_speculative&&!slot.draftInSync)||slot.recordLora.adapters.size()!=slot.recordLora.scales.size()
+        ||llama_memory_seq_pos_max(llama_get_memory(m_ctx), slot.id)!=static_cast<int>(slot.record.size())-1)
+        return false;
+    SessionCache::Layout layout;
+    layout.tokens=slot.record.size();
+    layout.adapters=slot.recordLora.adapters.size();
+    layout.anchors=slot.checkpoints.size();
+    const size_t targetBytes=llama_state_seq_get_size_ext(m_ctx, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+    size_t draftBytes=0, drafterBytes=0;
+    if(targetBytes==0||(m_speculative&&!m_speculative->sessionSizes(slot.id, draftBytes, drafterBytes)))
+        return false;
+    layout.stateBytes=targetBytes;
+    auto addBytes=[&layout](size_t bytes)
+    {
+        if(bytes>std::numeric_limits<size_t>::max()-layout.stateBytes)
+            return false;
+        layout.stateBytes+=bytes;
+        return true;
+    };
+    if(!addBytes(draftBytes)||!addBytes(drafterBytes))
+        return false;
+    for(const Checkpoint &checkpoint:slot.checkpoints)
+    {
+        if(!addBytes(checkpoint.context.size())||!addBytes(checkpoint.draftContext.size())
+            ||!addBytes(checkpoint.drafter.size()))
+            return false;
+    }
+    // Upstream exposes the MTP carry-over row through a vector-only API.
+    // Charge its bounded scratch before either it or the full payload allocates.
+    SessionCache::Workspace scratch=cache.workspace(m_speculative?m_speculative->sessionScratchBytes():0);
+    if(!scratch)
+        return false;
+    SessionCache::Reservation reservation=cache.reserve(scope, layout);
+    if(!reservation)
+        return false;
+    SessionCache::Entry &entry=*reservation.entry();
+    entry.promptCells=slot.recordPromptCells;
+    entry.posMin=llama_memory_seq_pos_min(llama_get_memory(m_ctx), slot.id);
+    entry.posMax=llama_memory_seq_pos_max(llama_get_memory(m_ctx), slot.id);
+    std::copy(slot.record.begin(), slot.record.end(), entry.tokens());
+    for(size_t i=0; i<layout.adapters; ++i)
+        entry.adapters()[i]={reinterpret_cast<uintptr_t>(slot.recordLora.adapters[i]), slot.recordLora.scales[i]};
+    size_t offset=0;
+    auto blob=[&offset](size_t bytes)
+    {
+        SessionCache::Blob result{offset, bytes};
+        offset+=bytes;
+        return result;
+    };
+    entry.target=blob(targetBytes);
+    entry.draft=blob(draftBytes);
+    entry.drafter=blob(drafterBytes);
+    if(llama_state_seq_get_data_ext(m_ctx, entry.state()+entry.target.offset, targetBytes, slot.id,
+        LLAMA_STATE_SEQ_FLAGS_NONE)!=targetBytes)
+    {
+        reservation.fail();
+        return false;
+    }
+    try
+    {
+        if(m_speculative&&!m_speculative->saveSession(slot.id, entry.state()+entry.draft.offset, draftBytes,
+            entry.state()+entry.drafter.offset, drafterBytes))
+        {
+            reservation.fail();
+            return false;
+        }
+    }
+    catch(const std::bad_alloc &)
+    {
+        reservation.fail();
+        return false;
+    }
+    for(size_t i=0; i<layout.anchors; ++i)
+    {
+        const Checkpoint &checkpoint=slot.checkpoints[i];
+        SessionCache::Anchor &anchor=entry.anchors()[i];
+        anchor.cells=checkpoint.cells;
+        anchor.posMin=checkpoint.posMin;
+        anchor.posMax=checkpoint.posMax;
+        anchor.jobSerial=checkpoint.jobSerial;
+        auto copy=[&](const std::vector<uint8_t> &data)
+        {
+            SessionCache::Blob result=blob(data.size());
+            if(!data.empty())
+                std::memcpy(entry.state()+result.offset, data.data(), data.size());
+            return result;
+        };
+        anchor.target=copy(checkpoint.context);
+        anchor.draft=copy(checkpoint.draftContext);
+        anchor.drafter=copy(checkpoint.drafter);
+    }
+    return reservation.commit();
+}
+
+int SlotEngine::sessionReuseLength(const SessionCache::Entry &entry, size_t verifiedCells) const
+{
+    return sessionReuseLength(entry, verifiedCells, m_slotContext, m_limitedRollback, m_swaReuse);
+}
+
+int SlotEngine::sessionReuseLength(const SessionCache::Entry &entry, size_t verifiedCells,
+    int slotContext, bool limitedRollback, int swaReuse)
+{
+    const int cells=static_cast<int>(std::min({verifiedCells, entry.layout().tokens,
+        static_cast<size_t>(slotContext)}));
+    if(cells<=0)
+        return 0;
+    const int threshold=std::max(0, swaReuse>0?cells-swaReuse+2:cells);
+    if(!limitedRollback||entry.posMin<threshold)
+        return cells;
+    for(size_t i=entry.layout().anchors; i>0; --i)
+    {
+        const SessionCache::Anchor &anchor=entry.anchors()[i-1];
+        if(anchor.cells>static_cast<size_t>(cells)||anchor.posMax>cells||(anchor.posMin>=threshold&&anchor.posMin!=0))
+            continue;
+        return static_cast<int>(anchor.cells);
+    }
+    return 0;
+}
+
+void SlotEngine::discardSession(Slot &slot)
+{
+    llama_memory_seq_rm(llama_get_memory(m_ctx), slot.id, -1, -1);
+    if(m_speculative)
+        m_speculative->clearSequence(slot.id);
+    std::lock_guard<std::mutex> lock(m_recordMutex);
+    const int id=slot.id;
+    const auto lastUsed=slot.lastUsed;
+    slot=Slot();
+    slot.id=id;
+    slot.lastUsed=lastUsed;
+    slot.draftInSync=false;
+}
+
+int SlotEngine::restoreSession(Slot &slot, const SessionCache::Entry &entry, size_t cells, SessionCache &cache)
+{
+    if(slot.state!=SlotState::Idle)
+        return 0;
+    discardSession(slot);
+    auto valid=[&entry](SessionCache::Blob blob)
+    {
+        return blob.offset<=entry.layout().stateBytes&&blob.size<=entry.layout().stateBytes-blob.offset;
+    };
+    const int keep=sessionReuseLength(entry, cells);
+    if(keep<=0||entry.layout().tokens>static_cast<size_t>(m_slotContext)
+        ||entry.promptCells>entry.layout().tokens||!valid(entry.target)||entry.target.size==0
+        ||!valid(entry.draft)||!valid(entry.drafter))
+        return 0;
+    size_t workspaceBytes=m_speculative?m_speculative->sessionScratchBytes():0;
+    auto charge=[&workspaceBytes](size_t count, size_t bytes)
+    {
+        if(count>(std::numeric_limits<size_t>::max()-workspaceBytes)/bytes)
+            return false;
+        workspaceBytes+=count*bytes;
+        return true;
+    };
+    // Charge new resident buffers until publication. Final KV is never copied.
+    if(!charge(keep, sizeof(int32_t))
+        ||!charge(entry.layout().adapters, sizeof(llama_adapter_lora *)+sizeof(float)))
+        return 0;
+    size_t keptAnchors=0;
+    for(size_t i=0; i<entry.layout().anchors; ++i)
+    {
+        const SessionCache::Anchor &anchor=entry.anchors()[i];
+        if(anchor.cells>entry.layout().tokens||!valid(anchor.target)||!valid(anchor.draft)||!valid(anchor.drafter))
+            return 0;
+        if(anchor.cells<=static_cast<size_t>(keep))
+        {
+            ++keptAnchors;
+            if(!charge(1, sizeof(Checkpoint))||!charge(anchor.target.size, 1)
+                ||!charge(anchor.draft.size, 1)||!charge(anchor.drafter.size, 1))
+                return 0;
+        }
+    }
+    SessionCache::Workspace scratch=cache.workspace(workspaceBytes);
+    if(!scratch)
+        return 0;
+    auto positionMatches=[&](int position)
+    {
+        return llama_memory_seq_pos_max(llama_get_memory(m_ctx), slot.id)==position;
+    };
+    auto target=[&](SessionCache::Blob blob, bool partial)
+    {
+        return blob.size>0&&llama_state_seq_set_data_ext(m_ctx, entry.state()+blob.offset, blob.size, slot.id,
+            partial?LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY:LLAMA_STATE_SEQ_FLAGS_NONE)==blob.size
+            &&(partial||positionMatches(entry.posMax));
+    };
+    auto draft=[&](SessionCache::Blob context, SessionCache::Blob drafter, bool partial)
+    {
+        if(!m_speculative)
+            return context.size==0&&drafter.size==0;
+        return partial?m_speculative->loadCheckpoint(slot.id, entry.state()+context.offset, context.size,
+            entry.state()+drafter.offset, drafter.size)
+            :m_speculative->loadSession(slot.id, entry.state()+context.offset, context.size,
+                entry.state()+drafter.offset, drafter.size);
+    };
+    try
+    {
+        bool restored=target(entry.target, false)&&draft(entry.draft, entry.drafter, false);
+        const int threshold=std::max(0, m_swaReuse>0?keep-m_swaReuse+2:keep);
+        if(restored&&m_limitedRollback&&entry.posMin>=threshold)
+        {
+            restored=false;
+            for(size_t i=entry.layout().anchors; i>0; --i)
+            {
+                const SessionCache::Anchor &anchor=entry.anchors()[i-1];
+                if(anchor.cells>static_cast<size_t>(keep)||anchor.posMax>keep||(anchor.posMin>=threshold&&anchor.posMin!=0))
+                    continue;
+                restored=target(anchor.target, true)&&draft(anchor.draft, anchor.drafter, true);
+                break;
+            }
+        }
+        if(!restored||!removeCells(slot.id, keep, -1)||!positionMatches(keep-1)
+            ||(m_speculative&&!m_speculative->sessionSynchronized(slot.id)))
+        {
+            discardSession(slot);
+            return 0;
+        }
+        // Only rollback blobs become ordinary resident checkpoints. Final KV is
+        // read directly from the pinned cache entry into llama.cpp's memory.
+        std::lock_guard<std::mutex> lock(m_recordMutex);
+        slot.record.assign(entry.tokens(), entry.tokens()+keep);
+        slot.recordPromptCells=static_cast<int>(std::min(entry.promptCells, static_cast<size_t>(keep)));
+        slot.recordLora.adapters.reserve(entry.layout().adapters);
+        slot.recordLora.scales.reserve(entry.layout().adapters);
+        slot.checkpoints.reserve(keptAnchors);
+        for(size_t i=0; i<entry.layout().adapters; ++i)
+        {
+            slot.recordLora.adapters.push_back(reinterpret_cast<llama_adapter_lora *>(entry.adapters()[i].identity));
+            slot.recordLora.scales.push_back(entry.adapters()[i].scale);
+        }
+        for(size_t i=0; i<entry.layout().anchors; ++i)
+        {
+            const SessionCache::Anchor &anchor=entry.anchors()[i];
+            if(anchor.cells>static_cast<size_t>(keep))
+                continue;
+            Checkpoint checkpoint;
+            checkpoint.cells=static_cast<int>(anchor.cells);
+            checkpoint.posMin=anchor.posMin;
+            checkpoint.posMax=anchor.posMax;
+            checkpoint.jobSerial=anchor.jobSerial;
+            auto copy=[&entry](SessionCache::Blob blob)
+            {
+                return std::vector<uint8_t>(entry.state()+blob.offset, entry.state()+blob.offset+blob.size);
+            };
+            checkpoint.context=copy(anchor.target);
+            checkpoint.draftContext=copy(anchor.draft);
+            checkpoint.drafter=copy(anchor.drafter);
+            slot.checkpoints.push_back(std::move(checkpoint));
+        }
+        slot.recordText=true;
+        slot.draftInSync=true;
+        slot.nPast=keep;
+    }
+    catch(const std::bad_alloc &)
+    {
+        discardSession(slot);
+        return 0;
+    }
+    return keep;
 }
 
 int SlotEngine::yieldShare(const LoraSet &lora)
@@ -1256,6 +1524,7 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
         const int cells=static_cast<int>(slot.record.size());
         slot.checkpoints.erase(std::remove_if(slot.checkpoints.begin(), slot.checkpoints.end(),
             [retain, cells](const Checkpoint &checkpoint) { return !retain||checkpoint.cells>cells; }), slot.checkpoints.end());
+        slot.recordText=retain&&result==ErrorCode::Success&&!(job.multimodal&&job.multimodal->valid());
     }
     if(!retain)
         slot.draftInSync=false;
@@ -1309,6 +1578,7 @@ void SlotEngine::invalidateRecords()
         slot.record.clear();
         slot.recordPromptCells=0;
         slot.recordLora=LoraSet();
+        slot.recordText=false;
         slot.confirmed.invalidate();
         slot.draftInSync=false;
         slot.checkpoints.clear();

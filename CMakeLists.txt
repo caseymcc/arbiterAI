@@ -445,6 +445,7 @@ endif()
             tests/chatFormatTests.cpp
             tests/llamaProviderTests.cpp
             tests/llamaSequenceStateTests.cpp
+            tests/slotSessionStateTests.cpp
             tests/llamaVisionTests.cpp
             tests/inferenceSchedulerTests.cpp
         )

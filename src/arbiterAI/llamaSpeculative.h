@@ -3,6 +3,7 @@
 
 #include "arbiterAI/runtimeOptions.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -122,15 +123,35 @@ public:
     /// PARTIAL_ONLY snapshots cannot repair an inconsistent ordinary KV prefix.
     bool loadState(int seq, const std::vector<uint8_t> &context, const std::vector<uint8_t> &drafter);
 
+    /// Full host draft-sequence state, distinct from partial rollback checkpoints.
+    /// Call on the engine thread under its inference mutex. Size queries allocate no full-state payload.
+    bool sessionSizes(int seq, size_t &contextBytes, size_t &drafterBytes) const;
+    bool sessionSynchronized(int seq) const;
+    /// Upstream's vector-only drafter API needs at most this much charged scratch.
+    size_t sessionScratchBytes() const { return 2*m_drafterBytes; }
+    bool saveSession(int seq, uint8_t *context, size_t contextBytes, uint8_t *drafter, size_t drafterBytes) const;
+    bool loadSession(int seq, const uint8_t *context, size_t contextBytes,
+        const uint8_t *drafter, size_t drafterBytes);
+    bool loadCheckpoint(int seq, const uint8_t *context, size_t contextBytes,
+        const uint8_t *drafter, size_t drafterBytes);
+    /// Clears only this destination, including the MTP carry-over row.
+    void clearSequence(int seq);
+
 private:
-    LlamaSpeculative(common_speculative *speculative, llama_context *target, llama_context *draft, int maxDraft,
-        bool requiresDrafterState);
+    friend class SlotSessionStateTest;
+
+    bool loadPayload(int seq, const uint8_t *context, size_t contextBytes,
+        const uint8_t *drafter, size_t drafterBytes, bool partial);
+    LlamaSpeculative(common_speculative *speculative, llama_context *target, llama_context *draft, int maxDraft, size_t drafterBytes);
     void resetBoundaryState(int seq);
 
     friend struct SlotEngineTestAccess;
     common_speculative *m_speculative;
+    llama_context *m_targetCtx;        // borrowed; the engine destroys the proposer before its target
     llama_context *m_draftCtx;          // owned: the draft model's or the MTP context; null for n-gram types
     int m_maxDraft;
+    size_t m_drafterBytes; // b12977 MTP: one n_embd_out float row; other supported types: zero
+    std::vector<uint8_t> m_emptyDrafter; // fixed engine state, for allocation-free failure cleanup
     std::unique_ptr<common_batch> m_batch;
     std::vector<std::pair<int, int>> m_requested; // the sequences of the next draft(), with their pos
     std::vector<bool> m_valid;
