@@ -762,7 +762,7 @@ TEST_F(LlamaLoraTest, InvalidHttpScalesReturn400AndPreserveLiveAndConfigDefaults
     ASSERT_EQ(ModelRuntime::instance().loadModel(model, "Q8_0", 256), ErrorCode::Success);
     const nlohmann::json previousConfig=ModelManager::modelInfoToJson(ModelManager::instance().getModelInfo(model).value());
     struct HttpHarness {
-        httplib::Server server;
+        server::RequestLimitsServer server;
         std::thread thread;
         ~HttpHarness()
         {
