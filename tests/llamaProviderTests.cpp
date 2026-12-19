@@ -16,6 +16,7 @@
 #include "arbiterAI/llamaSampler.h"
 #include "arbiterAI/slotEngine.h"
 #include "server/routes.h"
+#include "server/chatCompletionResponse.h"
 
 #include <llama.h>
 #include <ggml-backend.h>
@@ -296,6 +297,306 @@ TEST(LlamaOutputLimitHttpTest, RejectsInvalidLimitsBeforeSseHeadersAndCloudDispa
     }
     EXPECT_EQ(provider->completionCalls, 0);
     EXPECT_EQ(provider->streamCalls, 0);
+}
+
+class LlamaWarmIntegrationTest : public LlamaProviderTest {
+protected:
+    void TearDown() override
+    {
+        InferenceScheduler::instance().shutdown();
+        LlamaProviderTest::TearDown();
+    }
+
+    static CompletionRequest warmRequest()
+    {
+        CompletionRequest request;
+        request.model=MODEL_NAME;
+        request.max_tokens=0;
+        request.cache_prompt=false;
+        request.temperature=0;
+        request.ignore_eos=true;
+        request.messages={{"system", "Remember the orchard inventory."},
+            {"user", "There are seven apple trees and three pear trees."}};
+        return request;
+    }
+
+    static void expectIdlePrompt(const std::shared_ptr<SlotEngine> &engine,
+        const std::vector<int32_t> &tokens)
+    {
+        ASSERT_NE(engine, nullptr);
+        EXPECT_EQ(engine->kvRecord(0), tokens);
+        const std::chrono::steady_clock::time_point until=std::chrono::steady_clock::now()+std::chrono::seconds(1);
+        while(engine->slotStatus().front().state!="idle" && std::chrono::steady_clock::now()<until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const std::vector<SlotStatus> slots=engine->slotStatus();
+        ASSERT_EQ(slots.size(), 1u);
+        EXPECT_EQ(slots.front().state, "idle");
+        EXPECT_EQ(slots.front().jobId, 0u);
+        EXPECT_EQ(slots.front().tokens, tokens.size());
+    }
+};
+
+TEST_F(LlamaWarmIntegrationTest, ScheduledWarmClosesEmptyChannelAfterRetainingPrompt)
+{
+    ASSERT_EQ(ArbiterAI::instance().loadModel(MODEL_NAME, "Q4_K_M", 512), ErrorCode::Success);
+    const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(MODEL_NAME);
+    ASSERT_NE(engine, nullptr);
+    InferenceScheduler &scheduler=InferenceScheduler::instance();
+    scheduler.initialize({});
+    for(bool streaming:{false, true})
+    {
+        SCOPED_TRACE(streaming);
+        CompletionRequest request=warmRequest();
+        request.ignore_eos=false;
+        request.tool_choice="required";
+        request.tools=std::vector<ToolDefinition>{{"inventory", "Look up the orchard inventory", {},
+            {{"type", "object"}, {"properties", nlohmann::json::object()}}}};
+        const std::shared_ptr<InferenceJob> job=scheduler.submit(request, streaming);
+        {
+            std::unique_lock<std::mutex> lock(job->completionMutex);
+            ASSERT_TRUE(job->completionCv.wait_for(lock, std::chrono::seconds(30),
+                [&job]() { return job->complete.load(); }));
+        }
+        ASSERT_EQ(job->result, ErrorCode::Success)<<job->errorDetail;
+        EXPECT_EQ(job->stage, InferenceStage::Complete);
+        EXPECT_FALSE(job->formattedPrompt.empty());
+        EXPECT_NE(job->formattedPrompt.find("inventory"), std::string::npos);
+        EXPECT_NE(job->formattedPrompt.find("seven apple"), std::string::npos);
+        EXPECT_GT(job->promptTokens, 0);
+        EXPECT_EQ(job->promptTokens, job->tokens.size());
+        EXPECT_EQ(job->cachedPromptTokens, 0);
+        EXPECT_EQ(job->completionTokens, 0);
+        EXPECT_EQ(job->draftTokens, 0);
+        EXPECT_EQ(job->draftAcceptedTokens, 0);
+        EXPECT_TRUE(job->resultText.empty());
+        EXPECT_TRUE(job->reply.content.empty());
+        EXPECT_TRUE(job->reply.reasoningContent.empty());
+        EXPECT_TRUE(job->reply.toolCalls.empty());
+        EXPECT_EQ(job->finishReason, "length");
+        expectIdlePrompt(engine, job->tokens);
+        if(streaming)
+        {
+            ASSERT_NE(job->channel, nullptr);
+            ChatDelta delta;
+            EXPECT_FALSE(job->channel->pop(delta, std::chrono::milliseconds(100)));
+            EXPECT_TRUE(delta.empty());
+            EXPECT_TRUE(job->channel->isDone());
+            EXPECT_EQ(job->channel->getResult(), ErrorCode::Success);
+            int prompt=-1, completion=-1;
+            std::string finish;
+            nlohmann::json timings;
+            EXPECT_EQ(server::readLocalChatCompletionStreamResult(*job, prompt, completion, finish, timings),
+                ErrorCode::Success);
+            EXPECT_EQ(prompt, job->promptTokens);
+            EXPECT_EQ(completion, 0);
+            EXPECT_EQ(finish, "length");
+            EXPECT_EQ(timings.at("prompt_n"), prompt);
+            EXPECT_EQ(timings.at("cache_n"), 0);
+            EXPECT_EQ(timings.at("predicted_n"), 0);
+        }
+        std::cout<<"scheduled warm streaming="<<streaming<<" prompt="<<job->promptTokens
+            <<" cached="<<job->cachedPromptTokens<<" generated="<<job->completionTokens
+            <<" retained="<<engine->kvRecord(0).size()<<std::endl;
+    }
+}
+
+TEST_F(LlamaWarmIntegrationTest, HttpWarmProtocolAndTokenLimitPrecedence)
+{
+    nlohmann::json model=ModelManager::modelInfoToJson(ModelManager::instance().getModelInfo(MODEL_NAME).value());
+    model["max_output_tokens"]=2;
+    std::string modelError;
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson(model, modelError))<<modelError;
+    ASSERT_EQ(ArbiterAI::instance().loadModel(MODEL_NAME, "Q4_K_M", 512), ErrorCode::Success);
+    const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(MODEL_NAME);
+    ASSERT_NE(engine, nullptr);
+    CompletionRequest request=warmRequest();
+    Llama provider;
+    std::vector<int32_t> tokens;
+    std::string formatted;
+    ASSERT_EQ(provider.tokenizePrompt(engine->model(), request,
+        ModelManager::instance().getModelInfo(MODEL_NAME).value(), std::nullopt, tokens, formatted),
+        ErrorCode::Success);
+    ASSERT_FALSE(tokens.empty());
+    EXPECT_TRUE(engine->kvRecord(0).empty());
+    InferenceScheduler::instance().initialize({});
+    struct HttpHarness {
+        server::RequestLimitsServer server;
+        std::thread thread;
+        ~HttpHarness()
+        {
+            server.stop();
+            if(thread.joinable())
+                thread.join();
+        }
+    } harness;
+    server::registerRoutes(harness.server);
+    const int port=harness.server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    harness.thread=std::thread([&harness]() { harness.server.listen_after_bind(); });
+    harness.server.wait_until_ready();
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(30);
+    const nlohmann::json base={{"model", MODEL_NAME}, {"cache_prompt", false},
+        {"temperature", 0}, {"ignore_eos", true},
+        {"messages", {{{"role", "system"}, {"content", request.messages[0].content}},
+            {{"role", "user"}, {"content", request.messages[1].content}}}}};
+    const auto expectUsage=[&tokens](const nlohmann::json &usage)
+    {
+        EXPECT_EQ(usage.at("prompt_tokens"), tokens.size());
+        EXPECT_EQ(usage.at("completion_tokens"), 0);
+        EXPECT_EQ(usage.at("total_tokens"), tokens.size());
+        EXPECT_EQ(usage.at("prompt_tokens_details").at("cached_tokens"), 0);
+    };
+    const auto expectTimings=[&tokens](const nlohmann::json &timings)
+    {
+        EXPECT_EQ(timings.at("cache_n"), 0);
+        EXPECT_EQ(timings.at("prompt_n"), tokens.size());
+        EXPECT_EQ(timings.at("predicted_n"), 0);
+        EXPECT_FALSE(timings.contains("draft_n"));
+    };
+    // Include a conflicting alias: the established max_tokens precedence wins.
+    const std::vector<nlohmann::json> limits={{{"max_tokens", 0}},
+        {{"max_completion_tokens", 0}}, {{"max_tokens", 0}, {"max_completion_tokens", -1}}};
+    for(const nlohmann::json &limit:limits)
+    {
+        for(bool stream:{false, true})
+        {
+            for(bool includeUsage:{false, true})
+            {
+                if(!stream && includeUsage)
+                    continue;
+                SCOPED_TRACE(limit.dump()+" stream="+std::to_string(stream)
+                    +" include_usage="+std::to_string(includeUsage));
+                nlohmann::json body=base;
+                body.update(limit);
+                body["stream"]=stream;
+                body["stream_options"]={{"include_usage", includeUsage}};
+                const httplib::Result response=client.Post("/v1/chat/completions", body.dump(), "application/json");
+                ASSERT_TRUE(response)<<response.error();
+                ASSERT_EQ(response->status, 200)<<response->body;
+                if(!stream)
+                {
+                    EXPECT_EQ(response->get_header_value("Content-Type"), "application/json");
+                    const nlohmann::json reply=nlohmann::json::parse(response->body);
+                    EXPECT_EQ(reply.at("object"), "chat.completion");
+                    EXPECT_EQ(reply.at("model"), MODEL_NAME);
+                    EXPECT_FALSE(reply.at("id").get<std::string>().empty());
+                    EXPECT_TRUE(reply.at("created").is_number());
+                    ASSERT_EQ(reply.at("choices").size(), 1u);
+                    const nlohmann::json &choice=reply.at("choices").front();
+                    EXPECT_EQ(choice.at("finish_reason"), "length");
+                    EXPECT_EQ(choice.at("message").at("role"), "assistant");
+                    EXPECT_EQ(choice.at("message").at("content"), "");
+                    EXPECT_FALSE(choice.at("message").contains("reasoning_content"));
+                    EXPECT_TRUE(choice.at("message").at("tool_calls").is_null());
+                    expectUsage(reply.at("usage"));
+                    expectTimings(reply.at("timings"));
+                }
+                else
+                {
+                    EXPECT_EQ(response->get_header_value("Content-Type"), "text/event-stream");
+                    std::istringstream lines(response->body);
+                    std::string line, id;
+                    int roles=0, finishes=0, usages=0, done=0, chunks=0;
+                    while(std::getline(lines, line))
+                    {
+                        if(line.rfind("data: ", 0)!=0)
+                            continue;
+                        EXPECT_EQ(done, 0)<<"data after [DONE]";
+                        const std::string data=line.substr(6);
+                        if(data=="[DONE]")
+                        {
+                            ++done;
+                            continue;
+                        }
+                        const nlohmann::json chunk=nlohmann::json::parse(data);
+                        ++chunks;
+                        EXPECT_EQ(chunk.at("object"), "chat.completion.chunk");
+                        EXPECT_EQ(chunk.at("model"), MODEL_NAME);
+                        EXPECT_TRUE(chunk.at("created").is_number());
+                        if(id.empty())
+                            id=chunk.at("id").get<std::string>();
+                        EXPECT_EQ(chunk.at("id"), id);
+                        EXPECT_FALSE(id.empty());
+                        if(chunk.contains("usage"))
+                        {
+                            ++usages;
+                            EXPECT_TRUE(chunk.at("choices").empty());
+                            expectUsage(chunk.at("usage"));
+                            continue;
+                        }
+                        ASSERT_EQ(chunk.at("choices").size(), 1u);
+                        const nlohmann::json &choice=chunk.at("choices").front();
+                        const nlohmann::json &delta=choice.at("delta");
+                        EXPECT_FALSE(delta.contains("content"));
+                        EXPECT_FALSE(delta.contains("reasoning_content"));
+                        EXPECT_FALSE(delta.contains("tool_calls"));
+                        if(delta.contains("role"))
+                        {
+                            ++roles;
+                            EXPECT_EQ(delta.at("role"), "assistant");
+                            EXPECT_TRUE(choice.at("finish_reason").is_null());
+                        }
+                        if(!choice.at("finish_reason").is_null())
+                        {
+                            ++finishes;
+                            EXPECT_EQ(choice.at("finish_reason"), "length");
+                            EXPECT_TRUE(delta.empty());
+                            expectTimings(chunk.at("timings"));
+                        }
+                    }
+                    EXPECT_EQ(roles, 1);
+                    EXPECT_EQ(finishes, 1);
+                    EXPECT_EQ(usages, includeUsage?1:0);
+                    EXPECT_EQ(chunks, includeUsage?3:2);
+                    EXPECT_EQ(done, 1);
+                }
+                expectIdlePrompt(engine, tokens);
+                std::cout<<"HTTP warm "<<limit.dump()<<" streaming="<<stream
+                    <<" include_usage="<<includeUsage<<" expected_prompt="<<tokens.size()
+                    <<" expected_cached=0 expected_generated=0 retained="<<engine->kvRecord(0).size()<<std::endl;
+            }
+        }
+    }
+
+    for(bool stream:{false, true})
+    {
+        for(const std::string field:{"max_tokens", "max_completion_tokens"})
+        {
+            nlohmann::json body=base;
+            body[field]=-1;
+            if(field=="max_tokens")
+                body["max_completion_tokens"]=0;
+            body["stream"]=stream;
+            const httplib::Result response=client.Post("/v1/chat/completions", body.dump(), "application/json");
+            ASSERT_TRUE(response)<<response.error();
+            EXPECT_EQ(response->status, 400)<<response->body;
+            EXPECT_EQ(response->get_header_value("Content-Type"), "application/json");
+            const nlohmann::json error=nlohmann::json::parse(response->body).at("error");
+            EXPECT_EQ(error.at("param"), field);
+            EXPECT_EQ(error.at("type"), "invalid_request_error");
+            EXPECT_NE(error.at("message").get<std::string>().find("nonnegative"), std::string::npos);
+            expectIdlePrompt(engine, tokens);
+        }
+    }
+    // A positive selected limit and an omitted limit still sample normally.
+    for(const nlohmann::json &limit:std::vector<nlohmann::json>{
+        {{"max_tokens", 1}, {"max_completion_tokens", -1}}, {{"max_completion_tokens", 1}},
+        nlohmann::json::object()})
+    {
+        nlohmann::json body=base;
+        body.update(limit);
+        body["temperature"]=0;
+        body["ignore_eos"]=true;
+        const httplib::Result response=client.Post("/v1/chat/completions", body.dump(), "application/json");
+        ASSERT_TRUE(response)<<response.error();
+        ASSERT_EQ(response->status, 200)<<response->body;
+        const nlohmann::json reply=nlohmann::json::parse(response->body);
+        ASSERT_TRUE(reply.contains("usage"))<<reply.dump();
+        EXPECT_GT(reply.at("usage").at("completion_tokens").get<int>(), 0);
+        EXPECT_EQ(reply.at("usage").at("completion_tokens"), limit.empty()?2:1);
+        EXPECT_FALSE(reply.at("choices").front().at("message").at("content").get<std::string>().empty());
+    }
 }
 
 TEST_F(LlamaProviderTest, BasicCompletion)

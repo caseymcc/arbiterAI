@@ -465,3 +465,144 @@ Full model/inference integration and final full-binary checks remain steps 5–7
 All step 4 logs/XML are attached to task #1107; working and staged diffs were
 checked and contain no mutation. The only new test has the baseline assertion
 failure recorded above; no existing tests were changed.
+
+## Step 5 HTTP and scheduler integration
+
+Two tests were added to `tests/llamaProviderTests.cpp`, using its isolated
+real-model fixture and in-process `RequestLimitsServer`/`registerRoutes`
+harness. No production change was needed in this step. The full build and both
+tests passed against unchanged production code before mutation:
+
+```sh
+mm run --lock gpu -- ./build.sh
+mm run --lock gpu -- env NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaWarmIntegrationTest.*' --gtest_output=xml:/mm/task/step5-baseline3.xml
+```
+
+Early setup attempts are retained in the raw logs, but do **not** count as
+falsification. The first compile needed `chatCompletionResponse.h`. The first
+model attempt combined `ignore_eos` with a tool grammar (an invalid sampling
+request) and attempted duplicate model registration. The next attempt reached
+all warm assertions successfully, but its omitted-limit control still had the
+original output default because `addModel` does not replace existing models;
+with EOS ignored it exhausted context. The final fixture uses
+`updateModelFromJson` before loading to set the HTTP control's default to2.
+The required-tool scheduler request keeps normal EOG handling. Both complete
+tests then passed, without skips, before applying the mutation below.
+
+### Model, runtime and successful baseline observations
+
+This run acquired `qwen-gguf-reasoning-test` through `mm ref get`. These tests
+use Qwen2.5-1.5B-Instruct Q4_K_M, GGUF's normal chat template, context512,
+runtime_options `{}`, ngl99, Vulkan0 RADV GFX1151, one slot, n_batch2048,
+n_ubatch512, f16 KV, flash_attn auto, kv_unified=false. Speculation is off;
+there are no checkpoint overrides. `scheduler.initialize({})` names its
+accelerator queue CPU/-1; the loaded SlotEngine actually uses Vulkan0.
+Requests use temperature0 and cache_prompt=false, forcing real prompt decode
+on each warm call. HTTP requests ignore EOS for deterministic positive controls;
+the scheduled required-tool request does not ban EOG.
+
+| Path | Cases | Prompt cells | Cached cells | Generated | Retained prompt cells |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Scheduler, system/user plus required inventory tool | non-streaming and streaming | 148 | 0 | 0 | 148 |
+| Registered HTTP routes, system/user | each of three limit selections, non-streaming and streaming with usage off/on | 29 | 0 | 0 | 29 |
+
+The three HTTP limit selections are max_tokens=0, max_completion_tokens=0,
+and max_tokens=0 with conflicting max_completion_tokens=-1 (max_tokens wins).
+Nine warm requests finish successfully. Non-streaming checks the normal
+completion envelope, empty assistant content, no reasoning or tool calls,
+length finish, exact prompt/total usage and zero completion usage.
+Streaming checks a shared completion id/model/created metadata, exactly one
+role chunk, one empty length finish chunk, the requested optional usage chunk,
+and one terminal DONE; no content, reasoning or tool-call delta is permitted.
+Both usage modes check timings.cache_n=0, prompt_n=29 and predicted_n=0.
+
+The HTTP test tokenizes the reference prompt first and asserts the slot record
+is still empty: tokenization alone has not warmed it. After every successful
+warm it compares the complete retained kvRecord with those reference tokens
+and checks an idle slot with jobId0. The scheduler test checks the rendered
+system/user/tool prompt, exact job tokens/retained record, empty raw and parsed
+reply, zero generated/draft/accepted counts and idle capacity. Its stream
+channel closes successfully without a delta; the normal server accounting
+reader reports prompt148, completion0, length and corresponding timings.
+
+Four local HTTP negative cases (both field names and stream modes) return400
+JSON with invalid_request_error, selected field param and nonnegative message,
+preserving the existing idle record. max_tokens=-1 overrides alias0 and fails.
+Three generation controls use positive max_tokens1 with conflicting alias-1,
+positive alias1, and an omitted limit; all generate, with completion counts
+1,1,2 respectively. They also prove the warmed slot remains available.
+Existing unsupported-provider HTTP rejection and owned dispatch-counter tests
+remain unchanged and pass in affected checks.
+
+This is ordinary-model cold-prefill, retention and protocol evidence.
+cache_prompt=false deliberately excludes warm-to-generation prefix reuse from
+these tests. Real Harmony, ordinary/hybrid speculation/checkpoints, compatible
+reuse, compatibility boundaries and failure lifecycles remain step6.
+
+### Per-test mutation recipes
+
+```text
+test: LlamaWarmIntegrationTest.ScheduledWarmClosesEmptyChannelAfterRetainingPrompt
+break: src/arbiterAI/providers/llama.cpp:1278 `generation->maxTokens=maxOutputTokens;` -> `generation->maxTokens=maxOutputTokens==0?1:maxOutputTokens;`
+command: mm run --lock gpu -- env NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf ./build/linux_x64_debug/arbiterai_tests --gtest_filter=LlamaWarmIntegrationTest.ScheduledWarmClosesEmptyChannelAfterRetainingPrompt
+failed with: job->completionTokens expected0 actual1 in both modes; resultText.empty expectedtrue actualfalse; slot retained tokens expected148 actual149; streaming completion and timings.predicted_n expected0 actual1.
+also failed (containing-suite command below): LlamaWarmIntegrationTest.HttpWarmProtocolAndTokenLimitPrecedence. Exactly two tests ran and failed, no skips or fixture errors.
+
+test: LlamaWarmIntegrationTest.HttpWarmProtocolAndTokenLimitPrecedence
+break: same llama.cpp:1278 maxTokens assignment, zero becomes one; other budgets unchanged.
+command: mm run --lock gpu -- env NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf ./build/linux_x64_debug/arbiterai_tests --gtest_filter=LlamaWarmIntegrationTest.HttpWarmProtocolAndTokenLimitPrecedence
+failed with: usage.completion_tokens expected0 actual1, total_tokens expected29 actual30, timings.predicted_n expected0 actual1; stream delta.contains(content) expectedfalse actualtrue; chunks expected2 actual3 without usage and expected3 actual4 with usage; retained tokens expected29 actual30.
+also failed (containing-suite command below): LlamaWarmIntegrationTest.ScheduledWarmClosesEmptyChannelAfterRetainingPrompt. Exactly these two failures observed.
+```
+
+The mutation compiled successfully with `mm run --lock gpu -- ./build.sh`.
+Each exact individual selection above ran alone, followed by the containing
+suite with the same mutation still in place:
+
+```sh
+mm run --lock gpu -- env NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaWarmIntegrationTest.*' --gtest_output=xml:/mm/task/step5-mutation-suite.xml
+```
+
+The saved `/mm/task/step5-llama.before-mutation.cpp` was restored with `cp`;
+`cmp` verified byte identity. Both working and staged provider diffs were
+empty after restoration; only the intended tests were changed. SlotEngine
+was never modified. No mutation is retained. These are the only two new or
+changed tests in step5; both have genuine assertion failures and neither needs
+an unfalsifiable-test exception.
+
+The HTTP diagnostic line originally printed expected zero counts without
+labeling them; it now labels them expected_*. Assertions are unchanged.
+Measured counts in this report come from scheduler job logs and assertions,
+including generated1 in the mutation runs, rather than those diagnostic
+expectations.
+
+### Step 5 fixed validation
+
+The restored full `mm run --lock gpu -- ./build.sh` passed. Both individual
+test commands in the recipes above then passed after restoration. The affected
+selection passed146/146 tests from17 suites, with zero skips or failures:
+
+```sh
+mm run --lock gpu -- env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u DEEPSEEK_API_KEY -u OPENROUTER_API_KEY NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf ./build/linux_x64_debug/arbiterai_tests --gtest_filter='ArbiterAITest.*:ChatClient*.*:ProviderTest.*:MockProviderTest.*:InferenceScheduler*.*:TokenChannelTest.*:InferenceJobTest.*:ChatFormatTest.*:LocalChatCompletionUsageTest.*:ChatRequest*.*:LlamaProviderTest.*:LlamaOutputLimitHttpTest.*:LlamaWarmIntegrationTest.*' --gtest_output=xml:/mm/task/step5-affected.xml
+```
+
+This includes both new tests together in their containing suite, all existing
+local provider cases (including thinking-model switching with the reference's
+Qwen3-0.6B Q8_0 enabled), owned cache/history/dispatch checks and scheduler,
+parser, HTTP usage and unsupported-limit rejection tests. An earlier CPU-only
+run of the same selection excluding LlamaProviderTest/LlamaWarmIntegrationTest
+also passed133/133 without skips; its exact command is the step4 affected
+command with XML output `/mm/task/step5-cpu-affected.xml`.
+
+Fixed scheduler counts are again prompt148/cache0/generated0/retained148 for
+both modes. Fixed HTTP warm counts are prompt29/cache0/generated0/retained29
+for all nine combinations; SSE has exactly2 data chunks without usage and3
+with usage, followed by DONE. Existing cold seeded-response-cache local warm
+coverage passes as well. Final provider source matches the saved pre-mutation
+file, and working/staged diffs were inspected before committing.
+
+No model case in the selected tests was skipped. This does not stand in for
+step6's remaining model/reuse/lifecycle matrix or step7's documentation and
+full-binary checks. Raw setup, baseline, mutation alone/suite, restored build,
+individual and affected logs/XML, mutation patch and restoration snapshot are
+attached to task #1107.
