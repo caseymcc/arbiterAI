@@ -1,0 +1,302 @@
+# Confirmed slot KV retention: investigation and test evidence
+
+Task #1103. This document accumulates evidence as the implementation steps land.
+Step 1 investigates the existing behavior; the retention feature is not implemented
+by this step.
+
+## Revisions and environment
+
+Investigation on 2026-12-19 started with a clean worktree on
+`mm/1103-retain-confirmed-llama-slot-kv-records-a`. Both HEAD and origin/main were
+`9f9ee317e86aead135a76445172e53765a77962f`, newer than the planning baseline.
+The slot engine still clears the record in `start()` and publishes only on
+Success in `finish()`.
+
+Environment: master-mind Linux container, Linux 6.19.14-061914-generic, x86_64,
+Ubuntu GCC 13.3.0, debug build, Vulkan Radeon 8060S. The active mastermind skill
+explicitly exempts builds/CPU tests from hardware locks on this host; every
+inference command below takes `mm run --lock gpu --`. Commands run inside the
+container, without the Docker wrapper.
+
+The manifest requests `llama-cpp` without the `head` feature. The installed
+vcpkg receipt reports version `12977`, port-version `1`, ABI
+`de7abb951633b212c81daa7723e965ecc2677edcdf8c5a2dfd6825d995266357`.
+CMake and Ninja link the installed debug static archives `libllama.a`,
+`libllama-common.a`, and `libmtmd.a`. Generated `arbiterAI/version.h` reports
+12977. This identifies the linked package; the build-info shim intentionally
+does not supply an upstream commit hash.
+
+The release archive downloaded from
+`https://codeload.github.com/ggml-org/llama.cpp/tar.gz/refs/tags/b12977`
+matches the pinned port SHA-512:
+
+```text
+d2c3add633ad3fdc91b22ba3289de487769b9dc6ce39229deb7763e9972a776fbb9d74a7bb00cb46bd0e09dafe38a78ad2963bf58765163dabff2c5d9be68c21
+```
+
+It was extracted under `$MM_TASK_DIR/step1/llama.cpp-b12977` for inspection.
+The port's only patch changes `GGML_MAX_NAME` to 160; it changes none of the
+semantics below. This inspection uses the exact package's pinned source rather
+than current upstream main. It does not independently rebuild the dependency.
+
+## Backend guarantees and limits
+
+Upstream paths and line numbers in this section refer to b12977.
+
+* `include/llama.h:1002–1017,1109–1113`: `llama_process(DECODE)` has the
+  `llama_decode` return contract: 0 success, 1 no KV slot, -1 invalid input;
+  2 abort and values below -1 fatal may leave completed microbatches.
+  Other errors restore memory to the pre-call state.
+* `src/llama-context.cpp:2152–2423`: input validation returns -1 before
+  computation; memory preparation can return 1. The decode loops over
+  microbatches. On a graph failure it attempts to remove the *failing*
+  microbatch's positions, discards the removal result, and returns
+  2/-2/-3. Earlier microbatches remain. Neither the engine's advanced batch
+  cursor nor a memory maximum position proves which contents were committed.
+  This is especially unsafe for recurrent memory and SWA eviction.
+* `src/llama-kv-cache.cpp:437–495`: ordinary attention sequence suffix removal
+  succeeds, operates by sequence, and leaves other sequences intact.
+  `src/llama-memory-recurrent.cpp:202–303`: recurrent suffix removal may
+  fail; bounded rollback uses snapshots of the last microbatch, can be
+  single-use, and is not arbitrary historical rollback.
+  `src/llama-memory-hybrid.cpp:146–153` checks recurrent removal first;
+  a refused recurrent removal leaves that hybrid cache unmodified.
+* `src/llama-kv-cache.cpp:2367–2375,2443–2456`:
+  `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` deliberately omits ordinary attention
+  KV, but saves SWA state. It is not a full KV backup. A checkpoint can restore
+  recurrent/SWA state only while the corresponding ordinary-attention prefix
+  remains valid. A successful state load must be followed by checked sequence
+  removal. A failed state load is not transactional:
+  `src/llama-context.cpp:3909–3950` catches and reports failure after reading.
+* `tools/mtmd/mtmd-helper.cpp:111–260`: image evaluation first encodes the
+  image, then decodes embeddings in several independent calls. Earlier
+  image batches remain if a later call fails, including when that later
+  call returns a normally nonmutating error. Encoder and decode errors
+  share the helper's integer return channel. `new_n_past` is set only
+  after the whole image succeeds. Record cells advance by image token
+  count; model position advances by `mtmd_input_chunk_get_n_pos`, which
+  may differ under M-RoPE. Do not publish a partial image.
+* `common/speculative.cpp:306–350`: the draft-model catch-up `process`
+  returns a boolean, losing the underlying backend result. MTP catch-up
+  at 2098–2242 can also mutate draft KV and per-sequence hidden-state
+  bookkeeping. Failure is therefore uncertain, even after target success.
+  `common_speculative_process` at 3550–3562 can process several proposers.
+* Draft generation itself returns void. Draft-model generation at 353–475
+  and MTP generation at 2245–2408 can decode several batches, stop on an
+  error, and leave an empty or partial proposal. The proposal is never
+  evidence of committed target tokens. Draft-model samplers reset per
+  round; MTP's `pending_h` comes from target catch-up/accept, while
+  drafting uses temporary chain buffers. The wrapper must check cleanup
+  of the draft suffix before trusting alignment, even for an empty or
+  below-minimum proposal.
+* MTP `accept` at 2410–2431 picks the hidden state at the accepted boundary.
+  Its state snapshot at 2433–2456 saves `pending_h`. The generic state
+  save returns a boolean and load returns void (3691–3713); the current
+  wrapper discards save success and treats empty draft snapshots as
+  successful loads. Missing required state must not certify alignment.
+  N-gram proposers have no draft KV; their learned proposal data is not a
+  target-content record.
+* The engine currently calls `accept(kept)` before delivering verified
+  tokens to `onToken`. If that callback stops inside the accepted block,
+  subsequent sequence removal shortens target/draft KV but does not itself
+  rewind the drafter's hidden state. Compatibility work must align the
+  auxiliary state with the *actually committed* boundary (or disable that
+  reuse). Likewise, trimming a resident sequence for a retry must not
+  assume that dropping draft KV rewinds auxiliary state.
+
+## Implementation policy
+
+This is the policy to implement and falsify in the following steps. “Confirmed”
+means an actually retained/restored prefix plus completed prompt operations and
+committed generated tokens. Attempted batches and proposals never extend it.
+Invalidation clears record/prompt-length metadata and incompatible checkpoints
+under the record mutex, and disables reuse of inconsistent draft state.
+
+| Event | Retention/recovery policy | Affected state and evidence required |
+| --- | --- | --- |
+| Queued cancellation | Leave every slot unchanged. | The job has no slot; finish only the queued job. |
+| Cancellation between successful text batches | Preserve the confirmed prompt prefix, including initially reused cells. | Record count comes from completed contributions, not `chunkPos`/`nPast`. Zero confirmed cells means an empty record. |
+| Cancellation during generation | Preserve the complete prompt and committed generated tokens. | Exclude the sampled pending token; exclude unverified proposals. Publish before `onFinish`. |
+| Successful image operation | Commit the whole image boundary. | Count record cells independently of model positions; preserve image identity and existing M-RoPE reuse restrictions. |
+| Oversized prompt rejected by `start` | Preserve the old idle slot record. | Rejection precedes slot mutation and job ownership. |
+| Context full before target assembly/decode | Preserve the confirmed prefix only if draft state is still aligned. | `draftSlots()` currently runs before the context-full check. Audit/check draft cleanup, or disable inconsistent reuse; “no target call” alone is insufficient. |
+| Target result -1 or 1 | Preserve pre-call confirmed state if no other operation compromised it. | The pinned contract restores target memory. Do not commit attempted prompt or pending tokens. Speculative cleanup must still be known safe. |
+| Target result 2, below -1, or an unknown failure | Invalidate affected attempted sequences and their checkpoints. | Do not recover from maximum position or assume failed decode atomicity. No new full KV copy. Other slots may survive only within the backend's sequence-isolation guarantees; dead GPU recovery is out of scope. |
+| Draft catch-up `process` false | Invalidate participating speculative sequences/checkpoints and draft alignment. | Target success alone does not make a resumable combined state. Independently successful nonspeculative slots can commit their own target work. |
+| Draft generation returns a partial/empty proposal | Never commit the proposal. Require checked suffix cleanup and valid drafter state before continuing/reusing. | The helper exposes no failure code. Cleanup failure must disable reuse, rather than interpreting an empty proposal as success. |
+| Speculative verification/stop cleanup refuses removal | Disable reuse of the inconsistent boundary and invalidate incompatible checkpoints. | Check both target and draft removal, not just target. Preserve normal completion/error reporting semantics. |
+| Image helper returns any error | Invalidate that sequence and its checkpoints. | The opaque result cannot distinguish an encoder-only failure from a later partially mutating image decode. Retain no incomplete image. |
+| Limited rollback on the next request | Restore an applicable existing checkpoint, otherwise full prefill. | Actual restored boundary initializes progress. The checkpoint must match the confirmed record/LoRA and have all required draft/drafter state. Failed restore falls back to a cleared sequence. |
+| Stop/unload/reset/reload | Clear all records/checkpoints before the context disappears, including idle records. | A caller may hold the engine after stop; that reference must not expose detached reusable state. |
+| Embedding overwrite | Invalidate all slot records/checkpoints before writing embeddings. | Existing `embedNow` already does this; retain regression coverage. |
+
+Normal completion and safe cancellation/error finalization must publish the
+record, producing LoRA set and prompt count together under `m_recordMutex`.
+Checkpoints beyond the actual retained boundary must be removed, including when
+restoration retained fewer cells than the requested common prefix.
+`cache_prompt:false` still bypasses reuse. `kvPrefixReuseLength` must still
+leave at least one prompt cell for fresh logits.
+
+The conservative uncertain-failure rows intentionally make no promise of reuse
+after every error. Existing partial checkpoints cannot reconstruct arbitrary
+ordinary-KV corruption. A future verified recovery must establish both content
+and matching auxiliary state; position bounds alone are insufficient.
+
+## Integration audit
+
+`providers/llama.cpp::prepareGeneration`/`runInference` use this same engine for
+library requests. Scheduler `handOff` installs the cancellation predicate and
+completion callback; `completeHanded` (the current name of the planned
+`finishHanded`) copies `generation.cachedCells` into job statistics and existing
+telemetry. The server disconnect path already cancels scheduler jobs. No
+endpoint/cache API changes are needed. The existing asynchronous slot-status
+snapshot publication is outside this task (#1068).
+
+`ModelRuntime` stops engines on unload/reset. `stop` frees contexts after
+joining; currently idle records are not cleared, so lifecycle validation must
+cover a retained engine reference as well as runtime lookup disappearance.
+An external master-mind worker restart can preserve reuse only if ArbiterAI's
+engine/context and compatible slot survive.
+
+## Step 1 reproduction
+
+Fixture search: `mm ref search qwen3` found `qwen-gguf-reasoning-test`.
+`mm ref get qwen-gguf-reasoning-test` registered this run's use of its
+`Qwen3-0.6B-Q8_0.gguf` (609.8 MB). Only that model was used for these probes.
+The same reference also contains Qwen2.5-1.5B for later deterministic
+equivalence checks; that path was not executed in step 1.
+
+Two temporary tests were added at the start of `LlamaSlotEngineTest` in
+`tests/llamaProviderTests.cpp`, without changing the production engine.
+`./build.sh` succeeded. The exact replay patch is task attachment **4166**,
+`cancellation-reproduction.patch`, SHA-256
+`13760b61232db689cab6ba6509f92b536a1aef24db21dd5b7c0db017b08ac492`.
+Retrieve it with `mm attachment 4166`, apply it with `git apply` against
+the investigation baseline, then build.
+The tests are removed after reproduction so this investigation commit does
+not leave permanently failing tests in the target. Implementation steps
+should reapply/adapt them and keep the regressions when the feature passes.
+
+### Prefill cancellation
+
+```text
+test: LlamaSlotEngineTest.CancelledPrefillRetainsOnlyConfirmedPromptCells
+break: unchanged production code at 9f9ee317; start clears record
+       (slotEngine.cpp:486–495), finish publishes only Success (1133–1165).
+command:
+  mm run --lock gpu -- env \
+    THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf \
+    ./build/linux_x64_debug/arbiterai_tests \
+    --gtest_filter='LlamaSlotEngineTest.CancelledPrefillRetainsOnlyConfirmedPromptCells' \
+    --gtest_output=xml:/mm/task/step1/prefill-old.xml
+failed with:
+  tests/llamaProviderTests.cpp:3147: atFinish expected first 64 prompt
+  cells (token id 14990), actual {}.
+  tests/llamaProviderTests.cpp:3152: retry.cachedCells expected 64, actual 0.
+also failed:
+  Containing-suite results are recorded below.
+```
+
+With n_batch=32, n_ubatch=16, a 160-cell prompt, and no speculation,
+`onStart` enables a running-step poll counter. The third poll aborts after
+exactly two successful batches. The engine log reports `64 of 160 cells`.
+The test reads `kvRecord(0)` inside `onFinish`, checks Cancelled and exactly
+one completion, then retries with caching and no generation. Completion
+and result checks passed; the record/reuse assertions failed. The retry
+therefore processed 160 prompt cells instead of the expected 96. This is a
+baseline lost-work observation, not evidence that retention is implemented.
+The test uses bounded future waits, without sleep-based cancellation timing.
+
+Single-test result: **0 passed, 1 failed, 0 skipped**, 818 ms.
+Full stdout: task attachment **4167**, `prefill-old.log`.
+
+### Generation cancellation
+
+```text
+test: LlamaSlotEngineTest.CancelledGenerationRetainsCommittedTokensAndExcludesPending
+break: unchanged production code at 9f9ee317; finish publishes only Success
+       (src/arbiterAI/slotEngine.cpp:1144).
+command:
+  mm run --lock gpu -- env \
+    THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf \
+    ./build/linux_x64_debug/arbiterai_tests \
+    --gtest_filter='LlamaSlotEngineTest.CancelledGenerationRetainsCommittedTokensAndExcludesPending' \
+    --gtest_output=xml:/mm/task/step1/generation-old.xml
+failed with:
+  tests/llamaProviderTests.cpp:3186: kvRecord expected 11 cells
+  {40451,752,264,3364,911,264,326,57909,13,3555,525}, actual {}.
+  tests/llamaProviderTests.cpp:3191: retry.cachedCells expected 8, actual 0.
+also failed:
+  Containing-suite results are recorded below.
+```
+
+Greedy sampling of a nine-token raw prompt aborts once the third token has
+been sampled. Only the first two generated tokens have been decoded; the
+third is pending. The expected record contains nine prompt plus two
+committed generated cells. The log reports cancellation `after 2 tokens`.
+Cancelled and three-sample checks passed. A retry of the original prompt
+should reuse eight cells (leaving one for logits), but reused zero.
+
+Single-test result: **0 passed, 1 failed, 0 skipped**, 875 ms.
+Full stdout: task attachment **4168**, `generation-old.log`.
+
+Both tests observed their own assertions fail against the old behavior;
+neither used a compile failure or a fixture failure as falsification.
+The generation probe demonstrates the missing record but does not
+independently falsify a future pending-token guard: when implementing that
+guard, also mutate inclusion of the pending token and observe this test fail.
+That distinguishes retention coverage from pending-exclusion coverage.
+
+### Containing suite and restored baseline
+
+```sh
+mm run --lock gpu -- env \
+  THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf \
+  ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='LlamaSlotEngineTest.*' \
+  --gtest_output=xml:/mm/task/step1/suite-old.xml
+```
+
+With both temporary probes present, this suite ran **6 tests: 4 passed,
+2 failed, 0 skipped** (10.113 s). The only failures were the two probes.
+For `CancelledPrefillRetainsOnlyConfirmedPromptCells`, `also failed` is
+`CancelledGenerationRetainsCommittedTokensAndExcludesPending`. For
+`CancelledGenerationRetainsCommittedTokensAndExcludesPending`, `also failed`
+is `CancelledPrefillRetainsOnlyConfirmedPromptCells`. The four existing
+slot-engine tests all passed. Full stdout: task attachment **4169**,
+`suite-old.log`. This suite run measures the collateral failures; they
+are not inferred from the single-test runs.
+
+Afterward, `git apply --reverse` of the exact reproduction patch removed
+the probes. A byte comparison against
+`git show HEAD:tests/llamaProviderTests.cpp` confirmed exact restoration, and
+`git diff --exit-code -- tests/llamaProviderTests.cpp` was empty.
+No production mutation was needed.
+
+`./build.sh` then succeeded with the probes removed. Repeating the same
+suite command with `suite-restored.xml` output ran the original **4 tests:
+4 passed, 0 failed, 0 skipped** (8.531 s).
+Full stdout: task attachment **4171**, `suite-restored.log`.
+
+The full restored test binary was then run without model fixture environment
+variables:
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_output=xml:/mm/task/step1/full-restored.xml
+```
+
+Result: **970 tests from 127 suites; 826 passed, 0 failed, 144 skipped**
+(128.768 s). Full stdout: task attachment **4172**, `full-restored.log`.
+These skips do not demonstrate model-dependent behavior. The separate
+Qwen3 suite above supplies the executed inference evidence. Both step-1
+builds completed successfully; build stdout is retained under
+`$MM_TASK_DIR/step1/build-repro.log` and `build-restored.log`.
+
+## Coverage still required
+
+Step 1 is source investigation and baseline reproduction only. It does not
+claim executed target/draft/image fault recovery, adapter isolation, limited
+rollback retention, scheduler telemetry equivalence, or full-feature final
+validation. Those belong to steps 2–7. Model-dependent skips will be listed
+separately from execution evidence.
