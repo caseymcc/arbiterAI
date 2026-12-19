@@ -4,6 +4,7 @@
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/hardwareDetector.h"
 #include "arbiterAI/storageManager.h"
+#include "routes.h"
 #include <gtest/gtest.h>
 #include <gguf.h>
 #include <spdlog/spdlog.h>
@@ -2131,6 +2132,138 @@ TEST(LlamaLoadLogParsing, RepeatedMappedModelBuffersStayOutsideDeviceTotals)
     const DeviceAllocation &gpu=entry.deviceAllocations.at("Vulkan0");
     EXPECT_EQ(gpu.modelBufferMb, 604);
     EXPECT_EQ(gpu.totalMb, 604);
+}
+
+TEST(LlamaLoadLogParsing, InterleavedCachesAddUpPerBackend)
+{
+    // Constructed from captured KV/RS records, renamed and interleaved.
+    const std::string log=
+        "llama_kv_cache: Vulkan1 KV buffer size = 48.00 MiB\n"
+        "llama_memory_recurrent: CPU RS buffer size = 0.61 MiB\n"
+        "llama_memory_recurrent: Vulkan1 RS buffer size = 19.27 MiB\n"
+        "llama_kv_cache: CPU KV buffer size = 40.00 MiB\n"
+        "llama_kv_cache: Vulkan1 KV buffer size = 40.00 MiB\n"
+        "llama_memory_recurrent: CPU RS buffer size = 19.27 MiB\n"
+        "llama_memory_recurrent: Vulkan1 RS buffer size = 0.61 MiB\n"
+        "llama_kv_cache: CPU KV buffer size = 48.00 MiB\n";
+    LoadedModel entry;
+    ModelRuntime::instance().parseDeviceAllocations(entry, log);
+
+    ASSERT_EQ(entry.deviceAllocations.size(), 2u);
+    for(const std::string &name:{"CPU", "Vulkan1"})
+    {
+        ASSERT_EQ(entry.deviceAllocations.count(name), 1u);
+        const DeviceAllocation &allocation=entry.deviceAllocations.at(name);
+        EXPECT_EQ(allocation.deviceName, name);
+        EXPECT_EQ(allocation.kvCacheBufferMb, 88);
+        EXPECT_EQ(allocation.recurrentStateBufferMb, 20);
+        EXPECT_EQ(allocation.totalMb, 108);
+    }
+}
+
+TEST(LlamaLoadLogParsing, HostNamedBuffersAreExcluded)
+{
+    // Constructed: real buffer formats with Host backend names for every kind.
+    // Separate names ensure each missing guard creates its own allocation.
+    const std::string log=
+        "load_tensors: Vulkan_Host model buffer size = 157.65 MiB\n"
+        "llama_kv_cache: CUDA_Host KV buffer size = 48.00 MiB\n"
+        "llama_memory_recurrent: Vulkan_Host_RS RS buffer size = 19.27 MiB\n"
+        "sched_reserve: CUDA_Host_Compute compute buffer size = 313.00 MiB\n";
+    LoadedModel entry;
+    ModelRuntime::instance().parseDeviceAllocations(entry, log);
+
+    EXPECT_EQ(entry.deviceAllocations.count("Vulkan_Host"), 0u);
+    EXPECT_EQ(entry.deviceAllocations.count("CUDA_Host"), 0u);
+    EXPECT_EQ(entry.deviceAllocations.count("Vulkan_Host_RS"), 0u);
+    EXPECT_EQ(entry.deviceAllocations.count("CUDA_Host_Compute"), 0u);
+    EXPECT_EQ(entry.cpuMappedBufferMb, 0);
+}
+
+TEST(LlamaLoadLogParsing, ComputeReservationsReplacePriorBuffers)
+{
+    // Constructed: scheduler reservations replace buffers, unlike KV/RS/model.
+    const std::string log=
+        "sched_reserve: Vulkan0 compute buffer size = 274.02 MiB\n"
+        "sched_reserve: CPU compute buffer size = 5.00 MiB\n"
+        "sched_reserve: Vulkan0 compute buffer size = 313.00 MiB\n";
+    LoadedModel entry;
+    ModelRuntime::instance().parseDeviceAllocations(entry, log);
+
+    ASSERT_EQ(entry.deviceAllocations.count("Vulkan0"), 1u);
+    EXPECT_EQ(entry.deviceAllocations.at("Vulkan0").computeBufferMb, 313);
+    EXPECT_EQ(entry.deviceAllocations.at("Vulkan0").totalMb, 313);
+    ASSERT_EQ(entry.deviceAllocations.count("CPU"), 1u);
+    EXPECT_EQ(entry.deviceAllocations.at("CPU").computeBufferMb, 5);
+    EXPECT_EQ(entry.deviceAllocations.at("CPU").totalMb, 5);
+}
+
+TEST(LlamaLoadLogParsing, KvSummaryIsExcluded)
+{
+    // Constructed: a captured device record alongside a summary-only record.
+    const std::string log=
+        "llama_kv_cache: Vulkan0 KV buffer size = 48.00 MiB\n"
+        "llama_kv_cache: size = 88.00 MiB (4096 cells, 4 layers, 1/1 seqs)\n";
+    LoadedModel entry;
+    ModelRuntime::instance().parseDeviceAllocations(entry, log);
+
+    ASSERT_EQ(entry.deviceAllocations.count("Vulkan0"), 1u);
+    EXPECT_EQ(entry.deviceAllocations.at("Vulkan0").kvCacheBufferMb, 48);
+    EXPECT_EQ(entry.deviceAllocations.at("Vulkan0").totalMb, 48);
+    EXPECT_EQ(entry.deviceAllocations.size(), 1u);
+}
+
+TEST(LlamaLoadLogParsing, ReparseClearsAllocationsMappedMemoryAndGraphSplits)
+{
+    // Constructed: reuse one entry for two independent load captures.
+    LoadedModel entry;
+    ModelRuntime::instance().parseDeviceAllocations(entry,
+        "load_tensors: CPU_Mapped model buffer size = 157.65 MiB\n"
+        "load_tensors: CPU model buffer size = 604.15 MiB\n"
+        "llama_memory_recurrent: CPU RS buffer size = 19.27 MiB\n"
+        "sched_reserve: graph: nodes = 989, splits = 2, input objects = 4\n");
+    ASSERT_EQ(entry.cpuMappedBufferMb, 158);
+    ASSERT_EQ(entry.graphSplits, 2);
+    ASSERT_EQ(entry.deviceAllocations.count("CPU"), 1u);
+
+    ModelRuntime::instance().parseDeviceAllocations(entry,
+        "llama_kv_cache: Vulkan1 KV buffer size = 48.00 MiB\n");
+    EXPECT_EQ(entry.cpuMappedBufferMb, 0);
+    EXPECT_EQ(entry.graphSplits, 0);
+    EXPECT_EQ(entry.deviceAllocations.count("CPU"), 0u);
+    ASSERT_EQ(entry.deviceAllocations.count("Vulkan1"), 1u);
+    EXPECT_EQ(entry.deviceAllocations.size(), 1u);
+    EXPECT_EQ(entry.deviceAllocations.at("Vulkan1").totalMb, 48);
+}
+
+TEST(LlamaLoadLogSerialization, MeasuredFieldsIncludeDistinctRecurrentState)
+{
+    LoadedModel entry;
+    ModelRuntime::instance().parseDeviceAllocations(entry, capturedLlamaLog("lfm3_iswa"));
+    const nlohmann::json model=server::loadedModelToJson(entry);
+    ASSERT_TRUE(model.contains("device_allocations"));
+    const nlohmann::json &gpu=model.at("device_allocations").at("Vulkan0");
+    EXPECT_EQ(gpu.at("device_name"), "Vulkan0");
+    EXPECT_EQ(gpu.at("model_buffer_mb"), 1041);
+    EXPECT_EQ(gpu.at("kv_cache_buffer_mb"), 88);
+    ASSERT_TRUE(gpu.contains("rs_buffer_mb"));
+    EXPECT_EQ(gpu.at("rs_buffer_mb"), 1);
+    EXPECT_EQ(gpu.at("compute_buffer_mb"), 274);
+    EXPECT_EQ(gpu.at("total_mb"), 1404);
+    EXPECT_FALSE(model.at("device_allocations").contains("Vulkan_Host"));
+
+    ModelRuntime::instance().parseDeviceAllocations(entry, capturedLlamaLog("load_ok"));
+    const nlohmann::json ordinary=server::loadedModelToJson(entry);
+    EXPECT_EQ(ordinary.at("device_allocations").at("Vulkan0").at("rs_buffer_mb"), 0);
+    EXPECT_EQ(ordinary.at("device_allocations").at("Vulkan0").at("total_mb"), 1365);
+
+    ModelRuntime::instance().parseDeviceAllocations(entry, capturedLlamaLog("lfm3_split_mmap"));
+    const nlohmann::json mapped=server::loadedModelToJson(entry);
+    EXPECT_EQ(mapped.at("cpu_mapped_buffer_mb"), 1040);
+    EXPECT_FALSE(mapped.at("device_allocations").contains("CPU_Mapped"));
+    EXPECT_EQ(mapped.at("device_allocations").at("CPU").at("rs_buffer_mb"), 1);
+    EXPECT_EQ(mapped.at("device_allocations").at("CPU").at("total_mb"), 89);
+    EXPECT_EQ(mapped.at("device_allocations").at("Vulkan0").at("rs_buffer_mb"), 0);
 }
 
 TEST_F(ModelRuntimeTest, ProjectorDownloadsWithTheVariantAndItsProgressCoversIt)

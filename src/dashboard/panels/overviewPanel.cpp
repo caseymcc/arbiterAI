@@ -57,8 +57,10 @@ std::string allocationToolTip(const nlohmann::json &model)
             if(!tip.empty())
                 tip+="\n";
             tip+=text(allocation, "device_name", it.key())+": Model "+formatFixed(number(allocation, "model_buffer_mb"), 0)
-                +" MB | KV "+formatFixed(number(allocation, "kv_cache_buffer_mb"), 0)
-                +" MB | Compute "+formatFixed(number(allocation, "compute_buffer_mb"), 0)
+                +" MB | KV "+formatFixed(number(allocation, "kv_cache_buffer_mb"), 0)+" MB";
+            if(number(allocation, "rs_buffer_mb")>0)
+                tip+=" | Recurrent state "+formatFixed(number(allocation, "rs_buffer_mb"), 0)+" MB";
+            tip+=" | Compute "+formatFixed(number(allocation, "compute_buffer_mb"), 0)
                 +" MB | "+formatFixed(number(allocation, "total_mb"), 0)+" MB total";
         }
     }

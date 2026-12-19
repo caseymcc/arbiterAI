@@ -195,7 +195,9 @@ TEST_F(OverviewTest, ModelsTableRowsAndTheirActions)
     EXPECT_EQ(first[5], "0");
     EXPECT_EQ(first[6], "65536");
     EXPECT_EQ(first[8], "Pinned");
-    EXPECT_NE(models->getRow(0)->getCell(6)->getToolTipText().find("AMD Radeon Graphics: Model 60000 MB | KV 4096 MB"), std::string::npos);
+    EXPECT_EQ(models->getRow(0)->getCell(6)->getToolTipText(),
+        "AMD Radeon Graphics: Model 60000 MB | KV 4096 MB | Compute 1440 MB | 65536 MB total"
+        "\nCPU: 512 MB mapped\nGraph splits: 2");
     EXPECT_EQ(rowCells(models, 1)[3], "-");
 
     // a Loaded, pinned model offers Unload and Unpin; a Ready one Load and Pin
@@ -225,6 +227,43 @@ TEST_F(OverviewTest, MissingAndEmptyVariantsShowADash)
     EXPECT_EQ(rowCells(overview().modelsTable(), 1)[1], "-");
     EXPECT_EQ(rowCells(overview().modelsTable(), 2)[1], "Q4_K_M");
     shot("overview-variants");
+}
+
+TEST_F(OverviewTest, RecurrentAllocationAppearsOnlyWhenPositive)
+{
+    start();
+    // Representative LFM3 iSWA capture: 1041 model + (48+40) KV + 1 RS + 274 compute.
+    // Keep the estimate and mapped-memory detail independent of measured totals.
+    nlohmann::json stats=loadFixture("stats.json");
+    stats["models"][0]["device_allocations"]={
+        {"Vulkan0", {
+            {"device_name", "Vulkan0"}, {"model_buffer_mb", 1041},
+            {"kv_cache_buffer_mb", 88}, {"rs_buffer_mb", 1},
+            {"compute_buffer_mb", 274}, {"total_mb", 1404}
+        }}
+    };
+    overview().updateStats(stats);
+    frames(2);
+    gweni::controls::Base *cell=overview().modelsTable()->getRow(0)->getCell(6);
+    EXPECT_EQ(rowCells(overview().modelsTable(), 0)[6], "65536");
+    EXPECT_EQ(cell->getToolTipText(),
+        "Vulkan0: Model 1041 MB | KV 88 MB | Recurrent state 1 MB | Compute 274 MB | 1404 MB total"
+        "\nCPU: 512 MB mapped\nGraph splits: 2");
+
+    for(bool present:{true, false})
+    {
+        nlohmann::json &allocation=stats["models"][0]["device_allocations"]["Vulkan0"];
+        if(present)
+            allocation["rs_buffer_mb"]=0;
+        else
+            allocation.erase("rs_buffer_mb");
+        allocation["total_mb"]=1403;
+        overview().updateStats(stats);
+        frames(2);
+        EXPECT_EQ(overview().modelsTable()->getRow(0)->getCell(6)->getToolTipText(),
+            "Vulkan0: Model 1041 MB | KV 88 MB | Compute 274 MB | 1403 MB total"
+            "\nCPU: 512 MB mapped\nGraph splits: 2")<<(present?"zero RS":"missing RS");
+    }
 }
 
 // a locked model offers Unlock and no Unload; a Loaded one Lock, a Ready one neither

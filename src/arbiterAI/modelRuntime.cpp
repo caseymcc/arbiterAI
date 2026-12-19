@@ -3202,6 +3202,8 @@ void ModelRuntime::parseDeviceAllocations(LoadedModel &entry, const std::string 
     std::regex modelBufRe(R"(load_tensors:\s+(\S+)\s+model buffer size\s*=\s*([\d.]+)\s*MiB)");
     // Parse: "llama_kv_cache:    Vulkan1 KV buffer size =  8262.00 MiB"
     std::regex kvBufRe(R"(llama_kv_cache:\s+(\S+)\s+KV buffer size\s*=\s*([\d.]+)\s*MiB)");
+    // Parse: "llama_memory_recurrent:    Vulkan1 RS buffer size = 19.27 MiB"
+    std::regex rsBufRe(R"(llama_memory_recurrent:\s+(\S+)\s+RS buffer size\s*=\s*([\d.]+)\s*MiB)");
     // Parse: "sched_reserve:    Vulkan1 compute buffer size =   801.28 MiB"
     std::regex computeBufRe(R"(sched_reserve:\s+(\S+)\s+compute buffer size\s*=\s*([\d.]+)\s*MiB)");
     // Parse: "sched_reserve: graph: nodes = 989, splits = 2, input objects = 4, input tensors = 9"
@@ -3220,22 +3222,38 @@ void ModelRuntime::parseDeviceAllocations(LoadedModel &entry, const std::string 
             std::string device=match[1].str();
             int sizeMb=static_cast<int>(std::round(std::stod(match[2].str())));
 
+            if(device.find("Host")!=std::string::npos)
+                continue;
+
             if(device=="CPU_Mapped")
             {
-                entry.cpuMappedBufferMb=sizeMb;
+                entry.cpuMappedBufferMb+=sizeMb;
             }
             else
             {
                 entry.deviceAllocations[device].deviceName=device;
-                entry.deviceAllocations[device].modelBufferMb=sizeMb;
+                entry.deviceAllocations[device].modelBufferMb+=sizeMb;
             }
         }
         else if(std::regex_search(line, match, kvBufRe))
         {
             std::string device=match[1].str();
             int sizeMb=static_cast<int>(std::round(std::stod(match[2].str())));
+            if(device.find("Host")!=std::string::npos)
+                continue;
+
             entry.deviceAllocations[device].deviceName=device;
-            entry.deviceAllocations[device].kvCacheBufferMb=sizeMb;
+            entry.deviceAllocations[device].kvCacheBufferMb+=sizeMb;
+        }
+        else if(std::regex_search(line, match, rsBufRe))
+        {
+            std::string device=match[1].str();
+            int sizeMb=static_cast<int>(std::round(std::stod(match[2].str())));
+            if(device.find("Host")!=std::string::npos)
+                continue;
+
+            entry.deviceAllocations[device].deviceName=device;
+            entry.deviceAllocations[device].recurrentStateBufferMb+=sizeMb;
         }
         else if(std::regex_search(line, match, computeBufRe))
         {
@@ -3259,7 +3277,7 @@ void ModelRuntime::parseDeviceAllocations(LoadedModel &entry, const std::string 
     for(auto &pair:entry.deviceAllocations)
     {
         DeviceAllocation &alloc=pair.second;
-        alloc.totalMb=alloc.modelBufferMb+alloc.kvCacheBufferMb+alloc.computeBufferMb;
+        alloc.totalMb=alloc.modelBufferMb+alloc.kvCacheBufferMb+alloc.recurrentStateBufferMb+alloc.computeBufferMb;
     }
 }
 

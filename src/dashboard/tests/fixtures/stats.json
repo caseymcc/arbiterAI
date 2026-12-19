@@ -87,6 +87,7 @@
           "device_name": "AMD Radeon Graphics",
           "model_buffer_mb": 60000,
           "kv_cache_buffer_mb": 4096,
+          "rs_buffer_mb": 0,
           "compute_buffer_mb": 1440,
           "total_mb": 65536
         }

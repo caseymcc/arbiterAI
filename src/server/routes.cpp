@@ -839,6 +839,8 @@ std::string modelStateToString(ModelState state)
     }
 }
 
+} // anonymous namespace
+
 nlohmann::json loadedModelToJson(const LoadedModel &m)
 {
     nlohmann::json gpuIndices=nlohmann::json::array();
@@ -897,6 +899,7 @@ nlohmann::json loadedModelToJson(const LoadedModel &m)
                 {"device_name", pair.second.deviceName},
                 {"model_buffer_mb", pair.second.modelBufferMb},
                 {"kv_cache_buffer_mb", pair.second.kvCacheBufferMb},
+                {"rs_buffer_mb", pair.second.recurrentStateBufferMb},
                 {"compute_buffer_mb", pair.second.computeBufferMb},
                 {"total_mb", pair.second.totalMb}
             };
@@ -941,6 +944,9 @@ nlohmann::json loadedModelToJson(const LoadedModel &m)
 
     return j;
 }
+
+namespace
+{
 
 nlohmann::json inferenceStatsToJson(const InferenceStats &s)
 {

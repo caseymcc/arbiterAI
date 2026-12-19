@@ -1043,6 +1043,29 @@ Model states: `Unloaded`, `Downloading`, `Ready`, `Loaded`, `Unloading`.
 
 `GET /api/stats` lists the same entries under `models`.
 
+Measured llama.cpp allocations appear in `device_allocations`, keyed by the actual backend
+name (for example `Vulkan0`, `CUDA0` or `CPU`). Each entry contains:
+
+| Field | Description |
+|-------|-------------|
+| `device_name` | The backend name, preserving CPU as a separate backend. |
+| `model_buffer_mb` | Sum of the backend's model buffers. |
+| `kv_cache_buffer_mb` | Sum of its KV buffers, including full-attention and sliding-window caches. |
+| `rs_buffer_mb` | Sum of its recurrent-state buffers; zero for a model without recurrent state. |
+| `compute_buffer_mb` | Its latest scheduler compute reservation (replaces earlier reservations). |
+| `total_mb` | Model + KV + recurrent state + compute, excluding mapped and pinned host memory. |
+
+Sizes are integer MiB, rounded per buffer record before summing. Cache summary lines are
+excluded. Backend names containing `Host` (such as `Vulkan_Host` or `CUDA_Host`) represent
+pinned host buffers and are excluded for every buffer kind. `CPU_Mapped` model buffers
+are summed separately in `cpu_mapped_buffer_mb`, outside `device_allocations` and device
+totals. `graph_splits` reports the latest graph split count. Allocations describe the
+current load only and are omitted when none were captured.
+
+The dashboard VRAM tooltip shows these measured components, including recurrent state
+only when positive. The main VRAM cell continues to show `estimated_vram_mb`; measured
+allocation reporting does not change estimates or placement.
+
 #### `POST /api/models/:name/load`
 
 Load a model into VRAM for inference.
