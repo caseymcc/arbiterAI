@@ -2988,28 +2988,84 @@ static const std::string NEW_ARCH_MODEL_NAME="new-arch-test";
 
 class LlamaNewArchitectureTest : public LlamaReasoningBudgetTest {};
 
-TEST_F(LlamaNewArchitectureTest, Lfm3LoadsAndAnswers)
+TEST_F(LlamaNewArchitectureTest, Lfm3Loads)
 {
     if(!useModel("LFM3_MODEL_PATH", NEW_ARCH_MODEL_NAME))
         GTEST_SKIP()<<"LFM3_MODEL_PATH not set or file missing";
     ErrorCode loaded=load(NEW_ARCH_MODEL_NAME, std::nullopt);
     LoadErrorDetail error=ModelRuntime::instance().getLastLoadError();
     ASSERT_EQ(loaded, ErrorCode::Success)<<loadFailureReasonToString(error.reason)<<": "<<error.summary;
+}
+
+TEST_F(LlamaNewArchitectureTest, Lfm3LoadsAndAnswers)
+{
+    if(!useModel("LFM3_MODEL_PATH", NEW_ARCH_MODEL_NAME))
+        GTEST_SKIP()<<"LFM3_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(NEW_ARCH_MODEL_NAME, std::nullopt), ErrorCode::Success);
 
     CompletionRequest request;
     request.model=NEW_ARCH_MODEL_NAME;
-    request.max_tokens=64;
+    request.max_tokens=256;
     request.temperature=0.0;
     request.messages={{"user", "What is 2+2? Answer with just the number."}};
     CompletionResponse response;
-    ASSERT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+    ErrorCode completed=ArbiterAI::instance().completion(request, response);
+    SCOPED_TRACE(::testing::Message()<<"text: ["<<response.text<<"]\n"
+        <<"reasoningContent: ["<<response.reasoningContent<<"]\n"
+        <<"finishReason: ["<<response.finishReason<<"]\n"
+        <<"completion_tokens: "<<response.usage.completion_tokens);
+    ASSERT_EQ(completed, ErrorCode::Success);
     std::cout<<"lfm3 text: ["<<response.text<<"]\n"
              <<"lfm3 reasoningContent: ["<<response.reasoningContent<<"]\n"
              <<"lfm3 finishReason: ["<<response.finishReason<<"]\n"
-             <<"lfm3 completion_tokens: "<<response.usage.completion_tokens<<std::endl;
-    size_t thinkEnd=response.text.rfind("</think>");
-    std::string answer=thinkEnd==std::string::npos?response.text:response.text.substr(thinkEnd+8);
-    EXPECT_NE(answer.find('4'), std::string::npos)<<response.text;
+             <<"lfm3 completion_tokens: "<<response.usage.completion_tokens<<"\n"
+             <<"lfm3 reasoning_tokens: "<<tokenCount(NEW_ARCH_MODEL_NAME, response.reasoningContent)<<std::endl;
+    EXPECT_EQ(response.finishReason, "stop");
+    EXPECT_NE(response.text.find('4'), std::string::npos);
+    EXPECT_EQ(response.text.find("<think>"), std::string::npos);
+    EXPECT_EQ(response.text.find("</think>"), std::string::npos);
+    EXPECT_FALSE(response.reasoningContent.empty());
+}
+
+TEST_F(LlamaNewArchitectureTest, Lfm3AnswersWithoutThinking)
+{
+    if(!useModel("LFM3_MODEL_PATH", NEW_ARCH_MODEL_NAME))
+        GTEST_SKIP()<<"LFM3_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(NEW_ARCH_MODEL_NAME, 0), ErrorCode::Success);
+
+    CompletionRequest request;
+    request.model=NEW_ARCH_MODEL_NAME;
+    request.max_tokens=256;
+    request.temperature=0.0;
+    request.messages={{"user", "What is 2+2? Answer with just the number."}};
+
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(NEW_ARCH_MODEL_NAME);
+    ASSERT_TRUE(info.has_value());
+    Llama llama;
+    std::vector<int32_t> tokens;
+    std::string formatted;
+    std::shared_ptr<ChatSession> session;
+    ASSERT_EQ(llama.tokenizePrompt(ModelRuntime::instance().getLlamaModel(NEW_ARCH_MODEL_NAME), request, *info,
+        ModelRuntime::instance().getActiveOptions(NEW_ARCH_MODEL_NAME).reasoningBudget, tokens, formatted, &session),
+        ErrorCode::Success);
+    ASSERT_NE(session, nullptr);
+    EXPECT_TRUE(std::regex_search(session->generationPrompt(), std::regex(R"(<think>\s*</think>)")))
+        <<"generationPrompt: ["<<session->generationPrompt()<<"]";
+    EXPECT_FALSE(session->generationPromptOpensReasoning())
+        <<"generationPrompt: ["<<session->generationPrompt()<<"]";
+
+    CompletionResponse response;
+    ErrorCode completed=ArbiterAI::instance().completion(request, response);
+    SCOPED_TRACE(::testing::Message()<<"text: ["<<response.text<<"]\n"
+        <<"reasoningContent: ["<<response.reasoningContent<<"]\n"
+        <<"finishReason: ["<<response.finishReason<<"]\n"
+        <<"completion_tokens: "<<response.usage.completion_tokens);
+    ASSERT_EQ(completed, ErrorCode::Success);
+    EXPECT_EQ(response.finishReason, "stop");
+    EXPECT_NE(response.text.find('4'), std::string::npos);
+    EXPECT_EQ(response.text.find("<think>"), std::string::npos);
+    EXPECT_EQ(response.text.find("</think>"), std::string::npos);
+    EXPECT_TRUE(response.reasoningContent.empty());
 }
 
 // ─── the slot engine ────────────────────────────────────────────────────

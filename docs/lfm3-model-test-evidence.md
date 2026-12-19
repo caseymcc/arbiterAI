@@ -40,6 +40,91 @@ and no runtime gap requiring a scope decision was observed in this run.
 
 The complete stdout log is retained at
 `$MM_TASK_DIR/logs/lfm3-64-token-diagnosis.stdout.log` and attached to the task.
-Steps 2 and 3 (test/documentation implementation and falsification/validation)
-remain pending; this measurement does not yet establish a successful generation
-or an appropriate replacement cap.
+This diagnosis alone does not establish a successful generation or an appropriate
+replacement cap.
+
+## Step 2: successful generation and regression coverage
+
+Task #1063 run #33124 retrieved `lfm3-1.7b-gguf` again and used the same
+`LFM3_MODEL_PATH` shown above. After a successful
+`mm run --lock gpu -- ./build.sh`, the thinking-answer test was run with a
+temporary diagnostic `max_tokens=1024`, temperature 0 and unset reasoning budget:
+
+```bash
+LFM3_MODEL_PATH=/refs/lfm3-1.7b-gguf/LFM3-1.7B-Q4_K_M.gguf \
+  mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter=LlamaNewArchitectureTest.Lfm3LoadsAndAnswers
+```
+
+The test passed using the real GGUF template. The response was:
+
+```text
+text: [4]
+reasoningContent: [The user asks: "What is 2+2? Answer with just the number." So we need to output just the number, i.e., "4". The instruction says answer with just the number. So I should respond with "4". No extra text. Ensure no punctuation or explanation. Just "4".]
+finishReason: [stop]
+completion_tokens: 66
+reasoning_tokens: 64
+```
+
+`reasoning_tokens` is measured with the existing fixture's `tokenCount` helper on
+`response.reasoningContent`, using the loaded model's vocabulary. Twice the
+measured reasoning count is 128; applying the required minimum gives the fixed
+test cap of **256 tokens**. No production token accounting or headroom changed.
+The complete diagnostic stdout is task attachment 4108 and
+`$MM_TASK_DIR/logs/lfm3-1024-token-diagnostic.stdout.log`.
+
+The independent `Lfm3Loads` test retains the load assertion and `LoadErrorDetail`
+diagnostic. Both answer tests assert their own load, successful completion,
+`finishReason == "stop"`, `4` in the final text and no think tags in that text.
+The thinking test requires nonempty reasoning; the budget-zero test requires
+empty reasoning and checks the actual loaded template's generation prompt for
+an empty closed think block, allowing whitespace, and no open reasoning block.
+Both use the explicit 2+2 request and scoped response diagnostics. No model or
+template was added or replaced.
+
+### Final-cap suite: budget-zero correctness failure
+
+The final-cap build passed:
+
+```bash
+mm run --lock gpu -- ./build.sh
+```
+
+The following suite run exited 1:
+
+```bash
+LFM3_MODEL_PATH=/refs/lfm3-1.7b-gguf/LFM3-1.7B-Q4_K_M.gguf \
+  mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='LlamaNewArchitectureTest.*'
+```
+
+`Lfm3Loads` passed independently, and `Lfm3LoadsAndAnswers` passed at the final
+256-token cap with the same 64 reasoning / 66 completion token measurement.
+`Lfm3AnswersWithoutThinking` loaded successfully with
+`runtime_options={"reasoning_budget":0}`. Its real-template prompt checks passed:
+the generation prompt contained a closed empty think block with no open
+reasoning block. Completion succeeded, but the final-answer assertion failed:
+
+```text
+/app/tests/llamaProviderTests.cpp:2843: Failure
+Expected: (response.text.find('4')) != (std::string::npos),
+actual: 18446744073709551615 vs 18446744073709551615
+Google Test trace:
+/app/tests/llamaProviderTests.cpp:2837: text: [2]
+reasoningContent: []
+finishReason: [stop]
+completion_tokens: 1
+```
+
+The finish-reason, tag-absence and empty-reasoning assertions passed. The request
+was exactly `What is 2+2? Answer with just the number.` at temperature 0, with the
+real GGUF template. This observation establishes a wrong final answer in the
+budget-zero path; it does not identify whether the cause is model behavior or a
+runtime defect. Full stdout is task attachment 4110 and
+`$MM_TASK_DIR/logs/lfm3-step2-suite.stdout.log`.
+
+Work stopped for scope agreement at this failure. The failing assertion is
+preserved, with no runtime repair or weakened expectation. Step 2 remains open.
+Deliberate behavior mutations and the full validation matrix belong to step 3;
+they have not been performed. Qwen references and suites, skip-path checks and
+the whole test binary have not been run in this implementation session.

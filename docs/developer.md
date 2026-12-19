@@ -562,8 +562,9 @@ Load-failure classification (`ModelRuntime::classifyLoadFailure`) and the buffer
 [`tests/data/llamaLogs/b12977`](../tests/data/llamaLogs/b12977). When the build changes, capture its text again.
 
 Real-model tests take their GGUFs from environment variables and skip without them:
-`NOTHINK_MODEL_PATH` (Qwen2.5-1.5B-Instruct), `THINK_MODEL_PATH` (Qwen3-0.6B), `LFM3_MODEL_PATH` (LFM3-1.7B, an
-architecture b9204 rejected), `VIBEVOICE_MODEL_PATH`, and `WHISPER_MODEL_PATH` with `WHISPER_AUDIO_PATH`
+`NOTHINK_MODEL_PATH` (Qwen2.5-1.5B-Instruct) and `THINK_MODEL_PATH` (Qwen3-0.6B)
+(`mm ref get qwen-gguf-reasoning-test`), `LFM3_MODEL_PATH` (LFM3-1.7B, an architecture b9204 rejected;
+`mm ref get lfm3-1.7b-gguf`), `VIBEVOICE_MODEL_PATH`, and `WHISPER_MODEL_PATH` with `WHISPER_AUDIO_PATH`
 (`mm ref get whisper-base-en-jfk`: `ggml-base.en.bin` and whisper.cpp's `jfk.wav`), and `SD_MODEL_PATH`
 (`mm ref get sd-turbo-q4-gguf`: SD-Turbo `sd_turbo_q4_0.gguf`).
 
