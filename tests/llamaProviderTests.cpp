@@ -301,6 +301,143 @@ TEST(LlamaOutputLimitHttpTest, RejectsInvalidLimitsBeforeSseHeadersAndCloudDispa
     EXPECT_EQ(provider->streamCalls, 0);
 }
 
+class LlamaThinkingControlHttpTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        InferenceScheduler::instance().shutdown();
+        ModelRuntime::reset();
+        ArbiterAI &ai=ArbiterAI::instance();
+        previousProvider=std::move(ai.providers["openai"]);
+        ASSERT_EQ(ai.initialize({test::emptyLocalConfig()}), ErrorCode::Success);
+        ModelInfo model;
+        model.model=modelName;
+        model.provider="openai";
+        ModelManager::instance().addModel(model);
+        std::unique_ptr<test::CompletionTestProvider> owned=std::make_unique<test::CompletionTestProvider>();
+        provider=owned.get();
+        ai.providers["openai"]=std::move(owned);
+        server::registerRoutes(httpServer);
+        port=httpServer.bind_to_any_port("127.0.0.1");
+        ASSERT_GT(port, 0);
+        httpThread=std::thread([this]() { httpServer.listen_after_bind(); });
+        httpServer.wait_until_ready();
+    }
+
+    void TearDown() override
+    {
+        httpServer.stop();
+        if(httpThread.joinable())
+            httpThread.join();
+        InferenceScheduler::instance().shutdown();
+        ModelRuntime::reset();
+        ArbiterAI &ai=ArbiterAI::instance();
+        if(previousProvider)
+            ai.providers["openai"]=std::move(previousProvider);
+        else
+            ai.providers.erase("openai");
+    }
+
+    nlohmann::json request(bool streaming) const
+    {
+        return {{"model", modelName}, {"stream", streaming},
+            {"messages", {{{"role", "user"}, {"content", "What is 17 * 23?"}}}}};
+    }
+
+    void expectInvalid(const nlohmann::json &body, const std::string &param)
+    {
+        httplib::Client client("127.0.0.1", port);
+        client.set_read_timeout(5);
+        const httplib::Result response=client.Post("/v1/chat/completions", body.dump(), "application/json");
+        ASSERT_TRUE(response)<<response.error();
+        EXPECT_EQ(response->status, 400)<<response->body;
+        EXPECT_EQ(response->get_header_value("Content-Type"), "application/json");
+        const nlohmann::json parsed=nlohmann::json::parse(response->body, nullptr, false);
+        ASSERT_TRUE(parsed.is_object()&&parsed.contains("error"))<<response->body;
+        const nlohmann::json &error=parsed.at("error");
+        EXPECT_EQ(error.value("type", ""), "invalid_request_error");
+        EXPECT_EQ(error.value("param", ""), param);
+        EXPECT_FALSE(error.value("message", "").empty());
+    }
+
+    const std::string modelName="owned-cloud-thinking-control";
+    server::RequestLimitsServer httpServer;
+    std::thread httpThread;
+    int port=0;
+    test::CompletionTestProvider *provider=nullptr;
+    std::unique_ptr<BaseProvider> previousProvider;
+};
+
+TEST_F(LlamaThinkingControlHttpTest, RejectsMalformedContainerBeforeDispatchAndSse)
+{
+    for(const nlohmann::json &value:std::vector<nlohmann::json>{
+        nullptr, false, 1, 1.5, "false", nlohmann::json::array()})
+    {
+        for(bool streaming:{false, true})
+        {
+            SCOPED_TRACE("chat_template_kwargs="+value.dump()+" stream="+std::to_string(streaming));
+            nlohmann::json body=request(streaming);
+            body["chat_template_kwargs"]=value;
+            expectInvalid(body, "chat_template_kwargs");
+        }
+    }
+    EXPECT_EQ(provider->completionCalls, 0);
+    EXPECT_EQ(provider->streamCalls, 0);
+}
+
+TEST_F(LlamaThinkingControlHttpTest, RejectsNonBooleanMemberBeforeDispatchAndSse)
+{
+    for(const nlohmann::json &value:std::vector<nlohmann::json>{
+        nullptr, 0, 1, 1.5, "false", nlohmann::json::array(), nlohmann::json::object()})
+    {
+        for(bool streaming:{false, true})
+        {
+            SCOPED_TRACE("enable_thinking="+value.dump()+" stream="+std::to_string(streaming));
+            nlohmann::json body=request(streaming);
+            body["chat_template_kwargs"]={{"enable_thinking", value}};
+            expectInvalid(body, "chat_template_kwargs.enable_thinking");
+        }
+    }
+    EXPECT_EQ(provider->completionCalls, 0);
+    EXPECT_EQ(provider->streamCalls, 0);
+}
+
+TEST_F(LlamaThinkingControlHttpTest, RejectsExplicitOverridesForUnsupportedProvider)
+{
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(5);
+    for(const nlohmann::json &kwargs:std::vector<nlohmann::json>{
+        nullptr, nlohmann::json::object(), {{"unrelated_keyword", true}}})
+    {
+        for(bool streaming:{false, true})
+        {
+            SCOPED_TRACE("omitted override kwargs="+kwargs.dump()+" stream="+std::to_string(streaming));
+            nlohmann::json body=request(streaming);
+            if(!kwargs.is_null())
+                body["chat_template_kwargs"]=kwargs;
+            const httplib::Result response=client.Post("/v1/chat/completions", body.dump(), "application/json");
+            ASSERT_TRUE(response)<<response.error();
+            EXPECT_EQ(response->status, 200)<<response->body;
+        }
+    }
+    EXPECT_EQ(provider->completionCalls, 3);
+    EXPECT_EQ(provider->streamCalls, 3);
+    provider->completionCalls=0;
+    provider->streamCalls=0;
+    for(bool enabled:{false, true})
+    {
+        for(bool streaming:{false, true})
+        {
+            SCOPED_TRACE("enable_thinking="+std::to_string(enabled)+" stream="+std::to_string(streaming));
+            nlohmann::json body=request(streaming);
+            body["chat_template_kwargs"]={{"enable_thinking", enabled}};
+            expectInvalid(body, "chat_template_kwargs.enable_thinking");
+        }
+    }
+    EXPECT_EQ(provider->completionCalls, 0);
+    EXPECT_EQ(provider->streamCalls, 0);
+}
+
 class LlamaWarmIntegrationTest : public LlamaProviderTest {
 protected:
     void TearDown() override
