@@ -132,7 +132,7 @@ void EngineDemand::invalidateLocked()
 
 void EngineDemand::profileLocked(const std::string &profile)
 {
-    if(profile.empty())
+    if(m_profile!=profile||profile.empty())
         invalidateLocked();
     m_profile=profile;
 }
