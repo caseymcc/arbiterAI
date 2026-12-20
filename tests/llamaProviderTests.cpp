@@ -6966,6 +6966,80 @@ protected:
     }
 };
 
+// Step-1 acceptance regression: enable with the boundary-capture implementation.
+TEST_F(LlamaRuntimeSessionCacheTest, DISABLED_NonterminalSystemPrefixSurvivesHybridSourceOverwrite)
+{
+    if(!useModel("MTP_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing";
+    RuntimeOptions options;
+    options.nParallel=1;
+    options.nGpuLayers=0;
+    options.nThreads=4;
+    options.nThreadsBatch=4;
+    options.nBatch=256;
+    options.nUbatch=64;
+    options.noKvOffload=true;
+    options.flashAttn=false;
+    options.ctxCheckpoints=0;
+    options.specTypes=std::vector<std::string>{"none"};
+    options.chatTemplate="{% for message in messages %}"
+        "{{ '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}"
+        "{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}";
+    ModelRuntime &runtime=ModelRuntime::instance();
+    runtime.setSessionCacheRamCap(CacheCap);
+    ASSERT_EQ(ArbiterAI::instance().loadModel(NOTHINK_MODEL_NAME, "test", 1024, &options), ErrorCode::Success);
+    const auto engine=runtime.getSlotEngine(NOTHINK_MODEL_NAME);
+    ASSERT_NE(engine, nullptr);
+    ASSERT_TRUE(llama_model_is_hybrid(engine->model()));
+    ASSERT_FALSE(engine->checkpointing());
+    CompletionRequest a=request(NOTHINK_MODEL_NAME);
+    a.max_tokens=0;
+    a.cache_prompt=true;
+    a.messages={{"system", "Remember red orange yellow green blue violet. Follow the stable project guidelines."},
+        {"user", "Name the first colour."}};
+    CompletionRequest b=a, replacement=a;
+    b.messages.back().content="Reverse the colours and name the last one.";
+    replacement.messages={{"system", "An unrelated calculator session."}, {"user", "Add two and three."}};
+    Llama provider;
+    std::vector<int32_t> full;
+    std::string rendered;
+    const auto info=ModelManager::instance().getModelInfo(NOTHINK_MODEL_NAME);
+    ASSERT_TRUE(info.has_value());
+    ASSERT_EQ(provider.tokenizePrompt(engine->model(), b, *info, std::nullopt, full, rendered), ErrorCode::Success);
+    const std::string system="<|im_start|>system\n"+a.messages.front().content+"<|im_end|>\n";
+    std::string pieces;
+    int endpoint=0;
+    for(size_t i=0; i<full.size(); ++i)
+    {
+        char piece[256];
+        const int count=llama_token_to_piece(llama_model_get_vocab(engine->model()), full[i],
+            piece, sizeof(piece), 0, true);
+        ASSERT_GE(count, 0);
+        pieces.append(piece, count);
+        if(pieces==system)
+            endpoint=static_cast<int>(i)+1;
+    }
+    ASSERT_GT(endpoint, 0);
+    ASSERT_LT(endpoint, static_cast<int>(full.size()));
+    std::vector<int32_t> replacementTokens;
+    ASSERT_EQ(provider.tokenizePrompt(engine->model(), replacement, *info, std::nullopt,
+        replacementTokens, rendered), ErrorCode::Success);
+    CompletionResponse reply;
+    ASSERT_EQ(ArbiterAI::instance().completion(a, reply), ErrorCode::Success);
+    ASSERT_EQ(ArbiterAI::instance().completion(replacement, reply), ErrorCode::Success);
+    const auto overwritten=engine->kvRecord(0);
+    ASSERT_EQ(overwritten, replacementTokens);
+    ASSERT_NE(overwritten, full);
+    const size_t hits=runtime.getSessionCacheSnapshot().hits;
+    ASSERT_EQ(ArbiterAI::instance().completion(b, reply), ErrorCode::Success);
+    EXPECT_EQ(reply.usage.prompt_tokens, static_cast<int>(full.size()));
+    const auto history=TelemetryCollector::instance().getHistory(std::chrono::minutes(5));
+    ASSERT_FALSE(history.empty());
+    EXPECT_EQ(history.back().cachedPromptTokens, endpoint)
+        <<"a completed hybrid session cannot supply this earlier recurrent state";
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().hits, hits+1);
+}
+
 TEST_F(LlamaRuntimeSessionCacheTest, LiveCapReachesAnAlreadyLoadedEngine)
 {
     if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))

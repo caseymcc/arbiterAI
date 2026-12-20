@@ -1,3 +1,5 @@
+#include "arbiterAI/chatFormat.h"
+
 #include <gtest/gtest.h>
 #include <llama.h>
 
@@ -126,6 +128,80 @@ protected:
         ASSERT_EQ(llama_memory_seq_pos_max(llama_get_memory(m_context.get()), seq), -1);
     }
 
+    void proveExactMessageBoundary()
+    {
+        std::string error;
+        std::unique_ptr<ChatFormat> format=ChatFormat::create(m_model.get(), "", error);
+        ASSERT_NE(format, nullptr)<<error;
+        ChatInputs inputs;
+        inputs.messages={{"system", "Remember red orange yellow green blue violet. Follow the guidelines."},
+            {"user", "Name the first colour."}};
+        const std::unique_ptr<ChatSession> original=format->start(inputs, error);
+        ASSERT_NE(original, nullptr)<<error;
+        inputs.messages.back().content="Reverse the colours and name the last one.";
+        const std::unique_ptr<ChatSession> changed=format->start(inputs, error);
+        ASSERT_NE(changed, nullptr)<<error;
+
+        // These two fixture templates were audited: this system/user input is
+        // emitted in order. This does not infer support for arbitrary jinja.
+        const std::string system="<|im_start|>system\n"+inputs.messages.front().content+"<|im_end|>\n";
+        ASSERT_EQ(original->prompt(), system+"<|im_start|>user\nName the first colour.<|im_end|>\n"
+            +original->generationPrompt());
+        ASSERT_EQ(changed->prompt(), system+"<|im_start|>user\n"+inputs.messages.back().content
+            +"<|im_end|>\n"+changed->generationPrompt());
+        const std::vector<llama_token> a=tokenize(original->prompt());
+        const std::vector<llama_token> b=tokenize(changed->prompt());
+        // Find an exact byte endpoint in the actual whole-prompt tokens.
+        // No independently tokenized/truncated message supplies the token count.
+        std::string pieces;
+        size_t boundary=0;
+        const llama_vocab *vocab=llama_model_get_vocab(m_model.get());
+        for(size_t i=0; i<a.size(); ++i)
+        {
+            std::vector<char> piece(256);
+            int count=llama_token_to_piece(vocab, a[i], piece.data(), piece.size(), 0, true);
+            if(count<0)
+            {
+                piece.resize(-count);
+                count=llama_token_to_piece(vocab, a[i], piece.data(), piece.size(), 0, true);
+            }
+            ASSERT_GE(count, 0);
+            pieces.append(piece.data(), count);
+            if(pieces==system)
+                boundary=i+1;
+        }
+        ASSERT_EQ(pieces, original->prompt());
+        ASSERT_GT(boundary, 0u);
+        ASSERT_LT(boundary, std::min(a.size(), b.size()));
+        ASSERT_TRUE(std::equal(a.begin(), a.begin()+boundary, b.begin()));
+        const int n=static_cast<int>(boundary);
+        const int end=static_cast<int>(a.size());
+        llama_memory_t memory=llama_get_memory(m_context.get());
+        ASSERT_NO_FATAL_FAILURE(decode(0, a, 0, n));
+        const std::vector<uint8_t> boundaryState=save(0, LLAMA_STATE_SEQ_FLAGS_NONE);
+        ASSERT_NO_FATAL_FAILURE(decode(0, a, n, end));
+
+        const std::vector<llama_token> neighbor=tokenize("An independent neighbor remembers the moon.");
+        ASSERT_NO_FATAL_FAILURE(decode(1, neighbor, 0, static_cast<int>(neighbor.size())));
+        const std::vector<uint8_t> neighborState=save(1, LLAMA_STATE_SEQ_FLAGS_NONE);
+        ASSERT_NO_FATAL_FAILURE(clear(0));
+        const std::vector<llama_token> replacement=tokenize("Unrelated replacement about bread and yeast.");
+        ASSERT_NO_FATAL_FAILURE(decode(0, replacement, 0, static_cast<int>(replacement.size())));
+        const std::vector<uint8_t> replacementState=save(0, LLAMA_STATE_SEQ_FLAGS_NONE);
+
+        ASSERT_NO_FATAL_FAILURE(restore(2, boundaryState, LLAMA_STATE_SEQ_FLAGS_NONE));
+        ASSERT_EQ(llama_memory_seq_pos_max(memory, 2), n-1);
+        ASSERT_NO_FATAL_FAILURE(decode(2, b, n, static_cast<int>(b.size())));
+        const std::vector<float> restoredLogits=logits();
+        ASSERT_NO_FATAL_FAILURE(decode(3, b, 0, n));
+        ASSERT_NO_FATAL_FAILURE(decode(3, b, n, static_cast<int>(b.size())));
+        ASSERT_NO_FATAL_FAILURE(expectLogits(restoredLogits, "exact_boundary"));
+        EXPECT_EQ(save(1, LLAMA_STATE_SEQ_FLAGS_NONE), neighborState);
+        EXPECT_EQ(save(0, LLAMA_STATE_SEQ_FLAGS_NONE), replacementState);
+        RecordProperty("boundary_tokens", n);
+        RecordProperty("boundary_host_bytes", std::to_string(boundaryState.size()));
+    }
+
     void proveTransfer(bool hybrid)
     {
         const std::string prefix="User: Review this list and remember the order.\n"
@@ -230,6 +306,22 @@ TEST_F(LlamaSequenceStateTest, HybridTransfersFullStateAndRollbackToAnotherSeque
     if(!m_context)
         return;
     proveTransfer(true);
+}
+
+TEST_F(LlamaSequenceStateTest, AttentionExactSystemBoundaryTransfersAfterSourceOverwrite)
+{
+    load("NOTHINK_MODEL_PATH", false);
+    if(!m_context)
+        return;
+    proveExactMessageBoundary();
+}
+
+TEST_F(LlamaSequenceStateTest, HybridExactSystemBoundaryTransfersAfterSourceOverwrite)
+{
+    load("MTP_MODEL_PATH", true);
+    if(!m_context)
+        return;
+    proveExactMessageBoundary();
 }
 
 } // namespace arbiterAI
