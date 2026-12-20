@@ -1476,3 +1476,195 @@ focused/affected/full results, fixtures/environment, source copies and the
 final source diff. The archived diff omits only this self-referential archive
 paragraph. `/mm/task/step5` is the local retained artifact directory; the
 attachment is the portable copy for another host.
+
+## Step 6 — isolation, observable reuse and deterministic cold controls
+
+This run starts from clean `f71c675f156e5cb89dd34607f0aafb1ba5bffbac`;
+`origin/main` is `df5f025260ba369f6434a3a17f69623b61fdb3ba`. The installed
+llama receipt remains `12977#1` with ABI
+`de7abb951633b212c81daa7723e965ecc2677edcdf8c5a2dfd6825d995266357`.
+Environment remains Linux 6.19.14, x86_64, Ubuntu GCC 13.3.0, Debug and the
+Vulkan AMD Radeon 8060S. All builds and test executions take
+`mm run --lock gpu --`; shared-host lock waits are not bypassed.
+
+Searched and retrieved `qwen-gguf-reasoning-test` again through `mm ref
+search/get`. `/mm/task/step6/env.sh` sets exactly:
+
+```bash
+export THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf
+export NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf
+```
+
+Three proposed integration tests in the saved patch extend
+`LlamaParallelSlotsTest` in the existing `arbiterai_tests` target. They are
+not committed while their required falsification is incomplete. The first
+holds a running library `SlotJob` at its
+third sampled token, checks that a scheduler request is actually in the
+engine queue, cancels it, and compares the occupied slot and warm idle
+slot's records before and after queued completion. A second gate keeps the
+running request at the same boundary during those comparisons. This uses
+condition variables with bounded waits, not sleeps or the scheduler's
+potentially earlier `WaitingAccelerator` stage as proof of queue admission.
+The only additional test access reads the private queue under its mutex.
+
+The neighbour test submits two real library jobs on the same engine, while
+another slot keeps an idle record. Both cancellation and context-full
+completion read the affected record from `onFinish`, assert the neighbour
+is still live, then check the neighbour's complete independent record.
+It checks the sampled-but-undecoded last token is absent, exactly one
+affected completion occurs, error detail is unchanged, the idle record
+survives, and a matching retry reuses the affected slot. The test waits
+only for the normal eventual idle status snapshot before comparing idle
+status counts with records; it makes no change to #1068.
+
+The scheduler retry test cancels at deterministic real backend boundaries,
+with 32-cell batches and 16-cell microbatches. Its existing backend seam
+returns success and counts actual attempted prompt contributions from
+successful calls; it does not simulate an error or substitute model
+positions for record-cell counts. Cancellation is requested through
+`InferenceScheduler::cancel`. Both retry and cold controls submit the same
+1,041-cell prompt with temperature 0, reasoning budget 0, `ignore_eos`,
+and a 16-token limit. Only `cache_prompt` changes. It compares complete raw
+output and completion counts, and compares the cold synchronous library
+provider's parsed text too. Existing reuse logs, scheduler completion
+logs, `InferenceJob::cachedPromptTokens` and inference-history telemetry
+must agree. Cold job and telemetry report zero cached cells; interrupted
+jobs have exactly one cancelled telemetry entry.
+
+Integration audit: `InferenceScheduler::handOff` installs the cancellation
+check and hands the existing `LlamaGeneration` to the same engine used by
+the synchronous provider. Its actual finalizer is named `completeHanded`
+in this revision; it copies `generation.cachedCells` into job statistics
+and both success/cancellation telemetry. Server disconnect paths already
+call `InferenceScheduler::cancel` (`routes.cpp:2029,2085,2269` at this
+revision). No endpoint or production-code changes are needed for this
+step. The test-only queue reader adds no public cache API.
+
+Initial focused execution passed all three tests. One initial test-build
+error referenced a nonexistent per-request `reasoning_budget` member;
+the fixture now uses existing `RuntimeOptions::reasoningBudget`. This
+compile error is development history, never falsification evidence.
+The tightened baseline (two slots for occupied/warm-idle queue isolation,
+plus cold telemetry assertions) also passed **3/0/0**, 6.567 s.
+
+### Measured reuse and output controls
+
+These observations are from `focused-baseline.log/.xml`, not a benchmark or
+an unexecuted test:
+
+| Cancellation | Retained record cells | Retry prompt cells | Cached | Actual retry prompt contributions | Cold prompt contributions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prefill | 96 | 1,041 | 96 | 945 | 1,041 |
+| Generation | 1,045 | 1,041 | 1,040 | 1 | 1,041 |
+
+The generation record contains 1,041 prompt cells and four committed
+generated tokens; the fifth sampled token is pending and absent. The
+repeat request rolls back those generated cells and decodes the final
+prompt cell for fresh logits. Both scheduler retries produce the same
+16-token raw text as their cold scheduler controls:
+`The lighthouse keeper watches the sea, and the lighthouse keeper watches the sea`.
+The corresponding cold synchronous library responses match the parsed
+text too. Assertions check successful and cancelled telemetry entries,
+positive cached counts on retries versus zero in cold job/telemetry
+controls, actual prompt-contribution counts, and existing reuse/completion
+logs. No timing threshold is used.
+
+### Falsification state at the lock interruption
+
+**m1 — observed single-test assertion failure; containing suite unexecuted**
+
+```text
+test: LlamaParallelSlotsTest.QueuedCancellationPreservesOccupiedAndIdleRecords
+break: src/arbiterAI/slotEngine.cpp:265
+old: if((*it)->shouldAbort&&(*it)->shouldAbort())
+new: if((*it)->shouldAbort&&(*it)->shouldAbort()&&false)
+command: source /mm/task/step6/env.sh
+         mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=LlamaParallelSlotsTest.QueuedCancellationPreservesOccupiedAndIdleRecords
+failed with: queued->promptTokens expected 0, actual 24; warm idle record expected 32 copies of token14990, actual empty (both the comparison immediately after queued completion and the final idle-record assertion).
+single: 0 passed/1 failed/0 skipped, 0.850 s. Setup, gate admission and actual queue-admission assertions pass.
+also failed: NOT MEASURED. The containing LlamaParallelSlotsTest.* command never acquired its GPU lease and never executed. Do not treat this as "none".
+```
+
+The mutation builds successfully. `m1.patch`, build/single logs and single
+XML preserve the replay. Source was restored byte-for-byte, including all
+five entries of `m1-restored.sha256`. This proposed test remains outside the
+commit until its containing-suite collateral has been measured.
+
+The other two proposed tests have only their green baseline execution.
+Their falsification is **pending**, with no claimed exemption:
+
+```text
+test: LlamaParallelSlotsTest.CancelledSchedulerRetriesMatchColdOutputAndReportAvoidedPrefill
+baseline: passed in focused-baseline (3/0/0 total)
+planned break, NOT EXECUTED: src/arbiterAI/inferenceScheduler.cpp:679
+    job->cachedPromptTokens=generation.cachedCells; -> job->cachedPromptTokens=0;
+planned single command, NOT EXECUTED:
+    mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=LlamaParallelSlotsTest.CancelledSchedulerRetriesMatchColdOutputAndReportAvoidedPrefill
+failed with: no observation yet
+also failed: not measured
+disposition: saved in the uncommitted test patch; do not keep before falsification
+
+test: LlamaParallelSlotsTest.CancellationAndContextFullRetainRecordsWhileANeighbourCompletes
+baseline: passed in focused-baseline (3/0/0 total)
+planned break, NOT EXECUTED: src/arbiterAI/slotEngine.cpp:1186
+    omit only ||result==ErrorCode::GenerationError from the retain predicate
+planned single command, NOT EXECUTED:
+    mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=LlamaParallelSlotsTest.CancellationAndContextFullRetainRecordsWhileANeighbourCompletes
+failed with: no observation yet
+also failed: not measured
+disposition: saved in the uncommitted test patch; do not keep before falsification
+```
+
+Both planned commands source `env.sh` first and require the same containing
+suite afterward. `remaining-mutations.py` prepares those exact compiling
+mutations, checks that the intended assertion actually fails in single/
+suite XML, and restores source bytes in `finally`; it has not been run.
+
+### Hardware wait and continuation
+
+The m1 build waited 173 seconds for the GPU and then passed. The single
+test subsequently ran and failed as intended. Its containing-suite request
+then waited from **01:53:54 to 02:02:17 UTC** (about 503 seconds) without
+acquiring the GPU. On repeated status snapshots, task1102 review run33741
+held command lease `ba5befa0fdbc` from 01:53:36, while a request from that
+same run waited from 01:56:09 with reason `gpu: held by your own run`.
+Whether those are nested or independent processes is unknown here.
+`lock_status` reports `worker: {}`, so version/release are unavailable.
+The possible self-wait was filed as **master-mind issue #1118** with
+portable evidence reference `r33733-task-step6-lock-wait-status.json`.
+No other run's lease was revoked and no GPU lock was bypassed.
+
+After the bounded wait, this agent explicitly sent SIGTERM to its own
+pending `mm run` process (pid886, sender pid969). The resulting
+`m1-suite.err` identifies that cancellation. Exit143 is a cancelled lock
+wait, **not a test execution or test failure**. The suite produced no XML.
+
+The implementation work is saved in
+`$MM_TASK_DIR/step6/integration-tests-in-progress.patch` with exact copies
+of the two modified test files. All test-file changes were then removed
+from the worktree by restoring their exact HEAD bytes; all production
+source mutations were also restored. Only this evidence document is
+committed in this interrupted run. **Step 6 remains open.** No final
+affected/full validation or restored rebuild is claimed for this run.
+The current ignored test executable is the m1 mutation-built binary;
+**rebuild before using it**.
+
+Continuation: retrieve the fixture again, apply the saved integration-test
+patch, finish m1's build/containing-suite run and restore it, then perform
+the two pending single/containing-suite falsifications. Consider tightening
+the neighbour callback to assert positive sampled progress at affected
+completion, as well as its current not-finished assertion and final full
+record comparison. Any further test changes require their own observed
+falsification and refreshed good-source hashes. Finish with a restored
+`./build.sh`, focused real-model integration tests, affected suites and the
+full binary, inspect both diffs, then commit tests and tick step6. Public
+contract documentation and stage completion still belong to step7.
+
+Portable continuation evidence: attachment **4195**,
+`step6-pending-evidence.tar.gz`, SHA-256
+`c5880df4393264e1a5ae3586e2acd48c7a7217d648c0aa4fda3cff088c3d20e3`.
+It includes the saved integration-test patch and exact test-file copies,
+green baseline/build logs and XML, m1's compiling patch/build/single
+failure, the cancelled suite-wait log, source-restoration hashes, pending
+mutation runner, environment, lock snapshot and this document's diff.
+The archived diff omits only this self-referential archive paragraph.
