@@ -2556,6 +2556,40 @@ TEST_F(LlamaReasoningBudgetTest, ZeroTurnsThinkingOffOnTheSchedulerPath)
     EXPECT_LT(job->completionTokens.load(), 40);
 }
 
+TEST_F(LlamaReasoningBudgetTest, UnsupportedFormatsRejectBeforeLoadAndMultimodalPreparation)
+{
+    for(const std::string &mode:{"harmony", "think_tags"})
+    {
+        SCOPED_TRACE(mode);
+        ModelInfo model;
+        model.model="owned-unsupported-"+mode;
+        model.provider="llama";
+        model.apiFormat=mode;
+        ModelManager::instance().addModel(model);
+        for(bool enabled:{false, true})
+        {
+            CompletionRequest question=request(model.model);
+            question.enable_thinking=enabled;
+            Llama provider;
+            CompletionResponse response;
+            EXPECT_EQ(provider.completion(question, model, response), ErrorCode::InvalidRequest);
+            EXPECT_NE(provider.lastErrorDetail().find("enable_thinking"), std::string::npos);
+            EXPECT_EQ(provider.streamingCompletion(question, [](const std::string &) {}), ErrorCode::InvalidRequest);
+            EXPECT_NE(provider.lastErrorDetail().find("enable_thinking"), std::string::npos);
+            EXPECT_EQ(provider.streamingCompletion(question, [](const std::string &) {}, []() {}), ErrorCode::InvalidRequest);
+            EXPECT_NE(provider.lastErrorDetail().find("enable_thinking"), std::string::npos);
+            EXPECT_EQ(InferenceScheduler::instance().submit(question, true)->result, ErrorCode::InvalidRequest);
+            EXPECT_FALSE(ModelRuntime::instance().getModelState(model.model).has_value());
+            MultimodalPrompt multimodal;
+            std::string formatted;
+            EXPECT_EQ(provider.tokenizeMultimodalPrompt(nullptr, nullptr, question, model, 0,
+                multimodal, formatted), ErrorCode::InvalidRequest);
+            EXPECT_NE(provider.lastErrorDetail().find("enable_thinking"), std::string::npos)
+                <<provider.lastErrorDetail();
+        }
+    }
+}
+
 TEST_F(LlamaReasoningBudgetTest, CapClosesTheBlockThenAnswers)
 {
     if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))

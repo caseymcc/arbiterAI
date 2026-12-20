@@ -233,6 +233,11 @@ std::shared_ptr<InferenceJob> InferenceScheduler::submit(const CompletionRequest
     }
 
     const std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(request.model);
+    if(modelInfo&&!validCompletionThinking(request, modelInfo->provider, modelInfo->apiFormat, &job->errorDetail))
+    {
+        finishJob(job, ErrorCode::InvalidRequest);
+        return job;
+    }
     if(!validCompletionOutputLimit(request, modelInfo?modelInfo->provider:""))
     {
         job->errorDetail="max_tokens must be nonnegative; zero is supported only by local llama.cpp models";
@@ -476,7 +481,8 @@ bool InferenceScheduler::tokenize(const std::shared_ptr<InferenceJob> &job)
 
     // Tokenize — this only reads llama_model/vocab (thread-safe, no context needed)
     Llama llamaProvider;
-    job->reasoningBudget=runtime.getActiveOptions(job->request.model).reasoningBudget;
+    job->reasoningBudget=completionReasoningBudget(job->request,
+        runtime.getActiveOptions(job->request.model).reasoningBudget);
     ErrorCode tokenizeResult=ErrorCode::Success;
     if(hasImageContent(job->request.messages))
     {

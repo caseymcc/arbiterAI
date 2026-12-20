@@ -102,7 +102,7 @@ struct InferenceJob {
     /// The prompt's text and image chunks when the request carries images.
     MultimodalPrompt multimodal;
 
-    /// reasoning_budget read when the job was tokenized; kept for its whole run.
+    /// Model default plus request override, resolved before tokenization and kept for the whole run.
     std::optional<int> reasoningBudget;
 
     /// The rendered prompt's parser of the reply; null with api_format harmony.

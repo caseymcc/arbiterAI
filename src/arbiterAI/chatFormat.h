@@ -187,6 +187,9 @@ public:
     /// ChatML fallback.
     bool explicitTemplate() const;
 
+    /// Positive evidence that both the template switch and budget sampler work.
+    bool supportsThinkingControl(const ChatInputs &inputs, std::string &error) const;
+
     /// The template's source text.
     std::string source() const;
 

@@ -199,7 +199,8 @@ std::vector<CompletionResponse> BaseProvider::batchCompletion(const std::vector<
             {
                 CompletionResponse resp{};
                 auto modelInfo=ModelManager::instance().getModelInfo(req.model);
-                if(modelInfo && validCompletionOutputLimit(req, modelInfo->provider))
+                if(modelInfo && validCompletionThinking(req, modelInfo->provider, modelInfo->apiFormat)
+                    && validCompletionOutputLimit(req, modelInfo->provider))
                 {
                     if(this->completion(req, *modelInfo, resp)==ErrorCode::Success)
                         resp.cost=(resp.usage.prompt_tokens*modelInfo->pricing.prompt_token_cost)+(resp.usage.completion_tokens*modelInfo->pricing.completion_token_cost);

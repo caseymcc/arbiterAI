@@ -94,7 +94,7 @@ ErrorCode OpenRouter_LLM::parseResponse(const cpr::Response &rawResponse, Comple
 
 ErrorCode OpenRouter_LLM::completion(const CompletionRequest &request, const ModelInfo &model, CompletionResponse &response)
 {
-    if(!validCompletionOutputLimit(request, m_provider))
+    if(!validCompletionThinking(request, m_provider)||!validCompletionOutputLimit(request, m_provider))
         return ErrorCode::InvalidRequest;
     std::string apiKey;
     if(getApiKey(request.model, request.api_key, apiKey)!=ErrorCode::Success)
@@ -125,7 +125,7 @@ OpenRouter_LLM::OpenRouter_LLM()
 
 ErrorCode OpenRouter_LLM::streamingCompletion(const CompletionRequest &request, std::function<void(const std::string &)> callback)
 {
-    if(!validCompletionOutputLimit(request, m_provider))
+    if(!validCompletionThinking(request, m_provider)||!validCompletionOutputLimit(request, m_provider))
         return ErrorCode::InvalidRequest;
     std::string apiKey;
     if(getApiKey(request.model, request.api_key, apiKey)!=ErrorCode::Success)

@@ -79,6 +79,27 @@ std::unique_ptr<ChatSession> startSession(const ChatFormat &format, const ChatIn
     return session;
 }
 
+TEST(ChatFormatThinkingControl, RequiresPositiveTemplateAndSamplerEvidence)
+{
+    std::string error;
+    ChatInputs inputs=askWith("What is 17 * 23?");
+    std::unique_ptr<ChatFormat> qwen=qwen3Format();
+    ASSERT_NE(qwen, nullptr);
+    EXPECT_TRUE(qwen->supportsThinkingControl(inputs, error))<<error;
+
+    for(const std::string &source:{
+        std::string("{% for message in messages %}{{ message['content'] }}{% endfor %}"),
+        std::string("{% for message in messages %}{{ message['content'] }}{% endfor %}{% if enable_thinking %}reason{% endif %}")})
+    {
+        SCOPED_TRACE(source);
+        std::unique_ptr<ChatFormat> unknown=ChatFormat::fromTemplate(source, error);
+        ASSERT_NE(unknown, nullptr)<<error;
+        error.clear();
+        EXPECT_FALSE(unknown->supportsThinkingControl(inputs, error));
+        EXPECT_NE(error.find("enable_thinking"), std::string::npos)<<error;
+    }
+}
+
 /// The deltas of a stream, joined back together.
 struct Streamed {
     std::string content;

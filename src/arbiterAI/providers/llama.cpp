@@ -283,6 +283,8 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     const ModelInfo &model,
     CompletionResponse &response)
 {
+    if(!validateThinkingMode(request, model))
+        return ErrorCode::InvalidRequest;
     if(!validCompletionOutputLimit(request, "llama"))
         return ErrorCode::InvalidRequest;
     if(!validateImageParts(request.messages))
@@ -375,6 +377,9 @@ ErrorCode Llama::completion(const CompletionRequest &request,
 ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     std::function<void(const std::string &)> callback)
 {
+    const std::optional<ModelInfo> configured=ModelManager::instance().getModelInfo(request.model);
+    if(configured&&!validateThinkingMode(request, *configured))
+        return ErrorCode::InvalidRequest;
     if(!validCompletionOutputLimit(request, "llama"))
         return ErrorCode::InvalidRequest;
     if(!validateImageParts(request.messages))
@@ -775,7 +780,8 @@ ErrorCode Llama::runInference(SlotEngine &engine,
     std::function<void(const ChatDelta &)> deltaCallback,
     const std::function<void()> &waitCallback, std::chrono::milliseconds startTimeout)
 {
-    std::optional<int> reasoningBudget=ModelRuntime::instance().getActiveOptions(request.model).reasoningBudget;
+    const std::optional<int> reasoningBudget=completionReasoningBudget(request,
+        ModelRuntime::instance().getActiveOptions(request.model).reasoningBudget);
 
     std::string prompt;
     std::vector<llama_token> tokensList;
@@ -861,9 +867,20 @@ void stripControlTokens(const std::string &modelName, std::vector<Message> &mess
 
 } // namespace
 
+bool Llama::validateThinkingMode(const CompletionRequest &request, const ModelInfo &modelInfo)
+{
+    std::string error;
+    if(validCompletionThinking(request, modelInfo.provider, modelInfo.apiFormat, &error))
+        return true;
+    setLastErrorDetail(error);
+    return false;
+}
+
 ErrorCode Llama::renderPrompt(const CompletionRequest &originalRequest, const ModelInfo &modelInfo,
     std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session)
 {
+    if(!validateThinkingMode(originalRequest, modelInfo))
+        return ErrorCode::InvalidRequest;
     // the prompt is tokenized with special-token parsing: message text must
     // not carry the model's control tokens
     CompletionRequest request=originalRequest;
@@ -900,6 +917,11 @@ ErrorCode Llama::renderPrompt(const CompletionRequest &originalRequest, const Mo
         inputs.enableThinking=reasoningBudget.value_or(-1)!=0;
 
         std::string error;
+        if(request.enable_thinking.has_value()&&!format->supportsThinkingControl(inputs, error))
+        {
+            setLastErrorDetail(error);
+            return ErrorCode::InvalidRequest;
+        }
         std::shared_ptr<ChatSession> started=format->start(inputs, error);
         if(started&&!inputs.enableThinking&&started->generationPromptOpensReasoning())
         {
@@ -1040,6 +1062,8 @@ ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmd
     MultimodalPrompt &prompt, std::string &formattedPrompt,
     std::shared_ptr<ChatSession> *session)
 {
+    if(!validateThinkingMode(request, modelInfo))
+        return ErrorCode::InvalidRequest;
     if(!validateImageParts(request.messages))
         return ErrorCode::InvalidRequest;
 
@@ -1200,6 +1224,13 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     std::function<bool()> shouldAbort, const MultimodalPrompt *multimodal,
     std::shared_ptr<LlamaGeneration> &generation)
 {
+    if(!validateThinkingMode(request, modelInfo))
+        return ErrorCode::InvalidRequest;
+    if(request.enable_thinking.has_value()&&(!session||session->thinkingStartTag().empty()||!session->supportsThinking()))
+    {
+        setLastErrorDetail("chat_template_kwargs.enable_thinking requires a reasoning template session for sampling");
+        return ErrorCode::InvalidRequest;
+    }
     if(!validCompletionOutputLimit(request, "llama"))
     {
         setLastErrorDetail("max_tokens must be nonnegative");
@@ -1350,6 +1381,9 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     std::function<void(const std::string &)> callback,
     std::function<void()> waitCallback)
 {
+    const std::optional<ModelInfo> configured=ModelManager::instance().getModelInfo(request.model);
+    if(configured&&!validateThinkingMode(request, *configured))
+        return ErrorCode::InvalidRequest;
     if(!validCompletionOutputLimit(request, "llama"))
         return ErrorCode::InvalidRequest;
     if(!validateImageParts(request.messages))
@@ -1384,7 +1418,8 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     MultimodalPrompt multimodal;
     std::string formattedPrompt;
     std::shared_ptr<ChatSession> session;
-    std::optional<int> reasoningBudget=runtime.getActiveOptions(request.model).reasoningBudget;
+    const std::optional<int> reasoningBudget=completionReasoningBudget(request,
+        runtime.getActiveOptions(request.model).reasoningBudget);
     Llama call;
     ErrorCode tokenizeResult=hasImageContent(request.messages)
         ?call.tokenizeMultimodalPrompt(engine->model(), runtime.getMtmdContext(request.model), request, *modelInfo,

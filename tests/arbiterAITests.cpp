@@ -28,6 +28,88 @@ protected:
     }
 };
 
+TEST(CompletionThinking, BudgetPrecedence)
+{
+    CompletionRequest request;
+    for(const std::optional<int> configured:{std::optional<int>(), std::optional<int>(-1),
+        std::optional<int>(0), std::optional<int>(32)})
+    {
+        SCOPED_TRACE(configured.value_or(-99));
+        request.enable_thinking.reset();
+        EXPECT_EQ(completionReasoningBudget(request, configured), configured);
+        request.enable_thinking=false;
+        EXPECT_EQ(completionReasoningBudget(request, configured), std::optional<int>(0));
+        request.enable_thinking=true;
+        EXPECT_EQ(completionReasoningBudget(request, configured),
+            configured==0?std::optional<int>():configured);
+    }
+}
+
+TEST_F(ArbiterAITest, ThinkingRejectsUnsupportedDispatchBeforeCache)
+{
+    const std::filesystem::path cacheDir=test::configTestRoot()/"thinking-dispatch";
+    ArbiterAI ai(true, cacheDir, std::chrono::hours(1));
+    ai.initialized=true;
+    ModelInfo model;
+    model.model="owned-cloud";
+    model.provider="openai";
+    ModelManager::instance().addModel(model);
+    std::unique_ptr<test::CompletionTestProvider> owned=std::make_unique<test::CompletionTestProvider>();
+    test::CompletionTestProvider *provider=owned.get();
+    ai.providers["openai"]=std::move(owned);
+    CacheManager cache(cacheDir, std::chrono::hours(1));
+    for(bool enabled:{false, true})
+    {
+        CompletionRequest request;
+        request.model=model.model;
+        request.messages={{"user", "answer"}};
+        request.enable_thinking=enabled;
+        CompletionResponse stale{};
+        stale.model="stale";
+        cache.put(request, stale);
+        CompletionResponse response;
+        EXPECT_EQ(ai.completion(request, response), ErrorCode::InvalidRequest);
+        EXPECT_NE(response.model, stale.model);
+        EXPECT_EQ(ai.streamingCompletion(request, [](const std::string &) {}), ErrorCode::InvalidRequest);
+        EXPECT_EQ(ai.streamingCompletion(request, [](const std::string &) {}, []() {}), ErrorCode::InvalidRequest);
+        EXPECT_TRUE(ai.batchCompletion({request}).front().model.empty());
+    }
+    EXPECT_EQ(provider->completionCalls, 0);
+    EXPECT_EQ(provider->streamCalls, 0);
+}
+
+TEST_F(ArbiterAITest, DirectProvidersRejectThinkingBeforeAuthentication)
+{
+    std::vector<std::unique_ptr<BaseProvider>> providers;
+    providers.push_back(std::make_unique<OpenAI>());
+    providers.push_back(std::make_unique<Anthropic>());
+    providers.push_back(std::make_unique<Deepseek>());
+    providers.push_back(std::make_unique<OpenRouter_LLM>());
+#ifdef ARBITERAI_ENABLE_ONNX_GENAI
+    providers.push_back(std::make_unique<OnnxGenai>());
+#endif
+    providers.push_back(std::make_unique<Mock>());
+    for(const std::unique_ptr<BaseProvider> &provider:providers)
+    {
+        SCOPED_TRACE(provider->getProviderName());
+        ModelInfo model;
+        model.model="owned-thinking-"+provider->getProviderName();
+        model.provider=provider->getProviderName();
+        ModelManager::instance().addModel(model);
+        for(bool enabled:{false, true})
+        {
+            CompletionRequest request;
+            request.model=model.model;
+            request.messages={{"user", "answer"}};
+            request.enable_thinking=enabled;
+            CompletionResponse response;
+            EXPECT_EQ(provider->completion(request, model, response), ErrorCode::InvalidRequest);
+            EXPECT_EQ(provider->streamingCompletion(request, [](const std::string &) {}), ErrorCode::InvalidRequest);
+            EXPECT_TRUE(provider->batchCompletion({request}).front().model.empty());
+        }
+    }
+}
+
 TEST_F(ArbiterAITest, InvalidOutputLimitsRejectBeforeCacheAndProviderDispatch)
 {
     const std::filesystem::path cacheDir=test::configTestRoot()/"output-limits";

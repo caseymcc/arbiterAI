@@ -126,7 +126,7 @@ ErrorCode OpenAI::completion(const CompletionRequest &request,
     const ModelInfo &model,
     CompletionResponse &response)
 {
-    if(!validCompletionOutputLimit(request, m_provider))
+    if(!validCompletionThinking(request, m_provider)||!validCompletionOutputLimit(request, m_provider))
         return ErrorCode::InvalidRequest;
     std::string apiKey;
     auto result=getApiKey(request.model, request.api_key, apiKey);
@@ -515,7 +515,7 @@ ErrorCode OpenAI::parseResponse(const cpr::Response &rawResponse,
 ErrorCode OpenAI::streamingCompletion(const CompletionRequest &request,
     std::function<void(const std::string &)> callback)
 {
-    if(!validCompletionOutputLimit(request, m_provider))
+    if(!validCompletionThinking(request, m_provider)||!validCompletionOutputLimit(request, m_provider))
         return ErrorCode::InvalidRequest;
     std::string apiKey;
     auto result=getApiKey(request.model, request.api_key, apiKey);

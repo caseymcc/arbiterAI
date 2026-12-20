@@ -399,6 +399,28 @@ bool ChatFormat::explicitTemplate() const
     return common_chat_templates_was_explicit(m_templates.get());
 }
 
+bool ChatFormat::supportsThinkingControl(const ChatInputs &inputs, std::string &error) const
+{
+    if(!explicitTemplate()||!common_chat_templates_support_enable_thinking(m_templates.get()))
+    {
+        error="chat_template_kwargs.enable_thinking is unsupported: the loaded template has no verified thinking switch";
+        return false;
+    }
+    ChatInputs thinking=inputs;
+    thinking.enableThinking=true;
+    std::unique_ptr<ChatSession> session=start(thinking, error);
+    if(!session)
+        return false;
+    if(session->thinkingStartTag().empty()||session->thinkingEndTags().empty()
+        ||std::any_of(session->thinkingEndTags().begin(), session->thinkingEndTags().end(),
+            [](const std::string &tag) { return tag.empty(); }))
+    {
+        error="chat_template_kwargs.enable_thinking is unsupported: the loaded template has no usable reasoning sampler tags";
+        return false;
+    }
+    return true;
+}
+
 std::string ChatFormat::source() const
 {
     return common_chat_templates_source(m_templates.get());

@@ -179,6 +179,33 @@ TEST(ChatClientThinkingTest, PreservesOverrideInCompletionAndStreamingRequests)
     EXPECT_EQ(provider->streamCalls, 3);
 }
 
+TEST(ChatClientThinkingTest, RejectsUnsupportedProviderAndFormatBeforeDispatch)
+{
+    for(const std::string &mode:{"openai", "harmony", "think_tags"})
+    {
+        SCOPED_TRACE(mode);
+        ChatConfig config;
+        config.model="owned-thinking";
+        ModelInfo model;
+        model.model=config.model;
+        model.provider=mode=="openai"?"openai":"llama";
+        model.apiFormat=mode=="openai"?"":mode;
+        std::shared_ptr<test::CompletionTestProvider> provider=std::make_shared<test::CompletionTestProvider>();
+        ChatClient client(config, provider, model);
+        for(bool enabled:{false, true})
+        {
+            CompletionRequest request;
+            request.messages={{"user", "answer"}};
+            request.enable_thinking=enabled;
+            CompletionResponse response;
+            EXPECT_EQ(client.completion(request, response), ErrorCode::InvalidRequest);
+            EXPECT_EQ(client.streamingCompletion(request, [](const std::string &, bool) {}), ErrorCode::InvalidRequest);
+        }
+        EXPECT_EQ(provider->completionCalls, 0);
+        EXPECT_EQ(provider->streamCalls, 0);
+    }
+}
+
 TEST(ChatClientWarmTest, ZeroOverridePreservesHistoryAndBypassesSessionCache)
 {
     ChatConfig config;

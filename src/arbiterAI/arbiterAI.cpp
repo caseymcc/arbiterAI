@@ -269,6 +269,8 @@ ErrorCode ArbiterAI::completion(const CompletionRequest &request, CompletionResp
     }
 
     std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(request.model);
+    if(modelInfo&&!validCompletionThinking(request, modelInfo->provider, modelInfo->apiFormat))
+        return ErrorCode::InvalidRequest;
     if(!validCompletionOutputLimit(request, modelInfo?modelInfo->provider:""))
         return ErrorCode::InvalidRequest;
     std::string imageError;
@@ -350,6 +352,8 @@ ErrorCode ArbiterAI::streamingCompletion(const CompletionRequest &request,
     }
 
     std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(request.model);
+    if(modelInfo&&!validCompletionThinking(request, modelInfo->provider, modelInfo->apiFormat))
+        return ErrorCode::InvalidRequest;
     if(!validCompletionOutputLimit(request, modelInfo?modelInfo->provider:""))
         return ErrorCode::InvalidRequest;
     if(!modelInfo)
@@ -394,6 +398,8 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
     {
         originalIndices[i]=i;
         std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(requests[i].model);
+        if(modelInfo&&!validCompletionThinking(requests[i], modelInfo->provider, modelInfo->apiFormat))
+            continue;
         if(!validCompletionOutputLimit(requests[i], modelInfo?modelInfo->provider:""))
             continue;
         std::string imageError;

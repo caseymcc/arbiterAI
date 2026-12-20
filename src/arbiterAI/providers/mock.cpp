@@ -20,7 +20,7 @@ ErrorCode Mock::completion(const CompletionRequest &request,
     const ModelInfo &model,
     CompletionResponse &response)
 {
-    if(!validCompletionOutputLimit(request, m_provider))
+    if(!validCompletionThinking(request, m_provider)||!validCompletionOutputLimit(request, m_provider))
         return ErrorCode::InvalidRequest;
     // Extract all message content to search for echo tags
     std::string allContent;
@@ -52,7 +52,7 @@ ErrorCode Mock::completion(const CompletionRequest &request,
 ErrorCode Mock::streamingCompletion(const CompletionRequest &request,
     std::function<void(const std::string &)> callback)
 {
-    if(!validCompletionOutputLimit(request, m_provider))
+    if(!validCompletionThinking(request, m_provider)||!validCompletionOutputLimit(request, m_provider))
         return ErrorCode::InvalidRequest;
     // Extract all message content to search for echo tags
     std::string allContent;

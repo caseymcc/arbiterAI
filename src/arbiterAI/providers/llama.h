@@ -202,6 +202,7 @@ public:
 
 private:
     bool validateImageParts(const std::vector<Message> &messages);
+    bool validateThinkingMode(const CompletionRequest &request, const ModelInfo &modelInfo);
     void setLastErrorDetail(std::string detail);
 
     /// Render the request's prompt: the chat template's (starting \p session),

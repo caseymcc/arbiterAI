@@ -690,6 +690,33 @@ inline bool validCompletionOutputLimit(const CompletionRequest &request, const s
         || (request.max_tokens.value()==0 && provider=="llama");
 }
 
+/// Resolve a request override without changing the loaded model's options.
+inline std::optional<int> completionReasoningBudget(const CompletionRequest &request, std::optional<int> configured)
+{
+    if(request.enable_thinking.has_value())
+    {
+        if(!*request.enable_thinking)
+            return 0;
+        if(configured==0)
+            return std::nullopt;
+    }
+    return configured;
+}
+
+/// Cheap support boundary, usable before cache lookup, loading or dispatch.
+inline bool validCompletionThinking(const CompletionRequest &request, const std::string &provider,
+    const std::string &apiFormat="", std::string *error=nullptr)
+{
+    if(!request.enable_thinking.has_value())
+        return true;
+    if(provider=="llama"&&apiFormat.empty())
+        return true;
+    if(error)
+        *error="chat_template_kwargs.enable_thinking requires local llama.cpp template inference; provider '"+
+            provider+"' with api_format '"+apiFormat+"' is unsupported";
+    return false;
+}
+
 /// Writes the speculative fields of \p r that are set, under llama-server's
 /// names ("speculative.n_max", "speculative.n_min").
 inline void speculativeFieldsToJson(nlohmann::json &j, const CompletionRequest &r)
