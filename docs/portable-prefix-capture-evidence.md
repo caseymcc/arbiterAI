@@ -221,3 +221,49 @@ suite command: mm run --lock gpu -- env NOTHINK_MODEL_PATH=/refs/qwen-gguf-reaso
 suite result: 9 tests, 1 failed, 0 skipped
 also failed: none
 ```
+
+## Restored verification and recovery
+
+The interrupted implementation run was recovered in commit `cb6b720`. Its
+restored affected matrix completed before interruption:
+
+```sh
+mm run --lock gpu -- env \
+  NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf \
+  MTP_MODEL_PATH=/refs/qwen35-0.8b-vision-test/Qwen3.5-0.8B-Q8_0.gguf \
+  ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='SessionCacheTest.*:SessionCacheWorkspaceTest.*:SlotSessionStateTest.*:SlotSessionBoundaryTest.*:LlamaSequenceStateTest.*:ChatFormatCheckpointTest.*:LlamaPortableMappingTest.*-SlotSessionStateTest.FailedTargetDraftAndAnchorRestoreClearOnlyIdleDestination' \
+  --gtest_output=xml:/mm/task/step4/final-matrix.xml
+```
+
+Result: **46 passed, zero failures, zero skips**. The inherited crashing test
+named above was explicitly excluded, with unchanged-baseline reproduction
+reported to #1124. All nine new capture tests ran in this matrix.
+
+The recovery run inspected the implementation, all nine isolated falsification
+records, their owning-suite XML, restoration checks and final matrix XML. The
+production `slotEngine.cpp` SHA-256 is
+`27e5baf011d975324b479a497695e63f1abd502a23e3374384e02c353d3ad170`,
+matching every saved mutation restoration and the final original. All five
+source/test files also match the exact copies restored after the unchanged
+baseline crash comparison. No mutation is retained.
+
+The recovery run fetched both model references again and rebuilt the recovered
+commit with `mm run --lock gpu -- ./build.sh`; it passed. The interrupted
+ordinary-gate attempt produced no final XML and is not counted as a completed
+run.
+
+The recovery gate runs the normal binary without model environment variables:
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_output=xml:/mm/task/step4/resume-ordinary.xml
+```
+
+Its model-dependent skips are separate from the fixture-enabled matrix above.
+The disabled step-1 provider acceptance test stays disabled until the ordered
+restore/selection work is delivered; it is not claimed as passing coverage.
+Result: **950 passed, 254 optional/model-fixture skips, zero failures**, plus
+that one disabled acceptance test. The binary exited successfully. The final
+recovery build and gate use the restored implementation; no further source or
+test edits followed them.
