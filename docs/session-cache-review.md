@@ -14,6 +14,11 @@ The operational contract and examples are in
 
 ## Approved-feature rebase verification
 
+The subsequent priority-scheduling rebase and its integration regression are
+recorded in [Priority rebase evidence](session-cache-priority-rebase.md).
+The earlier resident-retention integration is recorded in
+[Retention rebase evidence](session-cache-retention-rebase.md).
+
 After approval of `1d855d1`, the merge requested a rebase onto `origin/main`
 `df5f025`, which adds zero-token prompt warming and HTTP cached-token usage
 accounting. The only conflict was adjacent includes in `src/server/routes.cpp`;

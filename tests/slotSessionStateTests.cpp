@@ -1172,6 +1172,59 @@ protected:
         EXPECT_EQ(cold, 0);
         EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
     }
+
+    void queuedPriorityRestoresHostSession()
+    {
+        load("NOTHINK_MODEL_PATH", "none", 1, true);
+        if(!m_engine)
+            return;
+        const auto a=prompt();
+        auto b=a, follow=a;
+        b.front()=b.back();
+        follow.push_back(a.back());
+        ASSERT_EQ(runPrompt(a), 0);
+        ASSERT_EQ(runPrompt(b), 0);
+        ASSERT_GT(m_cache.snapshot().entries, 0u);
+
+        std::vector<int> started;
+        std::promise<ErrorCode> urgentDone, backgroundDone;
+        auto urgent=std::make_shared<SlotJob>();
+        urgent->promptTokens=&follow;
+        urgent->cachePrompt=true;
+        urgent->maxTokens=0;
+        urgent->priority=-10;
+        urgent->onStart=[&]() { started.push_back(-10); };
+        urgent->onFinish=[&](ErrorCode result) { urgentDone.set_value(result); };
+        auto background=std::make_shared<SlotJob>();
+        background->promptTokens=&b;
+        background->cachePrompt=true;
+        background->maxTokens=0;
+        background->priority=10;
+        background->onStart=[&]() { started.push_back(10); };
+        background->onFinish=[&](ErrorCode result) { backgroundDone.set_value(result); };
+        const auto hits=m_cache.snapshot().hits;
+        {
+            // Both arrivals must be visible before the next admission decision.
+            std::lock_guard<std::timed_mutex> lock(m_inference);
+            ASSERT_EQ(m_engine->submit(background), ErrorCode::Success);
+            ASSERT_EQ(m_engine->submit(urgent), ErrorCode::Success);
+        }
+        auto urgentResult=urgentDone.get_future(), backgroundResult=backgroundDone.get_future();
+        const bool urgentReady=urgentResult.wait_for(std::chrono::seconds(30))==std::future_status::ready;
+        const bool backgroundReady=backgroundResult.wait_for(std::chrono::seconds(30))==std::future_status::ready;
+        if(!urgentReady||!backgroundReady)
+            m_engine->stop();
+        ASSERT_TRUE(urgentReady);
+        ASSERT_TRUE(backgroundReady);
+        EXPECT_EQ(urgentResult.get(), ErrorCode::Success);
+        EXPECT_EQ(backgroundResult.get(), ErrorCode::Success);
+        EXPECT_EQ(started, (std::vector<int>{-10, 10}));
+        EXPECT_EQ(urgent->cachedCells, static_cast<int>(a.size()));
+        EXPECT_EQ(background->cachedCells, static_cast<int>(b.size())-1);
+        EXPECT_EQ(m_cache.snapshot().hits, hits+2);
+        EXPECT_EQ(m_cache.snapshot().restoreFailures, 0u);
+        EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
+    }
 };
 
 TEST_F(SlotSessionStateTest, AttentionRestoresCompletedStateToAnotherSequence)
@@ -1277,6 +1330,12 @@ class SlotSessionRollbackTest : public SlotSessionStateTest {};
 class SlotSessionRecoveryTest : public SlotSessionStateTest {};
 class SlotSessionPublicationTest : public SlotSessionStateTest {};
 class SlotSessionAdapterTest : public SlotSessionStateTest {};
+class SlotSessionPriorityTest : public SlotSessionStateTest {};
+
+TEST_F(SlotSessionPriorityTest, PriorityAdmissionRestoresDisplacedSessions)
+{
+    queuedPriorityRestoresHostSession();
+}
 
 TEST_F(SlotSessionParallelTest, FiveConversationsRestoreAcrossSequencesWhileThreeNeighborsGenerate)
 {
