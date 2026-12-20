@@ -1,12 +1,4 @@
-# Portable prefix diagnostics: falsification evidence
-
-**Step 7 remains open.** Implementation and all five test falsifications are
-complete. The initial locked build and baseline passed, but the final restored
-build and green gates have not run. After more than seven minutes queued for
-GPU behind other work, the build request was deliberately withdrawn under the
-mastermind bounded-wait procedure. The task is requeued for the GPU, not marked
-complete. The existing test executable still contains the final source-log
-mutation; **build restored source before running any positive gate**.
+# Portable prefix diagnostics: verification
 
 Task #1106, step 7 only. The implementation and counter/timing scope are in
 [portable-prefix-diagnostics.md](portable-prefix-diagnostics.md). No latency or
@@ -17,7 +9,7 @@ Executed on 2026-12-20 in the project container on localworker-native, AMD Ryzen
 AI MAX+ 395 / Radeon 8060S. Both references were fetched again in this run with
 `mm ref get qwen-gguf-reasoning-test` and `mm ref get qwen35-0.8b-vision-test`.
 Every build and model job has its own `gpu` lease. Model-free focused suites
-run directly; the pending ordinary gate will also hold the lease. No quiet benchmark
+run directly; the ordinary full binary also holds the lease. No quiet benchmark
 was run. Commands use `./build.sh` and `./build/linux_x64_debug/arbiterai_tests`
 directly inside the container.
 
@@ -29,7 +21,7 @@ Qwen3.5-0.8B Q8_0. The library/HTTP case uses the hybrid, one slot/context1024,
 128 MiB allowance and the audited Simple ChatML template. The runtime loader
 retains its default swa_full=true (the direct fixture sets false). It requests zero
 generated tokens to isolate accounting; it is not sampled-output evidence.
-The pending affected boundary suite also selects complete separate-draft,
+The affected boundary suite additionally executes complete separate-draft,
 MTP and n-gram state capture with its established settings. Draft backends
 retain their existing Vulkan defaults; these are not all CPU-only operations.
 Positive elapsed-time assertions check instrumentation, without a performance
@@ -42,7 +34,7 @@ with their owning suites, under narrow reversible production mutations.
 There are no non-falsifiable exceptions. The cancellation fixtures synchronize
 with the worker after cancellation so confirmation cannot race the assertions.
 The first baseline preceded that synchronization-only addition; all mutations
-use the synchronized test; pending gates will too. No assertion was weakened.
+and final runs use the synchronized test. No assertion was weakened.
 
 ```text
 test: LlamaRuntimeSessionCacheTest.PortableBoundaryUsageAndDiagnosticsReachLibraryAndHttp
@@ -192,52 +184,49 @@ suite result: {'tests': '2', 'failures': '2', 'disabled': '0', 'errors': '0', 't
 also failed: SlotSessionDiagnosticsTest.AttentionCountsCopiesBoundaryStopsDedupAndCancelledAdmission
 ```
 
-All six mutations are restored byte-for-byte. The current production files
-match their saved pre-mutation SHA-256 values; the evidence archive contains
-`verification.json`, originals, recipes and narrow replay patches. No mutation
-is committed.
+All six mutations were restored byte-for-byte from saved originals. The
+evidence contains the originals, narrow `.mutation.patch` files, replay recipes
+and SHA-256 restoration checks. No mutation is committed.
 
-## Baseline and pending restored gates
+## Restored verification
 
-Initial `mm run --lock gpu -- ./build.sh` passed. The baseline model-free
-cache/workspace/server suites passed 17/17. The new attention and hybrid engine
-diagnostic cases passed 2/2, and the hybrid marked-guidelines library/HTTP case
-passed 1/1, all without skips. The baseline preceded the synchronization-only
-cancellation barrier; every mutation run uses the final synchronized test.
+The initial locked build passed. Baseline cache/workspace/server suites passed
+17/17, the new engine diagnostics passed 2/2, and the hybrid library/HTTP case
+passed 1/1 without skips. The earlier queued restored-build request was withdrawn
+before execution; its cancellation records remain in the archive. This run
+retrieved both references again and completed a fresh restored build and gates.
 
-The final build request never executed (`restored-build.out` was empty). It was
-intentionally cancelled while queued; the driver then exited with its expected
-error for the withdrawn command. This is neither a build failure nor a green
-build result. `restored-build-cancellation.json` records the signal and reason.
-The final affected model suite, HTTP usage suite and ordinary gate remain
-pending. Do not tick step 7 until these pass on restored source.
+After restoring the last mutation, the locked build passed. Staged and unstaged
+diffs were inspected before committing. The existing CI selectors already
+collect these tests, so no build/CI wiring was added.
 
-Next run: fetch both references again, rebuild, then run the archive scripts:
-
-```bash
-mm ref get qwen-gguf-reasoning-test
-mm ref get qwen35-0.8b-vision-test
-mm run --lock gpu -- ./build.sh
-python3 /mm/task/step7/final.py
+```text
+command: mm run --lock gpu -- ./build.sh
+result: exit 0
 ```
 
-`final.py` runs the existing test binary with the affected cache, boundary,
-selection, recovery and runtime suites under a GPU lease, the model-free HTTP
-usage suite, and the ordinary full binary under a GPU lease without model
-fixture variables. It does not select the inherited private-start fixtures
-#1124 or legacy neighbor oracle #1135 for model-enabled execution. Its model
-suites must have zero skips. Those exclusions are explicit, not a claim that
-a complete model-enabled whole binary passed. All five complete-state capture
-configurations are selected by the affected boundary suite.
+```text
+command: mm run --lock gpu -- env NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf MTP_MODEL_PATH=/refs/qwen35-0.8b-vision-test/Qwen3.5-0.8B-Q8_0.gguf ./build/linux_x64_debug/arbiterai_tests '--gtest_filter=SessionCacheTest.*:SessionCacheWorkspaceTest.*:ServerSessionCacheTest.*:SlotSessionDiagnosticsTest.*:SlotSessionBoundaryTest.*:SlotSessionSelectionTest.*:SlotSessionRecoveryTest.*:LlamaRuntimeSessionCacheTest.*' --gtest_output=xml:/mm/task/step7/final-affected.xml
+result: 39 passed, 0 skipped, 0 failed (39 tests)
+```
 
-After the green gates, run `make-evidence.py` to replace this pending-status
-document with final commands/results, inspect staged/unstaged diffs, commit the
-verification update and tick step 7. No new test/CI wiring is needed: the new
-class matches the existing `SlotSession*Test.*` CI selector. Steps 8–10 have
-not started; whole-task matrix completion, quiet benchmarks and final public
-docs/review remain open.
+```text
+command: ./build/linux_x64_debug/arbiterai_tests '--gtest_filter=LocalChatCompletionUsageTest.*' --gtest_output=xml:/mm/task/step7/final-usage.xml
+result: 6 passed, 0 skipped, 0 failed (6 tests)
+```
 
-Unrelated queue-state evidence was added to orchestrator issue #1118. One
-earlier same-run waiter observation resolved normally after 183 seconds; no
-permanent deadlock was established and no other run was interrupted. Worker
-version/release were unavailable (`worker: {}`).
+```text
+command: mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests '--gtest_filter=*' --gtest_output=xml:/mm/task/step7/ordinary.xml
+result: 951 passed, 272 skipped, 0 failed (1223 tests)
+```
+
+The model-enabled affected suite has zero skips. It does not select the two
+inherited private-start fixtures tracked by #1124 or the legacy neighbor oracle
+#1135. Neither is changed or claimed as integration evidence. The ordinary gate
+has no model fixture variables; optional-model skips are not model evidence.
+The full task matrix, positive n-gram proposals and benchmark work remain later
+steps. Raw stdout/stderr, XML, exact argv and replay scripts are attached to the
+task in `portable-prefix-step7-evidence.tar.gz`. To reproduce inside this
+container, retrieve both named references and run the commands above. The
+archive scripts assume `/mm/task/step7`; create that directory when replaying
+outside the orchestrator.
