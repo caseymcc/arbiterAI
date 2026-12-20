@@ -1,8 +1,9 @@
 # Overview responsive dashboard evidence
 
 Task #1127 is split into baseline, dependency update, layout, and final validation.
-The local responsive layout is implemented through step 3. Final validation and
-completion remain in step 4; the original baseline record is preserved below.
+The original baseline and step-3 records are preserved below. See
+[final validation](overview-responsive-final-validation.md) for exact breakpoint
+edges, the scroll-offset correction, final checks and additional falsification.
 
 ## Step 3: local responsive layout
 
@@ -41,8 +42,8 @@ margins, including the last card's right margin. For these margins:
 Two statistics cards need `2*360 + 2*12 = 744` units. All three need
 `2*360 + 360 + 3*12 = 1116` units. A full-width card is `C-12` wide; the inline
 chart is `C-744-12` wide, and therefore exactly 360 at C=1116. The 360 chart
-minimum remains the initial implementation default; exact-minimum visual review
-and breakpoint-edge tests are part of step 4.
+minimum was the initial implementation default; step 4 confirms its readability
+at the exact minimum and tests both breakpoint edges.
 
 Statistics cards request fixed vertical heights of 138, preserving the former
 150-unit statistics row including bottom margin. The chart card is 210 high,
@@ -57,7 +58,7 @@ logical scroll offsets when content changes.
 At the representative harness widths, the observed content width is canvas width
 minus 74. This is an observation of the current UI insets/gutter, not an
 implementation breakpoint. It implies representative canvas breakpoints 818 and
-1190; step 4 must exercise 817/818/819 and 1189/1190/1191 and record their actual
+1190; step 4 exercises 817/818/819 and 1189/1190/1191 and records their actual
 viewport/control geometry.
 
 Observed initial geometry with the final step-3 code:

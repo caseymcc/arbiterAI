@@ -69,6 +69,77 @@ class OverviewTest: public DashboardTest
 protected:
     OverviewPanel &overview() { return m_app->overview(); }
 
+    void expectCardGeometry()
+    {
+        gweni::controls::Base *performance=cardWithHeading(m_headless->canvas(), "PERFORMANCE");
+        gweni::controls::Base *memory=cardWithHeading(m_headless->canvas(), "SYSTEM MEMORY");
+        gweni::controls::Base *speed=cardWithHeading(m_headless->canvas(), "PROCESSING SPEED OVER TIME");
+        ASSERT_NE(performance, nullptr);
+        ASSERT_NE(memory, nullptr);
+        ASSERT_NE(speed, nullptr);
+        const int width=overview().scroll()->getViewport().w;
+        gweni::controls::Base *top=performance->getParent();
+        EXPECT_EQ(top->getWidth(), width);
+        EXPECT_EQ(memory->getParent(), top);
+        EXPECT_EQ(speed->getParent(), top);
+        const bool stacked=width<744;
+        const bool wrapped=width<1116;
+        EXPECT_EQ(performance->getX(), 0);
+        EXPECT_EQ(performance->getY(), 0);
+        EXPECT_EQ(performance->getWidth(), stacked?width-12:360);
+        EXPECT_EQ(memory->getX(), stacked?0:372);
+        EXPECT_EQ(memory->getY(), stacked?150:0);
+        EXPECT_EQ(memory->getWidth(), stacked?width-12:360);
+        EXPECT_EQ(speed->getX(), wrapped?0:744);
+        EXPECT_EQ(speed->getY(), stacked?300:(wrapped?150:0));
+        EXPECT_EQ(speed->getWidth(), width-(wrapped?12:756));
+        EXPECT_EQ(speed->getHeight(), 210);
+        EXPECT_EQ(top->getHeight(), stacked?522:(wrapped?372:222));
+        EXPECT_GE(overview().chart()->getWidth(), 280);
+        EXPECT_GE(overview().chart()->getHeight(), 100);
+
+        int bottom=top->getY()+top->getHeight();
+        for(const char *heading:{"GPUS", "LOADED MODELS", "PARALLEL SLOTS", "LORA ADAPTERS", "ACTIVE REQUESTS"})
+        {
+            SCOPED_TRACE(heading);
+            gweni::controls::Base *card=cardWithHeading(m_headless->canvas(), heading);
+            ASSERT_NE(card, nullptr);
+            EXPECT_EQ(card->getParent(), top->getParent());
+            EXPECT_EQ(card->getY(), bottom);
+            bottom=card->getY()+card->getHeight()+card->getMargin().bottom;
+        }
+        gweni::controls::Base *recent=overview().inferencesTable()->getParent()->getParent();
+        EXPECT_EQ(recent->getY(), bottom);
+        EXPECT_EQ(top->getParent()->getHeight(), bottom+recent->getHeight()+recent->getMargin().bottom);
+    }
+
+    std::vector<int> layoutSnapshot()
+    {
+        std::vector<int> result={overview().scroll()->getViewport().w,
+            overview().scroll()->getVerticalScrollOffset(), overview().scroll()->getMaxVerticalScrollOffset()};
+        for(const char *heading:{"PERFORMANCE", "SYSTEM MEMORY", "PROCESSING SPEED OVER TIME", "GPUS", "RECENT INFERENCES"})
+        {
+            gweni::controls::Base *card=cardWithHeading(m_headless->canvas(), heading);
+            const gweni::Rect &bounds=card->getBounds();
+            const gweni::Point pos=card->localPosToCanvas(gweni::Point());
+            result.insert(result.end(), {pos.x, pos.y, bounds.w, bounds.h});
+        }
+        return result;
+    }
+
+    void expectBottomReachable()
+    {
+        overview().scroll()->scrollToBottom();
+        frames(2);
+        EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), overview().scroll()->getMaxVerticalScrollOffset());
+        gweni::controls::Base *recent=overview().inferencesTable()->getParent();
+        const gweni::Point position=recent->localPosToCanvas(gweni::Point());
+        const gweni::Rect &viewport=overview().scroll()->getViewport();
+        const gweni::Point visible=overview().scroll()->localPosToCanvas(gweni::Point(viewport.x, viewport.y));
+        EXPECT_GE(position.y, visible.y);
+        EXPECT_LE(position.y+recent->getHeight(), visible.y+viewport.h);
+    }
+
     /// the toasts' texts, oldest first
     std::vector<std::string> toasts()
     {
@@ -126,7 +197,8 @@ TEST_P(OverviewViewportTest, ResizeKeepsTheExistingSceneAndUpdates)
     start();
     populateChart();
     gweni::controls::Chart *chart=overview().chart();
-    const double first=chart->getSeriesPoints(0).front().y;
+    const std::vector<gweni::controls::ChartPoint> prompt=chart->getSeriesPoints(0);
+    const std::vector<gweni::controls::ChartPoint> generation=chart->getSeriesPoints(1);
     const int initialViewport=overview().scroll()->getViewport().w;
     overview().scroll()->setVerticalScrollOffset(200);
     frames(2);
@@ -143,9 +215,19 @@ TEST_P(OverviewViewportTest, ResizeKeepsTheExistingSceneAndUpdates)
         EXPECT_EQ(overview().scroll()->getViewport().w-initialViewport, size.x-GetParam());
         EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), 200);
         EXPECT_EQ(overview().chart(), chart);
-        EXPECT_EQ(chart->getSeriesPoints(0).size(), 13u);
-        EXPECT_EQ(chart->getSeriesPoints(1).size(), 13u);
-        EXPECT_DOUBLE_EQ(chart->getSeriesPoints(0).front().y, first);
+        ASSERT_EQ(chart->getSeriesPoints(0).size(), 13u);
+        ASSERT_EQ(chart->getSeriesPoints(1).size(), 13u);
+        for(size_t i=0; i<prompt.size(); ++i)
+        {
+            EXPECT_DOUBLE_EQ(chart->getSeriesPoints(0)[i].x, prompt[i].x);
+            EXPECT_DOUBLE_EQ(chart->getSeriesPoints(0)[i].y, prompt[i].y);
+            EXPECT_DOUBLE_EQ(chart->getSeriesPoints(1)[i].x, generation[i].x);
+            EXPECT_DOUBLE_EQ(chart->getSeriesPoints(1)[i].y, generation[i].y);
+        }
+        expectCardGeometry();
+        const std::vector<int> settled=layoutSnapshot();
+        frames(8);
+        EXPECT_EQ(layoutSnapshot(), settled);
     }
     nlohmann::json stats=loadFixture("stats.json");
     stats["avg_prompt_tokens_per_second"]=901.0;
@@ -214,6 +296,101 @@ TEST_P(OverviewViewportTest, CardsReflowWithinTheOverviewViewport)
 
 INSTANTIATE_TEST_SUITE_P(Viewports, OverviewViewportTest, ::testing::Values(640, 900, 1280, 1920),
     ([](const ::testing::TestParamInfo<int> &info) { return "Width"+std::to_string(info.param); }));
+
+class OverviewBreakpointTest: public OverviewViewportTest {};
+
+TEST_P(OverviewBreakpointTest, InitialAndResizedEdgesHaveStableGeometry)
+{
+    start();
+    if(GetParam()==1190)
+    {
+        populateChart();
+        shot("overview-minimum-chart-1190");
+    }
+    EXPECT_EQ(overview().scroll()->getViewport().w, GetParam()-74);
+    RecordProperty("overviewViewportWidth", overview().scroll()->getViewport().w);
+    gweni::controls::Base *speed=overview().chart()->getParent();
+    RecordProperty("chartCardWidth", speed->getWidth());
+    RecordProperty("chartCardY", speed->getY());
+    RecordProperty("topSectionHeight", speed->getParent()->getHeight());
+    expectCardGeometry();
+    const std::vector<int> initial=layoutSnapshot();
+    frames(8);
+    EXPECT_EQ(layoutSnapshot(), initial);
+    for(int width:{1920, 640, GetParam(), 900, GetParam()})
+    {
+        resize({width, 800});
+        EXPECT_EQ(overview().scroll()->getViewport().w, width-74);
+        expectCardGeometry();
+        const std::vector<int> settled=layoutSnapshot();
+        frames(8);
+        EXPECT_EQ(layoutSnapshot(), settled);
+    }
+    expectBottomReachable();
+}
+
+INSTANTIATE_TEST_SUITE_P(Edges, OverviewBreakpointTest, ::testing::Values(817, 818, 819, 1189, 1190, 1191),
+    ([](const ::testing::TestParamInfo<int> &info) { return "Width"+std::to_string(info.param); }));
+
+TEST_F(OverviewTest, ResizingPreservesValidOffsetsAndClampsOnlyToTheNewRange)
+{
+    start();
+    resize({640, 800});
+    expectCardGeometry();
+    overview().scroll()->setVerticalScrollOffset(900);
+    frames(2);
+    ASSERT_EQ(overview().scroll()->getVerticalScrollOffset(), 900);
+    resize({900, 800});
+    expectCardGeometry();
+    EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), 848);
+    EXPECT_EQ(overview().scroll()->getMaxVerticalScrollOffset(), 848);
+    resize({1920, 800});
+    expectCardGeometry();
+    EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), 698);
+    resize({640, 800});
+    expectCardGeometry();
+    EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), 698);
+    resize({1920, 500});
+    overview().scroll()->setVerticalScrollOffset(900);
+    frames(2);
+    ASSERT_EQ(overview().scroll()->getVerticalScrollOffset(), 900);
+    resize({640, 800});
+    expectCardGeometry();
+    EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), 900);
+    overview().scroll()->setVerticalScrollOffset(200);
+    frames(2);
+    for(const gweni::Point &size:{gweni::Point(1920, 1000), gweni::Point(640, 600), gweni::Point(900, 800)})
+    {
+        resize(size);
+        expectCardGeometry();
+        EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), 200);
+        const std::vector<int> settled=layoutSnapshot();
+        frames(8);
+        EXPECT_EQ(layoutSnapshot(), settled);
+    }
+    expectBottomReachable();
+}
+
+TEST_F(OverviewTest, TallViewportReservesTheSameGutterWithoutOscillating)
+{
+    start();
+    for(int width:{817, 818, 819, 1189, 1190, 1191, 640, 1920})
+    {
+        resize({width, 2200});
+        expectCardGeometry();
+        EXPECT_EQ(overview().scroll()->getViewport().w, width-74);
+        EXPECT_EQ(overview().scroll()->getMaxVerticalScrollOffset(), 0);
+        EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), 0);
+        const std::vector<int> settled=layoutSnapshot();
+        frames(8);
+        EXPECT_EQ(layoutSnapshot(), settled);
+        resize({width, 800});
+        expectCardGeometry();
+        EXPECT_EQ(overview().scroll()->getViewport().w, width-74);
+        EXPECT_GT(overview().scroll()->getMaxVerticalScrollOffset(), 0);
+        expectBottomReachable();
+    }
+}
 
 TEST_F(OverviewTest, PerformanceAndMemoryCardsFromStatsHistoryAndSwaps)
 {

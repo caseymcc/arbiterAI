@@ -17,6 +17,28 @@ const int ChartMinimumWidth=360;
 const int TableHeight=170;
 const int LoraTableHeight=110;
 
+class OverviewScroll: public gweni::controls::ScrollControl
+{
+    GWENI_CONTROL_INLINE(OverviewScroll, gweni::controls::ScrollControl) {}
+
+protected:
+    void arrange(gweni::skin::Base *skin, gweni::Dim dim) override
+    {
+        const int offset=getVerticalScrollOffset();
+        const bool preserve=dim==gweni::Dim::Y && m_pendingEdge[1]==ScrollEdge::None
+            && m_verticalScrollBar->getScrolledAmount()==m_shownAmount[1];
+        ParentClass::arrange(skin, dim);
+        const int validOffset=std::clamp(offset, 0, getMaxVerticalScrollOffset());
+        if(preserve && getVerticalScrollOffset()!=validOffset)
+        {
+            // The first placement can clamp against the old width's height.
+            // Restore against the final range after width-dependent measurement.
+            setVerticalScrollOffset(validOffset);
+            ParentClass::arrange(skin, dim);
+        }
+    }
+};
+
 class OverviewCards: public gweni::controls::Base
 {
     GWENI_CONTROL_INLINE(OverviewCards, gweni::controls::Base) {}
@@ -207,7 +229,7 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
     m_page(page),
     m_vram(page, data, m_refresh)
 {
-    m_scroll=page->newChild<gweni::controls::ScrollControl>();
+    m_scroll=page->newChild<OverviewScroll>();
     m_scroll->setDock(gweni::DockPosition::Center);
     m_scroll->setScroll(false, true);
     m_scroll->setAutoHideBars(false);
