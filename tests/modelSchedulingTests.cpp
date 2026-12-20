@@ -5,11 +5,14 @@
 #include "arbiterAI/computeGate.h"
 #include "arbiterAI/modelScheduling.h"
 #include "arbiterAI/slotEngine.h"
+#include "arbiterAI/llamaSampler.h"
 #include "arbiterAI/providers/llama.h"
 #include "routes.h"
 
 #include <gtest/gtest.h>
+#include <gguf.h>
 #include <nlohmann/json.hpp>
+#include <algorithm>
 #include <future>
 #include <thread>
 
@@ -17,6 +20,31 @@ namespace arbiterAI
 {
 
 struct SchedulingTestAccess {
+    static void vocabulary(SlotEngine &engine, llama_model *model) { engine.m_model=model; }
+
+    static void handOff(AcceleratorQueue &queue, const std::shared_ptr<InferenceJob> &job)
+    {
+        InferenceScheduler &scheduler=InferenceScheduler::instance();
+        {
+            std::lock_guard<std::mutex> lock(scheduler.m_tokenizerMutex);
+            std::deque<std::shared_ptr<InferenceJob>> &jobs=scheduler.m_tokenizerQueue;
+            jobs.erase(std::find(jobs.begin(), jobs.end(), job));
+        }
+        job->stage=InferenceStage::WaitingAccelerator;
+        scheduler.handOff(queue, job);
+    }
+
+    static void completeHanded(AcceleratorQueue &queue)
+    {
+        std::vector<std::pair<uint64_t, ErrorCode>> ended;
+        {
+            std::lock_guard<std::mutex> lock(queue.mutex);
+            ended.swap(queue.ended);
+        }
+        for(const std::pair<uint64_t, ErrorCode> &end:ended)
+            InferenceScheduler::instance().completeHanded(queue, end.first, end.second);
+    }
+
     static void acceptWithoutWorkers()
     {
         InferenceScheduler &scheduler=InferenceScheduler::instance();
@@ -160,6 +188,40 @@ bool rendezvous(Predicate ready)
 struct StopScheduler {
     ~StopScheduler() { InferenceScheduler::instance().shutdown(); }
 };
+
+// A generated vocabulary only: real sampler/preparation, no weights or decode.
+std::unique_ptr<llama_model, decltype(&llama_model_free)> schedulingVocabulary()
+{
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(gguf_init_empty(), gguf_free);
+    gguf_set_val_str(metadata.get(), "general.architecture", "llama");
+    gguf_set_val_u32(metadata.get(), "llama.context_length", 128);
+    gguf_set_val_u32(metadata.get(), "llama.embedding_length", 32);
+    gguf_set_val_u32(metadata.get(), "llama.block_count", 1);
+    gguf_set_val_u32(metadata.get(), "llama.feed_forward_length", 64);
+    gguf_set_val_u32(metadata.get(), "llama.attention.head_count", 1);
+    gguf_set_val_f32(metadata.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_str(metadata.get(), "tokenizer.ggml.model", "llama");
+    const char *tokens[]={"<unk>", "<s>", "</s>", "a", "b", "\n", "▁"};
+    const float scores[]={0, 0, 0, 0, 0, 0, 0};
+    const int32_t types[]={2, 3, 3, 1, 1, 1, 1};
+    gguf_set_arr_str(metadata.get(), "tokenizer.ggml.tokens", tokens, 7);
+    gguf_set_arr_data(metadata.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores, 7);
+    gguf_set_arr_data(metadata.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types, 7);
+    gguf_set_val_u32(metadata.get(), "tokenizer.ggml.bos_token_id", 1);
+    gguf_set_val_u32(metadata.get(), "tokenizer.ggml.eos_token_id", 2);
+    const std::string path=test::configPath("scheduling-vocabulary.gguf");
+    if(!gguf_write_to_file(metadata.get(), path.c_str(), true))
+        return {nullptr, llama_model_free};
+    llama_model_params params=llama_model_default_params();
+    ggml_backend_dev_t devices[]={nullptr};
+    params.devices=devices;
+    params.vocab_only=true;
+    params.n_gpu_layers=0;
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+        llama_model_load_from_file(path.c_str(), params), llama_model_free);
+    std::filesystem::remove(path);
+    return model;
+}
 
 TEST(ModelSchedulingTest, MixedDemandTransfersCoherentlyAndModelsStayIndependent)
 {
@@ -470,6 +532,94 @@ TEST(ModelSchedulingLifecycleTest, BothSchedulerResponsePathsShareEngineOwnershi
         EXPECT_EQ(other->schedulingSnapshot().busySlots, 0u);
     }
     ModelManager::reset();
+}
+
+TEST(ModelSchedulingLifecycleTest, ProductionHandoffTransfersDemandForBothResponsePaths)
+{
+    ModelRuntime::reset();
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> vocabulary=schedulingVocabulary();
+    ASSERT_TRUE(vocabulary);
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson({
+        {"model", "production-handoff"}, {"provider", "llama"}, {"mode", "chat"}, {"ranking", 1},
+        {"context_window", 128}, {"max_tokens", 8},
+        {"variants", nlohmann::json::array({{{"quantization", "Q4_K_M"}, {"file_size_mb", 1}}})}
+    }, error))<<error;
+    std::timed_mutex gpu;
+    std::shared_ptr<SlotEngine> engine=SchedulingTestAccess::engine(1, gpu, "production-handoff");
+    SchedulingTestAccess::vocabulary(*engine, vocabulary.get());
+    SchedulingTestAccess::install("production-handoff", engine);
+    struct ResetRuntime {
+        ~ResetRuntime() { ModelRuntime::reset(); }
+    } resetRuntime;
+    SchedulingTestAccess::acceptWithoutWorkers();
+    StopScheduler cleanup;
+    AcceleratorQueue queue;
+    for(bool streaming:{false, true})
+    {
+        for(ErrorCode result:{ErrorCode::Success, ErrorCode::Cancelled})
+        {
+            SCOPED_TRACE(streaming);
+            SCOPED_TRACE(static_cast<int>(result));
+            CompletionRequest request;
+            request.model="production-handoff";
+            request.max_tokens=8;
+            request.cache_prompt=false;
+            std::shared_ptr<InferenceJob> job=InferenceScheduler::instance().submit(request, streaming);
+            job->tokens={3};
+            EXPECT_EQ(engine->schedulingSnapshot().waitingRequests, 1u);
+            SchedulingTestAccess::handOff(queue, job);
+            ASSERT_EQ(queue.handed.size(), 1u)<<job->errorDetail;
+            std::shared_ptr<LlamaGeneration> generation=queue.handed.front().generation;
+            EXPECT_EQ(generation->scheduling, job->scheduling);
+            EXPECT_EQ(generation->jobId, job->id);
+            EXPECT_EQ(engine->schedulingSnapshot().waitingRequests, 1u);
+            EXPECT_EQ(engine->schedulingSnapshot().busySlots, 0u);
+            EXPECT_EQ(job->stage.load(), InferenceStage::WaitingAccelerator);
+
+            std::shared_ptr<SlotJob> library=std::make_shared<SlotJob>();
+            library->promptTokens=&job->tokens;
+            EXPECT_EQ(engine->submit(library), ErrorCode::Success);
+            EXPECT_EQ(library->jobId, 0u);
+            EXPECT_EQ(engine->schedulingSnapshot().waitingRequests, 2u);
+            EXPECT_EQ(SchedulingTestAccess::dequeue(*engine), generation);
+            SchedulingTestAccess::occupy(*engine, generation);
+            generation->onStart();
+            EXPECT_EQ(job->stage.load(), InferenceStage::Inferring);
+            EXPECT_EQ(engine->schedulingSnapshot().waitingRequests, 1u);
+            EXPECT_EQ(engine->schedulingSnapshot().busySlots, 1u);
+            if(result==ErrorCode::Cancelled)
+            {
+                InferenceScheduler::instance().cancel(job->id);
+                EXPECT_TRUE(generation->shouldAbort());
+                EXPECT_EQ(engine->schedulingSnapshot().busySlots, 1u);
+            }
+            else
+                EXPECT_FALSE(generation->onToken(3));
+            SchedulingTestAccess::release(*engine, result);
+            EXPECT_FALSE(job->complete.load());
+            SchedulingTestAccess::completeHanded(queue);
+            EXPECT_TRUE(queue.handed.empty());
+            EXPECT_TRUE(job->complete.load());
+            EXPECT_EQ(job->result, result);
+            if(result==ErrorCode::Success)
+                EXPECT_EQ(job->reply.content, "a");
+            if(streaming)
+            {
+                EXPECT_TRUE(job->channel->isDone());
+                EXPECT_EQ(job->channel->getResult(), result);
+                ChatDelta delta;
+                std::string content;
+                while(job->channel->pop(delta))
+                    content+=delta.content;
+                EXPECT_EQ(content, result==ErrorCode::Success?"a":"");
+            }
+            EXPECT_EQ(engine->schedulingSnapshot().busySlots, 0u);
+            EXPECT_EQ(engine->schedulingSnapshot().waitingRequests, 1u);
+            EXPECT_TRUE(SchedulingTestAccess::withdraw(*engine, library.get()));
+            EXPECT_EQ(engine->schedulingSnapshot().waitingRequests, 0u);
+        }
+    }
 }
 
 TEST(ModelSchedulingLifecycleTest, RealWorkerKeepsPausedTransitDemandUntilCancelled)
@@ -1101,6 +1251,74 @@ TEST_F(ModelSchedulingEstimatorTest, ActualRequestProfilesRejectUnmodelledCostsA
     job.maxTokens=0;
     prompt.push_back(3);
     EXPECT_NE(SchedulingTestAccess::profile(*local, job), plain);
+}
+
+TEST_F(ModelSchedulingEstimatorTest, ProductionSamplerProfilesEnablePositiveServiceEstimate)
+{
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> vocabulary=schedulingVocabulary();
+    ASSERT_TRUE(vocabulary);
+    std::timed_mutex gpu;
+    std::unique_ptr<SlotEngine> local=SchedulingTestAccess::engine(1, gpu, "sampler-service", [this]()
+    {
+        return EngineDemand::Clock::time_point(std::chrono::milliseconds(timeMs));
+    });
+    SchedulingTestAccess::vocabulary(*local, vocabulary.get());
+    CompletionRequest request;
+    request.model="sampler-service";
+    request.max_tokens=8;
+    request.cache_prompt=false;
+    request.temperature=0.5;
+    ModelInfo info;
+    info.maxOutputTokens=8;
+    std::vector<int32_t> prompt{3};
+    std::string output;
+    Llama provider;
+    auto prepare=[&]()
+    {
+        std::shared_ptr<LlamaGeneration> generation;
+        EXPECT_EQ(provider.prepareGeneration(*local, request, info, prompt, std::nullopt, nullptr,
+            output, nullptr, nullptr, nullptr, generation), ErrorCode::Success)<<provider.lastErrorDetail();
+        return generation;
+    };
+    for(int i=0; i<3; ++i)
+    {
+        std::shared_ptr<LlamaGeneration> generation=prepare();
+        ASSERT_TRUE(generation);
+        ASSERT_TRUE(generation->sampler);
+        EXPECT_TRUE(generation->sampler->valid());
+        ASSERT_EQ(local->submit(generation), ErrorCode::Success);
+        timeMs+=1000; // Only the controlled 100ms slot-service interval is a sample.
+        EXPECT_EQ(SchedulingTestAccess::dequeue(*local), generation);
+        SchedulingTestAccess::occupy(*local, generation);
+        timeMs+=100;
+        SchedulingTestAccess::release(*local, ErrorCode::Success);
+    }
+    std::shared_ptr<LlamaGeneration> active=prepare();
+    ASSERT_TRUE(active);
+    ASSERT_EQ(local->submit(active), ErrorCode::Success);
+    EXPECT_EQ(SchedulingTestAccess::dequeue(*local), active);
+    SchedulingTestAccess::occupy(*local, active);
+    timeMs+=20;
+    EXPECT_EQ(local->schedulingSnapshot().estimatedWaitMs, 80u);
+    std::shared_ptr<LlamaGeneration> waiting=prepare();
+    ASSERT_TRUE(waiting);
+    ASSERT_EQ(local->submit(waiting), ErrorCode::Success);
+    EXPECT_EQ(local->schedulingSnapshot().estimatedWaitMs, 180u);
+    EXPECT_EQ(local->schedulingSnapshot().waitingRequests, 1u);
+    EXPECT_TRUE(SchedulingTestAccess::withdraw(*local, waiting.get()));
+
+    // The constructor's resolved sampling settings participate in comparability.
+    request.temperature=0.9;
+    std::shared_ptr<LlamaGeneration> changed=prepare();
+    ASSERT_TRUE(changed);
+    EXPECT_NE(SchedulingTestAccess::profile(*local, *active),
+        SchedulingTestAccess::profile(*local, *changed));
+    ASSERT_EQ(local->submit(changed), ErrorCode::Success);
+    EXPECT_FALSE(local->schedulingSnapshot().estimatedWaitMs.has_value());
+    EXPECT_TRUE(SchedulingTestAccess::withdraw(*local, changed.get()));
+    SchedulingTestAccess::release(*local, ErrorCode::Cancelled);
+    EXPECT_EQ(local->schedulingSnapshot().waitingRequests, 0u);
+    EXPECT_EQ(local->schedulingSnapshot().busySlots, 0u);
 }
 
 } // namespace arbiterAI
