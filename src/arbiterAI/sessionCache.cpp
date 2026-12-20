@@ -233,42 +233,42 @@ struct SessionCache::Impl {
     {
         Entry *best=nullptr;
         bestCells=0;
-    if(stats.capBytes>0&&scope&&scope->m_valid&&prompt&&promptTokens>1&&eligible)
-    {
-        uint64_t preferredOrder=minimumOrder;
-        if(!preferredKey.empty())
+        if(stats.capBytes>0&&scope&&scope->m_valid&&prompt&&promptTokens>1&&eligible)
         {
-            for(Entry *entry=first; entry; entry=entry->m_next)
+            uint64_t preferredOrder=minimumOrder;
+            if(!preferredKey.empty())
             {
-                if(entry->m_searchable&&entry->m_scope==scope&&entry->affinityKey()==preferredKey)
-                    preferredOrder=std::max(preferredOrder, entry->affinityOrder());
+                for(Entry *entry=first; entry; entry=entry->m_next)
+                {
+                    if(entry->m_searchable&&entry->m_scope==scope&&entry->affinityKey()==preferredKey)
+                        preferredOrder=std::max(preferredOrder, entry->affinityOrder());
+                }
+            }
+            bool bestNamed=false;
+            for(Entry *entry=last; entry; entry=entry->m_previous)
+            {
+                if(!entry->m_searchable||entry->m_scope!=scope||entry->m_layout.adapters!=adapterCount)
+                    continue;
+                if(adapterCount&&(!adapters||!std::equal(adapters, adapters+adapterCount, entry->adapters())))
+                    continue;
+                const bool named=!preferredKey.empty()&&entry->affinityKey()==preferredKey
+                    &&entry->affinityOrder()!=0&&entry->affinityOrder()==preferredOrder;
+                if(bestNamed&&!named)
+                    continue;
+                const size_t threshold=named&&!bestNamed?0:bestCells;
+                const size_t common=commonPrefix(*entry, prompt,
+                    std::min(promptTokens-1, entry->m_layout.tokens), threshold);
+                if(common<=threshold)
+                    continue;
+                const size_t cells=eligible(*entry, common);
+                if(cells>threshold&&cells<=common)
+                {
+                    best=entry;
+                    bestCells=cells;
+                    bestNamed=named;
+                }
             }
         }
-        bool bestNamed=false;
-        for(Entry *entry=last; entry; entry=entry->m_previous)
-        {
-            if(!entry->m_searchable||entry->m_scope!=scope||entry->m_layout.adapters!=adapterCount)
-                continue;
-            if(adapterCount&&(!adapters||!std::equal(adapters, adapters+adapterCount, entry->adapters())))
-                continue;
-            const bool named=!preferredKey.empty()&&entry->affinityKey()==preferredKey
-                &&entry->affinityOrder()!=0&&entry->affinityOrder()==preferredOrder;
-            if(bestNamed&&!named)
-                continue;
-            const size_t threshold=named&&!bestNamed?0:bestCells;
-            const size_t common=commonPrefix(*entry, prompt,
-                std::min(promptTokens-1, entry->m_layout.tokens), threshold);
-            if(common<=threshold)
-                continue;
-            const size_t cells=eligible(*entry, common);
-            if(cells>threshold&&cells<=common)
-            {
-                best=entry;
-                bestCells=cells;
-                bestNamed=named;
-            }
-        }
-    }
         return best;
     }
 
@@ -505,14 +505,36 @@ uint64_t SessionCache::newestAffinityOrder(const Scope &scope, std::string_view 
 }
 
 SessionCache::Observation SessionCache::observe(const Scope &scope, const Adapter *adapters, size_t adapterCount,
-    const int32_t *prompt, size_t promptTokens, const Eligibility &eligible) const
+    const int32_t *prompt, size_t promptTokens, const Eligibility &eligible,
+    std::string_view preferredKey, uint64_t minimumOrder, const std::vector<std::string_view> &residentKeys) const
 {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
     size_t cells=0;
-    const Entry *entry=m_impl->find(scope, adapters, adapterCount, prompt, promptTokens, eligible, cells);
-    return {m_impl->stats.revision, m_impl->stats.capBytes, scope&&scope->m_valid,
+    const Entry *entry=m_impl->find(scope, adapters, adapterCount, prompt, promptTokens, eligible, cells,
+        preferredKey, minimumOrder);
+    Observation observation{m_impl->stats.revision, m_impl->stats.capBytes, scope&&scope->m_valid,
         entry?entry->m_identity:0, cells,
         m_impl->stats.capBytes==0||m_impl->keyWorkspaceFits(adapterCount)};
+    uint64_t newest=minimumOrder;
+    observation.newestOrders.resize(residentKeys.size());
+    if(observation.valid&&observation.capBytes>0)
+    {
+        for(const Entry *candidate=m_impl->first; candidate; candidate=candidate->m_next)
+        {
+            if(!candidate->m_searchable||candidate->m_scope!=scope)
+                continue;
+            if(!preferredKey.empty()&&candidate->affinityKey()==preferredKey)
+                newest=std::max(newest, candidate->affinityOrder());
+            for(size_t i=0; i<residentKeys.size(); ++i)
+            {
+                if(!residentKeys[i].empty()&&candidate->affinityKey()==residentKeys[i])
+                    observation.newestOrders[i]=std::max(observation.newestOrders[i], candidate->affinityOrder());
+            }
+        }
+    }
+    observation.named=entry&&!preferredKey.empty()&&entry->affinityKey()==preferredKey
+        &&entry->affinityOrder()!=0&&entry->affinityOrder()==newest;
+    return observation;
 }
 
 bool SessionCache::observationCurrent(const Scope &scope, const Observation &observation, size_t adapterCount) const

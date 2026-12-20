@@ -1277,6 +1277,7 @@ format. String and object `tool_choice` are accepted. Supply identical fields fo
 | `tools`, `tool_choice`, `messages` | Render with generation's chat template/format, including Harmony and tool messages |
 | `lora` | Same `[{ "id": 0, "scale": 0.5 }]` form and loaded adapter IDs as completion; absent uses current scales, explicit list sets omitted adapters to zero |
 | `cache_prompt` | Defaults to true; false reports known zero reuse for an otherwise supported loaded request, even when every slot is busy |
+| `prompt_cache_key` / `x-session-affinity` header | Same typed key validation, body-over-header precedence, named resident/host preference and soft-protected destinations as completion; lookup never publishes or refreshes affinity |
 | `stop` | String or array, as for completion |
 | `grammar`, `response_format`, `json_schema` | Shared parsing and loaded prompt/output-constraint validation |
 | `chat_template_kwargs.enable_thinking` | Same typed boolean override and effective reasoning budget as completion for supported local templates |

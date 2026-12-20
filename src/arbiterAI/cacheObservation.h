@@ -29,6 +29,8 @@ struct CacheSlotObservation {
     State state=State::Idle;
     uint64_t jobId=0;
     int tokens=0;
+    size_t recordCells=0;
+    SessionCache::Affinity affinity;
     std::shared_ptr<const std::vector<int32_t>> record;
     int promptCells=0;
     bool text=false;
@@ -49,13 +51,15 @@ struct CacheObservation {
     bool stopped=false;
     int slotContext=0;
     ResumePolicy resume;
+    int affinityProtectionSeconds=0;
+    SessionCache::Clock affinityNow=[]() { return std::chrono::steady_clock::now(); };
     std::vector<CacheSlotObservation> slots;
 };
 
 /// Applies the shared generation policy to metadata only, including zero/unknown semantics.
 void estimateCacheObservation(const CacheObservation &observation, const std::vector<int32_t> &prompt,
     const std::vector<SessionCache::Adapter> &adapters, bool cachePrompt,
-    const SessionCache::Observation &host, CacheLookupResult &result);
+    const SessionCache::Observation &host, CacheLookupResult &result, std::string_view preferredKey={});
 
 /// A slot invalidates this only when its record changes, never per decode/poll.
 class PublishedTokenRecord {

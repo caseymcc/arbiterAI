@@ -414,6 +414,8 @@ void SlotEngine::publishStatus()
 {
     detail::CacheObservation observation;
     observation.slotContext=m_slotContext;
+    observation.affinityProtectionSeconds=m_affinityProtectionSeconds;
+    observation.affinityNow=m_affinityNow;
     observation.resume={m_limitedRollback, m_swaReuse, m_checkpointing,
         m_speculative!=nullptr, m_speculative&&m_speculative->requiresBoundaryState()};
     observation.slots.reserve(m_slots.size());
@@ -434,6 +436,8 @@ void SlotEngine::publishStatus()
             detail::CacheSlotObservation::State::Idle;
         observed.jobId=status.jobId;
         observed.tokens=status.tokens;
+        observed.recordCells=slot.record.size();
+        observed.affinity=slot.affinity;
         observed.lastUsed=slot.lastUsed;
         if(slot.state==SlotState::Idle&&!m_stopping)
         {
@@ -461,7 +465,8 @@ std::shared_ptr<const detail::CacheObservation> SlotEngine::cacheObservation() c
 }
 
 SessionCache::Observation SlotEngine::observeSession(const detail::CacheObservation &observation,
-    const std::vector<int32_t> &prompt, const std::vector<SessionCache::Adapter> &adapters) const
+    const std::vector<int32_t> &prompt, const std::vector<SessionCache::Adapter> &adapters,
+    std::string_view preferredKey) const
 {
     const std::shared_ptr<const detail::CacheObservation> current=m_cacheObservations.read();
     if(!current||current->incarnation!=observation.incarnation||current->version!=observation.version
@@ -469,12 +474,20 @@ SessionCache::Observation SlotEngine::observeSession(const detail::CacheObservat
         return {};
     if(!m_sessionCache)
         return {0, 0, true, 0, 0};
+    uint64_t residentOrder=0;
+    std::vector<std::string_view> keys;
+    for(const detail::CacheSlotObservation &slot:observation.slots)
+    {
+        keys.push_back(slot.affinity.key);
+        if(slot.recordCells>0&&slot.affinity.key==preferredKey)
+            residentOrder=std::max(residentOrder, slot.affinity.order);
+    }
     return m_sessionCache->observe(m_sessionScope, adapters.data(), adapters.size(), prompt.data(), prompt.size(),
         [&observation](const SessionCache::Entry &entry, size_t cells)
         {
             return sessionReuseLength(entry, cells, observation.slotContext, observation.resume.limitedRollback,
                 observation.resume.swaReuse, observation.resume.requiresBoundaryState);
-        });
+        }, preferredKey, residentOrder, keys);
 }
 
 bool SlotEngine::sessionObservationCurrent(const SessionCache::Observation &observation, size_t adapterCount) const
@@ -625,14 +638,16 @@ SlotEngine::Slot &SlotEngine::replacementSlot(std::chrono::steady_clock::time_po
     return unprotected?*unprotected:*oldest;
 }
 
-detail::ReuseSelection SlotEngine::reuseSelection(const SlotJob &job) const
+detail::ReuseSelection SlotEngine::reuseSelection(const SlotJob &job)
 {
     const int promptCells=static_cast<int>(job.multimodal&&job.multimodal->valid()
         ?job.multimodal->kvRecord().size():job.promptTokens->size());
     detail::ReuseSelection selection(promptCells);
+    const auto now=m_affinityNow();
+    const Slot &replacement=replacementSlot(now);
     for(const Slot &slot:m_slots)
     {
-        if(slot.state!=SlotState::Idle)
+        if(!eligibleDestination(slot, replacement, now))
             continue;
         const int sharedCells=reuseLength(slot, job);
         selection.consider(slot.id, true, slot.record.size(), slot.recordPromptCells,
@@ -678,21 +693,7 @@ bool SlotEngine::assign(const std::shared_ptr<SlotJob> &job)
     const uint64_t residentOrder=newestResidentOrder(preferredKey);
     for(;;)
     {
-        const auto now=m_affinityNow();
-        Slot &destination=replacementSlot(now);
-        Slot *resident=nullptr;
-        int residentCells=0;
-        for(Slot &slot:m_slots)
-        {
-            if(!eligibleDestination(slot, destination, now))
-                continue;
-            const int cells=residentReuseLength(slot, *job);
-            if(cells>residentCells)
-            {
-                resident=&slot;
-                residentCells=cells;
-            }
-        }
+        const detail::ReuseSelection selection=reuseSelection(*job);
         // The pin survives outgoing admission, which can evict any other entry.
         SessionCache::Pin incoming=m_sessionCache->findBest(m_sessionScope, adapters.data(), adapters.size(),
             job->promptTokens->data(), job->promptTokens->size(),
@@ -701,14 +702,17 @@ bool SlotEngine::assign(const std::shared_ptr<SlotJob> &job)
         const bool named=incoming&&!preferredKey.empty()&&incoming.entry()->affinityKey()==preferredKey
             &&incoming.entry()->affinityOrder()>=residentOrder
             &&incoming.entry()->affinityOrder()==m_sessionCache->newestAffinityOrder(m_sessionScope, preferredKey);
-        if(resident&&!named&&static_cast<size_t>(residentCells)>=incoming.cells())
+        const detail::ReuseDecision decision=selection.choose(true, incoming.cells(), named);
+        if(decision.source==detail::ReuseSource::Resident)
         {
-            saveSession(*resident, *m_sessionCache, m_sessionScope);
-            const int kept=keepResident(*resident, *job, residentCells);
+            Slot &resident=m_slots[decision.slot];
+            saveSession(resident, *m_sessionCache, m_sessionScope);
+            const int kept=keepResident(resident, *job, static_cast<int>(decision.cells));
             if(kept>0)
-                return start(*resident, job, kept);
+                return start(resident, job, kept);
             continue;
         }
+        Slot &destination=m_slots[decision.slot];
         if(!incoming)
             return start(destination, job);
         saveSession(destination, *m_sessionCache, m_sessionScope);
@@ -727,33 +731,7 @@ SlotEngine::Slot &SlotEngine::chooseSlot(const SlotJob &job)
 {
     if(Slot *preferred=preferredResident(job))
         return *preferred;
-    const auto now=m_affinityNow();
-    Slot &replacement=replacementSlot(now);
-    const int promptCells=static_cast<int>(job.multimodal&&job.multimodal->valid()
-        ?job.multimodal->kvRecord().size():job.promptTokens->size());
-    Slot *continued=nullptr;
-    int continuedLength=0;
-    Slot *empty=nullptr;
-    Slot *oldest=nullptr;
-    for(Slot &slot:m_slots)
-    {
-        if(!eligibleDestination(slot, replacement, now))
-            continue;
-        // a reuse always leaves the prompt's last cell to decode
-        int reused=residentReuseLength(slot, job);
-        if(reused>continuedLength&&reuseLength(slot, job)>=std::min(slot.recordPromptCells, promptCells-1))
-        {
-            continued=&slot;
-            continuedLength=reused;
-        }
-        if(!empty&&slot.record.empty())
-            empty=&slot;
-        if(!oldest||slot.lastUsed<oldest->lastUsed)
-            oldest=&slot;
-    }
-    if(continued)
-        return *continued;
-    return empty?*empty:*oldest;
+    return m_slots[reuseSelection(job).choose().slot];
 }
 
 bool SlotEngine::acquire(const std::shared_ptr<SlotJob> &shared)

@@ -89,6 +89,7 @@ ErrorCode lookupResident(const CompletionRequest &request, const ModelInfo &info
     const std::shared_ptr<SlotEngine> &engine=resident->engine;
     // Never queue an engine task or read live context memory. Two attempts bound
     // contention with decoding/publication and host-cache admissions.
+    const std::string_view preferredKey=request.prompt_cache_key?std::string_view(*request.prompt_cache_key):std::string_view();
     for(int attempt=0; attempt<2; ++attempt)
     {
         const std::shared_ptr<const detail::CacheObservation> observation=engine->cacheObservation();
@@ -98,8 +99,8 @@ ErrorCode lookupResident(const CompletionRequest &request, const ModelInfo &info
             return ErrorCode::InvalidRequest;
         const bool cachePrompt=request.cache_prompt.value_or(true);
         const SessionCache::Observation host=cachePrompt
-            ?engine->observeSession(*observation, tokens, adapters):SessionCache::Observation();
-        detail::estimateCacheObservation(*observation, tokens, adapters, cachePrompt, host, result);
+            ?engine->observeSession(*observation, tokens, adapters, preferredKey):SessionCache::Observation();
+        detail::estimateCacheObservation(*observation, tokens, adapters, cachePrompt, host, result, preferredKey);
         if(!cachePrompt)
             return ErrorCode::Success;
         const std::shared_ptr<const detail::CacheObservation> current=engine->cacheObservation();
@@ -124,7 +125,8 @@ ErrorCode ArbiterAI::lookupCache(const CompletionRequest &request, CacheLookupRe
     result=CacheLookupResult();
     result.model=request.model;
     result.requestedVariant=variant;
-    if(!initialized||request.model.empty()||request.messages.empty())
+    if(!initialized||request.model.empty()||request.messages.empty()
+        ||(request.prompt_cache_key&&request.prompt_cache_key->size()>256))
         return ErrorCode::InvalidRequest;
 
     ModelManager &manager=ModelManager::instance();

@@ -152,6 +152,41 @@ TEST_F(CacheLookupHttpTest, UnsupportedModalitiesRemainObservableInsteadOfTextOn
     }
 }
 
+TEST_F(CacheLookupHttpTest, AffinityValidationAndHeaderPrecedenceMatchCompletion)
+{
+    for(const char *endpoint:{"/v1/cache/lookup", "/v1/chat/completions"})
+    {
+        SCOPED_TRACE(endpoint);
+        for(const nlohmann::json &key:nlohmann::json::array({nullptr, 7, std::string(257, 'x')}))
+        {
+            nlohmann::json body=lookupBody("lookup-http:Q8_0");
+            body["prompt_cache_key"]=key;
+            const auto response=client->Post(endpoint, body.dump(), "application/json");
+            ASSERT_TRUE(response);
+            EXPECT_EQ(response->status, 400)<<response->body;
+            EXPECT_EQ(nlohmann::json::parse(response->body)["error"]["param"], "prompt_cache_key");
+        }
+        const httplib::Headers headers={{"x-session-affinity", std::string(257, 'x')}};
+        const auto response=client->Post(endpoint, headers, lookupBody().dump(), "application/json");
+        ASSERT_TRUE(response);
+        EXPECT_EQ(response->status, 400)<<response->body;
+    }
+    nlohmann::json body=lookupBody();
+    body["prompt_cache_key"]="";
+    const auto response=client->Post("/v1/cache/lookup", {{"x-session-affinity", std::string(257, 'x')}},
+        body.dump(), "application/json");
+    ASSERT_TRUE(response);
+    EXPECT_EQ(response->status, 200)<<response->body;
+    CompletionRequest request;
+    RequestError error;
+    body["prompt_cache_key"]="A";
+    ASSERT_TRUE(parseChatRequest(body, request, error, true));
+    EXPECT_EQ(request.prompt_cache_key, "A");
+#ifdef ARBITERAI_ENABLE_LLAMA
+    EXPECT_FALSE(ModelRuntime::instance().getModelState("lookup-http"));
+#endif
+}
+
 TEST_F(CacheLookupHttpTest, ThinkingOverridesUseSharedTypedParsingBeforeLoading)
 {
     for(const nlohmann::json &kwargs:nlohmann::json::array({

@@ -348,6 +348,9 @@ keep `request.model` as the bare catalog name. The optional separate `variant` a
 to that resident quantization; an empty argument accepts the current resident variant. It never loads a
 requested variant. Supply the complete proposed conversation and the same tools, tool choice, LoRA scales,
 cache flag, stop/grammar/structured-output and speculative fields intended for completion.
+Supply the same `prompt_cache_key` when using named affinity: lookup follows the newest usable named
+resident/host preference and soft-protected destination policy, including protection expiry. It does not
+create or refresh a named publication.
 
 ```cpp
 arbiterAI::CompletionRequest request;
@@ -926,7 +929,9 @@ token count. Missing sequence state, incompatible draft state or no eligible rol
 reduce a matching prefix to zero.
 
 `SlotEngine` publishes immutable `CacheObservation` metadata on its engine thread, covering state, token
-record, prompt boundary, recency, adapter/draft compatibility and sequence/checkpoint eligibility together.
+record, prompt boundary, recency, affinity publication and adapter/draft/sequence/checkpoint eligibility together.
+Host matching and newest host ownership for all observed slot keys are read under one cache mutex, without
+pins or recency changes; revision validation binds that host view to the engine observation.
 Busy slots do not offer candidates. Start/finish/error/cancel, embeddings, exclusive transitions and stop
 publish or invalidate observations. Unchanged idle token records share immutable storage across publications;
 decoding and polling do not copy all token arrays or checkpoint payloads. Readers copy the shared observation

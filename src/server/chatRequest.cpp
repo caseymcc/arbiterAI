@@ -162,6 +162,8 @@ bool parseChatRequest(const nlohmann::json &requestJson, CompletionRequest &requ
     request=CompletionRequest();
     try
     {
+        if(!parsePromptCacheKey(requestJson, std::nullopt, request.prompt_cache_key, error))
+            return false;
         std::string thinkingErrorParam;
         if(parseCompletionEnableThinking(requestJson, request.enable_thinking, thinkingErrorParam)!=ErrorCode::Success)
         {

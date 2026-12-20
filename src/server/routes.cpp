@@ -1793,6 +1793,15 @@ void handleCacheLookup(const httplib::Request &req, httplib::Response &res)
         res.set_content(errorJson(error.message, "invalid_request_error", error.param, error.code).dump(), "application/json");
         return;
     }
+    if(!requestJson.contains("prompt_cache_key")&&req.has_header("x-session-affinity"))
+    {
+        if(!parsePromptCacheKey(requestJson, req.get_header_value("x-session-affinity"), request.prompt_cache_key, error))
+        {
+            res.status=400;
+            res.set_content(errorJson(error.message, "invalid_request_error", error.param, error.code).dump(), "application/json");
+            return;
+        }
+    }
     const std::pair<std::string, std::string> identity=parseModelVariant(request.model);
     request.model=identity.first;
     CacheLookupResult result;
@@ -1822,6 +1831,15 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
         res.status=400;
         res.set_content(errorJson(error.message, "invalid_request_error", error.param, error.code).dump(), "application/json");
         return;
+    }
+    if(!requestJson.contains("prompt_cache_key")&&req.has_header("x-session-affinity"))
+    {
+        if(!parsePromptCacheKey(requestJson, req.get_header_value("x-session-affinity"), arbiterRequest.prompt_cache_key, error))
+        {
+            res.status=400;
+            res.set_content(errorJson(error.message, "invalid_request_error", error.param, error.code).dump(), "application/json");
+            return;
+        }
     }
     auto [baseName, requestedVariant]=parseModelVariant(arbiterRequest.model);
     arbiterRequest.model=baseName;

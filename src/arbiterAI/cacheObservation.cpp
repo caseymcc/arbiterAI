@@ -31,7 +31,7 @@ CacheObservationPublisher::CacheObservationPublisher():m_incarnation(newIncarnat
 
 void estimateCacheObservation(const CacheObservation &observation, const std::vector<int32_t> &prompt,
     const std::vector<SessionCache::Adapter> &adapters, bool cachePrompt,
-    const SessionCache::Observation &host, CacheLookupResult &result)
+    const SessionCache::Observation &host, CacheLookupResult &result, std::string_view preferredKey)
 {
     result.status=CacheLookupResult::Status::Indeterminate;
     result.reason="engine_transition";
@@ -55,17 +55,65 @@ void estimateCacheObservation(const CacheObservation &observation, const std::ve
     }
     if(observation.transitioning||observation.stopped)
         return;
-    ReuseSelection selection(static_cast<int>(prompt.size()));
-    for(const CacheSlotObservation &slot:observation.slots)
+    const auto now=observation.affinityNow();
+    auto recordCells=[](const CacheSlotObservation &slot)
     {
+        return slot.record?slot.record->size():slot.recordCells;
+    };
+    auto hostOrder=[&host](size_t index)
+    {
+        return index<host.newestOrders.size()?host.newestOrders[index]:uint64_t(0);
+    };
+    auto protectedSlot=[&](size_t index)
+    {
+        const CacheSlotObservation &slot=observation.slots[index];
+        if(recordCells(slot)==0||!slot.affinity.protectedAt(now, observation.affinityProtectionSeconds)
+            ||hostOrder(index)>slot.affinity.order)
+            return false;
+        for(const CacheSlotObservation &other:observation.slots)
+        {
+            if(recordCells(other)>0&&(other.affinity.preferredTo(slot.affinity)
+                ||(other.id<slot.id&&other.affinity.key==slot.affinity.key&&other.affinity.order==slot.affinity.order)))
+                return false;
+        }
+        return true;
+    };
+    int oldest=-1, unprotected=-1, empty=-1, preferred=-1;
+    for(size_t i=0; i<observation.slots.size(); ++i)
+    {
+        const CacheSlotObservation &slot=observation.slots[i];
+        if(recordCells(slot)>0&&slot.affinity&&slot.affinity.key==preferredKey
+            &&(preferred<0||slot.affinity.preferredTo(observation.slots[preferred].affinity)))
+            preferred=static_cast<int>(i);
+        if(slot.state!=CacheSlotObservation::State::Idle||!slot.record)
+            continue;
+        if(oldest<0||slot.lastUsed<observation.slots[oldest].lastUsed)
+            oldest=static_cast<int>(i);
+        if(protectedSlot(i))
+            continue;
+        if(empty<0&&slot.record->empty())
+            empty=static_cast<int>(i);
+        if(unprotected<0||slot.lastUsed<observation.slots[unprotected].lastUsed)
+            unprotected=static_cast<int>(i);
+    }
+    const int replacement=empty>=0?empty:unprotected>=0?unprotected:oldest;
+    const bool replacementProtected=replacement>=0&&protectedSlot(replacement);
+    ReuseSelection selection(static_cast<int>(prompt.size()));
+    ReuseDecision preferredDecision;
+    for(size_t i=0; i<observation.slots.size(); ++i)
+    {
+        const CacheSlotObservation &slot=observation.slots[i];
         if(slot.state!=CacheSlotObservation::State::Idle||!slot.record)
             continue;
         const int shared=slot.adapters==adapters?textPrefixReuse(*slot.record, prompt):0;
         const ResumeState state{shared, slot.record->size(), slot.posMin,
             slot.draftInSync, slot.draftValid, false};
         const int usable=slot.posMax<0?0:resumableCells(observation.resume, state, slot.checkpoints.size(),
-            [&slot](size_t i) -> const CacheCheckpointObservation & { return slot.checkpoints[i]; });
-        selection.consider(slot.id, true, slot.record->size(), slot.promptCells, shared, usable, slot.lastUsed);
+            [&slot](size_t j) -> const CacheCheckpointObservation & { return slot.checkpoints[j]; });
+        if(static_cast<int>(i)==preferred&&hostOrder(i)<=slot.affinity.order&&usable>0)
+            preferredDecision={ReuseSource::Resident, slot.id, static_cast<size_t>(usable)};
+        const bool eligible=static_cast<int>(i)==replacement||(!replacementProtected&&!protectedSlot(i));
+        selection.consider(slot.id, eligible, slot.record->size(), slot.promptCells, shared, usable, slot.lastUsed);
     }
     if(selection.replacement()<0)
     {
@@ -78,7 +126,8 @@ void estimateCacheObservation(const CacheObservation &observation, const std::ve
         return;
     }
     result.hostRevision=host.revision;
-    const ReuseDecision decision=selection.choose(host.capBytes>0, host.cells);
+    const ReuseDecision decision=preferredDecision.slot>=0?preferredDecision:
+        selection.choose(host.capBytes>0, host.cells, host.named);
     result.status=CacheLookupResult::Status::Estimated;
     result.reason=decision.cells?"prefix_reusable":"cache_miss";
     result.source=decision.source==ReuseSource::Host?CacheLookupResult::Source::Host:

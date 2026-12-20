@@ -118,13 +118,13 @@ public:
 
     int replacement() const { return m_empty>=0?m_empty:m_oldest; }
 
-    ReuseDecision choose(bool hostEnabled=false, size_t hostCells=0) const
+    ReuseDecision choose(bool hostEnabled=false, size_t hostCells=0, bool namedHost=false) const
     {
         if(m_oldest<0)
             return {};
         if(hostEnabled)
         {
-            if(m_best>=0&&static_cast<size_t>(m_bestCells)>=hostCells)
+            if(m_best>=0&&!namedHost&&static_cast<size_t>(m_bestCells)>=hostCells)
                 return {ReuseSource::Resident, m_best, static_cast<size_t>(m_bestCells)};
             return {hostCells?ReuseSource::Host:ReuseSource::None, replacement(), hostCells};
         }

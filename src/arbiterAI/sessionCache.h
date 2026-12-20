@@ -92,6 +92,8 @@ public:
         uint64_t entryId=0; // cache-local identity, separate from a destination slot
         size_t cells=0;
         bool workspaceAvailable=true; // key scratch fits without evicting or depending on pins
+        bool named=false; // chosen host entry is the newest requested owner
+        std::vector<uint64_t> newestOrders; // host ownership in caller slot order
     };
     static constexpr size_t ChunkTokens=64;
     using Hash=uint64_t (*)(const int32_t *, size_t);
@@ -237,10 +239,13 @@ public:
         std::string_view preferredKey={}, uint64_t minimumOrder=0);
     /// Only searchable surviving copies participate; never creates a binding.
     uint64_t newestAffinityOrder(const Scope &scope, std::string_view key) const;
-    /// Shares findBest's matching/eligibility rules, without pins, allocations,
-    /// counters, LRU changes or payload copies. No Entry escapes the cache mutex.
+    /// Shares findBest's matching/eligibility rules, without pins, counters,
+    /// LRU changes or payload copies. Allocates only caller-slot-bounded ownership
+    /// metadata. No Entry escapes the cache mutex.
     Observation observe(const Scope &scope, const Adapter *adapters, size_t adapterCount,
-        const int32_t *prompt, size_t promptTokens, const Eligibility &eligible) const;
+        const int32_t *prompt, size_t promptTokens, const Eligibility &eligible,
+        std::string_view preferredKey={}, uint64_t minimumOrder=0,
+        const std::vector<std::string_view> &residentKeys={}) const;
     bool observationCurrent(const Scope &scope, const Observation &observation, size_t adapterCount) const;
     void invalidate(const Scope &scope);
     /// Evicts unpinned entries immediately. Existing pins/reservations remain

@@ -2608,6 +2608,91 @@ protected:
     void flush_() override {}
 };
 
+TEST_F(LlamaThinkingHttpIntegrationTest, LookupAffinityMatchesNamedResidentHostAndProtectedSelection)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(120);
+    auto &runtime=ModelRuntime::instance();
+    for(int scenario=0; scenario<3; ++scenario)
+    {
+        SCOPED_TRACE(scenario);
+        runtime.setSessionCacheRamCap(scenario==2?128*1024*1024:0);
+        RuntimeOptions options;
+        options.nParallel=2;
+        options.nGpuLayers=0;
+        options.nThreads=4;
+        options.nThreadsBatch=4;
+        options.specTypes=std::vector<std::string>{"none"};
+        options.promptCacheAffinityProtectionSeconds=scenario==1?300:0;
+        ASSERT_EQ(ArbiterAI::instance().loadModel(NOTHINK_MODEL_NAME, "test", 1024, &options), ErrorCode::Success);
+        InferenceScheduler::instance().initialize({});
+        auto engine=runtime.getSlotEngine(NOTHINK_MODEL_NAME);
+        ASSERT_TRUE(engine);
+        nlohmann::json a={{"model", NOTHINK_MODEL_NAME}, {"max_tokens", 0}, {"prompt_cache_key", "A"},
+            {"messages", {{{"role", "user"}, {"content", "Name three colours."}}}}};
+        nlohmann::json b=a;
+        b.erase("prompt_cache_key");
+        b["messages"][0]["content"]="Name three animals.";
+        b["cache_prompt"]=false;
+        for(const auto &body:{a, b})
+        {
+            const auto seeded=client.Post("/v1/chat/completions", body.dump(), "application/json");
+            ASSERT_TRUE(seeded);
+            ASSERT_EQ(seeded->status, 200)<<seeded->body;
+        }
+        ASSERT_TRUE(SlotEngineTestAccess::settle(*engine));
+        if(scenario==2)
+        {
+            ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 0));
+            SlotEngineTestAccess::discardResident(*engine, 0);
+            ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 1));
+            ASSERT_TRUE(SlotEngineTestAccess::settle(*engine));
+        }
+        b["cache_prompt"]=true;
+        const auto unkeyed=client.Post("/v1/cache/lookup", b.dump(), "application/json");
+        ASSERT_TRUE(unkeyed);
+        ASSERT_EQ(unkeyed->status, 200)<<unkeyed->body;
+        const auto ordinary=nlohmann::json::parse(unkeyed->body);
+        EXPECT_EQ(ordinary["slot_id"], 1);
+        const httplib::Headers headers={{"x-session-affinity", "A"}};
+        const auto lookup=client.Post("/v1/cache/lookup", headers, b.dump(), "application/json");
+        ASSERT_TRUE(lookup);
+        ASSERT_EQ(lookup->status, 200)<<lookup->body;
+        const auto estimate=nlohmann::json::parse(lookup->body);
+        ASSERT_EQ(estimate["status"], "estimated")<<estimate;
+        EXPECT_EQ(estimate["slot_id"], 0);
+        EXPECT_EQ(estimate["source"], scenario==2?"host":"resident");
+        EXPECT_GT(estimate["estimated_reusable_tokens"].get<int>(), 0);
+        EXPECT_LT(estimate["estimated_reusable_tokens"].get<int>(), ordinary["estimated_reusable_tokens"].get<int>());
+        // The named candidate deliberately has a shorter prefix than slot 1.
+        const auto completion=client.Post("/v1/chat/completions", headers, b.dump(), "application/json");
+        ASSERT_TRUE(completion);
+        ASSERT_EQ(completion->status, 200)<<completion->body;
+        const auto measured=nlohmann::json::parse(completion->body);
+        EXPECT_EQ(estimate["estimated_reusable_tokens"], measured["timings"]["cache_n"]);
+        EXPECT_EQ(estimate["prompt_tokens"], measured["usage"]["prompt_tokens"]);
+        ASSERT_TRUE(SlotEngineTestAccess::settle(*engine));
+        if(scenario==1)
+        {
+            nlohmann::json miss=b;
+            miss["messages"][0]["content"]="Different topic: mathematics.";
+            const auto protectedLookup=client.Post("/v1/cache/lookup", miss.dump(), "application/json");
+            ASSERT_TRUE(protectedLookup);
+            const auto protectedEstimate=nlohmann::json::parse(protectedLookup->body);
+            EXPECT_EQ(protectedEstimate["slot_id"], 1)<<protectedEstimate;
+            const auto completed=client.Post("/v1/chat/completions", miss.dump(), "application/json");
+            ASSERT_TRUE(completed);
+            ASSERT_EQ(completed->status, 200)<<completed->body;
+            EXPECT_EQ(protectedEstimate["estimated_reusable_tokens"],
+                nlohmann::json::parse(completed->body)["timings"]["cache_n"]);
+        }
+        InferenceScheduler::instance().shutdown();
+        ASSERT_EQ(runtime.unloadModel(NOTHINK_MODEL_NAME), ErrorCode::Success);
+    }
+}
+
 TEST_F(LlamaThinkingHttpIntegrationTest, LookupMatchesRequestThinkingBudgetAndMeasuredCacheReuse)
 {
     if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))

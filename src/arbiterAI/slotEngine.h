@@ -222,7 +222,8 @@ public:
     /// Metadata-only host candidate for this engine's generation and captured
     /// resume policy. Callers validate both observation versions before use.
     SessionCache::Observation observeSession(const detail::CacheObservation &observation,
-        const std::vector<int32_t> &prompt, const std::vector<SessionCache::Adapter> &adapters) const;
+        const std::vector<int32_t> &prompt, const std::vector<SessionCache::Adapter> &adapters,
+        std::string_view preferredKey={}) const;
     bool sessionObservationCurrent(const SessionCache::Observation &observation, size_t adapterCount) const;
 
     /// Whether the engine keeps context checkpoints: its model's memory
@@ -385,7 +386,7 @@ private:
     bool eligibleDestination(const Slot &slot, const Slot &replacement,
         std::chrono::steady_clock::time_point now) const;
     Slot &replacementSlot(std::chrono::steady_clock::time_point now);
-    detail::ReuseSelection reuseSelection(const SlotJob &job) const;
+    detail::ReuseSelection reuseSelection(const SlotJob &job);
     bool assign(const std::shared_ptr<SlotJob> &job);
 
     /// Prefer a usable named resident, then continuation/empty/LRU among
