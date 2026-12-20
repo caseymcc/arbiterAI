@@ -134,3 +134,28 @@ per-test assertion audit, task validation documents, capture conditions and
 matched images are retained in the step-6 task evidence archive. Staged and
 unstaged diffs were inspected and whitespace checks passed. No intentional
 mutation, generated screenshot, model file or test log is committed.
+
+## Merge-conflict validation
+
+After approval, the branch was rebased onto `origin/main` at `a24ffb7`.
+The only conflict was the Overview include list: retain `<cmath>` for the
+base's live request metrics together with `<cstdint>` and `<limits>` for
+cache diagnostics. The range comparison preserves all seven feature commits;
+no feature behavior or tests changed during conflict resolution.
+
+The combined project build passed, including native and Wasm targets.
+The full core suite passed 1,004 tests with 283 environment-dependent skips
+and zero failures. The full dashboard suite passed all 188 tests with zero
+skips, including the base's successive active-request polling coverage.
+All six repository script checks passed.
+All seven new checkpoint/reuse cases also executed against the established
+attention/MoE and hybrid/MTP model fixtures and passed with zero skips.
+These cover successful reuse, rejected target/draft/final validation, zero
+host cap, checkpoint publication and host-anchor transfer on the combined code.
+
+Fresh captures use the same cache fixture, fixed clock, scale, viewports and
+scroll conditions described above. The narrow capture is byte-identical to
+the approved After image. The wide capture preserves the base's newly visible
+request metrics; cache diagnostics and placement are unchanged. Inspection and
+image review passed for both widths. Commands, logs, XML, range comparison,
+hashes and fresh captures are retained in the task's rebase-validation evidence.
