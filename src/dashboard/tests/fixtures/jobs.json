@@ -5,6 +5,9 @@
     "stage": "inferring",
     "prompt_tokens": 15234,
     "completion_tokens": 412,
+    "prompt_tokens_per_second": 1000.0,
+    "generation_tokens_per_second": 60.0,
+    "latency_ms": 300.0,
     "elapsed_ms": 8300
   },
   {
@@ -13,6 +16,9 @@
     "stage": "queued",
     "prompt_tokens": 0,
     "completion_tokens": 0,
+    "prompt_tokens_per_second": null,
+    "generation_tokens_per_second": null,
+    "latency_ms": null,
     "elapsed_ms": 120
   }
 ]
