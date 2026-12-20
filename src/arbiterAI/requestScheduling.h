@@ -147,9 +147,10 @@ Iterator selectMixedActiveAnchor(Iterator begin, Iterator end, const ActiveReque
 // One shared prefill allowance, with one useful token held for the anchor.
 class ActiveBatchBudget {
 public:
-    ActiveBatchBudget(int capacity, int prefillCap, int32_t priority, bool priorityTurn)
+    ActiveBatchBudget(int capacity, int prefillCap, int32_t priority, bool priorityTurn,
+        bool anchorPrefilling=false)
         :m_remaining(capacity), m_prefill(std::min(capacity, prefillCap)),
-        m_priority(priority), m_priorityTurn(priorityTurn) {}
+        m_priority(priority), m_priorityTurn(priorityTurn), m_anchorPrefilling(anchorPrefilling) {}
 
     int available(bool anchor) const
     {
@@ -159,7 +160,8 @@ public:
     {
         if(m_priorityTurn&&priority>m_priority)
             return 0;
-        return std::min(available(anchor), m_prefill);
+        const int reserved=!anchor&&m_anchorPending&&m_anchorPrefilling?1:0;
+        return std::min(available(anchor), std::max(0, m_prefill-reserved));
     }
     void consume(int count, bool prefill, bool anchor)
     {
@@ -176,6 +178,7 @@ private:
     int m_prefill;
     int32_t m_priority;
     bool m_priorityTurn;
+    bool m_anchorPrefilling;
     bool m_anchorPending=true;
 };
 

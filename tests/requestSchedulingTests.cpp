@@ -596,6 +596,103 @@ TEST(RequestSchedulingTest, BatchCapsPrefillAcrossPeersAndPreservesEqualPriority
     }
 }
 
+TEST(RequestSchedulingTest, SpeculativePrefillPeersPreserveAnchorAllowance)
+{
+    for(int capacity:{1, 511, 512, 513, 2048})
+    {
+        for(bool generating:{false, true})
+        {
+            for(bool priorityTurn:{false, true})
+            {
+                SCOPED_TRACE(::testing::Message()<<capacity<<", generating="<<generating
+                    <<", priorityTurn="<<priorityTurn);
+                BatchHarness batch;
+                batch.requests={batchRequest(true, false, generating),
+                    batchRequest(false, true, false), batchRequest(false, true, false, 10)};
+                batch.work={2000, 2000, 2000};
+                batch.build(capacity, true, priorityTurn);
+                if(generating)
+                    EXPECT_EQ(batch.requests[0].indices.size(), 1u);
+                else
+                    EXPECT_GE(batch.requests[0].prefillTokens, 1);
+                const int prefill=batch.requests[0].prefillTokens+batch.requests[1].prefillTokens
+                    +batch.requests[2].prefillTokens;
+                EXPECT_EQ(prefill, std::min(512, capacity-(generating?1:0)));
+                if(priorityTurn)
+                    EXPECT_EQ(batch.requests[2].prefillTokens, 0);
+            }
+        }
+    }
+    BatchHarness equal;
+    equal.requests={batchRequest(true, false, false), batchRequest(false, true, false)};
+    equal.work={2000, 2000};
+    equal.build(2048, false);
+    EXPECT_EQ(equal.requests[0].prefillTokens, 48);
+    EXPECT_EQ(equal.requests[1].prefillTokens, 2000);
+}
+
+TEST(RequestSchedulingTest, CompatibleSpeculativePrefillsPreserveMixedFairnessBound)
+{
+    struct ModelRequest {
+        int id;
+        int32_t priority;
+        bool text;
+        detail::ActiveService service;
+        int services=0;
+        int lastTurn=0;
+        int maxGap=0;
+    };
+    detail::ActiveRequestCycle cycle;
+    std::vector<ModelRequest> requests{{0, 0, true}, {1, 10, true}, {2, 0, false}};
+    for(ModelRequest &request:requests)
+        request.service.admit(cycle);
+    for(int turn=1; turn<=100; ++turn)
+    {
+        ASSERT_TRUE(detail::mixedActivePriorities(requests.begin(), requests.end(),
+            [](const ModelRequest &request) { return request.text; },
+            [](const ModelRequest &request) { return request.priority; }));
+        const auto anchor=detail::selectMixedActiveAnchor(requests.begin(), requests.end(), cycle,
+            [](const ModelRequest &) { return true; },
+            [](const ModelRequest &request) { return request.text; },
+            [](const ModelRequest &request) { return request.priority; },
+            [](const ModelRequest &request) { return request.service.last(); },
+            [](const ModelRequest &request) { return request.id; });
+        ASSERT_NE(anchor, requests.end());
+        std::vector<ModelRequest *> ordered=detail::compatibleSlotOrder(requests, &*anchor, true,
+            [](const ModelRequest &) { return true; }, [](const ModelRequest &) { return true; });
+        BatchHarness batch;
+        for(ModelRequest *request:ordered)
+        {
+            batch.requests.push_back(batchRequest(request==&*anchor, request->text, false, request->priority));
+            batch.work.push_back(2000);
+        }
+        batch.build(2048, true, cycle.priorityTurn(), -1, anchor->priority);
+        std::vector<ModelRequest *> served;
+        int prefill=0;
+        for(size_t i=0; i<ordered.size(); ++i)
+        {
+            prefill+=batch.requests[i].prefillTokens;
+            if(batch.requests[i].prefillTokens==0)
+                continue;
+            ModelRequest &request=*ordered[i];
+            ++request.services;
+            request.maxGap=std::max(request.maxGap, turn-request.lastTurn);
+            request.lastTurn=turn;
+            served.push_back(&request);
+        }
+        EXPECT_EQ(prefill, 512);
+        ASSERT_TRUE(detail::recordUsefulBatch(cycle, true, served.begin(), served.end(),
+            [](const ModelRequest *) { return true; },
+            [](ModelRequest *request, uint64_t service) { request->service.served(service); }));
+    }
+    for(const ModelRequest &request:requests)
+    {
+        SCOPED_TRACE(request.id);
+        EXPECT_GT(request.services, 0);
+        EXPECT_LE(std::max(request.maxGap, 100-request.lastTurn), 12);
+    }
+}
+
 TEST(RequestSchedulingTest, UsefulBatchChargesPeersAndClearsLifecycle)
 {
     SchedulingSlotEngineTestAccess::expectRetiredSlotIsClean();

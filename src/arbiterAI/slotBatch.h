@@ -45,7 +45,9 @@ void assembleSlotBatch(std::vector<SlotBatchRequest> &requests, int capacity, in
     Pending pending, Draft draft, Prefill prefill)
 {
     int remaining=capacity;
-    ActiveBatchBudget activeBudget(capacity, prefillCap, anchorPriority, priorityTurn);
+    const bool anchorPrefilling=std::any_of(requests.begin(), requests.end(),
+        [](const SlotBatchRequest &request) { return request.anchor&&request.prefilling; });
+    ActiveBatchBudget activeBudget(capacity, prefillCap, anchorPriority, priorityTurn, anchorPrefilling);
     const int reservedGenerating=static_cast<int>(std::count_if(requests.begin(), requests.end(),
         [](const SlotBatchRequest &request) { return !request.speculating&&request.generating; }));
     for(bool speculating:{true, false})
