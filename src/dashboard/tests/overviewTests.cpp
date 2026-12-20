@@ -99,7 +99,7 @@ protected:
         EXPECT_GE(overview().chart()->getHeight(), 100);
 
         int bottom=top->getY()+top->getHeight();
-        for(const char *heading:{"GPUS", "LOADED MODELS", "PARALLEL SLOTS", "LORA ADAPTERS", "ACTIVE REQUESTS"})
+        for(const char *heading:{"GPUS", "LOADED MODELS", "PARALLEL SLOTS", "CHECKPOINTS & CACHES", "LORA ADAPTERS", "ACTIVE REQUESTS"})
         {
             SCOPED_TRACE(heading);
             gweni::controls::Base *card=cardWithHeading(m_headless->canvas(), heading);
@@ -337,19 +337,21 @@ TEST_F(OverviewTest, ResizingPreservesValidOffsetsAndClampsOnlyToTheNewRange)
     start();
     resize({640, 800});
     expectCardGeometry();
-    overview().scroll()->setVerticalScrollOffset(900);
+    const int requested=overview().scroll()->getMaxVerticalScrollOffset()-10;
+    overview().scroll()->setVerticalScrollOffset(requested);
     frames(2);
-    ASSERT_EQ(overview().scroll()->getVerticalScrollOffset(), 900);
+    ASSERT_EQ(overview().scroll()->getVerticalScrollOffset(), requested);
     resize({900, 800});
     expectCardGeometry();
-    EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), 848);
-    EXPECT_EQ(overview().scroll()->getMaxVerticalScrollOffset(), 848);
+    const int mediumRange=overview().scroll()->getMaxVerticalScrollOffset();
+    EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), std::min(requested, mediumRange));
     resize({1920, 800});
     expectCardGeometry();
-    EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), 698);
+    const int wideOffset=std::min(std::min(requested, mediumRange), overview().scroll()->getMaxVerticalScrollOffset());
+    EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), wideOffset);
     resize({640, 800});
     expectCardGeometry();
-    EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), 698);
+    EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), wideOffset);
     resize({1920, 500});
     overview().scroll()->setVerticalScrollOffset(900);
     frames(2);
@@ -376,7 +378,7 @@ TEST_F(OverviewTest, TallViewportReservesTheSameGutterWithoutOscillating)
     start();
     for(int width:{817, 818, 819, 1189, 1190, 1191, 640, 1920})
     {
-        resize({width, 2200});
+        resize({width, 5000});
         expectCardGeometry();
         EXPECT_EQ(overview().scroll()->getViewport().w, width-74);
         EXPECT_EQ(overview().scroll()->getMaxVerticalScrollOffset(), 0);
@@ -756,6 +758,140 @@ TEST_F(OverviewTest, WritesTheWholeOverview)
     overview().scroll()->scrollToBottom();
     frames(2);
     shot("overview-bottom");
+}
+
+TEST_F(OverviewTest, CachesShowSharedAccountingAndConfirmedReuseOnTheExistingPoll)
+{
+    start();
+    for(int width:{1920, 640})
+    {
+        resize({width, 3000});
+        overview().scroll()->setVerticalScrollOffset(0);
+        frames(2);
+        shot("caches-"+std::to_string(width));
+    }
+    auto shown=[this](const std::string &name)
+    {
+        auto *label=gweni::gweni_cast<gweni::controls::Label>(findNamed(m_headless->canvas(), name));
+        EXPECT_NE(label, nullptr)<<name;
+        return label?label->getText():std::string();
+    };
+    EXPECT_EQ(shown("cache-host-state"), "Shared host snapshots: Enabled | No TTL");
+    const nlohmann::json fixture=loadFixture("stats.json");
+    for(const auto &field:fixture["session_cache"].items())
+        EXPECT_EQ(shown("cache-host-"+field.key()), field.key()+": "+field.value().dump()
+            +(field.key().find("bytes")!=std::string::npos?" bytes":""));
+    EXPECT_EQ(shown("cache-totals"), "Displayed live slots: 5 of 5 | Checkpoints: 3 | Payload: 9437184 bytes");
+    EXPECT_EQ(shown("cache-slot-0"), "gpt-oss-120b | Slot #0");
+    EXPECT_EQ(shown("cache-checkpoints-0"), "Enabled | Checkpoints: 2 | Limit: 4 per slot | Payload: 6291456 bytes");
+    EXPECT_EQ(shown("cache-resident-0"), "Resident prefix: 7 events | Last: 12s ago");
+    EXPECT_EQ(shown("cache-host_session-0"), "Host restore: 2 events | Last: 1m 30s ago");
+    EXPECT_EQ(shown("cache-checkpoint-0"), "Checkpoint restore: 3 events | Last: 30s ago");
+    EXPECT_EQ(shown("cache-checkpoint-1"), "Checkpoint restore: 0 events | Last: Never used");
+    EXPECT_EQ(shown("cache-checkpoints-4"), "Not applicable | Checkpoints: 0 | Limit: 0 per slot | Payload: 0 bytes");
+
+    nlohmann::json stats=loadFixture("stats.json");
+    stats["session_cache"]["hits"]=18;
+    stats["models"][0]["slots"][0]["checkpoints"]["count"]=1;
+    stats["models"][0]["slots"][0]["checkpoints"]["payload_bytes"]=1048576;
+    stats["models"][0]["slots"][0]["reuse"]["resident"]["last_success_age_ms"]=14000;
+    overview().modelsTable()->getRow(0)->setName("unchanged-model-row");
+    overview().slotsTable()->getRow(0)->setName("unchanged-slot-row");
+    m_data.setJson("/api/stats", stats);
+    const size_t polls=m_data.count("/api/stats");
+    frames(120);
+    EXPECT_EQ(m_data.count("/api/stats"), polls+1);
+    EXPECT_EQ(shown("cache-host-hits"), "hits: 18");
+    EXPECT_EQ(shown("cache-totals"), "Displayed live slots: 5 of 5 | Checkpoints: 2 | Payload: 4194304 bytes");
+    EXPECT_EQ(shown("cache-resident-0"), "Resident prefix: 7 events | Last: 14s ago");
+    EXPECT_EQ(overview().modelsTable()->getRow(0)->getName(), "unchanged-model-row");
+    EXPECT_EQ(overview().slotsTable()->getRow(0)->getName(), "unchanged-slot-row");
+    for(const auto &request:m_data.requests())
+        EXPECT_EQ(request.method, "GET");
+}
+
+TEST_F(OverviewTest, CachesDistinguishPartialUnavailableDisabledAndNeverUsed)
+{
+    start();
+    auto shown=[this](const std::string &name)
+    {
+        auto *label=gweni::gweni_cast<gweni::controls::Label>(findNamed(m_headless->canvas(), name));
+        EXPECT_NE(label, nullptr)<<name;
+        return label?label->getText():std::string();
+    };
+    nlohmann::json stats=loadFixture("stats.json");
+    stats["session_cache"]["cap_bytes"]=0;
+    stats["session_cache"]["reserved_bytes"]=nullptr;
+    stats["session_cache"].erase("hits");
+    stats["models"][0]["slots"][0]["reuse"]["resident"]["last_success_age_ms"]=nullptr;
+    stats["models"][0]["slots"][1]["checkpoints"]["enabled"]=false;
+    stats["models"][0]["slots"][2]["checkpoints"]=nullptr;
+    stats["models"][0]["slots"][2]["reuse"]=nullptr;
+    stats["models"][0]["slots"][3]["checkpoints"].erase("payload_bytes");
+    stats["models"][2]["slots"][0]["reuse"]["resident"]["events"]=-1;
+    overview().updateStats(stats);
+    EXPECT_EQ(shown("cache-host-state"), "Shared host snapshots: Disabled (cap = 0 bytes) | No TTL");
+    EXPECT_EQ(shown("cache-host-reserved_bytes"), "reserved_bytes: Unavailable");
+    EXPECT_EQ(shown("cache-host-hits"), "hits: Unavailable");
+    EXPECT_EQ(shown("cache-resident-0"), "Resident prefix: 7 events | Last: Unavailable");
+    EXPECT_EQ(shown("cache-checkpoints-1"), "Disabled | Checkpoints: 1 | Limit: 4 per slot | Payload: 3145728 bytes");
+    EXPECT_EQ(shown("cache-checkpoints-2"), "Unavailable | Checkpoints: Unavailable | Limit: Unavailable per slot | Payload: Unavailable");
+    EXPECT_EQ(shown("cache-resident-2"), "Resident prefix: Unavailable events | Last: Unavailable");
+    EXPECT_EQ(shown("cache-resident-4"), "Resident prefix: Unavailable events | Last: Unavailable");
+    EXPECT_EQ(shown("cache-totals"), "Displayed live slots: 5 of 5 | Checkpoints: Incomplete (3 known) | Payload: Incomplete (9437184 bytes known)");
+
+    stats["session_cache"]={{"cap_bytes", 1}, {"entries", 0}};
+    stats["models"][0]["slots"][0]["checkpoints"]["count"]=1.5;
+    stats["models"][0]["slots"][0]["reuse"]["resident"]["last_success_age_ms"]="12";
+    overview().updateStats(stats);
+    EXPECT_EQ(shown("cache-host-state"), "Shared host snapshots: Enabled, empty | No TTL");
+    EXPECT_EQ(shown("cache-host-retained_bytes"), "retained_bytes: Unavailable");
+    EXPECT_EQ(shown("cache-resident-0"), "Resident prefix: 7 events | Last: Unavailable");
+    stats.erase("session_cache");
+    stats.erase("models");
+    overview().updateStats(stats);
+    EXPECT_EQ(shown("cache-host-state"), "Shared host snapshots: Unavailable | No TTL");
+    EXPECT_EQ(shown("cache-totals"), "Live slot telemetry: Unavailable");
+}
+
+TEST_F(OverviewTest, CachesReplaceCurrentIncarnationsAndBoundDisplayedTotals)
+{
+    start();
+    auto shown=[this](const std::string &name)
+    {
+        auto *label=gweni::gweni_cast<gweni::controls::Label>(findNamed(m_headless->canvas(), name));
+        EXPECT_NE(label, nullptr)<<name;
+        return label?label->getText():std::string();
+    };
+    nlohmann::json stats=loadFixture("stats.json");
+    stats["models"][0]["state"]="Ready";
+    overview().updateStats(stats);
+    EXPECT_EQ(shown("cache-slot-0"), "llama-3.1-8b | Slot #0");
+    EXPECT_EQ(shown("cache-totals"), "Displayed live slots: 1 of 1 | Checkpoints: 0 | Payload: 0 bytes");
+    stats["models"]=nlohmann::json::array();
+    overview().updateStats(stats);
+    EXPECT_EQ(shown("cache-totals"), "No live slots | Checkpoints: 0 | Payload: 0 bytes");
+    gweni::controls::Base *oldSlot=findNamed(m_headless->canvas(), "cache-slot-0");
+    EXPECT_TRUE(!oldSlot || oldSlot->hidden());
+    stats=loadFixture("stats.json");
+    auto &model=stats["models"][0];
+    model["slots"]=nlohmann::json::array({model["slots"][2]});
+    model["slots"][0]["checkpoints"]={{"applicable", true}, {"enabled", true}, {"max_per_slot", 4}, {"count", 0}, {"payload_bytes", 0}};
+    for(int i=0; i<12; ++i)
+        model["slots"].push_back(model["slots"][0]);
+    stats["models"].erase(2);
+    overview().updateStats(stats);
+    EXPECT_EQ(shown("cache-totals"), "Displayed live slots: 8 of 13 | Checkpoints: 0 | Payload: 0 bytes");
+    EXPECT_EQ(shown("cache-checkpoints-0"), "Enabled, empty | Checkpoints: 0 | Limit: 4 per slot | Payload: 0 bytes");
+    EXPECT_EQ(shown("cache-checkpoint-0"), "Checkpoint restore: 0 events | Last: Never used");
+    EXPECT_EQ(shown("cache-host-hits"), "hits: 17");
+    EXPECT_EQ(findNamed(m_headless->canvas(), "cache-slot-8"), nullptr);
+    model["slots"]=nullptr;
+    overview().updateStats(stats);
+    EXPECT_EQ(shown("cache-totals"), "Live slot telemetry: Unavailable");
+    model["slots"]=nlohmann::json::array();
+    overview().updateStats(stats);
+    EXPECT_EQ(shown("cache-totals"), "No live slots (not applicable or no engine) | Checkpoints: 0 | Payload: 0 bytes");
 }
 
 TEST_F(OverviewTest, ASplitModelShowsItsShareOnEachGpu)

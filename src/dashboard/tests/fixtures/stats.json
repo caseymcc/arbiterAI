@@ -99,25 +99,109 @@
           "id": 0,
           "state": "generating",
           "job_id": 113,
-          "tokens_used": 15646
+          "tokens_used": 15646,
+          "checkpoints": {
+            "applicable": true,
+            "enabled": true,
+            "max_per_slot": 4,
+            "count": 2,
+            "payload_bytes": 6291456
+          },
+          "reuse": {
+            "resident": {
+              "events": 7,
+              "last_success_age_ms": 12000
+            },
+            "host_session": {
+              "events": 2,
+              "last_success_age_ms": 90000
+            },
+            "checkpoint": {
+              "events": 3,
+              "last_success_age_ms": 30000
+            }
+          }
         },
         {
           "id": 1,
           "state": "prefill",
           "job_id": 115,
-          "tokens_used": 2048
+          "tokens_used": 2048,
+          "checkpoints": {
+            "applicable": true,
+            "enabled": true,
+            "max_per_slot": 4,
+            "count": 1,
+            "payload_bytes": 3145728
+          },
+          "reuse": {
+            "resident": {
+              "events": 0,
+              "last_success_age_ms": null
+            },
+            "host_session": {
+              "events": 0,
+              "last_success_age_ms": null
+            },
+            "checkpoint": {
+              "events": 0,
+              "last_success_age_ms": null
+            }
+          }
         },
         {
           "id": 2,
           "state": "idle",
           "job_id": null,
-          "tokens_used": 1621
+          "tokens_used": 1621,
+          "checkpoints": {
+            "applicable": true,
+            "enabled": true,
+            "max_per_slot": 4,
+            "count": 0,
+            "payload_bytes": 0
+          },
+          "reuse": {
+            "resident": {
+              "events": 0,
+              "last_success_age_ms": null
+            },
+            "host_session": {
+              "events": 0,
+              "last_success_age_ms": null
+            },
+            "checkpoint": {
+              "events": 0,
+              "last_success_age_ms": null
+            }
+          }
         },
         {
           "id": 3,
           "state": "idle",
           "job_id": null,
-          "tokens_used": 0
+          "tokens_used": 0,
+          "checkpoints": {
+            "applicable": true,
+            "enabled": true,
+            "max_per_slot": 4,
+            "count": 0,
+            "payload_bytes": 0
+          },
+          "reuse": {
+            "resident": {
+              "events": 0,
+              "last_success_age_ms": null
+            },
+            "host_session": {
+              "events": 0,
+              "last_success_age_ms": null
+            },
+            "checkpoint": {
+              "events": 0,
+              "last_success_age_ms": null
+            }
+          }
         }
       ],
       "lora_adapters": [
@@ -164,9 +248,42 @@
           "id": 0,
           "state": "idle",
           "job_id": null,
-          "tokens_used": 0
+          "tokens_used": 0,
+          "checkpoints": {
+            "applicable": false,
+            "enabled": false,
+            "max_per_slot": 0,
+            "count": 0,
+            "payload_bytes": 0
+          },
+          "reuse": {
+            "resident": {
+              "events": 7,
+              "last_success_age_ms": 12000
+            },
+            "host_session": {
+              "events": 2,
+              "last_success_age_ms": 90000
+            },
+            "checkpoint": {
+              "events": 0,
+              "last_success_age_ms": null
+            }
+          }
         }
       ]
     }
-  ]
+  ],
+  "session_cache": {
+    "retained_bytes": 50331648,
+    "reserved_bytes": 1048576,
+    "cap_bytes": 268435456,
+    "peak_owned_bytes": 75497472,
+    "entries": 3,
+    "hits": 17,
+    "misses": 9,
+    "evictions": 2,
+    "save_failures": 1,
+    "restore_failures": 4
+  }
 }

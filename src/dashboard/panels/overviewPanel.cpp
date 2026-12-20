@@ -3,7 +3,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <map>
+#include <optional>
 
 namespace arbiterAI
 {
@@ -17,6 +20,95 @@ const int StatisticsWidth=360;
 const int ChartMinimumWidth=360;
 const int TableHeight=170;
 const int LoraTableHeight=110;
+const size_t CacheSlotSummaries=8;
+
+const nlohmann::json &field(const nlohmann::json &object, const char *name)
+{
+    static const nlohmann::json unavailable;
+    if(!object.is_object())
+        return unavailable;
+    const auto found=object.find(name);
+    return found==object.end()?unavailable:*found;
+}
+
+std::optional<uint64_t> cacheInteger(const nlohmann::json &value)
+{
+    if(value.is_number_unsigned())
+        return value.get<uint64_t>();
+    if(value.is_number_integer() && value.get<int64_t>()>=0)
+        return static_cast<uint64_t>(value.get<int64_t>());
+    return std::nullopt;
+}
+
+std::string cacheNumber(const nlohmann::json &value, const std::string &unit="")
+{
+    const std::optional<uint64_t> integer=cacheInteger(value);
+    return integer?std::to_string(*integer)+unit:"Unavailable";
+}
+
+std::string checkpointState(const nlohmann::json &checkpoints)
+{
+    const nlohmann::json &applicable=field(checkpoints, "applicable");
+    const nlohmann::json &enabled=field(checkpoints, "enabled");
+    if(!applicable.is_boolean())
+        return "Unavailable";
+    if(!applicable.get<bool>())
+        return "Not applicable";
+    if(!enabled.is_boolean())
+        return "Unavailable";
+    if(!enabled.get<bool>())
+        return "Disabled";
+    const std::optional<uint64_t> count=cacheInteger(field(checkpoints, "count"));
+    return count && *count==0?"Enabled, empty":"Enabled";
+}
+
+std::string reuseAge(const nlohmann::json &event)
+{
+    const std::optional<uint64_t> events=cacheInteger(field(event, "events"));
+    if(!events)
+        return "Unavailable";
+    if(*events==0)
+        return "Never used";
+    const std::optional<uint64_t> age=cacheInteger(field(event, "last_success_age_ms"));
+    if(!age)
+        return "Unavailable";
+    if(*age<1000)
+        return std::to_string(*age)+"ms ago";
+    const uint64_t seconds=*age/1000;
+    if(seconds<60)
+        return std::to_string(seconds)+"s ago";
+    if(seconds<3600)
+        return std::to_string(seconds/60)+"m "+std::to_string(seconds%60)+"s ago";
+    return std::to_string(seconds/3600)+"h "+std::to_string(seconds%3600/60)+"m ago";
+}
+
+struct CacheTotal {
+    uint64_t known=0;
+    bool complete=true;
+    bool overflow=false;
+
+    void add(const nlohmann::json &value)
+    {
+        const std::optional<uint64_t> integer=cacheInteger(value);
+        if(!integer)
+            complete=false;
+        else if(*integer>std::numeric_limits<uint64_t>::max()-known)
+        {
+            complete=false;
+            overflow=true;
+        }
+        else
+            known+=*integer;
+    }
+
+    std::string shown(const std::string &unit="") const
+    {
+        if(overflow)
+            return "Unavailable (overflow)";
+        const std::string amount=std::to_string(known)+unit;
+        return complete?amount:"Incomplete ("+amount+" known)";
+    }
+};
 
 class OverviewScroll: public gweni::controls::ScrollControl
 {
@@ -290,6 +382,8 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
     m_slots=addTable(slots, TableHeight, {{"Model", 200}, {"Slot", 60}, {"State", 100}, {"Job", 80}, {"Tokens", 100}});
     setRows(m_slots, {}, "No slots");
 
+    m_caches=addCard(content, "CHECKPOINTS & CACHES", gweni::DockPosition::Top, 0, 0);
+
     gweni::controls::Base *lora=addCard(content, "LORA ADAPTERS", gweni::DockPosition::Top, 0, LoraTableHeight+40);
     m_lora=addTable(lora, LoraTableHeight, {{"Model", 200}, {"Id", 60}, {"Adapter", 300}, {"Scale", 100}});
     setRows(m_lora, {}, "No LoRA adapters loaded");
@@ -373,8 +467,22 @@ void OverviewPanel::updateStats(const nlohmann::json &stats)
     if(stats.contains("models") && stats["models"].is_array())
     {
         m_lastModels=stats["models"];
+        // Cache-only updates must not rebuild the existing tables or GPU rows.
+        for(nlohmann::json &model:m_lastModels)
+        {
+            if(!model.is_object() || !field(model, "slots").is_array())
+                continue;
+            for(nlohmann::json &slot:model["slots"])
+            {
+                if(!slot.is_object())
+                    continue;
+                slot.erase("checkpoints");
+                slot.erase("reuse");
+            }
+        }
         renderModels(m_lastModels);
     }
+    renderCaches(stats);
 }
 
 void OverviewPanel::updateHardware(const nlohmann::json &hardware)
@@ -712,6 +820,148 @@ void OverviewPanel::renderSlots(const nlohmann::json &models)
     setRows(m_slots, rows, "No slots");
     for(int i=0; i<static_cast<int>(rows.size()); ++i)
         m_slots->getRow(i)->getCell(2)->setTextColor(colors[i]);
+}
+
+void OverviewPanel::renderCaches(const nlohmann::json &stats)
+{
+    struct Line {
+        std::string name;
+        std::string text;
+        bool muted=false;
+    };
+    std::vector<Line> lines;
+    const nlohmann::json &host=field(stats, "session_cache");
+    const std::optional<uint64_t> cap=cacheInteger(field(host, "cap_bytes"));
+    const std::optional<uint64_t> entries=cacheInteger(field(host, "entries"));
+    const std::string hostState=!cap?"Unavailable":(*cap==0?"Disabled (cap = 0 bytes)":
+        (entries && *entries==0?"Enabled, empty":"Enabled"));
+    lines.push_back({"cache-host-state", "Shared host snapshots: "+hostState+" | No TTL"});
+    for(const char *name:{"retained_bytes", "reserved_bytes", "cap_bytes", "peak_owned_bytes",
+        "entries", "hits", "misses", "evictions", "save_failures", "restore_failures"})
+    {
+        const std::string unit=std::string(name).find("bytes")!=std::string::npos?" bytes":"";
+        lines.push_back({"cache-host-"+std::string(name), std::string(name)+": "+cacheNumber(field(host, name), unit)});
+    }
+    lines.push_back({"cache-host-accounting",
+        "Shared across all models. Retained includes pinned entries retired from lookup; reserved is in-progress allocations. "
+        "Peak owned is the retained + reserved high-water mark; entries counts searchable snapshots only.", true});
+    lines.push_back({"cache-host-events",
+        "Runtime history: hits are confirmed host restores; misses have no eligible candidate. Evictions are capacity/LRU removals, "
+        "excluding invalidation and failed entries. Counters and peak persist until runtime reset or process exit.", true});
+
+    const nlohmann::json &models=field(stats, "models");
+    struct Summary {
+        const nlohmann::json *model;
+        const nlohmann::json *slot;
+    };
+    std::vector<Summary> summaries;
+    size_t liveSlots=0;
+    bool unavailable=!models.is_array();
+    bool hasLoaded=false;
+    if(models.is_array())
+    {
+        for(const nlohmann::json &model:models)
+        {
+            if(!model.is_object() || !field(model, "state").is_string())
+            {
+                unavailable=true;
+                continue;
+            }
+            if(text(model, "state")!="Loaded")
+                continue;
+            hasLoaded=true;
+            const nlohmann::json &slots=field(model, "slots");
+            if(!slots.is_array())
+            {
+                unavailable=true;
+                continue;
+            }
+            liveSlots+=slots.size();
+            for(const nlohmann::json &slot:slots)
+            {
+                if(summaries.size()<CacheSlotSummaries)
+                    summaries.push_back({&model, &slot});
+            }
+        }
+    }
+    CacheTotal count;
+    CacheTotal payload;
+    for(const Summary &summary:summaries)
+    {
+        const nlohmann::json &checkpoints=field(*summary.slot, "checkpoints");
+        count.add(field(checkpoints, "count"));
+        payload.add(field(checkpoints, "payload_bytes"));
+    }
+    std::string totals;
+    if(unavailable && summaries.empty())
+        totals="Live slot telemetry: Unavailable";
+    else if(summaries.empty())
+        totals=std::string(hasLoaded?"No live slots (not applicable or no engine)":"No live slots")
+            +" | Checkpoints: 0 | Payload: 0 bytes";
+    else
+        totals="Displayed live slots: "+std::to_string(summaries.size())+" of "+std::to_string(liveSlots)
+            +" | Checkpoints: "+count.shown()+" | Payload: "+payload.shown(" bytes")
+            +(unavailable?" | Other slot telemetry: Unavailable":"");
+    lines.push_back({"cache-totals", totals});
+    lines.push_back({"cache-payload-accounting",
+        "Resident checkpoints: No TTL. Payload bytes = serialized target + draft + drafter; not allocator usage or total process RAM. "
+        "Totals cover displayed slots only (up to 8); limits are per slot.", true});
+    for(size_t i=0; i<summaries.size(); ++i)
+    {
+        const Summary &summary=summaries[i];
+        const nlohmann::json &checkpoints=field(*summary.slot, "checkpoints");
+        const std::string suffix="-"+std::to_string(i);
+        lines.push_back({"cache-slot"+suffix, text(*summary.model, "model", "Unknown model")
+            +" | Slot #"+cacheNumber(field(*summary.slot, "id"))});
+        lines.push_back({"cache-checkpoints"+suffix, checkpointState(checkpoints)
+            +" | Checkpoints: "+cacheNumber(field(checkpoints, "count"))
+            +" | Limit: "+cacheNumber(field(checkpoints, "max_per_slot"))+" per slot"
+            +" | Payload: "+cacheNumber(field(checkpoints, "payload_bytes"), " bytes")});
+        const nlohmann::json &reuse=field(*summary.slot, "reuse");
+        for(const auto &event:std::vector<std::pair<std::string, std::string>>{
+            {"resident", "Resident prefix"}, {"host_session", "Host restore"}, {"checkpoint", "Checkpoint restore"}})
+        {
+            const nlohmann::json &value=field(reuse, event.first.c_str());
+            lines.push_back({"cache-"+event.first+suffix, event.second+": "+cacheNumber(field(value, "events"))
+                +" events | Last: "+reuseAge(value), true});
+        }
+    }
+    lines.push_back({"cache-reuse-policy",
+        "Events and last-success ages belong to current engine incarnations. Resident prefix includes checkpoint restores; "
+        "host restores are separate. Do not sum overlapping counts. Never used means zero confirmed events; unavailable ages are untracked.", true});
+    lines.push_back({"cache-retention",
+        "Host snapshots: capacity/LRU-managed, invalidated with engine generation. Resident checkpoints: pruned/replaced with prompt state "
+        "or checkpoint limits; cleared on invalidation. Configured affinity protection is a soft replacement preference, not guaranteed retention or expiry.", true});
+    lines.push_back({"cache-memory-policy",
+        "A zero host cap disables snapshots only; resident prompt reuse and checkpointing can still work. Resident prompt state, host snapshots, "
+        "checkpoint payloads and device KV/recurrent allocations are separate measures. Host snapshots already include their rollback anchors.", true});
+
+    while(m_cacheLines.size()<lines.size())
+    {
+        auto *label=m_caches->newChild<gweni::controls::Label>();
+        label->setDock(gweni::DockPosition::Top);
+        label->setWrap(true);
+        m_cacheLines.push_back(label);
+    }
+    for(size_t i=0; i<m_cacheLines.size(); ++i)
+    {
+        auto *label=m_cacheLines[i];
+        label->setHidden(i>=lines.size());
+        if(i<lines.size())
+        {
+            const bool section=lines[i].name=="cache-host-state" || lines[i].name=="cache-totals"
+                || lines[i].name.find("cache-slot")==0;
+            label->setName(lines[i].name);
+            label->setText(lines[i].text);
+            if(lines[i].muted)
+                label->setTextColor(palette::muted);
+            else if(section)
+                label->setTextColor(palette::accent);
+            else
+                label->clearTextColor();
+            label->setMargin(gweni::Margin(0, i>0 && section?8:0, 0, 2));
+        }
+    }
 }
 
 void OverviewPanel::renderLora(const nlohmann::json &models)

@@ -3283,6 +3283,20 @@ Installing it (see [`POST /api/update/apply`](#post-apiupdateapply)):
   off), active requests with the downloads in progress, and the last ten inferences and swaps.
   An inference that speculated shows its acceptance rate in the **Accepted** column (`draft_accepted_tokens`
   of `draft_tokens`), the others `-`.
+  **Checkpoints & Caches**, after Parallel Slots and before LoRA Adapters, is read-only
+  and uses the existing two-second stats refresh. Its single shared host section shows all ten
+  `session_cache` fields, with bytes labelled explicitly and counters labelled as runtime history.
+  It shows at most eight current Loaded-engine slot summaries, their checkpoint counts, per-slot
+  limits, serialized payload bytes, and separate resident-prefix, host-restore and checkpoint-restore
+  events with last-success ages. The count/payload totals cover the displayed slots only; the
+  heading reports how many live slots were omitted. Missing/null/invalid scalars show
+  **Unavailable**, incomplete totals retain that label, zero confirmed events show **Never used**,
+  and applicability, disabled checkpointing and a disabled/empty host cache remain distinct.
+  Each successful refresh replaces these summaries, including after Ready/unload/recreation;
+  missing model telemetry clears the previous summaries. The retention/accounting notes explain
+  **No TTL**, soft affinity protection, overlapping reuse measures and the separate host,
+  serialized-checkpoint and device-memory accounting. There are no cache controls or entry inventories.
+  Changes to these diagnostics alone preserve the existing model/slot table rows.
 - **Storage** — the storage bar (used against the limit, or the free space), auto-cleanup and the
   cleanup preview, active downloads (progress, size, speed, ETA), and the model files with size,
   download and last-use dates, uses and state, coloured by age (green up to 14 days, amber up to

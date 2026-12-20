@@ -89,6 +89,7 @@ private:
     void renderModels(const nlohmann::json &models);
     /// a row per slot of each model that has them (its "slots")
     void renderSlots(const nlohmann::json &models);
+    void renderCaches(const nlohmann::json &stats);
     /// a row per LoRA adapter of each model that has them (its "lora_adapters")
     void renderLora(const nlohmann::json &models);
     void renderChart();
@@ -115,6 +116,8 @@ private:
 
     gweni::controls::DataTable *m_models;
     gweni::controls::DataTable *m_slots;
+    gweni::controls::Base *m_caches;
+    std::vector<gweni::controls::Label *> m_cacheLines;
     gweni::controls::DataTable *m_lora;
     gweni::controls::Base *m_downloads;
     gweni::controls::DataTable *m_jobs;

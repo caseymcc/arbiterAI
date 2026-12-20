@@ -128,6 +128,41 @@ preference, not a retention guarantee or expiry timer. Neither endpoint exposes
 individual saved objects, prompt/token records, affinity keys or response bodies.
 Reads preserve runtime locking/ownership and copy bounded published scalars only.
 
+### Overview diagnostics
+
+The read-only **Checkpoints & Caches** card follows Parallel Slots and precedes
+LoRA Adapters. It consumes the existing two-second `/api/stats` poll. The host
+section is explicitly shared across all models, displays every field of
+`session_cache`, and labels byte values in bytes without rounded conversions.
+It describes the runtime-lifetime counters and peak separately from the current
+engine-incarnation event history.
+
+Up to eight live Loaded-engine slots have individual summaries. Each shows
+checkpoint applicability/enabled state, count, configured limit **per slot**,
+serialized target + draft + drafter payload bytes, and the three distinct reuse
+event counts and last-success ages. Resident-prefix events include resident
+checkpoint restores; the card never sums those overlapping measures. Ages are
+the latest API observation, with no extra timer or requests. Zero confirmed events
+show **Never used**; positive events with unknown ages show **Unavailable**.
+
+The count and payload totals cover **displayed slots only**, with displayed/known
+live-slot counts beside them. Unknown fields make the relevant total
+**Incomplete**, preserving any known subtotal. Missing model/slot telemetry does
+not reuse the previous refresh's summaries. Ready/unloaded models are excluded
+even if an older response supplies stale slots; recreated engines start from
+their fresh event history. Missing, null, negative or non-integer scalar values
+show **Unavailable**, never invented zero. Empty live engines and unsupported
+memory are distinguished from disabled checkpointing; a zero host cap disables
+host snapshots only.
+
+The explanatory notes label snapshots and resident checkpoints **No TTL** and
+describe capacity/LRU management, generation invalidation, checkpoint pruning,
+and configured affinity's soft preference. Serialized checkpoint sizes are
+separate from resident prompt state, shared host retention and device KV/recurrent
+allocations. Host snapshots' embedded rollback anchors are already included in
+host accounting, and are not counted again as host allocations. No combined
+cache-RAM figure, per-object usage or expiry countdown is presented.
+
 The seven model-free `ServerSessionCacheTest.*` cases are compiled into the
 ordinary `arbiterai_tests` binary and included in the explicit host-session CI
 selector. The two subprocess startup cases run on POSIX; they are not registered
