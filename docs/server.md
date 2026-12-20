@@ -8,6 +8,7 @@ Standalone HTTP server that wraps the ArbiterAI library, providing an OpenAI-com
 2. [Running the Server](#2-running-the-server)
 3. [API Reference](#3-api-reference)
    - [OpenAI-Compatible Endpoints](#31-openai-compatible-endpoints)
+     - [Read-only prompt cache lookup](#post-v1cachelookup)
    - [Model Management](#32-model-management)
    - [Model Config Injection](#33-model-config-injection)
    - [Telemetry](#34-telemetry)
@@ -1236,6 +1237,179 @@ The template's grammar lets a thinking model reason first (in `reasoning_content
 what follows the schema. Refused with 400: a `response_format` type other than these three (or not a string),
 a schema with a `grammar`, either with `tools` (unless `tool_choice` is `"none"`), and a `grammar` that does not
 parse.
+
+#### `POST /v1/cache/lookup`
+
+Observe reuse for a proposed local text/tool conversation without executing it. Send the same conversation
+and prompt/compatibility fields you intend to send to `/v1/chat/completions`. The endpoint returns one
+JSON observation, including when `stream:true` is supplied; it never starts SSE or schedules generation.
+
+```bash
+curl http://localhost:8080/v1/cache/lookup \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "my-local-model:Q4_K_M",
+    "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+    "tools": [{
+      "type": "function",
+      "function": {
+        "name": "weather",
+        "description": "Get current weather",
+        "parameters": {
+          "type": "object",
+          "properties": {"city": {"type": "string"}},
+          "required": ["city"]
+        }
+      }
+    }],
+    "tool_choice": {"type": "function", "function": {"name": "weather"}},
+    "cache_prompt": true
+  }'
+```
+
+`model` and a nonempty `messages` array are required. `model:variant` restricts inspection to that valid
+resident quantization; the bare name accepts the currently resident variant. Lookup never loads or
+switches variants. Assistant `tool_calls`, tool-result `tool_call_id`, and message `name` use completion's
+format. String and object `tool_choice` are accepted. Supply identical fields for a meaningful comparison:
+
+| Fields | Lookup behavior |
+|---|---|
+| `tools`, `tool_choice`, `messages` | Render with generation's chat template/format, including Harmony and tool messages |
+| `lora` | Same `[{ "id": 0, "scale": 0.5 }]` form and loaded adapter IDs as completion; absent uses current scales, explicit list sets omitted adapters to zero |
+| `cache_prompt` | Defaults to true; false reports known zero reuse for an otherwise supported loaded request, even when every slot is busy |
+| `stop` | String or array, as for completion |
+| `grammar`, `response_format`, `json_schema` | Shared parsing and loaded prompt/output-constraint validation |
+| `speculative.n_max`, `speculative.n_min` | Same per-request fields/validation as completion; `speculative.p_min` remains load-time only and is rejected per request |
+| `max_tokens` / `max_completion_tokens`, sampling fields, `priority`, `stream` | Shared request parsing/validation; no output, queue rank or reservation is created |
+
+Active reasoning settings, control-token stripping, template and adapter defaults are resolved as for
+generation. Images and other non-text content remain visible to capability checking and return
+`unsupported`; they are never silently treated as a text-only cache hit. Cloud and non-chat providers,
+and local lookup in a build without llama support, are also unsupported. No remote credentials or call
+are required. Malformed requests use HTTP 400; unknown model or variant uses 404, with the normal
+[OpenAI error envelope](#5-error-format). Common origin checks and request-body limits still apply.
+
+All observation states use **HTTP 200**:
+
+| `status` | Counts and meaning |
+|---|---|
+| `estimated` | Known prompt/reusable/remaining counts, including misses. Remaining equals prompt minus reusable. An identical prompt still processes its final prompt token. |
+| `not_loaded` | Known local model is unloaded/Ready, or a valid requested variant differs from the resident one. Known zero resident reuse; prompt and remaining may be null. |
+| `unsupported` | Provider, mode, modality or build is outside supported scope; all counts are null. |
+| `indeterminate` | No reliable current candidate, for example all slots busy, a transition, changing snapshots or unavailable host workspace. Reusable/remaining are null; prompt may be known. |
+
+The result has these fields:
+
+| Field | Meaning |
+|---|---|
+| `model`, `requested_variant`, `resident_variant` | Bare catalog name, requested variant (empty means current), optional observed resident variant |
+| `status`, `reason` | State and diagnostic reason |
+| `incarnation`, `snapshot_version`, `captured_at_ms` | Optional engine identity, version within it, and immutable observation capture time (Unix milliseconds) |
+| `host_revision` | Optional revision of existing shared host-cache metadata consulted |
+| `prompt_tokens`, `estimated_reusable_tokens`, `remaining_prompt_tokens` | Counts of rendered/tokenized prompt tokens, reusable prefix and remaining prefill; null is unknown, zero is known |
+| `source` | `none`, `resident` or `host`; `host` refers only to entries in the existing, explicitly configured shared host session cache |
+| `slot_id` | Optional logical destination slot, including for host restoration; does not identify GPU placement or a host entry |
+
+For example, an available resident prefix:
+
+```json
+{
+  "model": "my-local-model",
+  "requested_variant": "Q4_K_M",
+  "resident_variant": "Q4_K_M",
+  "status": "estimated",
+  "reason": "prefix_reusable",
+  "incarnation": "opaque-engine-identity-1",
+  "snapshot_version": 42,
+  "host_revision": 0,
+  "captured_at_ms": 1797724800000,
+  "prompt_tokens": 100,
+  "estimated_reusable_tokens": 60,
+  "remaining_prompt_tokens": 40,
+  "source": "resident",
+  "slot_id": 1
+}
+```
+
+A loaded miss instead reports `estimated`, `reason:"cache_miss"`, reuse 0 and remaining equal to prompt.
+Explicit `cache_prompt:false` uses `reason:"cache_disabled"` and no selected slot. These examples show the
+other states; identities, times and counts are illustrative:
+
+```json
+{
+  "model": "my-local-model",
+  "requested_variant": "Q8_0",
+  "resident_variant": "Q4_K_M",
+  "status": "not_loaded",
+  "reason": "variant_not_loaded",
+  "incarnation": null,
+  "snapshot_version": null,
+  "host_revision": null,
+  "captured_at_ms": null,
+  "prompt_tokens": null,
+  "estimated_reusable_tokens": 0,
+  "remaining_prompt_tokens": null,
+  "source": "none",
+  "slot_id": null
+}
+```
+
+```json
+{
+  "model": "my-cloud-model",
+  "requested_variant": "",
+  "resident_variant": null,
+  "status": "unsupported",
+  "reason": "unsupported_provider",
+  "incarnation": null,
+  "snapshot_version": null,
+  "host_revision": null,
+  "captured_at_ms": null,
+  "prompt_tokens": null,
+  "estimated_reusable_tokens": null,
+  "remaining_prompt_tokens": null,
+  "source": "none",
+  "slot_id": null
+}
+```
+
+```json
+{
+  "model": "my-local-model",
+  "requested_variant": "",
+  "resident_variant": "Q4_K_M",
+  "status": "indeterminate",
+  "reason": "all_slots_busy",
+  "incarnation": "opaque-engine-identity-1",
+  "snapshot_version": 43,
+  "host_revision": null,
+  "captured_at_ms": 1797724800100,
+  "prompt_tokens": 100,
+  "estimated_reusable_tokens": null,
+  "remaining_prompt_tokens": null,
+  "source": "none",
+  "slot_id": null
+}
+```
+
+Reasons also identify unsupported modality/mode/build and runtime/config/engine transitions. Treat the
+status as the primary contract. Compare versions only within an `incarnation`: unload/reload and server
+restart change that identity. Capture time describes publication, not polling time, expiry or warmth.
+An unchanged observation retains its version and timestamp.
+
+Lookup only prepares the prompt and reads coherent immutable metadata. It does not download/load/promote,
+prefill/generate, warm, restore, evict, reserve a slot, change recency or storage/cost/cache accounting, or
+consult the completed-response cache. It does not wait for generations to finish. No raw cached prompt,
+tokens, checkpoints or public cache keys are disclosed. The logical slot is selected by the same policy
+as generation, including LoRA, draft synchronization, rollback/checkpoint bounds and, when enabled, existing
+host candidates. See the [architecture and lifetime rules](developer.md#read-only-cache-observations-and-lifetime).
+
+Results are **point-in-time advisory estimates, without reservation or guarantee**. Under stable
+model/cache/config state, an available candidate and successful restore/erase, the same completion's
+`timings.cache_n` equals `estimated_reusable_tokens` and `timings.prompt_n` equals `remaining_prompt_tokens`.
+Queued work, other requests, embeddings, live settings, unload/reload and restoration/erase failure can
+change eventual reuse; generation can fall back to cold prefill. Callers may compare continuation and
+fresh-start requests using these observations, but their scheduling policy remains outside ArbiterAI.
 
 #### `GET /v1/models`
 

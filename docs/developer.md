@@ -82,6 +82,7 @@ Components supporting local (llama.cpp) models — see [Local Model Management T
 | `ErrorCode getModelInfo(const std::string &modelName, ModelInfo &info)` | Get model information |
 | `ErrorCode getAvailableModels(std::vector<std::string> &models)` | List available models |
 | `ErrorCode completion(const CompletionRequest &request, CompletionResponse &response)` | Stateless completion (convenience) |
+| `ErrorCode lookupCache(const CompletionRequest &request, CacheLookupResult &result, const std::string &variant="")` | Observe prompt reuse for an already loaded local text/tool conversation without loading or inference |
 | `ErrorCode streamingCompletion(const CompletionRequest &request, callback)` | Stateless streaming completion |
 | `std::vector<CompletionResponse> batchCompletion(const std::vector<CompletionRequest> &requests)` | Batch completion |
 | `ErrorCode getEmbeddings(const EmbeddingRequest &request, EmbeddingResponse &response)` | Generate embeddings |
@@ -339,6 +340,77 @@ absence stays absent in its outgoing body. Support depends on the backend: it ma
 Forwarding to vLLM does not enable its priority scheduler; configure scheduling on that server as needed.
 Remote fairness is the remote server's responsibility. Other providers have no priority guarantee.
 See [local scheduling](#local-request-priority-and-fairness) for the cooperative service bounds.
+
+### Read-only prompt cache lookup
+
+`ArbiterAI::lookupCache` accepts the same `CompletionRequest` as generation. Initialize the library first;
+keep `request.model` as the bare catalog name. The optional separate `variant` argument restricts inspection
+to that resident quantization; an empty argument accepts the current resident variant. It never loads a
+requested variant. Supply the complete proposed conversation and the same tools, tool choice, LoRA scales,
+cache flag, stop/grammar/structured-output and speculative fields intended for completion.
+
+```cpp
+arbiterAI::CompletionRequest request;
+request.model="my-local-model";
+request.messages={{"user", "Explain this result."}};
+arbiterAI::CacheLookupResult observation;
+arbiterAI::ErrorCode code=arbiterAI::ArbiterAI::instance().lookupCache(request, observation);
+if(code==arbiterAI::ErrorCode::Success
+    &&observation.status==arbiterAI::CacheLookupResult::Status::Estimated)
+{
+    size_t reusable=*observation.estimatedReusableTokens;
+    size_t remaining=*observation.remainingPromptTokens;
+    // Compare advisory counts with another proposed conversation in the caller's policy.
+    (void)reusable;
+    (void)remaining;
+}
+```
+
+The operation resolves catalog configuration and uses generation's shared prompt preparation: the loaded
+chat template/format (including Harmony), active reasoning budget, control-token stripping, and current
+adapter defaults. Unset `lora` uses current loaded scales; an explicit list gives omitted adapters scale
+zero. Only compatible adapter identities and scales can reuse state. Counts refer to the rendered,
+tokenized prompt, including template/tool tokens, rather than message text alone.
+
+All four observation statuses return `ErrorCode::Success`; inspect `status`, not just the return code.
+Unknown model or variant returns `UnknownModel`; malformed or invalid requests return `InvalidRequest`.
+The HTTP [lookup contract](server.md#post-v1cachelookup) has complete wire examples for every status.
+
+| `CacheLookupResult::Status` | Meaning and counts |
+|---|---|
+| `Estimated` | Supported loaded request with known counts, including a miss. `remainingPromptTokens = promptTokens - estimatedReusableTokens`; reuse excludes the final prompt token even for an identical prompt. Explicit `cache_prompt=false` establishes zero reuse without an idle slot. |
+| `NotLoaded` | Known local chat model is unloaded/Ready, or the requested valid variant differs from the resident one. Reuse is known zero; prompt and remaining counts may be unavailable. No mismatched variant is inspected for reuse. |
+| `Unsupported` | Cloud/other provider, non-chat mode, image or other non-text content, or a build without llama support. All counts are unavailable. No remote call or credentials are needed. |
+| `Indeterminate` | No reliable candidate: all slots busy, runtime/engine/config transition, changing observations, or host workspace pressure. Reuse and remaining counts are unavailable; prompt count may be known. |
+
+`CacheLookupResult` contains scalar metadata only:
+
+| C++ field | Meaning |
+|---|---|
+| `model`, `requestedVariant`, `residentVariant` | Resolved catalog name, requested variant (empty accepts current), and optional observed resident variant |
+| `status`, `reason` | Status enum and diagnostic reason string |
+| `incarnation`, `snapshotVersion`, `capturedAtMs` | Optional engine identity, monotonically increasing publication version within that incarnation, and observation capture time in Unix milliseconds |
+| `hostRevision` | Optional revision of the existing shared host cache metadata used in the decision |
+| `promptTokens`, `estimatedReusableTokens`, `remainingPromptTokens` | Optional token counts; absent means unknown, while zero is an observed value |
+| `source` | `Source::None`, `Resident` or `Host`; host candidates exist only when the existing host session cache is configured |
+| `slotId` | Optional logical destination slot, also for a host candidate; not a GPU-residency claim or a host entry ID |
+
+Compare snapshot versions only with their incarnation. Unload/reload and process restart produce different
+identities; polling an unchanged observation preserves its version and capture time. Capture time is the
+engine publication time, not the HTTP response time or an expiry/TTL. No raw cached prompts, token arrays,
+checkpoint bytes or public cache keys are returned.
+
+Lookup may render/tokenize and validate output constraints. It does not load/download/promote a model,
+prefill/generate, restore state, evict, warm, reserve a slot, update model/slot/cache recency, record storage
+usage, or access completed-response `CacheManager`/cost bookkeeping. It does not enqueue an exclusive
+engine job or wait for busy generations to finish.
+
+These are point-in-time advisory estimates with no reservation. For stable model/cache/config state,
+an available candidate and successful restore/erase, the scheduler job's measured `cachedPromptTokens`
+and HTTP `timings.cache_n` for the same completion agree with the estimate. Queued work, other requests,
+embeddings, live settings, unload/reload and unexpected restoration/erase failure can change eventual reuse.
+Generation retains its cold-prefill fallback. Client scheduling and choosing continuation versus fresh start
+remain caller policy.
 
 ### `CompletionResponse`
 
@@ -839,6 +911,39 @@ that) are its slots.
 
 The recovery policy, per-test falsification recipes, real-model results and unavailable coverage are recorded
 in [Confirmed slot KV retention evidence](kv-retention-test-evidence.md).
+
+#### Read-only cache observations and lifetime
+
+Generation and lookup share the pure metadata policy in `cacheReusePolicy`: with the host allowance off,
+select a compatible continuation first, then the first empty idle slot, then the least recently used idle
+slot, preserving ties. Selection uses prefix rules before rollback/draft/checkpoint restrictions reduce
+usable reuse; lookup does not rerank those slots by the final reusable length. With the existing host cache
+enabled, generation and lookup instead compare actually resumable resident/host prefixes, with resident
+ties and an empty/LRU destination for host restoration. Neither path invents host or disk entries.
+Checkpoint usability uses restoration's position bounds and strict window threshold, not just a saved
+token count. Missing sequence state, incompatible draft state or no eligible rollback/checkpoint can
+reduce a matching prefix to zero.
+
+`SlotEngine` publishes immutable `CacheObservation` metadata on its engine thread, covering state, token
+record, prompt boundary, recency, adapter/draft compatibility and sequence/checkpoint eligibility together.
+Busy slots do not offer candidates. Start/finish/error/cancel, embeddings, exclusive transitions and stop
+publish or invalidate observations. Unchanged idle token records share immutable storage across publications;
+decoding and polling do not copy all token arrays or checkpoint payloads. Readers copy the shared observation
+under a short publication lock, never read live `llama_context` memory, and revalidate engine/host revisions
+with at most two attempts. Catalog revision validation is also bounded; contention or incompatible changes
+yield `Indeterminate`.
+
+`ModelRuntime::ResidentRead` tries the runtime mutex without waiting and holds it throughout prompt
+preparation and observation. It pins model/vocab/template/adapters and active options to the inspected
+resident lifetime. Unload, Ready demotion, eviction, reload/backend teardown, adapter and live-option
+updates use that same mutex. Copying an engine `shared_ptr` alone would not protect model/vocab lifetime.
+The guard never calls `beginInference`/`endInference` and changes no activity/usage/recency.
+
+Lock order is runtime mutex → engine publication mutex (release immediately after copying the observation)
+→ host metadata mutex; publication and host locks are never held together. Prompt preparation consumes
+the protected inputs directly, without re-entering runtime getters. Lookup never waits for engine/GPU
+work under the runtime guard. Engine publication/host matching do not acquire runtime locks, and engine
+finish callbacks must not acquire them: teardown can stop/join the engine while owning the runtime mutex.
 
 #### Local request priority and fairness
 
