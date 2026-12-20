@@ -2011,7 +2011,7 @@ snapshot. The archived documentation/diff omit only this self-referential
 archive paragraph. Earlier per-test mutation replay evidence remains in
 attachments 4175, 4178, 4184, 4190 and 4198, indexed in the respective steps.
 
-## Merge return: warming-test compatibility (run 33879, pending)
+## Merge return: warming-test compatibility (run 33879, continued below)
 
 Review run 33868 approved `53bfbd8` without required changes, independently
 replayed all 28 new/changed tests, and saved portable evidence in attachment
@@ -2067,3 +2067,88 @@ retrieve the references, apply the saved test patch, complete its single
 and containing-suite assertion falsification, restore bytes, then run the
 saved final build/focused/affected/full validation before keeping the test
 and completing the task. This run claims no restored final validation.
+
+## Merge return completion (run 33998)
+
+Continued the saved rebase rather than rebasing again: `origin/main` remains
+`df5f025260ba369f6434a3a17f69623b61fdb3ba`, already an ancestor of this
+branch. Both test helpers remain included. The four production files still
+match reviewed `53bfbd8` byte-for-byte. This run changes only the warming
+test's obsolete expectations and this evidence document.
+
+The changed test now requires the exact decoded prompt prefix after
+cancellation and the same record after pre-dispatch context rejection.
+Fatal decoded-count bounds checks protect construction of that prefix.
+All existing error-code, no-output, timeout and unload assertions remain.
+The combined feature inventory is now 27 new and **two changed** tests;
+the original 28 tests retain their previously recorded and independently
+reviewed falsifications.
+
+Searched and retrieved these references again in this run:
+`qwen-gguf-reasoning-test`, `qwen35-0.8b-vision-test`,
+`tinygemma3-vision-test`, `stories15m-moe` and
+`stories15m-moe-shakespeare-lora-restored`. The exact fixture environment
+is `/mm/task/rebase/env.sh`, unchanged from the preceding final validation.
+
+```text
+test: LlamaResidentWarmTest.CancelTimeoutContextAndUnloadNeverAcknowledgeWarmSuccess
+break: src/arbiterAI/slotEngine.cpp:1186
+       result==ErrorCode::Cancelled -> false
+       in finish()'s record-publication predicate
+command: source /mm/task/rebase/env.sh
+         mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests \
+           --gtest_filter=LlamaResidentWarmTest.CancelTimeoutContextAndUnloadNeverAcknowledgeWarmSuccess
+failed with: tests/llamaProviderTests.cpp:6475 and :6483
+             engine->kvRecord(0) expected retained first 2048 of 3229
+             prompt cells, actual empty vector {}.
+             Single: 0 passed / 1 failed / 0 skipped, 3.599 s.
+also failed: none. Actually ran LlamaResidentWarmTest.* with the same
+             mutation: 3 passed / 1 failed / 0 skipped, 14.216 s.
+             Only the selected test failed.
+```
+
+The mutation compiled through locked `./build.sh`; both failures were
+record-equality assertions, with all other lifecycle/error assertions
+passing. The runner restored `slotEngine.cpp` byte-for-byte in `finally`;
+the production diff is empty. No exemption from falsification is needed.
+
+Final restored validation uses the archived `validate.py` and `run.py`,
+with a separate `mm run --lock gpu --` for each build/test command:
+
+- `./build.sh`: passed.
+- Focused selection, including all four `LlamaResidentWarmTest` cases:
+  **35 passed / 0 failed / 0 skipped**, 64.438 s.
+- Affected selection, extended to resident warming, warming LoRA, provider
+  and HTTP suites: **118 passed / 1 failed / 2 skipped**, 182.797 s.
+  The sole failure remains existing issue **#1116**:
+  `LlamaSpeculativeTest.ADraftLoadPreservesTheTargetsDeviceAllocations`,
+  `tests/llamaProviderTests.cpp:5733`, `modelMb > 0` actual `0` at
+  `n_gpu_layers=0`. Both skips are existing opt-in throughput/speed tests.
+  Every new/changed test and the complete warming suite passed.
+- Required standard full binary, with the eight fixture environment
+  variables unset: **839 passed / 0 failed / 180 skipped**, 117.900 s
+  (1019 tests). Model-dependent skips are not execution evidence; their
+  supported paths execute in the focused and affected selections above.
+
+The controlled 1041-cell prompt again demonstrates actual avoided prefill:
+prefill cancellation retains/caches 96 cells and the retry processes 945;
+generation cancellation retains 1045 cells (1041 prompt plus four committed
+generated tokens), caches 1040 and processes one prompt cell. Each cold
+control processes all 1041 with zero cached cells. Both retry outputs equal
+their cold controls; existing scheduler logs, statistics and telemetry
+assertions agree. No timing threshold is used.
+
+Final executable SHA-256:
+`68a4e295a92574d29e531a3bc2aeb93a286c8aebbd8e4850e6479ad27fcc225f`.
+All tracked source/test hashes and the executable hash match after each
+completed validation selection, including the full binary. Inspected the
+unstaged and staged diffs before committing; no mutation remains. The
+merge-return step is complete.
+
+Portable merge-return evidence: attachment **4207**,
+`merge-return-final-evidence.tar.gz`, SHA-256
+`e48821b65ef00df496eae48f10c384796ced579c2b25ba85ec1eb86a1ef53d8c`.
+It contains the exact mutation and restoration, baseline and final
+single/suite logs, final build/focused/affected/full logs and XML,
+environment/reference receipts, source/executable hash checks, runners and
+reviewed staged diff. The archive omits only this self-referential paragraph.

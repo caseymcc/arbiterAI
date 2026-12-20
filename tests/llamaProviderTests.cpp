@@ -6467,11 +6467,12 @@ TEST_F(LlamaResidentWarmTest, CancelTimeoutContextAndUnloadNeverAcknowledgeWarmS
     const ErrorCode cancelledCode=engine->run(*cancelled);
     cancelled->complete(cancelledCode);
     EXPECT_EQ(cancelledCode, ErrorCode::Cancelled);
-    EXPECT_GT(decoded.load(), 0);
-    EXPECT_LT(decoded.load(), tokens.size());
+    ASSERT_GT(decoded.load(), 0);
+    ASSERT_LT(decoded.load(), tokens.size());
     EXPECT_EQ(cancelled->completionTokens(), 0);
     EXPECT_TRUE(result.empty());
-    EXPECT_TRUE(engine->kvRecord(0).empty());
+    const std::vector<int32_t> retained(tokens.begin(), tokens.begin()+decoded.load());
+    EXPECT_EQ(engine->kvRecord(0), retained);
 
     CompletionRequest tooLong=warm;
     tooLong.messages.front().content=std::string(50000, 'x');
@@ -6479,7 +6480,7 @@ TEST_F(LlamaResidentWarmTest, CancelTimeoutContextAndUnloadNeverAcknowledgeWarmS
     EXPECT_NE(contextFailure->result, ErrorCode::Success);
     EXPECT_EQ(contextFailure->completionTokens.load(), 0);
     EXPECT_TRUE(contextFailure->finishReason.empty());
-    EXPECT_TRUE(engine->kvRecord(0).empty());
+    EXPECT_EQ(engine->kvRecord(0), retained);
 
     // Exercise the remaining lifecycle cases with an independent cold prefill.
     warm.cache_prompt=false;
