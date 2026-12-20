@@ -6631,4 +6631,296 @@ TEST_F(LlamaHarmonyWarmTest, RealHarmonyAndTemplateWarmWithoutReplyAndReuseResid
     }
 }
 
+class SlotEngineProgressTestAccess {
+public:
+    using Observation=SlotEngine::ServiceObservation;
+    using Observer=std::function<void(bool, bool, const std::vector<Observation> &)>;
+
+    static void observe(SlotEngine &engine, Observer observer)
+    {
+        std::lock_guard<std::mutex> lock(engine.m_mutex);
+        engine.m_serviceObserver=std::move(observer);
+    }
+
+    static size_t queued(SlotEngine &engine)
+    {
+        std::lock_guard<std::mutex> lock(engine.m_mutex);
+        return engine.m_queue.size();
+    }
+};
+
+// A bounded barrier after actual backend service, before sampling. It lets a
+// second public request reach admission without racing a fast first prefill.
+class SlotServiceTrace {
+public:
+    using Clock=std::chrono::steady_clock;
+    using Observation=SlotEngineProgressTestAccess::Observation;
+    struct Turn {
+        bool mixed=false;
+        bool priority=false;
+        std::vector<Observation> slots;
+        double ms=0.0;
+    };
+
+    explicit SlotServiceTrace(std::shared_ptr<SlotEngine> engine, size_t barrierTurns=1)
+        :m_engine(std::move(engine)), m_barrierTurns(barrierTurns)
+    {
+        SlotEngineProgressTestAccess::observe(*m_engine,
+            [this](bool mixed, bool priority, const std::vector<Observation> &slots)
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                m_turns.push_back({mixed, priority, slots,
+                    std::chrono::duration<double, std::milli>(Clock::now()-m_start).count()});
+                m_cv.notify_all();
+                if(m_turns.size()<=m_barrierTurns
+                    &&!m_cv.wait_for(lock, std::chrono::seconds(30), [this]() { return m_released>=m_turns.size(); }))
+                    m_barrierTimedOut=true;
+            });
+    }
+
+    ~SlotServiceTrace()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_released=std::numeric_limits<size_t>::max();
+            m_cv.notify_all();
+        }
+        m_engine->stop();
+        SlotEngineProgressTestAccess::observe(*m_engine, nullptr);
+    }
+
+    bool first()
+    {
+        return waitForTurn(1);
+    }
+
+    bool waitForTurn(size_t count)
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        return m_cv.wait_for(lock, std::chrono::seconds(30), [this, count]() { return m_turns.size()>=count; });
+    }
+
+    void release()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        ++m_released;
+        m_cv.notify_all();
+    }
+
+    std::vector<Turn> turns()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        EXPECT_FALSE(m_barrierTimedOut);
+        return m_turns;
+    }
+
+    static void checkMixedProgress(const std::vector<Turn> &turns, int32_t urgentPriority=0)
+    {
+        int mixedTurns=0;
+        int urgentPrefill=0;
+        int urgentDecode=0;
+        int backgroundPrefill=0;
+        int progressWhileGenerating=0;
+        int lastBackgroundService=0;
+        double firstUrgentPrefill=-1.0, firstUrgentDecode=-1.0, firstFairPrefill=-1.0;
+        size_t turnIndex=0;
+        for(const Turn &turn:turns)
+        {
+            for(const Observation &slot:turn.slots)
+                std::cout<<"PRIORITY_TURN turn="<<turnIndex<<" mixed="<<turn.mixed
+                    <<" priority_turn="<<turn.priority<<" job="<<slot.jobId<<" rank="<<slot.priority
+                    <<" anchor="<<slot.anchor<<" prefill="<<slot.prefilling<<" cells="<<slot.cells
+                    <<"/"<<slot.promptCells<<" prefill_added="<<slot.prefillTokens
+                    <<" decode_added="<<slot.decodeTokens<<" ms="<<turn.ms<<std::endl;
+            ++turnIndex;
+            if(!turn.mixed)
+                continue;
+            ++mixedTurns;
+            const Observation *background=nullptr, *urgent=nullptr;
+            int prefill=0, anchors=0;
+            for(const Observation &slot:turn.slots)
+            {
+                prefill+=slot.prefillTokens;
+                if(slot.anchor)
+                {
+                    ++anchors;
+                    EXPECT_GT(slot.prefillTokens+slot.decodeTokens, 0);
+                }
+                if(slot.priority==10)
+                    background=&slot;
+                if(slot.priority==urgentPriority)
+                    urgent=&slot;
+            }
+            ASSERT_NE(background, nullptr);
+            ASSERT_NE(urgent, nullptr);
+            EXPECT_EQ(anchors, 1);
+            EXPECT_LE(prefill, 512);
+            if(background->prefilling&&background->cells<background->promptCells)
+            {
+                if(urgent->prefillTokens>0)
+                {
+                    ++urgentPrefill;
+                    if(firstUrgentPrefill<0)
+                        firstUrgentPrefill=turn.ms;
+                }
+                if(urgent->decodeTokens>0)
+                {
+                    ++urgentDecode;
+                    if(firstUrgentDecode<0)
+                        firstUrgentDecode=turn.ms;
+                }
+                if(background->prefillTokens>0)
+                {
+                    ++backgroundPrefill;
+                    if(firstFairPrefill<0)
+                        firstFairPrefill=turn.ms;
+                    if(!urgent->prefilling)
+                        ++progressWhileGenerating;
+                }
+                if(background->prefillTokens>0)
+                    lastBackgroundService=mixedTurns;
+                EXPECT_LE(mixedTurns-lastBackgroundService, 8);
+                if(turn.priority&&urgent->anchor)
+                    EXPECT_EQ(background->prefillTokens, 0);
+            }
+        }
+        EXPECT_GT(urgentPrefill, 0)<<"urgent request's own prefill must precede background prefill completion";
+        EXPECT_GT(urgentDecode, 0)<<"urgent decode must precede background prefill completion";
+        EXPECT_GT(backgroundPrefill, 0)<<"unfinished background prefill must receive useful service";
+        EXPECT_GT(progressWhileGenerating, 1)<<"background must continue while urgent decode remains runnable";
+        std::cout<<"PRIORITY_SERVICE mixed_turns="<<mixedTurns<<" urgent_prefill_turns="<<urgentPrefill
+            <<" urgent_decode_while_background_unfinished="<<urgentDecode
+            <<" background_unfinished_prefill_turns="<<backgroundPrefill
+            <<" background_progress_while_urgent_generates="<<progressWhileGenerating
+            <<" first_urgent_prefill_ms="<<firstUrgentPrefill<<" first_urgent_decode_ms="<<firstUrgentDecode
+            <<" first_fair_prefill_ms="<<firstFairPrefill<<std::endl;
+    }
+
+private:
+    std::shared_ptr<SlotEngine> m_engine;
+    Clock::time_point m_start=Clock::now();
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    size_t m_released=0;
+    size_t m_barrierTurns=1;
+    bool m_barrierTimedOut=false;
+    std::vector<Turn> m_turns;
+};
+
+class LlamaPriorityWorkloadTest : public LlamaParallelSlotsTest, public ::testing::WithParamInterface<int> {};
+
+TEST_P(LlamaPriorityWorkloadTest, InteractiveAndBackgroundBothAdvance)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    const int setting=GetParam();
+    const bool scheduled=(setting&2)!=0, streaming=(setting&1)!=0;
+    RuntimeOptions options;
+    options.nParallel=2;
+    options.nBatch=512;
+    options.nUbatch=512;
+    options.prefillYield=setting>=4?50:0;
+    options.specTypes=streaming?std::vector<std::string>{"ngram_simple"}:std::vector<std::string>{"none"};
+    ASSERT_EQ(ArbiterAI::instance().loadModel(NOTHINK_MODEL_NAME, "test", 8192, &options), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(NOTHINK_MODEL_NAME);
+
+    CompletionRequest urgent=longRequest(64);
+    urgent.priority=scheduled?0:-5;
+    std::string notes;
+    for(int i=0; i<100; ++i)
+        notes+="The lighthouse keeper checked the lamp. ";
+    urgent.messages={{"user", notes+"Tell a story about the keeper."}};
+    CompletionResponse alone;
+    ASSERT_EQ(ArbiterAI::instance().completion(urgent, alone), ErrorCode::Success);
+    ASSERT_FALSE(alone.text.empty());
+
+    CompletionRequest background=longRequest(1000);
+    background.priority=10;
+    notes.clear();
+    for(int i=0; i<650; ++i)
+        notes+="The background ledger records another inspected lamp. ";
+    background.messages={{"user", notes+"Summarize the ledger."}};
+    SlotServiceTrace trace(engine);
+    std::shared_ptr<InferenceJob> running=submitStreaming(background);
+    const bool first=trace.first();
+    if(!first)
+        trace.release();
+    ASSERT_TRUE(first);
+
+    std::future<Streamed> direct;
+    std::shared_ptr<InferenceJob> asked;
+    if(scheduled)
+        asked=InferenceScheduler::instance().submit(urgent, streaming);
+    else
+        direct=std::async(std::launch::async, [urgent, streaming]()
+        {
+            Streamed out;
+            if(streaming)
+                streamLibrary(urgent, out);
+            else
+            {
+                CompletionResponse response;
+                out.result=ArbiterAI::instance().completion(urgent, response);
+                out.text=response.text;
+            }
+            return out;
+        });
+    const bool queued=waitFor([&engine]() { return SlotEngineProgressTestAccess::queued(*engine)==1; },
+        std::chrono::seconds(30));
+    trace.release();
+    // Always join direct work, even after a bounded failure.
+    if(!queued)
+        engine->stop();
+    EXPECT_TRUE(queued);
+    std::string text;
+    if(scheduled)
+    {
+        const bool completed=waitForJob(asked, std::chrono::seconds(120));
+        if(!completed)
+            engine->stop();
+        ASSERT_TRUE(completed);
+        EXPECT_EQ(asked->result, ErrorCode::Success);
+        if(streaming)
+        {
+            Streamed out;
+            readStream(asked, out);
+            EXPECT_EQ(out.result, ErrorCode::Success);
+            text=out.text;
+        }
+        else
+            text=asked->resultText;
+    }
+    else
+    {
+        const bool completed=direct.wait_for(std::chrono::seconds(120))==std::future_status::ready;
+        if(!completed)
+            engine->stop();
+        Streamed out=direct.get();
+        EXPECT_TRUE(completed);
+        EXPECT_EQ(out.result, ErrorCode::Success);
+        text=out.text;
+    }
+    InferenceScheduler::instance().cancel(running->id);
+    EXPECT_TRUE(waitForJob(running, std::chrono::seconds(30)));
+    EXPECT_EQ(running->result, ErrorCode::Cancelled);
+    EXPECT_EQ(text, alone.text);
+    const std::vector<SlotServiceTrace::Turn> turns=trace.turns();
+    ASSERT_FALSE(turns.empty());
+    ASSERT_EQ(turns.front().slots.size(), 1u);
+    EXPECT_GT(turns.front().slots.front().promptCells, 5000);
+    SlotServiceTrace::checkMixedProgress(turns, urgent.priority.value());
+    std::cout<<"PRIORITY_CONFIG yield="<<options.prefillYield.value()<<" path="<<(scheduled?"scheduler":"direct")
+        <<" streaming="<<streaming<<" priority="<<urgent.priority.value()
+        <<" slots=2 n_batch="<<llama_n_batch(engine->context())
+        <<" speculation="<<options.specTypes.value().front()<<" prompt_cells="<<turns.front().slots.front().promptCells
+        <<" background_result=Cancelled output_matches_solo=true"<<std::endl;
+}
+
+INSTANTIATE_TEST_SUITE_P(LocalPriority, LlamaPriorityWorkloadTest, ::testing::Range(0, 8),
+    [](const ::testing::TestParamInfo<int> &info)
+    {
+        return std::string(info.param>=4?"Yield50":"Yield0")+((info.param&2)?"Scheduler":"Direct")
+            +((info.param&1)?"Streaming":"Ordinary");
+    });
+
 } // namespace arbiterAI
