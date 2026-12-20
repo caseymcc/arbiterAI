@@ -1,0 +1,169 @@
+# Server session-cache configuration and diagnostics (task #1102, step 6)
+
+The server's startup configuration accepts `session_cache_ram_mb`: a nonnegative
+JSON integer measured in MiB (1,048,576 bytes), default **0/off**. For example:
+
+```json
+{
+  "session_cache_ram_mb": 256
+}
+```
+
+This setting supplies one shared allowance to `ModelRuntime::setSessionCacheRamCap`
+for all local engines; it does not reserve RAM eagerly. It is independent of
+`ram_budget_mb` (Ready-model weights, where zero means automatic). Absence and
+explicit zero both disable host-session caching. Negative values, booleans,
+floating-point numbers (even `0.0`), strings, null, containers, and values whose
+byte conversion exceeds `size_t` fail before library initialization, filesystem
+setup or listening, in normal and `--self-test` modes. The largest representable
+whole-MiB allowance is accepted without allocating its payload. No per-model
+setting or configuration hot reload is added. Restart to change the server cap;
+embedding callers can use the live byte setter directly.
+
+`GET /api/stats` adds `session_cache`, serialized from one thread-safe runtime
+snapshot. It includes `cap_bytes`, `retained_bytes`, `reserved_bytes`,
+`peak_owned_bytes`, `entries`, `hits`, `misses`, `evictions`, `save_failures` and
+`restore_failures`. Values are JSON integers without MB rounding or floating-point
+conversion. Retained pinned entries stay charged even when no longer searchable;
+entry count is searchable entries only. Peak is retained plus reserved bytes.
+These host allocations are independent of device KV/recurrent-state telemetry.
+Reading the endpoint does not reset the cache or counters.
+
+Counters and peak last until `ModelRuntime::reset()` (which restores cap zero) or
+process exit. Unload, Ready transitions and shutdown invalidate engine-generation
+entries without resetting the cap/counters. A hit means confirmed restoration,
+a miss means a lookup with no eligible candidate, and evictions count capacity/LRU
+removals rather than invalidation/failure. Save and restore failures are separate.
+Actual reused prompt cells continue through the existing `timings.cache_n` and
+cached-prompt telemetry path unchanged. Cache accounting and temporary allocation
+bounds are in [session-cache-core.md](session-cache-core.md) and
+[session-cache-plumbing.md](session-cache-plumbing.md); runtime API/lifecycle are
+in [session-cache-runtime.md](session-cache-runtime.md).
+
+The seven model-free `ServerSessionCacheTest.*` cases are compiled into the
+ordinary `arbiterai_tests` binary and included in the explicit host-session CI
+selector. The two subprocess startup cases run on POSIX; they are not registered
+on Windows. They use isolated local mock configuration and `--self-test` for
+successful startup; no server is left listening. Invalid configurations must exit
+before initialization in both normal and self-test modes. The diagnostics case
+calls the production GET handler and checks repeated snapshots while changing the
+live cap; a separate serializer case uses distinct nonzero values for every field
+and the maximum `size_t` value to catch miswiring and truncation.
+
+## Falsification and final verification
+
+Every added test has an observed assertion-level failure. Each break below was
+compiled using `mm run --lock gpu -- ./build.sh`, then run in isolation and in its
+owning `ServerSessionCacheTest.*` suite under the same break. The replay script
+restored the saved source bytes in `finally` and verified equality plus SHA-256.
+The final build/tests use restored production sources. No mutation is committed.
+No schema, constant or reference-only test needs a non-falsifiable exception.
+Raw XML/logs, exact commands, source copies/hashes and JSON recipes are retained
+in the step-6 evidence archive; `falsify.py CASE` replays each recorded edit.
+
+```text
+test:        ServerSessionCacheTest.AbsentAndZeroCapsDisableWithoutUsingReadyBudget
+break:       src/server/sessionCacheConfig.cpp:15
+             'uint64_t megabytes=0;' -> 'uint64_t megabytes=1;'
+build:       mm run --lock gpu -- ./build.sh
+command:     mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ServerSessionCacheTest.AbsentAndZeroCapsDisableWithoutUsingReadyBudget --gtest_output=xml:/mm/task/step6/default-off-isolated.xml
+failed with: bytes expected 0, actual 1048576 for both absent cap and Ready-only config.
+suite:       mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ServerSessionCacheTest.* --gtest_output=xml:/mm/task/step6/default-off-suite.xml
+also failed: ServerSessionCacheTest.SelfTestAppliesTheConfiguredCapAndDefaultsOff
+```
+
+```text
+test:        ServerSessionCacheTest.ConvertsPositiveCapsToBytesWithoutOverflow
+break:       src/server/sessionCacheConfig.cpp:36
+             'bytes=static_cast<size_t>(megabytes)*bytesPerMb;' -> 'bytes=static_cast<size_t>(megabytes);'
+build:       mm run --lock gpu -- ./build.sh
+command:     mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ServerSessionCacheTest.ConvertsPositiveCapsToBytesWithoutOverflow --gtest_output=xml:/mm/task/step6/byte-units-isolated.xml
+failed with: bytes expected 1048576 for cap 1, actual 1 (also fails 7 and largest cap).
+suite:       mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ServerSessionCacheTest.* --gtest_output=xml:/mm/task/step6/byte-units-suite.xml
+also failed: ServerSessionCacheTest.SelfTestAppliesTheConfiguredCapAndDefaultsOff
+```
+
+```text
+test:        ServerSessionCacheTest.RejectsNegativeNonintegerAndOverflowCapsWithoutChangingOutput
+break:       src/server/sessionCacheConfig.cpp:30
+             'if(megabytes>std::numeric_limits<size_t>::max()/bytesPerMb)' -> 'if(false)'
+build:       mm run --lock gpu -- ./build.sh
+command:     mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ServerSessionCacheTest.RejectsNegativeNonintegerAndOverflowCapsWithoutChangingOutput --gtest_output=xml:/mm/task/step6/overflow-isolated.xml
+failed with: parseSessionCacheRamCap expected false, actual true for 17592186044416 MiB; output expected unchanged 123, actual 0.
+suite:       mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ServerSessionCacheTest.* --gtest_output=xml:/mm/task/step6/overflow-suite.xml
+also failed: none (the other six tests passed)
+```
+
+```text
+test:        ServerSessionCacheTest.SerializesEverySnapshotFieldAsAnExactInteger
+break:       src/server/sessionCacheConfig.cpp:49
+             '{"hits", snapshot.hits}' -> '{"hits", snapshot.misses}'
+build:       mm run --lock gpu -- ./build.sh
+command:     mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ServerSessionCacheTest.SerializesEverySnapshotFieldAsAnExactInteger --gtest_output=xml:/mm/task/step6/snapshot-fields-isolated.xml
+failed with: sessionCacheToJson expected hits=106, actual hits=107; other distinct fields retain their expected values.
+suite:       mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ServerSessionCacheTest.* --gtest_output=xml:/mm/task/step6/snapshot-fields-suite.xml
+also failed: none (the other six tests passed)
+```
+
+```text
+test:        ServerSessionCacheTest.StatsReadsTheLiveSharedRuntimeSnapshotWithoutResettingIt
+break:       src/server/routes.cpp:4391
+             '{"session_cache", sessionCacheToJson(ModelRuntime::instance().getSessionCacheSnapshot())},' -> '<omit line>'
+build:       mm run --lock gpu -- ./build.sh
+command:     mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ServerSessionCacheTest.StatsReadsTheLiveSharedRuntimeSnapshotWithoutResettingIt --gtest_output=xml:/mm/task/step6/stats-route-isolated.xml
+failed with: body.contains("session_cache") expected true, actual false.
+suite:       mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ServerSessionCacheTest.* --gtest_output=xml:/mm/task/step6/stats-route-suite.xml
+also failed: none (the other six tests passed)
+```
+
+```text
+test:        ServerSessionCacheTest.InvalidStartupCapFailsBeforeInitializationInNormalAndSelfTestModes
+break:       src/server/main.cpp:865  return 1; -> return 0;
+             inside the failed parseSessionCacheRamCap guard
+build:       mm run --lock gpu -- ./build.sh
+command:     mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ServerSessionCacheTest.InvalidStartupCapFailsBeforeInitializationInNormalAndSelfTestModes --gtest_output=xml:/mm/task/step6/startup-validation-isolated.xml
+failed with: result.exitCode expected !=0, actual 0 in both normal and self-test modes.
+suite:       mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ServerSessionCacheTest.* --gtest_output=xml:/mm/task/step6/startup-validation-suite.xml
+also failed: none (the other six tests passed)
+```
+
+```text
+test:        ServerSessionCacheTest.SelfTestAppliesTheConfiguredCapAndDefaultsOff
+break:       src/server/main.cpp:1057
+             'setSessionCacheRamCap(sessionCacheRamCap);' -> 'setSessionCacheRamCap(0);'
+build:       mm run --lock gpu -- ./build.sh
+command:     mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ServerSessionCacheTest.SelfTestAppliesTheConfiguredCapAndDefaultsOff --gtest_output=xml:/mm/task/step6/startup-cap-isolated.xml
+failed with: output expected "Shared session cache RAM cap: 7340032 bytes (0 = off)", absent (find returned npos); actual runtime log reports 0 bytes.
+suite:       mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ServerSessionCacheTest.* --gtest_output=xml:/mm/task/step6/startup-cap-suite.xml
+also failed: none (the other six tests passed)
+```
+
+## Final restored-code results
+
+Executed directly in the project container on 2026-12-20:
+
+```sh
+mm run --lock gpu -- ./build.sh
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='SessionCacheTest.*:SessionCacheWorkspaceTest.*:ServerSessionCacheTest.*:ModelRuntimeTest.SessionCache*' \
+  --gtest_output=xml:/mm/task/step6/focused-final.xml
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_output=xml:/mm/task/step6/full-final.xml
+```
+
+- Final build: passed.
+- New server suite, baseline: 7 passed, zero skips/failures.
+- Final focused core/runtime/server suite: 17 passed, zero skips/failures.
+- Ordinary full gate: 838 passed, 163 fixture/opt-in skips, zero failures
+  (1,001 tests). All seven new tests executed and passed in this gate.
+- All seven mutation builds compiled; each isolated and owning-suite run reached
+  the intended assertion failure. Five breaks affected only their named test;
+  default and unit-conversion breaks also affected the startup cap/default test.
+- Every mutation was restored byte-for-byte, production/test source hashes were
+  checked after final verification, and staged/unstaged diffs were inspected.
+  No mutation or generated evidence is committed.
+
+No real-model inference or latency measurement was added in this step. The wider
+real-model regression matrix and delivered performance measurements remain steps
+7 and 8. CPU-only parser checks need no hardware lock; builds, suites that inspect
+hardware and the ordinary gate ran under the `gpu` lock. No lock is retained.

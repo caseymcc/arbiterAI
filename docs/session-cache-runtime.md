@@ -14,7 +14,8 @@ SessionCache::Snapshot snapshot=runtime.getSessionCacheSnapshot();
 This API takes bytes (`size_t`), without MB conversion or automatic allowance
 selection. It is independent of `setReadyRamBudget`, which controls retained
 Ready-model weights. No per-model setting or new execution slot is introduced.
-Server configuration and diagnostics are step 6.
+Server configuration and diagnostics are documented in
+[session-cache-server.md](session-cache-server.md).
 
 The cap setter and snapshot take the runtime mutex and then the cache mutex.
 The setter updates the same cache object referenced by already-loaded engines;

@@ -102,6 +102,7 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
     },
     "override_path": "",
     "ram_budget_mb": 0,
+    "session_cache_ram_mb": 0,
     "max_concurrent_downloads": 2,
     "storage": {
         "limit": "0",
@@ -146,6 +147,7 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 | `startup_defaults` | `object` | `{}` | Per-accelerator startup defaults used on restart. Keys: `cpu`, `cuda`, `vulkan`, each with `model` and optional `variant`. If unset, the server falls back to `default_model` / `default_variant`. |
 | `override_path` | `string` | `""` | Path to write runtime model config overrides |
 | `ram_budget_mb` | `int` | `0` | Ready-model RAM budget in MB (`0` = auto 50%) |
+| `session_cache_ram_mb` | `int` | `0` | Shared host-RAM allowance for displaced completed text sessions, in MiB (1,048,576 bytes). `0` = off. Nonnegative JSON integer; conversion must fit `size_t`. Applies at startup; restart to change it. Independent of Ready-model weights. |
 | `max_concurrent_downloads` | `int` | `2` | Maximum simultaneous model downloads |
 
 **`remote_config` object** (optional):
@@ -1935,12 +1937,43 @@ Current system snapshot including hardware, loaded models, and performance metri
   "models": [],
   "avg_tokens_per_second": 42.5,
   "active_requests": 0,
+  "session_cache": {
+    "cap_bytes": 0,
+    "retained_bytes": 0,
+    "reserved_bytes": 0,
+    "peak_owned_bytes": 0,
+    "entries": 0,
+    "hits": 0,
+    "misses": 0,
+    "evictions": 0,
+    "save_failures": 0,
+    "restore_failures": 0
+  },
   "compute": {"paused": false}
 }
 ```
 
 `compute` reports whether local inference is held (see `mastermind_quiet`). While held it reads
 `{"paused": true, "reason": "master-mind quiet mode (perf run)", "since": 1760620000, "paused_seconds": 95}`.
+
+`session_cache` is a thread-safe snapshot of the one runtime-wide host session
+cache, shared across loaded local engines. Enable it explicitly, for example with
+`"session_cache_ram_mb": 256` in the startup configuration. It defaults to off.
+`retained_bytes` includes entries pinned after removal from lookup; `entries`
+counts only searchable entries. `reserved_bytes` covers in-progress allocations,
+and `peak_owned_bytes` is the high-water mark of retained plus reserved bytes.
+These bytes include target/draft state, rollback buffers, tokens, metadata and
+index storage; they are separate from model weights and device KV/recurrent-state
+allocation reports.
+
+`hits` counts successful full restorations; `misses` counts lookups finding no
+eligible candidate. `evictions` counts capacity/LRU removals, excluding generation
+invalidation and failed entries. Save/restore failures have separate counters.
+Counters and peak last for the runtime's lifetime, surviving unload, Ready
+transitions and shutdown. Library `ModelRuntime::reset()` or a process restart
+resets them and disables the cap; reading diagnostics never resets them.
+Entries expire with their engine/context generation, including unload and Ready
+transitions. No session state survives a server restart.
 
 #### `GET /api/stats/history`
 

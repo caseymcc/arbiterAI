@@ -49,6 +49,7 @@
     "override_path": "",
 
     "ram_budget_mb": 0,
+    "session_cache_ram_mb": 0,
     "max_concurrent_downloads": 2,
 
     "storage": {

@@ -425,11 +425,13 @@ endif()
         tests/processEndTests.cpp
         tests/contentPartsTests.cpp
         tests/sessionCacheTests.cpp
+        tests/serverSessionCacheTests.cpp
         tests/imagePartsTests.cpp
         tests/chatRequestTests.cpp
         src/server/drainController.cpp
         src/server/originGuard.cpp
         src/server/requestLimits.cpp
+        src/server/sessionCacheConfig.cpp
         src/server/chatRequest.cpp
         src/server/routes.cpp
     )
@@ -582,6 +584,8 @@ add_executable(arbiterAI-server
     src/server/originGuard.cpp
     src/server/requestLimits.h
     src/server/requestLimits.cpp
+    src/server/sessionCacheConfig.h
+    src/server/sessionCacheConfig.cpp
 )
 
 target_include_directories(arbiterAI-server

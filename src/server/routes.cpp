@@ -6,6 +6,7 @@
 #include "updateRoutes.h"
 #include "chatRequest.h"
 #include "chatCompletionResponse.h"
+#include "sessionCacheConfig.h"
 
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/modelManager.h"
@@ -4462,6 +4463,7 @@ void handleGetStats(const httplib::Request &, httplib::Response &res)
         {"avg_prompt_tokens_per_second", snapshot.avgPromptTokensPerSecond},
         {"avg_generation_tokens_per_second", snapshot.avgGenerationTokensPerSecond},
         {"active_requests", snapshot.activeRequests},
+        {"session_cache", sessionCacheToJson(ModelRuntime::instance().getSessionCacheSnapshot())},
         {"compute", computeGateToJson()},
         {"modality", {
             {"requests_by_modality", snapshot.requestsByModality},

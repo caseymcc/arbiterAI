@@ -3,6 +3,7 @@
 #include "logBuffer.h"
 #include "drainController.h"
 #include "requestLimits.h"
+#include "sessionCacheConfig.h"
 #include "processEnd.h"
 #include "installer.h"
 #include "updateApplier.h"
@@ -856,6 +857,13 @@ int main(int argc, char *argv[])
             return 1;
         }
     }
+    size_t sessionCacheRamCap=0;
+    std::string sessionCacheError;
+    if(!arbiterAI::server::parseSessionCacheRamCap(cfg, sessionCacheRamCap, sessionCacheError))
+    {
+        std::cerr<<"Error: "<<sessionCacheError<<"\n";
+        return 1;
+    }
     int ramBudget=cfg.value("ram_budget_mb", 0);
     int maxDownloads=cfg.value("max_concurrent_downloads", 2);
 
@@ -1045,6 +1053,10 @@ int main(int argc, char *argv[])
         arbiterAI::ModelRuntime::instance().setReadyRamBudget(ramBudget);
         spdlog::info("Ready model RAM budget set to {} MB", ramBudget);
     }
+
+    arbiterAI::ModelRuntime::instance().setSessionCacheRamCap(sessionCacheRamCap);
+    spdlog::info("Shared session cache RAM cap: {} bytes (0 = off)",
+        arbiterAI::ModelRuntime::instance().getSessionCacheSnapshot().capBytes);
 
     // ── Default backend priority ─────────────────────────────────
     if(!defaultBackendPriority.empty())
