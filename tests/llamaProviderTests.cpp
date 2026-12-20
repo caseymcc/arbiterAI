@@ -5635,6 +5635,264 @@ TEST_F(LlamaParallelSlotsTest, ALongPromptTakesTurnsWithAGeneratingSlot)
     }
 }
 
+class LlamaColdPrefillLifecycleTest : public LlamaParallelSlotsTest {
+protected:
+    static constexpr const char *Hybrid="cold-prefill-lifecycle";
+
+    struct PrefillTrace {
+        std::shared_ptr<SlotEngine> engine;
+        std::atomic<int> contendedSteps{0};
+        std::atomic<int> maxContendedPiece{0};
+        std::atomic<int> maxLonePiece{0};
+
+        explicit PrefillTrace(std::shared_ptr<SlotEngine> value):engine(std::move(value))
+        {
+            EXPECT_TRUE(SlotEngineTestAccess::exclusive(*engine, [&]()
+            {
+                SlotEngineTestAccess::inject(*engine, [this](SlotEngineTestAccess::BackendCall call)
+                {
+                    if(call!=SlotEngineTestAccess::BackendCall::Target)
+                        return 0;
+                    for(const SlotEngineTestAccess::PrefillStep &step:SlotEngineTestAccess::prefillSteps(*engine))
+                    {
+                        if(step.remaining<LongPromptTokens||step.attempted==0)
+                            continue;
+                        if(step.generators>0)
+                        {
+                            maxContendedPiece.store(std::max(maxContendedPiece.load(), step.attempted));
+                            ++contendedSteps;
+                        }
+                        else
+                            maxLonePiece.store(std::max(maxLonePiece.load(), step.attempted));
+                    }
+                    return 0;
+                });
+            }));
+        }
+
+        ~PrefillTrace()
+        {
+            SlotEngineTestAccess::exclusive(*engine, [&]() { SlotEngineTestAccess::inject(*engine, {}); });
+        }
+    };
+
+    void loadContention(bool speculate, bool recreate)
+    {
+        RuntimeOptions options;
+        options.nParallel=4;
+        options.prefillYield=50;
+        options.specTypes=speculate?std::vector<std::string>{"mtp"}:std::vector<std::string>{"none"};
+        options.reasoningBudget=0;
+        options.nBatch=1024;
+        options.nUbatch=512;
+        options.nThreads=8;
+        options.nThreadsBatch=8;
+        options.ctxCheckpoints=0;
+        ASSERT_EQ(ArbiterAI::instance().loadModel(Hybrid, "test", 65536, &options), ErrorCode::Success);
+        if(recreate)
+        {
+            ASSERT_EQ(ModelRuntime::instance().pinModel(Hybrid), ErrorCode::Success);
+            ASSERT_EQ(ModelRuntime::instance().unloadModel(Hybrid), ErrorCode::Success);
+            ASSERT_EQ(ModelRuntime::instance().getModelState(Hybrid)->state, ModelState::Ready);
+            // No override: the original active load options must build the new engine.
+            ASSERT_EQ(ArbiterAI::instance().loadModel(Hybrid, "test", 65536), ErrorCode::Success);
+            ASSERT_EQ(ModelRuntime::instance().unpinModel(Hybrid), ErrorCode::Success);
+        }
+        const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(Hybrid);
+        ASSERT_NE(engine, nullptr);
+        EXPECT_EQ(engine->slotCount(), 4);
+        EXPECT_EQ(SlotEngineTestAccess::prefillYield(*engine), 50);
+        EXPECT_EQ(SlotEngineTestAccess::hasSpeculation(*engine), speculate);
+    }
+
+    CompletionRequest coldRequest() const
+    {
+        CompletionRequest cold=LlamaReasoningBudgetTest::request(Hybrid);
+        std::string notes;
+        for(int i=0; i<650; ++i)
+            notes+="Note "+std::to_string(i)+": the lamp was checked and found clean. ";
+        cold.messages={{"user", "The secret number is 4817. "+notes+
+            "What is the secret number? Answer with the number only."}};
+        cold.max_tokens=16;
+        return cold;
+    }
+
+    std::vector<std::shared_ptr<InferenceJob>> generators()
+    {
+        std::vector<std::shared_ptr<InferenceJob>> jobs;
+        for(int i=0; i<3; ++i)
+        {
+            CompletionRequest story=longRequest(4000);
+            story.model=Hybrid;
+            jobs.push_back(submitStreaming(story));
+        }
+        EXPECT_TRUE(waitFor([&]()
+        {
+            return std::all_of(jobs.begin(), jobs.end(),
+                [](const std::shared_ptr<InferenceJob> &job) { return job->completionTokens.load()>5; });
+        }, std::chrono::seconds(60)));
+        return jobs;
+    }
+};
+
+TEST_F(LlamaColdPrefillLifecycleTest, EmbeddedColdPrefillSurvivesRetirementDisconnectAndReadyRecreation)
+{
+    if(!useModel("MTP_MODEL_PATH", Hybrid))
+        GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing (Qwen3.5 with nextn layers required)";
+    for(bool speculate:{false, true})
+    {
+        SCOPED_TRACE(speculate?"mtp, recreated":"no speculation, fresh");
+        ASSERT_NO_FATAL_FAILURE(loadContention(speculate, speculate));
+        const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(Hybrid);
+        PrefillTrace trace(engine);
+        const std::vector<std::shared_ptr<InferenceJob>> jobs=generators();
+        std::vector<int> before;
+        for(const std::shared_ptr<InferenceJob> &job:jobs)
+            before.push_back(job->completionTokens.load());
+        std::atomic<bool> firstCold{false};
+        std::future<Streamed> cold=std::async(std::launch::async, [&]()
+        {
+            Streamed out;
+            out.result=ArbiterAI::instance().streamingCompletion(coldRequest(), [&](const std::string &chunk)
+            {
+                firstCold=true;
+                out.text+=chunk;
+                ++out.pieces;
+            });
+            return out;
+        });
+        const bool overlap=waitFor([&]() { return trace.contendedSteps.load()>=2; }, std::chrono::seconds(60));
+        EXPECT_TRUE(overlap);
+        EXPECT_FALSE(firstCold.load());
+        EXPECT_LE(trace.maxContendedPiece.load(), YieldingPieceTokens);
+
+        // A client disconnect retires one generator while its neighbours and the cold prefill continue.
+        InferenceScheduler::instance().cancel(jobs[0]->id);
+        EXPECT_TRUE(waitForJob(jobs[0], std::chrono::seconds(30)));
+        EXPECT_EQ(jobs[0]->result, ErrorCode::Cancelled);
+        struct HttpHarness {
+            server::RequestLimitsServer server;
+            std::thread thread;
+            ~HttpHarness()
+            {
+                server.stop();
+                if(thread.joinable())
+                    thread.join();
+            }
+        } harness;
+        server::registerRoutes(harness.server);
+        const int port=harness.server.bind_to_any_port("127.0.0.1");
+        EXPECT_GT(port, 0);
+        if(port>0)
+        {
+            harness.thread=std::thread([&]() { harness.server.listen_after_bind(); });
+            harness.server.wait_until_ready();
+            httplib::Client client("127.0.0.1", port);
+            client.set_read_timeout(60);
+            const nlohmann::json body={{"model", Hybrid}, {"messages", {{{"role", "user"},
+                {"content", "Repeat this number exactly and say nothing else: 9236"}}}},
+                {"max_tokens", 16}, {"temperature", 0}, {"cache_prompt", false}};
+            const httplib::Result response=client.Post("/v1/chat/completions", body.dump(), "application/json");
+            EXPECT_TRUE(response)<<response.error();
+            if(response)
+            {
+                EXPECT_EQ(response->status, 200)<<response->body;
+                const nlohmann::json value=nlohmann::json::parse(response->body, nullptr, false);
+                EXPECT_TRUE(value.contains("choices"))<<response->body;
+                if(value.contains("choices"))
+                {
+                    EXPECT_NE(value["choices"][0]["message"]["content"].get<std::string>().find("9236"),
+                        std::string::npos)<<response->body;
+                    EXPECT_EQ(value.value("timings", nlohmann::json::object()).value("cache_n", -1), 0);
+                }
+            }
+        }
+        EXPECT_FALSE(firstCold.load())<<"the HTTP request must retire while cold prefill is still active";
+        for(size_t i=1; i<jobs.size(); ++i)
+        {
+            EXPECT_FALSE(jobs[i]->complete.load());
+            EXPECT_GT(jobs[i]->completionTokens.load(), before[i]);
+            InferenceScheduler::instance().cancel(jobs[i]->id);
+        }
+        for(size_t i=1; i<jobs.size(); ++i)
+        {
+            EXPECT_TRUE(waitForJob(jobs[i], std::chrono::seconds(30)));
+            EXPECT_EQ(jobs[i]->result, ErrorCode::Cancelled);
+        }
+        for(const std::shared_ptr<InferenceJob> &job:jobs)
+        {
+            EXPECT_FALSE(job->resultText.empty());
+            if(speculate)
+                EXPECT_GT(job->draftTokens, 0)<<"the MTP path must actually draft tokens";
+            else
+                EXPECT_EQ(job->draftTokens, 0);
+        }
+        const bool completed=cold.wait_for(std::chrono::seconds(120))==std::future_status::ready;
+        if(!completed)
+            engine->stop();
+        EXPECT_TRUE(completed);
+        const Streamed out=cold.get();
+        EXPECT_EQ(out.result, ErrorCode::Success);
+        EXPECT_NE(out.text.find("4817"), std::string::npos)<<out.text;
+        EXPECT_GT(trace.maxLonePiece.load(), YieldingPieceTokens)<<"a lone prefill stops yielding";
+        std::cout<<"COLD_LIFECYCLE mtp="<<speculate<<" contended_steps="<<trace.contendedSteps.load()
+            <<" max_contended_piece="<<trace.maxContendedPiece.load()
+            <<" max_lone_piece="<<trace.maxLonePiece.load()<<std::endl;
+        EXPECT_TRUE(waitFor([&]()
+        {
+            const std::vector<SlotStatus> status=engine->slotStatus();
+            return std::all_of(status.begin(), status.end(), [](const SlotStatus &slot) { return slot.state=="idle"; });
+        }, std::chrono::seconds(10)));
+        ASSERT_EQ(ModelRuntime::instance().unloadModel(Hybrid), ErrorCode::Success);
+    }
+}
+
+TEST_F(LlamaColdPrefillLifecycleTest, CancellationAndUnloadReleaseContendedSchedulerSlots)
+{
+    if(!useModel("MTP_MODEL_PATH", Hybrid))
+        GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing (Qwen3.5 with nextn layers required)";
+    for(bool speculate:{false, true})
+    {
+        SCOPED_TRACE(speculate?"mtp":"no speculation");
+        ASSERT_NO_FATAL_FAILURE(loadContention(speculate, false));
+        const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(Hybrid);
+        PrefillTrace trace(engine);
+        std::vector<std::shared_ptr<InferenceJob>> jobs=generators();
+        const std::shared_ptr<InferenceJob> cancelled=submitStreaming(coldRequest());
+        ASSERT_TRUE(waitFor([&]() { return trace.contendedSteps.load()>=2; }, std::chrono::seconds(60)));
+        EXPECT_EQ(cancelled->completionTokens.load(), 0);
+        InferenceScheduler::instance().cancel(cancelled->id);
+        ASSERT_TRUE(waitForJob(cancelled, std::chrono::seconds(30)));
+        EXPECT_EQ(cancelled->result, ErrorCode::Cancelled);
+        Streamed disconnected;
+        readStream(cancelled, disconnected);
+        EXPECT_EQ(disconnected.result, ErrorCode::Cancelled);
+        for(const std::shared_ptr<InferenceJob> &job:jobs)
+            EXPECT_FALSE(job->complete.load());
+        const int previousSteps=trace.contendedSteps.load();
+        // Reoccupy the cancelled prefill's slot, then unload the entire contention group.
+        jobs.push_back(submitStreaming(coldRequest()));
+        ASSERT_TRUE(waitFor([&]() { return trace.contendedSteps.load()>=previousSteps+2; }, std::chrono::seconds(60)));
+        EXPECT_LE(trace.maxContendedPiece.load(), YieldingPieceTokens);
+        EXPECT_EQ(jobs.back()->completionTokens.load(), 0);
+        for(const std::shared_ptr<InferenceJob> &job:jobs)
+            EXPECT_FALSE(job->complete.load());
+        ASSERT_EQ(ModelRuntime::instance().unloadModel(Hybrid), ErrorCode::Success);
+        for(const std::shared_ptr<InferenceJob> &job:jobs)
+        {
+            EXPECT_TRUE(waitForJob(job, std::chrono::seconds(30)));
+            EXPECT_EQ(job->result, ErrorCode::ModelNotLoaded);
+            Streamed out;
+            readStream(job, out);
+            EXPECT_EQ(out.result, ErrorCode::ModelNotLoaded);
+        }
+        EXPECT_EQ(engine->context(), nullptr);
+        EXPECT_EQ(ModelRuntime::instance().getSlotEngine(Hybrid), nullptr);
+        for(int i=0; i<4; ++i)
+            EXPECT_TRUE(engine->kvRecord(i).empty());
+    }
+}
+
 // #916: a model unloaded to Ready and loaded again gets a new context, and
 // its slots start without a record of the old one's cells
 TEST_F(LlamaParallelSlotsTest, AReloadedModelStartsFromEmptySlots)

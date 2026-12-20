@@ -26,6 +26,33 @@ struct SlotEngineTestAccess {
     }
 
     static int outputIndex(const SlotEngine &engine) { return engine.m_slots[0].outputIndex; }
+    static int prefillYield(const SlotEngine &engine) { return engine.m_prefillYield; }
+    static bool hasSpeculation(const SlotEngine &engine) { return engine.m_speculative!=nullptr; }
+
+    struct PrefillStep {
+        int remaining;
+        int attempted;
+        int generators;
+    };
+
+    // Called only by callbacks on the engine thread, before target decode.
+    static std::vector<PrefillStep> prefillSteps(const SlotEngine &engine)
+    {
+        std::vector<PrefillStep> result;
+        for(const SlotEngine::Slot &slot:engine.m_slots)
+        {
+            if(slot.state!=SlotEngine::SlotState::Prefill)
+                continue;
+            int generators=0;
+            for(const SlotEngine::Slot &other:engine.m_slots)
+                generators+=other.state==SlotEngine::SlotState::Generating&&other.hasPending
+                    &&other.job->lora==slot.job->lora?1:0;
+            result.push_back({slot.job->promptCells-slot.confirmed.promptCells,
+                slot.confirmed.attemptedPromptCells, generators});
+        }
+        return result;
+    }
+
     static void checkpointStep(SlotEngine &engine, int cells) { engine.m_checkpointConfig.minStep=cells; }
     static bool exclusive(SlotEngine &engine, const std::function<void()> &task) { return engine.runExclusive(task); }
 
