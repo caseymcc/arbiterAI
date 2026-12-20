@@ -999,6 +999,7 @@ TEST_F(ConfigTest, ScalarWidgetEventsKeepExactNumbersAndRestoreCancelledDrags)
     nlohmann::json saved=loadFixture("serverConfig.json");
     saved["startup_models"][0]["runtime_options"]["reasoning_budget"]=12345;
     saved["startup_models"][0]["runtime_options"]["future_integer"]=INT64_C(9007199254740993);
+    saved["startup_models"][0]["runtime_options"]["sampling"]["temperature"]=0.12345678901234566;
     nlohmann::json catalog=loadFixture("runtimeOptions.json");
     catalog["runtime_options"].push_back({{"name", "future_integer"}, {"label", "Future integer"}, {"type", "integer"}});
     m_data.setJson("/api/runtime-options", catalog);
@@ -1027,6 +1028,14 @@ TEST_F(ConfigTest, ScalarWidgetEventsKeepExactNumbersAndRestoreCancelledDrags)
     ASSERT_TRUE(m_headless->key("return"));
     EXPECT_EQ(number->getEditBox()->getText(), "9007199254740993");
     ASSERT_TRUE(m_headless->key("escape"));
+    number=config().entries()[0].runtimeRows.at("sampling.temperature").number;
+    reveal(number);
+    click(number);
+    ASSERT_TRUE(m_headless->key("return"));
+    ASSERT_TRUE(number->isEditing());
+    EXPECT_EQ(number->getEditBox()->getText(), "0.12345678901234566");
+    ASSERT_TRUE(m_headless->key("return"));
+    EXPECT_EQ(config().models()[0].runtimeOptions["sampling"]["temperature"], 0.12345678901234566);
     number=config().entries()[0].runtimeRows.at("reasoning_budget").number;
     reveal(number);
     const auto before=config().configBody();

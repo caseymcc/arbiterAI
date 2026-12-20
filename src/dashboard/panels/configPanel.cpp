@@ -369,7 +369,7 @@ public:
 
     void exactInput(bool wasEditing)
     {
-        if(!wasEditing && isEditing() && isInteger() && currentValue && currentValue().is_number_integer())
+        if(!wasEditing && isEditing() && currentValue && currentValue().is_number())
         {
             getEditBox()->setText(currentValue().dump());
             getEditBox()->setSelectAllOnFocus(true);
@@ -1585,12 +1585,12 @@ int ConfigPanel::addRuntimeEditor(gweni::controls::Base *parent, Entry::RuntimeR
         number->submit=[number, update](const nlohmann::json &value)
         {
             const std::string error=update(value);
-            if(error.empty() && number->isInteger())
+            if(error.empty())
                 number->setText(value.dump());
             return error;
         };
         number->currentValue=[current]() { return *current; };
-        if(type=="integer" && value.is_number_integer())
+        if(value.is_number())
             number->setText(value.dump());
         number->onValueChanged.addCallback(number, [number, update](gweni::event::Handler &, gweni::event::Info)
         {
