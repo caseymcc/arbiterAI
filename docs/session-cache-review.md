@@ -12,6 +12,27 @@ The operational contract and examples are in
 `ModelRuntime::setSessionCacheRamCap(size_t bytes)`, with diagnostics from
 `getSessionCacheSnapshot()` and `GET /api/stats`'s `session_cache`.
 
+## Approved-feature rebase verification
+
+After approval of `1d855d1`, the merge requested a rebase onto `origin/main`
+`df5f025`, which adds zero-token prompt warming and HTTP cached-token usage
+accounting. The only conflict was adjacent includes in `src/server/routes.cpp`;
+both `chatCompletionResponse.h` and `sessionCacheConfig.h` are retained.
+`git range-diff` confirms the other nine feature patches are identical, with
+only include context changing in the server configuration commit. The rebased
+feature tip is `143f92d`.
+
+Run #34018 rebuilt directly with `mm run --lock gpu -- ./build.sh` successfully.
+The combined cache/runtime/HTTP-accounting/warming matrix passed **150/150**,
+without skips, using attention/reasoning Qwen, hybrid/MTP Qwen3.5 and limited-SWA
+tinygemma3 fixtures obtained through `mm ref`. Adapter, image and benchmark
+cases were not selected; their prior approved evidence remains unchanged.
+The ordinary direct test binary then passed **855**, skipped **194**, and
+failed **0** (1,049 total), without model fixtures or benchmark opt-in.
+Both test invocations held the GPU lock. No tests were added or changed, and no
+mutations or new latency measurements were made. The task evidence archive
+contains exact commands, XML, individual skips, build logs and the range diff.
+
 ## Implementation map
 
 | Files | Behavior |
