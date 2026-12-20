@@ -15,8 +15,9 @@ vcpkg_check_linkage(ONLY_STATIC_LIBRARY)
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO caseymcc/gweni
-    REF 9b52b0d64005d761b28adcabf7e52654140796b1
-    SHA512 2c9f3d275986c189643b99d3e718fb1ec466653915acb1aab61f403b66da5ffb6f5fbf2b68bd7c34243e2d379bebe033f7304495cf1d9f8ae2d9104180d04714
+    # Official main selected on 2026-12-20; keep the archive immutable.
+    REF 65ac637856023c11f3befa80c806386b13e98d95
+    SHA512 3aab74eb5a26427c73a5348b5de96602a5d987e5dcb488857d6f139c1d0ccc81318a6c1a948d0b413733f236489a2768b199324dcb99d0b7b8ea16a36348659e
     HEAD_REF main
 )
 

@@ -47,12 +47,18 @@ std::string contextLabel(int contextSize)
 }
 
 // Context presets are Auto, whole 1K steps, and the supported maximum.
-// Gweni's uniform notches and one-unit keyboard steps cannot express that
-// last, possibly partial step.
+// Gweni's uniform notches cannot express that last, possibly partial step.
 class ContextSlider: public gweni::controls::HorizontalSlider {
     GWENI_CONTROL_INLINE(ContextSlider, gweni::controls::HorizontalSlider) {}
 
 public:
+    void setFloatValue(float value, bool /*forceUpdate*/=true) override
+    {
+        // Gweni's setter now maps directly, bypassing setValueInternal.
+        setValueInternal(positionForValue(value));
+        redraw();
+    }
+
     bool onKeyRight(bool down) override { return step(down, true); }
     bool onKeyUp(bool down) override { return step(down, true); }
     bool onKeyLeft(bool down) override { return step(down, false); }
