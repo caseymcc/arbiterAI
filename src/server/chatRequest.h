@@ -29,7 +29,18 @@ bool parsePromptCacheKey(const nlohmann::json &body, const std::optional<std::st
 
 /// Parse an OpenAI `messages` array. Image parts are decoded into
 /// Message::parts; a remote, malformed or oversized image refuses the request.
-bool parseChatMessages(const nlohmann::json &messagesJson, std::vector<Message> &messages, RequestError &error);
+bool parseChatMessages(const nlohmann::json &messagesJson, std::vector<Message> &messages, RequestError &error,
+    bool preserveUnsupportedContent=false);
+
+/// Side-effect-free parsing shared by completion and cache lookup. Lookup keeps
+/// unsupported modalities observable instead of flattening them to text.
+bool parseChatRequestBody(const std::string &body, nlohmann::json &requestJson, RequestError &error);
+bool parseChatRequest(const nlohmann::json &requestJson, CompletionRequest &request, RequestError &error,
+    bool preserveUnsupportedContent=false);
+bool validateChatOutputLimit(const nlohmann::json &requestJson, const CompletionRequest &request, RequestError &error);
+
+/// Public scalar observation only: no cached tokens, prompts or state payloads.
+nlohmann::json cacheLookupResultJson(const CacheLookupResult &result);
 
 /// Refuse images sent to a model whose config does not list "image" in
 /// input_modalities.

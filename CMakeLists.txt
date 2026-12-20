@@ -433,6 +433,7 @@ endif()
         tests/cacheReusePolicyTests.cpp
         tests/cacheObservationTests.cpp
         tests/cacheLookupTests.cpp
+        tests/cacheLookupHttpTests.cpp
         tests/serverSessionCacheTests.cpp
         tests/imagePartsTests.cpp
         tests/chatRequestTests.cpp

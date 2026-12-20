@@ -69,8 +69,9 @@ ErrorCode lookupResident(const CompletionRequest &request, const ModelInfo &info
     std::vector<int32_t> tokens;
     std::string prompt;
     std::shared_ptr<ChatSession> session;
+    const std::optional<int> reasoningBudget=completionReasoningBudget(request, resident->activeOptions.reasoningBudget);
     const ErrorCode code=provider.tokenizePrompt(resident->llamaModel, resident->chatFormat, request, info,
-        resident->activeOptions.reasoningBudget, tokens, prompt, &session);
+        reasoningBudget, tokens, prompt, &session);
     if(code!=ErrorCode::Success)
         return code;
     if(session&&!session->grammar().empty())
@@ -78,7 +79,7 @@ ErrorCode lookupResident(const CompletionRequest &request, const ModelInfo &info
         // Validate the template's effective grammar exactly as generation does,
         // without accepting or sampling tokens or accessing a llama_context.
         LlamaSampler validation(resident->llamaModel, request, resident->activeOptions,
-            session.get(), resident->activeOptions.reasoningBudget);
+            session.get(), reasoningBudget);
         if(!validation.valid())
             return ErrorCode::InvalidRequest;
     }

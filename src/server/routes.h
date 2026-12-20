@@ -33,6 +33,7 @@ void setOverridePath(const std::string &path);
 // ========== Chat Completions (OpenAI-compatible) ==========
 
 void handleChatCompletions(const httplib::Request &req, httplib::Response &res);
+void handleCacheLookup(const httplib::Request &req, httplib::Response &res);
 void handleListModelsV1(const httplib::Request &req, httplib::Response &res);
 void handleGetModelV1(const httplib::Request &req, httplib::Response &res);
 

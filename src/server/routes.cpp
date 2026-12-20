@@ -1697,6 +1697,7 @@ void registerRoutes(RequestLimitsServer &server, const OriginPolicy &originPolic
 
     // Chat completions (OpenAI-compatible)
     server.Post("/v1/chat/completions", handleChatCompletions);
+    server.Post("/v1/cache/lookup", handleCacheLookup);
     server.Get("/v1/models", handleListModelsV1);
     server.Get(R"(/v1/models/([^/]+))", handleGetModelV1);
 
@@ -1780,259 +1781,84 @@ void registerRoutes(RequestLimitsServer &server, const OriginPolicy &originPolic
 
 // ========== Chat Completions ==========
 
+void handleCacheLookup(const httplib::Request &req, httplib::Response &res)
+{
+    nlohmann::json requestJson;
+    CompletionRequest request;
+    RequestError error;
+    if(!parseChatRequestBody(req.body, requestJson, error)
+        ||!parseChatRequest(requestJson, request, error, true))
+    {
+        res.status=400;
+        res.set_content(errorJson(error.message, "invalid_request_error", error.param, error.code).dump(), "application/json");
+        return;
+    }
+    const std::pair<std::string, std::string> identity=parseModelVariant(request.model);
+    request.model=identity.first;
+    CacheLookupResult result;
+    const ErrorCode code=ArbiterAI::instance().lookupCache(request, result, identity.second);
+    if(code!=ErrorCode::Success)
+    {
+        const bool unknown=code==ErrorCode::UnknownModel||code==ErrorCode::ModelNotFound;
+        res.status=unknown?404:code==ErrorCode::InvalidRequest?400:500;
+        res.set_content(errorJson(unknown?"Model or variant '"+requestJson.at("model").get<std::string>()+"' not found"
+            :"Cache lookup failed: "+errorCodeToString(code),
+            res.status==500?"server_error":"invalid_request_error", unknown?"model":"",
+            unknown?"model_not_found":errorCodeToString(code)).dump(), "application/json");
+        return;
+    }
+    res.status=200;
+    res.set_content(cacheLookupResultJson(result).dump(), "application/json");
+}
+
 void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
 {
     nlohmann::json requestJson;
-    bool parsingPriority=false;
-
-    try
-    {
-        // Numeric overflow throws before a value reaches normal field validation.
-        requestJson=nlohmann::json::parse(req.body,
-            [&parsingPriority](int depth, nlohmann::json::parse_event_t event, nlohmann::json &value)
-            {
-                if(depth==1 && event==nlohmann::json::parse_event_t::key)
-                    parsingPriority=value=="priority";
-                return true;
-            });
-    }
-    catch(const nlohmann::json::parse_error &e)
-    {
-        res.status=400;
-        res.set_content(errorJson("Failed to parse JSON body", "invalid_request_error", "", "parse_error").dump(), "application/json");
-        return;
-    }
-    catch(const nlohmann::json::out_of_range &)
-    {
-        res.status=400;
-        if(parsingPriority)
-            res.set_content(errorJson("priority must be an integer in [-2147483648, 2147483647]",
-                "invalid_request_error", "priority", "invalid_request").dump(), "application/json");
-        else
-            res.set_content(errorJson("Failed to parse JSON body", "invalid_request_error", "", "parse_error").dump(),
-                "application/json");
-        return;
-    }
-
     CompletionRequest arbiterRequest;
-
-    try
-    {
-        std::optional<std::string> affinityHeader;
-        if(!requestJson.contains("prompt_cache_key") && req.has_header("x-session-affinity"))
-            affinityHeader=req.get_header_value("x-session-affinity");
-        RequestError affinityError;
-        if(!parsePromptCacheKey(requestJson, affinityHeader, arbiterRequest.prompt_cache_key, affinityError))
-        {
-            res.status=400;
-            res.set_content(errorJson(affinityError.message, "invalid_request_error",
-                affinityError.param, affinityError.code).dump(), "application/json");
-            return;
-        }
-
-        std::string thinkingErrorParam;
-        if(parseCompletionEnableThinking(requestJson, arbiterRequest.enable_thinking, thinkingErrorParam)!=ErrorCode::Success)
-        {
-            res.status=400;
-            const std::string detail=thinkingErrorParam+" must be a JSON "
-                +(thinkingErrorParam=="chat_template_kwargs"?"object":"boolean");
-            res.set_content(errorJson(detail, "invalid_request_error", thinkingErrorParam, "invalid_request").dump(),
-                "application/json");
-            return;
-        }
-        if(parseCompletionPriority(requestJson, arbiterRequest.priority)!=ErrorCode::Success)
-        {
-            res.status=400;
-            res.set_content(errorJson("priority must be an integer in [-2147483648, 2147483647]",
-                "invalid_request_error", "priority", "invalid_request").dump(), "application/json");
-            return;
-        }
-        arbiterRequest.model=requestJson.at("model");
-        spdlog::info("Chat completion from {} ({}): model='{}' stream={}",
-            req.remote_addr, req.get_header_value("User-Agent"), arbiterRequest.model,
-            requestJson.value("stream", false));
-
-        // Parse "model:variant" syntax (e.g. "Qwen3.5-27B:Q4_K_M")
-        // Strip the variant from the model name so the core API gets the bare
-        // model name.  If a variant was specified, pre-load it so the llama
-        // provider uses the right quantization.
-        auto [baseName, requestedVariant]=parseModelVariant(arbiterRequest.model);
-        arbiterRequest.model=baseName;
-
-        // Validate the selected limit before variant loading or SSE headers.
-        if(requestJson.contains("max_tokens"))
-            arbiterRequest.max_tokens=requestJson.at("max_tokens").get<int>();
-        else if(requestJson.contains("max_completion_tokens"))
-            arbiterRequest.max_tokens=requestJson.at("max_completion_tokens").get<int>();
-        const std::optional<ModelInfo> limitModel=ModelManager::instance().getModelInfo(baseName);
-        std::string thinkingModeError;
-        if(limitModel&&!validCompletionThinking(arbiterRequest, limitModel->provider,
-            limitModel->apiFormat, &thinkingModeError))
-        {
-            respondCompletionError(res, ErrorCode::InvalidRequest, thinkingModeError, arbiterRequest);
-            return;
-        }
-        if(!validCompletionOutputLimit(arbiterRequest, limitModel?limitModel->provider:""))
-        {
-            const std::string field=requestJson.contains("max_tokens")?"max_tokens":"max_completion_tokens";
-            const std::string detail=arbiterRequest.max_tokens.value()<0
-                ?field+" must be nonnegative"
-                :field+": 0 is supported only by local llama.cpp models";
-            res.status=400;
-            res.set_content(errorJson(detail, "invalid_request_error", field, "invalid_request").dump(),
-                "application/json");
-            return;
-        }
-
-        // Images are checked before a variant is loaded for them
-        RequestError messagesError;
-        if(!parseChatMessages(requestJson.at("messages"), arbiterRequest.messages, messagesError)
-            || !checkImageInput(arbiterRequest.messages, baseName, messagesError))
-        {
-            res.status=400;
-            res.set_content(errorJson(messagesError.message, "invalid_request_error",
-                messagesError.param, messagesError.code).dump(), "application/json");
-            return;
-        }
-
-        if(!requestedVariant.empty())
-        {
-            ErrorCode loadErr=ArbiterAI::instance().loadModel(baseName, requestedVariant);
-            if(loadErr==ErrorCode::ModelDownloading)
-            {
-                res.status=503;
-                res.set_content(errorJson("Model '"+baseName+"' variant '"+requestedVariant
-                    +"' is still downloading", "server_error", "model", "model_downloading").dump(),
-                    "application/json");
-                return;
-            }
-            if(loadErr!=ErrorCode::Success)
-            {
-                spdlog::warn("Failed to pre-load model '{}' variant '{}' (error={})",
-                    baseName, requestedVariant, errorCodeToString(loadErr));
-            }
-        }
-
-        if(requestJson.contains("temperature"))
-            arbiterRequest.temperature=requestJson.at("temperature").get<double>();
-        if(requestJson.contains("seed"))
-            arbiterRequest.seed=requestJson.at("seed").get<int64_t>();
-
-        if(requestJson.contains("top_p"))
-            arbiterRequest.top_p=requestJson.at("top_p").get<double>();
-        if(requestJson.contains("presence_penalty"))
-            arbiterRequest.presence_penalty=requestJson.at("presence_penalty").get<double>();
-        if(requestJson.contains("frequency_penalty"))
-            arbiterRequest.frequency_penalty=requestJson.at("frequency_penalty").get<double>();
-        if(requestJson.contains("stop"))
-        {
-            if(requestJson.at("stop").is_string())
-                arbiterRequest.stop=std::vector<std::string>{requestJson.at("stop").get<std::string>()};
-            else
-                arbiterRequest.stop=requestJson.at("stop").get<std::vector<std::string>>();
-        }
-
-        // llama.cpp extension: reuse the KV cache for the common prompt prefix
-        if(requestJson.contains("cache_prompt"))
-            arbiterRequest.cache_prompt=requestJson.at("cache_prompt").get<bool>();
-
-        // llama-server's per-request LoRA scales: [{id, scale}]
-        if(requestJson.contains("lora"))
-        {
-            std::vector<LoraRequest> lora;
-            std::string loraError;
-            if(!parseLoraList(requestJson.at("lora"), lora, loraError))
-            {
-                res.status=400;
-                res.set_content(errorJson(loraError, "invalid_request_error", "lora", "invalid_request").dump(), "application/json");
-                return;
-            }
-            arbiterRequest.lora=lora;
-        }
-
-        // llama-server's sampling fields; logit_bias is OpenAI's map of token id to bias
-        samplingFieldsFromJson(requestJson, arbiterRequest);
-        if(arbiterRequest.logit_bias.has_value())
-        {
-            for(const std::pair<const std::string, double> &entry:*arbiterRequest.logit_bias)
-            {
-                if(entry.first.empty()||entry.first.find_first_not_of("0123456789")!=std::string::npos)
-                {
-                    res.status=400;
-                    res.set_content(errorJson("logit_bias key '"+entry.first+"' is not a token id", "invalid_request_error", "logit_bias", "invalid_request").dump(), "application/json");
-                    return;
-                }
-            }
-        }
-        // llama-server's per-request speculative fields; p_min is the drafter's load-time value
-        if(requestJson.contains("speculative.p_min"))
-        {
-            res.status=400;
-            res.set_content(errorJson("speculative.p_min cannot be set per request: llama.cpp reads it when the model loads "
-                "(runtime_options.speculative.p_min)", "invalid_request_error", "speculative.p_min", "invalid_request").dump(), "application/json");
-            return;
-        }
-        speculativeFieldsFromJson(requestJson, arbiterRequest);
-        nlohmann::json speculativeFields;
-        if(arbiterRequest.speculative_n_max.has_value())
-            speculativeFields["n_max"]=arbiterRequest.speculative_n_max.value();
-        if(arbiterRequest.speculative_n_min.has_value())
-            speculativeFields["n_min"]=arbiterRequest.speculative_n_min.value();
-        nlohmann::json samplingFields;
-        samplingFieldsToJson(samplingFields, arbiterRequest);
-        std::vector<std::string> samplingErrors;
-        if(!checkSamplingFields(samplingFields, samplingErrors)
-            ||!checkSamplingFields(speculativeFields, samplingErrors, SpeculativeGroup))
-        {
-            res.status=400;
-            res.set_content(errorJson(samplingErrors.front(), "invalid_request_error", "", "invalid_request").dump(), "application/json");
-            return;
-        }
-
-        // Parse tools in OpenAI format: [{type: "function", function: {...}}]
-        if(requestJson.contains("tools"))
-        {
-            std::vector<ToolDefinition> tools;
-            for(const nlohmann::json &toolJson:requestJson.at("tools"))
-            {
-                if(!toolJson.contains("function")) continue;
-                const nlohmann::json &fn=toolJson.at("function");
-
-                ToolDefinition tool;
-                tool.name=fn.at("name").get<std::string>();
-                if(fn.contains("description"))
-                    tool.description=fn.at("description").get<std::string>();
-                if(fn.contains("parameters"))
-                    tool.parametersSchema=fn.at("parameters");
-                tools.push_back(std::move(tool));
-            }
-            arbiterRequest.tools=std::move(tools);
-        }
-
-        if(requestJson.contains("tool_choice"))
-        {
-            if(requestJson.at("tool_choice").is_string())
-                arbiterRequest.tool_choice=requestJson.at("tool_choice").get<std::string>();
-            else if(requestJson.at("tool_choice").is_object())
-                arbiterRequest.tool_choice=requestJson.at("tool_choice").dump();
-        }
-
-        // structured output: OpenAI's response_format, llama-server's json_schema and grammar
-        if(requestJson.contains("response_format")&&!requestJson.at("response_format").is_null())
-            arbiterRequest.response_format=requestJson.at("response_format");
-        if(requestJson.contains("json_schema")&&!requestJson.at("json_schema").is_null())
-            arbiterRequest.json_schema=requestJson.at("json_schema");
-        if(requestJson.contains("grammar")&&!requestJson.at("grammar").is_null())
-            arbiterRequest.grammar=requestJson.at("grammar").get<std::string>();
-
-        // n, logprobs, user: accepted but not used for inference
-        // (prevents client-side errors from unrecognized parameters)
-    }
-    catch(const nlohmann::json::exception &e)
+    RequestError error;
+    if(!parseChatRequestBody(req.body, requestJson, error)
+        ||!parseChatRequest(requestJson, arbiterRequest, error))
     {
         res.status=400;
-        res.set_content(errorJson(std::string("JSON validation error: ")+e.what(), "invalid_request_error", "", "invalid_request").dump(), "application/json");
+        res.set_content(errorJson(error.message, "invalid_request_error", error.param, error.code).dump(), "application/json");
         return;
+    }
+    auto [baseName, requestedVariant]=parseModelVariant(arbiterRequest.model);
+    arbiterRequest.model=baseName;
+    const std::optional<ModelInfo> limitModel=ModelManager::instance().getModelInfo(baseName);
+    std::string thinkingModeError;
+    if(limitModel&&!validCompletionThinking(arbiterRequest, limitModel->provider,
+        limitModel->apiFormat, &thinkingModeError))
+    {
+        respondCompletionError(res, ErrorCode::InvalidRequest, thinkingModeError, arbiterRequest);
+        return;
+    }
+    if(!validateChatOutputLimit(requestJson, arbiterRequest, error)
+        ||!checkImageInput(arbiterRequest.messages, baseName, error))
+    {
+        res.status=400;
+        res.set_content(errorJson(error.message, "invalid_request_error", error.param, error.code).dump(), "application/json");
+        return;
+    }
+    spdlog::info("Chat completion from {} ({}): model='{}' stream={}",
+        req.remote_addr, req.get_header_value("User-Agent"), arbiterRequest.model,
+        requestJson.value("stream", false));
+    if(!requestedVariant.empty())
+    {
+        ErrorCode loadErr=ArbiterAI::instance().loadModel(baseName, requestedVariant);
+        if(loadErr==ErrorCode::ModelDownloading)
+        {
+            res.status=503;
+            res.set_content(errorJson("Model '"+baseName+"' variant '"+requestedVariant
+                +"' is still downloading", "server_error", "model", "model_downloading").dump(),
+                "application/json");
+            return;
+        }
+        if(loadErr!=ErrorCode::Success)
+        {
+            spdlog::warn("Failed to pre-load model '{}' variant '{}' (error={})",
+                baseName, requestedVariant, errorCodeToString(loadErr));
+        }
     }
 
     // Reject unknown models before streaming starts; once SSE headers are sent
