@@ -181,6 +181,7 @@ struct Message {
     std::optional<std::vector<ToolCall>> toolCalls;
     std::optional<std::string> name;
     std::vector<ContentPart> parts; // empty for text; with an image, every part in order
+    bool cacheCheckpoint=false; // local text-prefix hint after this message
 
     bool hasImageParts() const;
 };
@@ -197,6 +198,38 @@ message.content="What is in this image?";
 message.parts.push_back({"image", "", pngBytes, "image/png"});
 message.parts.push_back({"text", "What is in this image?", {}, ""});
 ```
+
+`cacheCheckpoint` is an optional optimization hint for the local llama provider,
+serialized as the message-level JSON boolean `cache_checkpoint`. Omitted and false
+mean no explicit hint; serializers omit false. True means “consider a portable
+checkpoint after this message.” It is metadata and must not change rendered text,
+tokens, message order, sampling, or full prompt usage. The initial system-message
+block is considered automatically. Consumers can mark stable guidelines in their
+first user message with this same field; ArbiterAI does not automatically mark
+user messages.
+
+A final-message mark is valid but asks for no additional snapshot or prefill split,
+even if the template appends an assistant generation header. When that message
+becomes internal in a longer conversation, its preserved mark is considered normally.
+Coincident automatic and explicit endpoints coalesce during boundary planning.
+The mark supplies no guarantee of arbitrary hybrid rollback to prompt end.
+Only verified text boundaries in supported renderings can be used; an unsupported
+mapping must be skipped explicitly, without changing the prompt.
+
+At most `kMaxMessageCheckpoints` (16) explicit true marks are allowed across the
+whole request, including ChatClient history and final messages. False fields and
+the automatic system endpoint do not count. `checkMessageCheckpoints(messages,
+error)` exposes the detailed diagnostic; completion entry points return
+`ErrorCode::InvalidRequest` for excess marks before dispatch or cache lookup.
+Message/request JSON round trips and ChatClient history preserve true marks.
+Non-boolean JSON values are rejected rather than coerced. The OpenAI-compatible
+client forwards true hints for use with an ArbiterAI server; other cloud provider
+formats do not consume this local extension.
+
+The hint API is implemented as task #1106 step 2. Portable mapping, capture and
+reuse remain pending the subsequent steps; a valid hint currently promises no hit.
+The delivered feature will use the existing opt-in shared RAM allowance (default
+zero/off), and `cache_prompt:false` will disable portable reads and publication.
 
 A model whose config has no `"image"` in `input_modalities` refuses it (`ErrorCode::InvalidRequest`); a local
 vision model encodes it with its projector. Cloud providers do not receive image parts.

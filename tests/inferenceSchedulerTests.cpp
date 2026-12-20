@@ -267,6 +267,28 @@ TEST_F(InferenceSchedulerTest, InitializeCreatesCpuQueueWhenNoGpus)
     EXPECT_TRUE(InferenceScheduler::instance().getActiveJobs().empty());
 }
 
+TEST_F(InferenceSchedulerTest, CheckpointLimitRejectsBeforeTokenizationInBothModes)
+{
+    CompletionRequest request;
+    request.model="no-such-checkpoint-model";
+    request.messages.resize(kMaxMessageCheckpoints+1, Message{"user", "guidelines"});
+    for(Message &message:request.messages)
+        message.cacheCheckpoint=true;
+    for(bool streaming:{false, true})
+    {
+        std::shared_ptr<InferenceJob> job=InferenceScheduler::instance().submit(request, streaming);
+        ASSERT_TRUE(waitForComplete(job, std::chrono::seconds(5)));
+        EXPECT_EQ(job->result, ErrorCode::InvalidRequest);
+        EXPECT_NE(job->errorDetail.find("messages[16].cache_checkpoint"), std::string::npos);
+        if(streaming)
+        {
+            ASSERT_TRUE(job->channel);
+            EXPECT_TRUE(job->channel->isDone());
+            EXPECT_EQ(job->channel->getResult(), ErrorCode::InvalidRequest);
+        }
+    }
+}
+
 TEST_F(InferenceSchedulerTest, SubmitUnknownModelFailsAndSignalsCompletion)
 {
     CompletionRequest request;

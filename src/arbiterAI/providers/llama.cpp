@@ -280,6 +280,15 @@ bool Llama::validateImageParts(const std::vector<Message> &messages)
     return valid;
 }
 
+bool Llama::validateMessageCheckpoints(const std::vector<Message> &messages)
+{
+    std::string detail;
+    if(checkMessageCheckpoints(messages, detail))
+        return true;
+    setLastErrorDetail(std::move(detail));
+    return false;
+}
+
 ErrorCode Llama::completion(const CompletionRequest &request,
     const ModelInfo &model,
     CompletionResponse &response)
@@ -287,6 +296,8 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     if(!validateThinkingMode(request, model))
         return ErrorCode::InvalidRequest;
     if(!validCompletionOutputLimit(request, "llama"))
+        return ErrorCode::InvalidRequest;
+    if(!validateMessageCheckpoints(request.messages))
         return ErrorCode::InvalidRequest;
     if(!validateImageParts(request.messages))
         return ErrorCode::InvalidRequest;
@@ -382,6 +393,8 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     if(configured&&!validateThinkingMode(request, *configured))
         return ErrorCode::InvalidRequest;
     if(!validCompletionOutputLimit(request, "llama"))
+        return ErrorCode::InvalidRequest;
+    if(!validateMessageCheckpoints(request.messages))
         return ErrorCode::InvalidRequest;
     if(!validateImageParts(request.messages))
         return ErrorCode::InvalidRequest;
@@ -895,6 +908,8 @@ ErrorCode Llama::renderPrompt(llama_model *model, const std::shared_ptr<ChatForm
     const CompletionRequest &originalRequest, const ModelInfo &modelInfo,
     std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session)
 {
+    if(!validateMessageCheckpoints(originalRequest.messages))
+        return ErrorCode::InvalidRequest;
     if(!validateThinkingMode(originalRequest, modelInfo))
         return ErrorCode::InvalidRequest;
     // the prompt is tokenized with special-token parsing: message text must
@@ -1087,6 +1102,8 @@ ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmd
 {
     if(!validateThinkingMode(request, modelInfo))
         return ErrorCode::InvalidRequest;
+    if(!validateMessageCheckpoints(request.messages))
+        return ErrorCode::InvalidRequest;
     if(!validateImageParts(request.messages))
         return ErrorCode::InvalidRequest;
 
@@ -1247,6 +1264,8 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     std::function<bool()> shouldAbort, const MultimodalPrompt *multimodal,
     std::shared_ptr<LlamaGeneration> &generation)
 {
+    if(!validateMessageCheckpoints(request.messages))
+        return ErrorCode::InvalidRequest;
     if(!validateThinkingMode(request, modelInfo))
         return ErrorCode::InvalidRequest;
     if(request.enable_thinking.has_value()&&(!session||session->thinkingStartTag().empty()||!session->supportsThinking()))
@@ -1405,6 +1424,8 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     if(configured&&!validateThinkingMode(request, *configured))
         return ErrorCode::InvalidRequest;
     if(!validCompletionOutputLimit(request, "llama"))
+        return ErrorCode::InvalidRequest;
+    if(!validateMessageCheckpoints(request.messages))
         return ErrorCode::InvalidRequest;
     if(!validateImageParts(request.messages))
         return ErrorCode::InvalidRequest;

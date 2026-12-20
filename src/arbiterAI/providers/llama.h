@@ -215,6 +215,7 @@ public:
 
 private:
     bool validateImageParts(const std::vector<Message> &messages);
+    bool validateMessageCheckpoints(const std::vector<Message> &messages);
     bool validateThinkingMode(const CompletionRequest &request, const ModelInfo &modelInfo);
     void setLastErrorDetail(std::string detail);
 

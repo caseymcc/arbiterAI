@@ -233,6 +233,12 @@ std::shared_ptr<InferenceJob> InferenceScheduler::submit(const CompletionRequest
         job->channel=std::make_shared<TokenChannel>();
     }
 
+    if(!checkMessageCheckpoints(request.messages, job->errorDetail))
+    {
+        finishJob(job, ErrorCode::InvalidRequest);
+        return job;
+    }
+
     const std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(request.model);
     if(modelInfo&&!validCompletionThinking(request, modelInfo->provider, modelInfo->apiFormat, &job->errorDetail))
     {

@@ -46,6 +46,25 @@
 namespace arbiterAI
 {
 
+TEST(LlamaCheckpointMetadataTest, ExcessHintsRejectBeforeModelLoadInEveryCompletionMode)
+{
+    Llama provider;
+    CompletionRequest request;
+    request.model="no-such-checkpoint-model";
+    request.messages.resize(kMaxMessageCheckpoints+1, Message{"user", "guidelines"});
+    for(Message &message:request.messages)
+        message.cacheCheckpoint=true;
+    ModelInfo model;
+    model.model=request.model;
+    model.provider="llama";
+    CompletionResponse response;
+    EXPECT_EQ(provider.completion(request, model, response), ErrorCode::InvalidRequest);
+    EXPECT_NE(provider.lastErrorDetail().find("messages[16].cache_checkpoint"), std::string::npos);
+    EXPECT_EQ(provider.streamingCompletion(request, [](const std::string &) {}), ErrorCode::InvalidRequest);
+    EXPECT_EQ(provider.streamingCompletion(request, [](const std::string &) {}, []() {}), ErrorCode::InvalidRequest);
+    EXPECT_NE(provider.lastErrorDetail().find("16 explicit checkpoints"), std::string::npos);
+}
+
 // The real-model tests take their GGUFs from environment variables and skip
 // when one is unset or its file is missing (mm ref qwen-gguf-reasoning-test):
 // NOTHINK_MODEL_PATH: Qwen2.5-1.5B-Instruct-Q4_K_M; THINK_MODEL_PATH: a model

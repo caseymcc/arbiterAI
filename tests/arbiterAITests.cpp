@@ -19,6 +19,61 @@
 namespace arbiterAI
 {
 
+TEST(MessageCheckpointTest, JsonRoundTripsExplicitHintsWithoutChangingMessageData)
+{
+    CompletionRequest request;
+    request.model="owned-local";
+    request.messages={{"system", "instructions"}, {"user", "guidelines"}, {"tool", "result"}};
+    request.messages[1].cacheCheckpoint=true;
+    request.messages[2].cacheCheckpoint=true;
+    request.messages[2].toolCallId="call-1";
+    request.messages[2].name="lookup";
+    nlohmann::json encoded=request;
+    EXPECT_FALSE(encoded["messages"][0].contains("cache_checkpoint"));
+    EXPECT_EQ(encoded["messages"][1].value("cache_checkpoint", false), true);
+    CompletionRequest restored=encoded.get<CompletionRequest>();
+    ASSERT_EQ(restored.messages.size(), 3u);
+    EXPECT_FALSE(restored.messages[0].cacheCheckpoint);
+    EXPECT_TRUE(restored.messages[1].cacheCheckpoint);
+    EXPECT_TRUE(restored.messages[2].cacheCheckpoint);
+    EXPECT_EQ(restored.messages[1].content, "guidelines");
+    EXPECT_EQ(restored.messages[2].toolCallId, request.messages[2].toolCallId);
+    EXPECT_EQ(restored.messages[2].name, request.messages[2].name);
+    Message reused=restored.messages[1];
+    from_json(nlohmann::json{{"role", "user"}, {"content", "next"}}, reused);
+    EXPECT_FALSE(reused.cacheCheckpoint);
+    from_json(nlohmann::json{{"role", "user"}, {"cache_checkpoint", false}}, reused);
+    EXPECT_FALSE(reused.cacheCheckpoint);
+    for(const nlohmann::json &invalid:{nlohmann::json(nullptr), nlohmann::json(1),
+        nlohmann::json("true"), nlohmann::json::array(), nlohmann::json::object()})
+    {
+        EXPECT_THROW((nlohmann::json{{"role", "user"}, {"cache_checkpoint", invalid}}.get<Message>()),
+            nlohmann::json::type_error);
+    }
+}
+
+TEST(MessageCheckpointTest, LimitsExplicitHintsAcrossTheWholeConversation)
+{
+    CompletionRequest request;
+    request.model="owned-local";
+    request.messages.resize(kMaxMessageCheckpoints, Message{"user", "guidelines"});
+    for(Message &message:request.messages)
+        message.cacheCheckpoint=true;
+    std::string error="stale";
+    EXPECT_TRUE(checkMessageCheckpoints(request.messages, error));
+    EXPECT_TRUE(error.empty());
+    EXPECT_NO_THROW(nlohmann::json(request).get<CompletionRequest>());
+    request.messages.push_back(Message{"user", "terminal"});
+    request.messages.back().cacheCheckpoint=true;
+    EXPECT_FALSE(checkMessageCheckpoints(request.messages, error));
+    EXPECT_NE(error.find("messages[16].cache_checkpoint"), std::string::npos);
+    EXPECT_NE(error.find("16 explicit checkpoints"), std::string::npos);
+    EXPECT_THROW(nlohmann::json(request).get<CompletionRequest>(), nlohmann::json::type_error);
+    request.messages.back().cacheCheckpoint=false;
+    EXPECT_TRUE(checkMessageCheckpoints(request.messages, error));
+    EXPECT_TRUE(error.empty());
+}
+
 class ArbiterAITest : public ::testing::Test
 {
 protected:
@@ -27,6 +82,37 @@ protected:
         ModelManager::reset();
     }
 };
+
+TEST_F(ArbiterAITest, CheckpointLimitRejectsBeforeCacheAndProviderDispatch)
+{
+    const std::filesystem::path cacheDir=test::configTestRoot()/"checkpoint-dispatch";
+    ArbiterAI ai(true, cacheDir, std::chrono::hours(1));
+    ai.initialized=true;
+    ModelInfo model;
+    model.model="owned-local-checkpoints";
+    model.provider="llama";
+    ModelManager::instance().addModel(model);
+    std::unique_ptr<test::CompletionTestProvider> owned=std::make_unique<test::CompletionTestProvider>();
+    test::CompletionTestProvider *provider=owned.get();
+    ai.providers["llama"]=std::move(owned);
+    CompletionRequest request;
+    request.model=model.model;
+    request.messages.resize(kMaxMessageCheckpoints+1, Message{"user", "guidelines"});
+    for(Message &message:request.messages)
+        message.cacheCheckpoint=true;
+    CompletionResponse stale{};
+    stale.model="stale";
+    CacheManager cache(cacheDir, std::chrono::hours(1));
+    cache.put(request, stale);
+    CompletionResponse response;
+    EXPECT_EQ(ai.completion(request, response), ErrorCode::InvalidRequest);
+    EXPECT_NE(response.model, "stale");
+    EXPECT_EQ(ai.streamingCompletion(request, [](const std::string &) {}), ErrorCode::InvalidRequest);
+    EXPECT_EQ(ai.streamingCompletion(request, [](const std::string &) {}, []() {}), ErrorCode::InvalidRequest);
+    EXPECT_TRUE(ai.batchCompletion({request}).front().model.empty());
+    EXPECT_EQ(provider->completionCalls, 0);
+    EXPECT_EQ(provider->streamCalls, 0);
+}
 
 TEST(CompletionThinking, BudgetPrecedence)
 {

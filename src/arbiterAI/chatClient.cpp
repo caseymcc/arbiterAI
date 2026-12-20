@@ -82,6 +82,9 @@ ErrorCode ChatClient::completion(const CompletionRequest& request, CompletionRes
         return ErrorCode::InvalidRequest;
     if(!validCompletionOutputLimit(fullRequest, m_modelInfo.provider))
         return ErrorCode::InvalidRequest;
+    std::string checkpointError;
+    if(!checkMessageCheckpoints(fullRequest.messages, checkpointError))
+        return ErrorCode::InvalidRequest;
     std::string imageError;
     if(m_modelInfo.provider=="llama" && !checkImageParts(fullRequest.messages, imageError))
     {
@@ -171,6 +174,9 @@ ErrorCode ChatClient::streamingCompletion(const CompletionRequest& request, Stre
     if(!validCompletionThinking(fullRequest, m_modelInfo.provider, m_modelInfo.apiFormat))
         return ErrorCode::InvalidRequest;
     if(!validCompletionOutputLimit(fullRequest, m_modelInfo.provider))
+        return ErrorCode::InvalidRequest;
+    std::string checkpointError;
+    if(!checkMessageCheckpoints(fullRequest.messages, checkpointError))
         return ErrorCode::InvalidRequest;
     std::string imageError;
     if(m_modelInfo.provider=="llama" && !checkImageParts(fullRequest.messages, imageError))

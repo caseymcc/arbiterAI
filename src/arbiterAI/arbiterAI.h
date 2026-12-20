@@ -444,6 +444,7 @@ struct Message
     std::optional<std::vector<ToolCall>> toolCalls;
     std::optional<std::string> name;
     std::vector<ContentPart> parts;
+    bool cacheCheckpoint=false; ///< Local text-prefix hint: checkpoint after this message.
 
     bool hasImageParts() const
     {
@@ -455,6 +456,26 @@ struct Message
         return false;
     }
 };
+
+constexpr size_t kMaxMessageCheckpoints=16;
+
+/// Counts explicit hints across the complete conversation, including history
+/// and final messages. The automatic initial-system boundary is not a hint.
+inline bool checkMessageCheckpoints(const std::vector<Message> &messages, std::string &error)
+{
+    error.clear();
+    size_t count=0;
+    for(size_t i=0; i<messages.size(); ++i)
+    {
+        if(messages[i].cacheCheckpoint && ++count>kMaxMessageCheckpoints)
+        {
+            error="messages["+std::to_string(i)+"].cache_checkpoint exceeds the limit of "
+                +std::to_string(kMaxMessageCheckpoints)+" explicit checkpoints per request";
+            return false;
+        }
+    }
+    return true;
+}
 
 /// True when any message in the conversation carries an image part.
 inline bool hasImageContent(const std::vector<Message> &messages)
@@ -496,6 +517,7 @@ inline void to_json(nlohmann::json &j, const Message &m)
     if(m.toolCallId.has_value()) j["tool_call_id"]=m.toolCallId.value();
     if(m.toolCalls.has_value()) j["tool_calls"]=m.toolCalls.value();
     if(m.name.has_value()) j["name"]=m.name.value();
+    if(m.cacheCheckpoint) j["cache_checkpoint"]=true;
 }
 
 /// Image parts that fail to parse are left out here (content keeps the
@@ -503,6 +525,9 @@ inline void to_json(nlohmann::json &j, const Message &m)
 inline void from_json(const nlohmann::json &j, Message &m)
 {
     j.at("role").get_to(m.role);
+    if(j.contains("cache_checkpoint") && !j.at("cache_checkpoint").is_boolean())
+        throw nlohmann::json::type_error::create(302, "cache_checkpoint must be a boolean", &j);
+    m.cacheCheckpoint=j.contains("cache_checkpoint")?j.at("cache_checkpoint").get<bool>():false;
     if(j.contains("content") && !j.at("content").is_null())
     {
         m.content=contentToString(j.at("content"));
@@ -850,6 +875,9 @@ inline void from_json(const nlohmann::json &j, CompletionRequest &r)
             "priority must be an integer in [-2147483648, 2147483647]", &j);
     j.at("model").get_to(r.model);
     j.at("messages").get_to(r.messages);
+    std::string checkpointError;
+    if(!checkMessageCheckpoints(r.messages, checkpointError))
+        throw nlohmann::json::type_error::create(302, checkpointError, &j);
     if (j.contains("temperature")) r.temperature = j.at("temperature").get<double>();
     if (j.contains("max_tokens")) r.max_tokens = j.at("max_tokens").get<int>();
     if (j.contains("api_key")) r.api_key = j.at("api_key").get<std::string>();

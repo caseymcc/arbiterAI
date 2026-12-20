@@ -273,6 +273,9 @@ ErrorCode ArbiterAI::completion(const CompletionRequest &request, CompletionResp
         return ErrorCode::InvalidRequest;
     if(!validCompletionOutputLimit(request, modelInfo?modelInfo->provider:""))
         return ErrorCode::InvalidRequest;
+    std::string checkpointError;
+    if(!checkMessageCheckpoints(request.messages, checkpointError))
+        return ErrorCode::InvalidRequest;
     std::string imageError;
     if(modelInfo && modelInfo->provider=="llama" && !checkImageParts(request.messages, imageError))
         return ErrorCode::InvalidRequest;
@@ -370,6 +373,9 @@ ErrorCode ArbiterAI::streamingCompletion(const CompletionRequest &request,
         return ErrorCode::UnknownModel;
     }
 
+    std::string checkpointError;
+    if(!checkMessageCheckpoints(request.messages, checkpointError))
+        return ErrorCode::InvalidRequest;
     std::string imageError;
     if(modelInfo->provider=="llama" && !checkImageParts(request.messages, imageError))
         return ErrorCode::InvalidRequest;
@@ -410,6 +416,9 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
         if(!validCompletionThinking(requests[i], modelInfo?modelInfo->provider:"", modelInfo?modelInfo->apiFormat:""))
             continue;
         if(!validCompletionOutputLimit(requests[i], modelInfo?modelInfo->provider:""))
+            continue;
+        std::string checkpointError;
+        if(!checkMessageCheckpoints(requests[i].messages, checkpointError))
             continue;
         std::string imageError;
         if(modelInfo && modelInfo->provider=="llama" && !checkImageParts(requests[i].messages, imageError))

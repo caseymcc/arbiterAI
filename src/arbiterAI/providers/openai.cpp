@@ -246,6 +246,8 @@ nlohmann::json OpenAI::createRequestBody(const CompletionRequest &request, bool 
             {"role", msg.role},
             {"content", msg.content}
         };
+        if(msg.cacheCheckpoint)
+            msgJson["cache_checkpoint"]=true;
 
         // Include tool_call_id for tool-result messages
         if(msg.toolCallId.has_value() && !msg.toolCallId->empty())

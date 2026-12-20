@@ -43,10 +43,28 @@ bool parseChatMessages(const nlohmann::json &messagesJson, std::vector<Message> 
         error={"messages must be a nonempty array", "messages", "invalid_request"};
         return false;
     }
+    size_t checkpointCount=std::count_if(messages.begin(), messages.end(),
+        [](const Message &message) { return message.cacheCheckpoint; });
     for(const nlohmann::json &msg:messagesJson)
     {
         Message m;
         m.role=msg.at("role").get<std::string>();
+        if(msg.contains("cache_checkpoint"))
+        {
+            const std::string field="messages["+std::to_string(messages.size())+"].cache_checkpoint";
+            if(!msg.at("cache_checkpoint").is_boolean())
+            {
+                error={field+" must be a boolean", field, "invalid_cache_checkpoint"};
+                return false;
+            }
+            m.cacheCheckpoint=msg.at("cache_checkpoint").get<bool>();
+            if(m.cacheCheckpoint && ++checkpointCount>kMaxMessageCheckpoints)
+            {
+                error={field+" exceeds the limit of "+std::to_string(kMaxMessageCheckpoints)
+                    +" explicit checkpoints per request", field, "invalid_cache_checkpoint"};
+                return false;
+            }
+        }
 
         // content can be null for assistant messages with tool_calls
         // content can be a string or an array of content parts (OpenAI spec)

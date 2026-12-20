@@ -1024,6 +1024,43 @@ disable affinity. The client's internal session ID never supplies a key
 automatically; see [the library contract](developer.md#named-prompt-cache-affinity).
 Completed-response cache identity ignores the key, so a response-cache hit neither
 creates nor refreshes local KV affinity.
+**Message-level `cache_checkpoint`** is an optional boolean hint for local
+portable text prefixes:
+
+```json
+{
+  "model": "local-model",
+  "messages": [
+    {"role": "system", "content": "Shared instructions"},
+    {"role": "user", "content": "Stable project guidelines", "cache_checkpoint": true},
+    {"role": "user", "content": "The changing task"}
+  ]
+}
+```
+
+True means “consider a checkpoint after this message”; omitted/false means no
+explicit mark. The initial system block is considered automatically. The caller
+chooses whether to mark the first user message; the server never marks it
+automatically. Marks are metadata only and cannot add prompt text or control
+tokens, reorder messages, or affect sampling or total prompt usage. Only verified
+whole-prompt token boundaries in supported text renderings may be used;
+unmappable hints must be skipped explicitly.
+
+A final-message mark is accepted but requests no extra portable snapshot or forced
+prefill split, including with an appended assistant generation header. In a later
+request that message may become internal and then be considered normally.
+Coincident endpoints coalesce; a mark does not promise hybrid rollback to prompt end.
+The maximum is 16 true marks per complete request, including final messages;
+automatic system boundaries and false values do not count.
+Null, numbers, strings, arrays, objects and excess true marks return HTTP 400
+before variant loading, queueing or SSE, with `error.code` equal to
+`invalid_cache_checkpoint` and `error.param` identifying the zero-based
+`messages[i].cache_checkpoint` field.
+
+Task #1106 step 2 provides this hint contract and validation. Boundary mapping,
+portable capture and reuse remain pending subsequent steps, so a valid mark does
+not yet produce a portable checkpoint. They will share the opt-in RAM cap below
+(default off); `cache_prompt:false` will bypass portable reads and publication.
 
 <a id="shared-host-session-cache"></a>
 **Shared host session cache.** Add an explicit allowance to the server's startup

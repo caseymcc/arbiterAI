@@ -10,6 +10,65 @@
 namespace arbiterAI
 {
 
+TEST(ChatClientCheckpointTest, PreservesHintsThroughHistoryAndBothCompletionModes)
+{
+    ChatConfig config;
+    config.model="owned-local";
+    config.systemPrompt="instructions";
+    ModelInfo model;
+    model.model=config.model;
+    model.provider="llama";
+    std::shared_ptr<test::CompletionTestProvider> provider=std::make_shared<test::CompletionTestProvider>();
+    ChatClient client(config, provider, model);
+    Message guidelines{"user", "stable guidelines"};
+    guidelines.cacheCheckpoint=true;
+    ASSERT_EQ(client.addMessage(guidelines), ErrorCode::Success);
+    CompletionRequest request;
+    request.messages={{"user", "first task"}};
+    request.messages.back().cacheCheckpoint=true;
+    CompletionResponse response;
+    ASSERT_EQ(client.completion(request, response), ErrorCode::Success);
+    ASSERT_EQ(provider->lastRequest.messages.size(), 3u);
+    EXPECT_FALSE(provider->lastRequest.messages[0].cacheCheckpoint);
+    EXPECT_TRUE(provider->lastRequest.messages[1].cacheCheckpoint);
+    EXPECT_TRUE(provider->lastRequest.messages[2].cacheCheckpoint);
+    request.messages={{"user", "next task"}};
+    ASSERT_EQ(client.streamingCompletion(request, [](const std::string &, bool) {}), ErrorCode::Success);
+    ASSERT_EQ(provider->lastRequest.messages.size(), 5u);
+    EXPECT_TRUE(provider->lastRequest.messages[1].cacheCheckpoint);
+    EXPECT_TRUE(provider->lastRequest.messages[2].cacheCheckpoint);
+    EXPECT_FALSE(provider->lastRequest.messages[3].cacheCheckpoint);
+    EXPECT_FALSE(provider->lastRequest.messages[4].cacheCheckpoint);
+    const std::vector<Message> history=client.getHistory();
+    ASSERT_EQ(history.size(), 6u);
+    EXPECT_TRUE(history[1].cacheCheckpoint);
+    EXPECT_TRUE(history[2].cacheCheckpoint);
+    EXPECT_FALSE(history.back().cacheCheckpoint);
+}
+
+TEST(ChatClientCheckpointTest, RejectsExcessHintsIncludingHistoryBeforeDispatch)
+{
+    ChatConfig config;
+    config.model="owned-local";
+    ModelInfo model;
+    model.model=config.model;
+    model.provider="llama";
+    std::shared_ptr<test::CompletionTestProvider> provider=std::make_shared<test::CompletionTestProvider>();
+    ChatClient client(config, provider, model);
+    Message marked{"user", "guidelines"};
+    marked.cacheCheckpoint=true;
+    for(size_t i=0; i<kMaxMessageCheckpoints; ++i)
+        ASSERT_EQ(client.addMessage(marked), ErrorCode::Success);
+    CompletionRequest request;
+    request.messages={marked};
+    CompletionResponse response;
+    EXPECT_EQ(client.completion(request, response), ErrorCode::InvalidRequest);
+    EXPECT_EQ(client.streamingCompletion(request, [](const std::string &, bool) {}), ErrorCode::InvalidRequest);
+    EXPECT_EQ(provider->completionCalls, 0);
+    EXPECT_EQ(provider->streamCalls, 0);
+    EXPECT_EQ(client.getHistory().size(), kMaxMessageCheckpoints);
+}
+
 class ChatClientTest : public ::testing::Test
 {
 protected:
