@@ -1057,8 +1057,9 @@ before variant loading, queueing or SSE, with `error.code` equal to
 `invalid_cache_checkpoint` and `error.param` identifying the zero-based
 `messages[i].cache_checkpoint` field.
 
-Task #1106 step 2 provides this hint contract and validation. Boundary mapping,
-portable capture and reuse remain pending subsequent steps, so a valid mark does
+Task #1106 steps 2–3 provide this hint contract, validation and
+[conservative whole-prompt boundary mapping](portable-prefix-mapping.md).
+Portable capture and reuse remain pending subsequent steps, so a valid mark does
 not yet produce a portable checkpoint. They will share the opt-in RAM cap below
 (default off); `cache_prompt:false` will bypass portable reads and publication.
 

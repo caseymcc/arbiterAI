@@ -226,8 +226,10 @@ Non-boolean JSON values are rejected rather than coerced. The OpenAI-compatible
 client forwards true hints for use with an ArbiterAI server; other cloud provider
 formats do not consume this local extension.
 
-The hint API is implemented as task #1106 step 2. Portable mapping, capture and
-reuse remain pending the subsequent steps; a valid hint currently promises no hit.
+Task #1106 steps 2–3 implement the hint API and
+[conservative whole-prompt boundary mapping](portable-prefix-mapping.md).
+Portable capture and reuse remain pending subsequent steps; a valid hint
+currently promises no hit.
 The delivered feature will use the existing opt-in shared RAM allowance (default
 zero/off), and `cache_prompt:false` will disable portable reads and publication.
 

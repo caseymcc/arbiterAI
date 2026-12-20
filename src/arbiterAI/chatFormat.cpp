@@ -127,7 +127,8 @@ size_t stopPrefixLength(const std::string &text, const std::string &stop)
 }
 
 PromptCheckpointPlan renderedCheckpoints(const ChatInputs &inputs, const std::string &source,
-    const std::string &prompt)
+    const std::string &prompt, const std::vector<common_chat_msg> &messages,
+    const std::vector<common_chat_tool> &tools)
 {
     PromptCheckpointPlan plan;
     std::string metadataError;
@@ -168,7 +169,7 @@ PromptCheckpointPlan renderedCheckpoints(const ChatInputs &inputs, const std::st
     };
     // Inspect every rendered field, including tool names/arguments and schemas.
     // Content has already been sanitized on the provider path.
-    for(const common_chat_msg &message:toCommonMessages(inputs.messages))
+    for(const common_chat_msg &message:messages)
     {
         if(ambiguous(message.role)||ambiguous(message.content)||ambiguous(message.tool_name)
             ||ambiguous(message.tool_call_id))
@@ -177,10 +178,9 @@ PromptCheckpointPlan renderedCheckpoints(const ChatInputs &inputs, const std::st
             if(ambiguous(call.name)||ambiguous(call.id)||ambiguous(call.arguments))
                 return skip("ambiguous tool-call delimiter");
     }
-    if(inputs.toolChoice!="none")
-        for(const common_chat_tool &tool:toCommonTools(inputs.tools))
-            if(ambiguous(tool.name)||ambiguous(tool.description)||ambiguous(tool.parameters))
-                return skip("ambiguous tool-definition delimiter");
+    for(const common_chat_tool &tool:tools)
+        if(ambiguous(tool.name)||ambiguous(tool.description)||ambiguous(tool.parameters))
+            return skip("ambiguous tool-definition delimiter");
     for(const Message &message:inputs.messages)
     {
         if(!message.parts.empty())
@@ -208,8 +208,7 @@ PromptCheckpointPlan renderedCheckpoints(const ChatInputs &inputs, const std::st
     std::vector<size_t> offsets(inputs.messages.size(), 0);
     size_t begin=0;
     bool firstSystem=!inputs.messages.empty()&&inputs.messages[0].role=="system";
-    bool tools=!inputs.tools.empty()&&inputs.toolChoice!="none";
-    if(qwen&&(firstSystem||tools||qwen25))
+    if(qwen&&(firstSystem||!tools.empty()||qwen25))
     {
         if(!consume("system"))
             return skip("rendered system prologue does not match audited structure");
@@ -661,7 +660,13 @@ std::unique_ptr<ChatSession> ChatFormat::start(const ChatInputs &inputs, std::st
 
     session->m_prompt=session->m_session->prompt().str();
     auto boundaryStart=std::chrono::steady_clock::now();
-    session->m_checkpoints=renderedCheckpoints(inputs, source(), session->m_prompt);
+    // llama-common selects tool_use only when effective tools are nonempty.
+    std::string selectedSource=templateInputs.tools.empty()?""
+        :common_chat_templates_source(m_templates.get(), "tool_use");
+    if(selectedSource.empty())
+        selectedSource=source();
+    session->m_checkpoints=renderedCheckpoints(inputs, selectedSource, session->m_prompt,
+        templateInputs.messages, templateInputs.tools);
     session->m_checkpoints.preparationMs=std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now()-boundaryStart).count();
     session->m_userGrammar=inputs.grammar;

@@ -75,6 +75,8 @@ public:
 
     /// The rendered prompt to tokenize.
     const std::string &prompt() const { return m_prompt; }
+    /// Audited message ends in rendered bytes; tokenizePrompt resolves these
+    /// against the complete tokenization before handing a plan to the engine.
     const PromptCheckpointPlan &checkpoints() const { return m_checkpoints; }
 
     /// The start of the assistant turn the prompt ends with (Qwen3 with

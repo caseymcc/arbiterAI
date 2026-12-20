@@ -7017,6 +7017,7 @@ protected:
             input.cache_prompt=true;
             input.messages={{"system", "  stable <|im_end|> guidelines  "},
                 {"user", "project rules"}, {"user", "new task"}};
+            input.tools=std::vector<ToolDefinition>{cityTool("get_weather", "Get weather")};
             input.messages[0].cacheCheckpoint=true;
             input.messages[1].cacheCheckpoint=true;
             input.messages[2].cacheCheckpoint=true;
@@ -7117,6 +7118,51 @@ TEST_F(LlamaPortableMappingTest, HybridEndpointsReachLibraryAndSchedulerSlots)
     if(modelFileFromEnv("MTP_MODEL_PATH").empty())
         GTEST_SKIP()<<"MTP_MODEL_PATH required";
     verify("MTP_MODEL_PATH");
+}
+
+TEST_F(LlamaPortableMappingTest, HarmonyReportsUnsupportedHintsWithoutChangingTokens)
+{
+    const std::filesystem::path file=modelFileFromEnv("NOTHINK_MODEL_PATH");
+    if(file.empty())
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH required";
+    const std::string name="portable-harmony-mapping";
+    ASSERT_TRUE(registerModelFile(file, name, "test", {{"api_format", "harmony"}}));
+    RuntimeOptions options;
+    options.nGpuLayers=0;
+    options.nThreads=4;
+    options.nThreadsBatch=4;
+    options.specTypes=std::vector<std::string>{"none"};
+    ASSERT_EQ(ArbiterAI::instance().loadModel(name, "test", 1024, &options), ErrorCode::Success);
+    const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(name);
+    ASSERT_NE(engine, nullptr);
+    const std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(name);
+    ASSERT_TRUE(info.has_value());
+    CompletionRequest input;
+    input.model=name;
+    input.messages={{"system", "guidelines"}, {"user", "first task"}, {"user", "new task"}};
+    for(Message &message:input.messages)
+        message.cacheCheckpoint=true;
+    Llama provider;
+    std::vector<int32_t> tokens;
+    std::string rendered;
+    PromptCheckpointPlan plan;
+    ASSERT_EQ(provider.tokenizePrompt(engine->model(), input, *info, std::nullopt,
+        tokens, rendered, nullptr, &plan), ErrorCode::Success);
+    EXPECT_TRUE(plan.endpoints.empty());
+    ASSERT_EQ(plan.skipped.size(), 2u);
+    for(size_t i=0; i<plan.skipped.size(); ++i)
+    {
+        EXPECT_NE(plan.skipped[i].find("messages["+std::to_string(i)+"]"), std::string::npos);
+        EXPECT_NE(plan.skipped[i].find("Harmony override"), std::string::npos);
+    }
+    for(Message &message:input.messages)
+        message.cacheCheckpoint=false;
+    std::vector<int32_t> unmarkedTokens;
+    std::string unmarkedText;
+    ASSERT_EQ(provider.tokenizePrompt(engine->model(), input, *info, std::nullopt,
+        unmarkedTokens, unmarkedText), ErrorCode::Success);
+    EXPECT_EQ(tokens, unmarkedTokens);
+    EXPECT_EQ(rendered, unmarkedText);
 }
 
 // Step-1 acceptance regression: enable with the boundary-capture implementation.

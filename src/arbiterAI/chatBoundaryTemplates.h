@@ -1,7 +1,8 @@
 #ifndef _ARBITERAI_CHATBOUNDARYTEMPLATES_H_
 #define _ARBITERAI_CHATBOUNDARYTEMPLATES_H_
 
-// Exact audited sources. Changes require a message-order/delimiter audit.
+// Exact audited llama-common source() values. Its lexer removes the final
+// newline from Qwen2.5's GGUF source. Changes require a message-order audit.
 namespace arbiterAI
 {
 namespace boundaryTemplates
@@ -61,8 +62,7 @@ inline constexpr const char *Qwen25=R"boundary({%- if tools %}
 {%- endfor %}
 {%- if add_generation_prompt %}
     {{- '<|im_start|>assistant\n' }}
-{%- endif %}
-)boundary";
+{%- endif %})boundary";
 
 inline constexpr const char *Qwen35=R"boundary({%- set image_count = namespace(value=0) %}
 {%- set video_count = namespace(value=0) %}

@@ -127,6 +127,9 @@ TEST(ChatFormatCheckpointTest, AuditedSourcesMapSystemHintsToolsAndGroupedResult
             EXPECT_EQ(thinkingOff->checkpoints().endpoints[i].offset, plan.endpoints[i].offset);
 
         inputs.messages={{"user", "guidelines"}, {"user", "task"}};
+        std::unique_ptr<ChatSession> noAutomaticUser=startSession(*format, inputs);
+        ASSERT_NE(noAutomaticUser, nullptr);
+        EXPECT_TRUE(noAutomaticUser->checkpoints().endpoints.empty());
         inputs.messages[0].cacheCheckpoint=true;
         std::unique_ptr<ChatSession> noSystem=startSession(*format, inputs);
         ASSERT_NE(noSystem, nullptr);

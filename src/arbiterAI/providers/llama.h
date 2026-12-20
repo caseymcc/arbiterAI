@@ -156,6 +156,8 @@ public:
     /// request's \p session (the parser of its reply); with api_format harmony
     /// it is our harmony prompt and there is no session.  \p reasoningBudget
     /// 0 renders the template with thinking off (enable_thinking false).
+    /// \p checkpoints receives verified nonterminal endpoints in actual tokens,
+    /// skip reasons and preparation time, independently of the reply parser.
     ErrorCode tokenizePrompt(llama_model *model,
         const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
         std::vector<int32_t> &tokens, std::string &formattedPrompt,
@@ -187,6 +189,8 @@ public:
     /// InvalidRequest (with lastErrorDetail) when a sampling field is invalid.
     /// \p request, \p promptTokens, \p session, \p multimodal and \p result
     /// outlive it.  See runInferenceWithTokens for the rest.
+    /// \p checkpoints must belong to this exact tokenization; the generation
+    /// owns a copy. Text-only cache_prompt requests carry it to the slot.
     ErrorCode prepareGeneration(SlotEngine &engine,
         const CompletionRequest &request, const ModelInfo &modelInfo,
         const std::vector<int32_t> &promptTokens, std::optional<int> reasoningBudget, ChatSession *session,
