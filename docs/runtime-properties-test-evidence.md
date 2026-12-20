@@ -1691,52 +1691,376 @@ line endings and tabs verbatim; the string-list test edits such an item through
 keyboard input and then reorders/expands the list. All original fixture files
 remain untouched.
 
-### Step 4 unfinished checkpoint: shared GPU wait
+### Step 4 resumed native verification and visual review
 
-This is an **unfinished implementation checkpoint**, not a completed step or a
-final visual result. The latest source adds the numeric input/focus-loss fixes,
-72px multiline sizing, raw CR/LF/tab preservation, fixed-height removal actions
-and local list resizing. These latest contents still need native and WASM
-verification. Earlier intermediate native builds succeeded, as did both
-intermediate WASM builds (`step4-wasm-build.log` and
-`step4-final-wasm-build.log`); the latter predates `RuntimeMultiline` and the
-final height/child-list changes and therefore is not final validation.
+Checkpoint `b941b5b` ended before the latest source could be built, because the
+shared GPU lease was occupied. The resumed run built that exact production
+source successfully in native C++17 and verified **73/73 affected tests passed,
+21.857s**:
 
-The current native binary is the **pre-fix input/layout baseline**: its measured
-Config suite has the four real failures recorded above. No deliberate break is
-active in source or binary. The pending native rebuild never started: after
-5½ minutes waiting, its `mm run --lock gpu` request was cancelled with our own
-`kill -TERM 10895`. The lock holder was task 1133's affinity-model test job
-(lease `9e28a5c88289`, since 2026-12-20T20:35:04Z); task 1106's build was ahead
-in the queue. `mm lock status` returned `worker: {}`, without a version/release.
-No lock was bypassed.
+```sh
+mm run --lock gpu -- cmake --build build/linux_x64_debug/dashboard/native --target dashboard_tests -j 4
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests '--gtest_filter=ConfigTest.*:ConfigInitializationTest.*:EachAuxiliary/*:DashboardTest.ConfigPollRetriesAuxiliariesWithoutReloadingEditedConfig:DashboardTest.CrossTabOverridesRefreshHardwareAndPreserveConfigEdits' --gtest_output=json:/mm/task/logs/step4-resume-affected.json --shots /mm/task/shots/step4-final
+```
 
-Retained continuation scripts under `$MM_TASK_DIR` (`/mm/task`):
+Logs: `/mm/task/logs/step4-resume-native-build.log`,
+`step4-resume-affected.log` and `step4-resume-affected.json`. All six new and
+three migrated list/multiline behavior tests passed. This includes whole
+numeric text, valid scientific notation, invalid blur preserving the last valid
+JSON, 72px multiline fields, raw CR/LF/tab preservation through actual edits,
+seven numeric components, ordered string/enum lists, cancellation, empty
+strings/lists, local section resizing and no draft-operation writes.
 
-- `resume-step4.sh`: rebuild; run the affected Config/initialization/retry/app
-  suites; run the four narrow experiments below; restore/rebuild and run the
-  affected suites again; capture matched original-fixture views; build WASM;
-  append the narrow-break records. Stop if the first rebuilt suite fails and
-  fix those failures before running mutations. Each job takes its own lock.
-- `run-step4-break.sh`: planned **not yet executed** modes `reorder` (skip item
-  swap), `item_update` (skip one item's JSON assignment), `item_error` (skip
-  numeric-item validation feedback) and `line_normalization` (use the standard
-  multiline widget). Each experiment saves/restores exact source and runs its
-  selected tests individually followed by `ConfigTest.*`. No results for these
-  planned experiments are claimed here.
-- `append-step4-break-evidence.py`: generate the per-test recipes, exact source
-  lines, failures and measured other failures only after the experiments exist.
-- `write-step4-evidence.py` / `append-step4-supplement.py`: baseline record
-  generators; they rewrite the Step 4 section, so do not rerun after appending
-  later verification without preserving those later sections.
+All 24 original fixture JSON files were compared byte-for-byte with
+`/mm/task/baseline/fixtures`; none changed. `RuntimeOptionsShot` in the passing
+run regenerated `/mm/task/shots/step4-final/runtime-options.png` using the
+original fixture, route, 1280x800 viewport, `FixtureNow`, expanded sections and
+Flash Attention anchor from the task baseline. The original Before remains
+`/mm/task/shots/before/runtime-options.png`. Both put the Flash Attention row's
+parent 60px below the page-scroll origin.
 
-Still required before ticking step 4: fix/run the restored affected suites,
-execute/inspect the planned narrow falsifications (including the new real
-CR/LF-item edit), inspect all restored working/staged diffs, compile native C++17
-and WASM at the final source, inspect the matched original Before/After plus
-multiline/numeric-list/string-list/narrow captures, obtain image-review and
-attach the pictures with truthful captions, then make the finishing commit.
-The original Before images remain `/mm/task/shots/before`; the exploratory
-`before-step4` sampler shot uses the old relative-scroll helper and is not the
-matched pair. All 24 original fixture JSON files are unchanged. No report-only
-screenshots are committed. Steps 5 and 6 remain later work.
+Additional views use the named tests' inline overrides:
+
+| PNG under `/mm/task/shots/step4-final` | Test / state / anchor |
+|---|---|
+| `runtime-multiline.png` | `MultilineRuntimeStringsKeepExactContent`; original config plus chat-template override; 1280x800; two-line edit focused; `reveal(field)` puts the field 80px below the page-scroll origin |
+| `runtime-numeric-list.png` | `NumericListWidgetsKeepLengthOrderAndCancelledEdits`; tensor weights initially `[0,1,2,3,4,5]`, then `[0,1,2,3,4,6.125,0]`; 1280x800; first item anchored at 80px |
+| `runtime-string-list.png` | `StringListWidgetsPreserveEachItemAndOrder`; ordered four-item list after edits/reorder/add, containing empty strings, whitespace, delimiters, literal backslashes, real newlines and CR/LF/tab; 1280x800; first item anchored at 80px |
+| `runtime-string-list-narrow.png` | Same string-list state; resize to 960x800, then anchor first item at 80px |
+
+These use `/dashboard/config`, `FixtureNow=1795392000`, both startup/LoRA
+sections expanded, the existing page scroll, and no picker popup. No screenshots
+are committed. The earlier multiline regression image at
+`/mm/task/shots/step4-input-layout-baseline/runtime-multiline.png` uses the same
+template edit, viewport and field anchor and is an additional direct Before.
+
+The original Before, current runtime view, multiline Before/After, seven-item
+numeric view and narrow string-list view were inspected locally and reviewed
+with the `image-review` skill:
+
+```sh
+mm codex-ask '<review original-fixture comparison, multiline height, seven numeric items and 960px string-list layout; request PASS/FAIL and concrete issues>' \
+  -i /mm/task/shots/before/runtime-options.png \
+  -i /mm/task/shots/step4-final/runtime-options.png \
+  -i /mm/task/shots/step4-input-layout-baseline/runtime-multiline.png \
+  -i /mm/task/shots/step4-final/runtime-multiline.png \
+  -i /mm/task/shots/step4-final/runtime-numeric-list.png \
+  -i /mm/task/shots/step4-final/runtime-string-list-narrow.png
+```
+
+Verdict: **PASS for the visual scope shown**. The reviewer found no overlapping
+or horizontally clipped controls, black frames or loading screens; both
+template lines, seven numeric editors and narrow item actions were visible.
+The raw CR/tab fixture renders small control-character glyphs, which the
+reviewer distinguished from layout faults. Full response retained at
+`/mm/task/logs/step4-image-review.txt`.
+
+### Step 4 post-implementation narrow falsification
+
+Every experiment uses a byte-for-byte copy of the step-4 production file, restores it after the run, and checks `cmp`, SHA256, working/staged diffs and `git diff --check`. No deliberate break is kept. Driver: `/mm/task/run-step4-break.sh` (each build and test takes/releases its own GPU lock).
+
+#### Mutation `reorder`
+
+Exact break at `src/dashboard/panels/configPanel.cpp:1650`:
+
+```cpp
+std::swap(next[i], next[static_cast<size_t>(static_cast<int>(i)+direction)]);
+// becomes
+std::swap(next[i], next[i]);
+```
+
+Containing suite: 64 ran, 61 passed, 3 failed, 17.571s. Snapshot SHA256: `cd95b3de77782148cd17016b148877a138cc23048bd1cad456d778eb055a201b`.
+
+Test: `ConfigTest.NumericListWidgetsKeepLengthOrderAndCancelledEdits`, `src/dashboard/tests/configTests.cpp:1611`.
+
+Command (ran alone):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.NumericListWidgetsKeepLengthOrderAndCancelledEdits --gtest_output=json:/mm/task/logs/step4-reorder-NumericListWidgetsKeepLengthOrderAndCancelledEdits.json --shots /mm/task/shots/falsification
+```
+
+Failed with:
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1652
+Expected equality of these values:
+  config().models()[0].runtimeOptions["tensor_split"]
+    Which is: [0,1,2,3,4,6.125]
+  nlohmann::json({0, 1, 2, 3, 6.125, 4})
+    Which is: [0,1,2,3,6.125,4]
+
+```
+
+Also failed (measured containing `ConfigTest.*` suite): `ConfigTest.SamplingOptionsAreSavedInTheSamplingObject`, `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`.
+
+Test: `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`, `src/dashboard/tests/configTests.cpp:1677`.
+
+Command (ran alone):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.StringListWidgetsPreserveEachItemAndOrder --gtest_output=json:/mm/task/logs/step4-reorder-StringListWidgetsPreserveEachItemAndOrder.json --shots /mm/task/shots/falsification
+```
+
+Failed with:
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1705
+Expected equality of these values:
+  config().models()[0].runtimeOptions["sampling"]["dry_sequence_breakers"]
+    Which is: ["  ;,\\literal\\n\nlast  ","","two\r\nlines\t!"]
+  nlohmann::json({"", exact, "two\r\nlines\t!"})
+    Which is: ["","  ;,\\literal\\n\nlast  ","two\r\nlines\t!"]
+With diff:
+@@ -1,3 +1,3 @@
+-["  ;,\\literal\\n
+-last  ","","two\r
++["","  ;,\\literal\\n
++last  ","two\r
+ lines\t!"]
+
+
+```
+
+Also failed (measured containing `ConfigTest.*` suite): `ConfigTest.SamplingOptionsAreSavedInTheSamplingObject`, `ConfigTest.NumericListWidgetsKeepLengthOrderAndCancelledEdits`.
+
+Test: `ConfigTest.SamplingOptionsAreSavedInTheSamplingObject`, `src/dashboard/tests/configTests.cpp:1437`.
+
+Command (ran alone):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.SamplingOptionsAreSavedInTheSamplingObject --gtest_output=json:/mm/task/logs/step4-reorder-SamplingOptionsAreSavedInTheSamplingObject.json --shots /mm/task/shots/falsification
+```
+
+Failed with:
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1469
+Expected equality of these values:
+  options()["sampling"]["samplers"]
+    Which is: ["top_k","temperature"]
+  nlohmann::json({"temperature", "top_k"})
+    Which is: ["temperature","top_k"]
+
+```
+
+Also failed (measured containing `ConfigTest.*` suite): `ConfigTest.NumericListWidgetsKeepLengthOrderAndCancelledEdits`, `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`.
+
+Containing-suite command:
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.* --gtest_output=json:/mm/task/logs/step4-reorder-suite.json --shots /mm/task/shots/falsification
+```
+
+#### Mutation `item_update`
+
+Exact break at `src/dashboard/panels/configPanel.cpp:1668`:
+
+```cpp
+                    next[i]=value;
+// becomes
+                    (void)value; // deliberate test falsification
+```
+
+Containing suite: 64 ran, 57 passed, 7 failed, 18.622s. Snapshot SHA256: `cd95b3de77782148cd17016b148877a138cc23048bd1cad456d778eb055a201b`.
+
+Test: `ConfigTest.EveryCatalogOptionEditReachesBothSavePaths`, `src/dashboard/tests/configTests.cpp:1417`.
+
+Command (ran alone):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.EveryCatalogOptionEditReachesBothSavePaths --gtest_output=json:/mm/task/logs/step4-item_update-EveryCatalogOptionEditReachesBothSavePaths.json --shots /mm/task/shots/falsification
+```
+
+Failed with:
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1433
+Expected equality of these values:
+  (*lastBody("PUT", "/api/server/config"))["startup_models"][0]["runtime_options"]
+    Which is: {"chat_template":"blk\\.0\\.ffn_up.*=CPU","checkpoint_min_step":2147483647,"cpu_moe":true,"ctx_checkpoints":2147483647,"flash_attn":true,"image_max_tokens":2147483647,"image_min_tokens":2147483647,"kv_cache_type_k":"q5_1","kv_cache_type_v":"q5_1","kv_unified":true,"lazy_mode":"off","load_mode":"direct_io","main_gpu":2147483647,"mmproj_use_gpu":true,"n_batch":2147483647,"n_cpu_moe":256,"n_gpu_layers":2147483647,"n_parallel":2147483647,"n_threads":512,"n_threads_batch":512,"n_ubatch":2147483647,"no_kv_offload":true,"no_mmap":true,"override_tensor":"blk\\.0\\.ffn_up.*=CPU","prefill_yield":90,"prompt_cache_affinity_protection_seconds":2147483647,"reasoning_budget":2147483647,"sampling":{"dry_allowed_length":2147483647,"dry_base":1.25,"dry_multiplier":1.25,"dry_penalty_last_n":2147483647,"dry_sequence_breakers":["",""],"dynatemp_exponent":1.25,"dynatemp_range":1.25,"frequency_penalty":0.5,"min_keep":2147483647,"min_p":0.5,"mirostat":2,"mirostat_eta":1.25,"mirostat_tau":1.25,"presence_penalty":0.5,"repeat_last_n":2147483647,"repeat_penalty":1.25,"samplers":["penalties","penalties"],"temperature":1.25,"top_k":2147483647,"top_n_sigma":1.25,"top_p":0.5,"typical_p":0.5,"xtc_probability":0.5,"xtc_threshold":0.5},"speculative":{"cache_type_k":"q5_1","cache_type_v":"q5_1","draft_model":"blk\\.0\\.ffn_up.*=CPU","draft_n_gpu_layers":2147483647,"draft_variant":"blk\\.0\\.ffn_up.*=CPU","n_max":2147483647,"n_min":2147483647,"p_min":0.5,"types":["none","none"]},"split_mode":"tensor","swa_full":true,"tensor_split":[0,0],"vulkan_no_host_visible_vram":true}
+  expected
+    Which is: {"chat_template":"blk\\.0\\.ffn_up.*=CPU","checkpoint_min_step":2147483647,"cpu_moe":true,"ctx_checkpoints":2147483647,"flash_attn":true,"image_max_tokens":2147483647,"image_min_tokens":2147483647,"kv_cache_type_k":"q5_1","kv_cache_type_v":"q5_1","kv_unified":true,"lazy_mode":"off","load_mode":"direct_io","main_gpu":2147483647,"mmproj_use_gpu":true,"n_batch":2147483647,"n_cpu_moe":256,"n_gpu_layers":2147483647,"n_parallel":2147483647,"n_threads":512,"n_threads_batch":512,"n_ubatch":2147483647,"no_kv_offload":true,"no_mmap":true,"override_tensor":"blk\\.0\\.ffn_up.*=CPU","prefill_yield":90,"prompt_cache_affinity_protection_seconds":2147483647,"reasoning_budget":2147483647,"sampling":{"dry_allowed_length":2147483647,"dry_base":1.25,"dry_multiplier":1.25,"dry_penalty_last_n":2147483647,"dry_sequence_breakers":["\n","."],"dynatemp_exponent":1.25,"dynatemp_range":1.25,"frequency_penalty":0.5,"min_keep":2147483647,"min_p":0.5,"mirostat":2,"mirostat_eta":1.25,"mirostat_tau":1.25,"presence_penalty":0.5,"repeat_last_n":2147483647,"repeat_penalty":1.25,"samplers":["temperature","dry"],"temperature":1.25,"top_k":2147483647,"top_n_sigma":1.25,"top_p":0.5,"typical_p":0.5,"xtc_probability":0.5,"xtc_threshold":0.5},"speculative":{"cache_type_k":"q5_1","cache_type_v":"q5_1","draft_model":"blk\\.0\\.ffn_up.*=CPU","draft_n_gpu_layers":2147483647,"draft_variant":"blk\\.0\\.ffn_up.*=CPU","n_max":2147483647,"n_min":2147483647,"p_min":0.5,"types":["ngram_cache","draft"]},"split_mode":"tensor","swa_full":true,"tensor_split":[3.0,1.0],"vulkan_no_host_visible_vram":true}
+With diff:
+@@ -1,1 +1,2 @@
+-{"chat_template":"blk\\.0\\.ffn_up.*=CPU","checkpoint_min_step":2147483647,"cpu_moe":true,"ctx_checkpoints":2147483647,"flash_attn":true,"image_max_tokens":2147483647,"image_min_tokens":2147483647,"kv_cache_type_k":"q5_1","kv_cache_type_v":"q5_1","kv_unified":true,"lazy_mode":"off","load_mode":"direct_io","main_gpu":2147483647,"mmproj_use_gpu":true,"n_batch":2147483647,"n_cpu_moe":256,"n_gpu_layers":2147483647,"n_parallel":2147483647,"n_threads":512,"n_threads_batch":512,"n_ubatch":2147483647,"no_kv_offload":true,"no_mmap":true,"override_tensor":"blk\\.0\\.ffn_up.*=CPU","prefill_yield":90,"prompt_cache_affinity_protection_seconds":2147483647,"reasoning_budget":2147483647,"sampling":{"dry_allowed_length":2147483647,"dry_base":1.25,"dry_multiplier":1.25,"dry_penalty_last_n":2147483647,"dry_sequence_breakers":["",""],"dynatemp_exponent":1.25,"dynatemp_range":1.25,"frequency_penalty":0.5,"min_keep":2147483647,"min_p":0.5,"mirostat":2,"mirostat_eta":1.25,"mirostat_tau":1.25,"presence_penalty":0.5,"repeat_last_n":2147483647,"repeat_penalty":1.25,"samplers":["penalties","penalties"],"temperature":1.25,"top_k":2147483647,"top_n_sigma":1.25,"top_p":0.5,"typical_p":0.5,"xtc_probability":0.5,"xtc_threshold":0.5},"speculative":{"cache_type_k":"q5_1","cache_type_v":"q5_1","draft_model":"blk\\.0\\.ffn_up.*=CPU","draft_n_gpu_layers":2147483647,"draft_variant":"blk\\.0\\.ffn_up.*=CPU","n_max":2147483647,"n_min":2147483647,"p_min":0.5,"types":["none","none"]},"split_mode":"tensor","swa_full":true,"tensor_split":[0,0],"vulkan_no_host_visible_vram":true}
++{"chat_template":"blk\\.0\\.ffn_up.*=CPU","checkpoint_min_step":2147483647,"cpu_moe":true,"ctx_checkpoints":2147483647,"flash_attn":true,"image_max_tokens":2147483647,"image_min_tokens":2147483647,"kv_cache_type_k":"q5_1","kv_cache_type_v":"q5_1","kv_unified":true,"lazy_mode":"off","load_mode":"direct_io","main_gpu":2147483647,"mmproj_use_gpu":true,"n_batch":2147483647,"n_cpu_moe":256,"n_gpu_layers":2147483647,"n_parallel":2147483647,"n_threads":512,"n_threads_batch":512,"n_ubatch":2147483647,"no_kv_offload":true,"no_mmap":true,"override_tensor":"blk\\.0\\.ffn_up.*=CPU","prefill_yield":90,"prompt_cache_affinity_protection_seconds":2147483647,"reasoning_budget":2147483647,"sampling":{"dry_allowed_length":2147483647,"dry_base":1.25,"dry_multiplier":1.25,"dry_penalty_last_n":2147483647,"dry_sequence_breakers":["
++","."],"dynatemp_exponent":1.25,"dynatemp_range":1.25,"frequency_penalty":0.5,"min_keep":2147483647,"min_p":0.5,"mirostat":2,"mirostat_eta":1.25,"mirostat_tau":1.25,"presence_penalty":0.5,"repeat_last_n":2147483647,"repeat_penalty":1.25,"samplers":["temperature","dry"],"temperature":1.25,"top_k":2147483647,"top_n_sigma":1.25,"top_p":0.5,"typical_p":0.5,"xtc_probability":0.5,"xtc_threshold":0.5},"speculative":{"cache_type_k":"q5_1","cache_type_v":"q5_1","draft_model":"blk\\.0\\.ffn_up.*=CPU","draft_n_gpu_layers":2147483647,"draft_variant":"blk\\.0\\.ffn_up.*=CPU","n_max":2147483647,"n_min":2147483647,"p_min":0.5,"types":["ngram_cache","draft"]},"split_mode":"tensor","swa_full":true,"tensor_split":[3.0,1.0],"vulkan_no_host_visible_vram":true}
+
+
+```
+
+Also failed (measured containing `ConfigTest.*` suite): `ConfigTest.SamplingOptionsAreSavedInTheSamplingObject`, `ConfigTest.ATensorSplitIsSavedAsAListOfNumbers`, `ConfigTest.NumericListBlurRejectsInvalidInput`, `ConfigTest.NumericListWidgetsKeepLengthOrderAndCancelledEdits`, `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`, `ConfigTest.RegisteredIntegerListsUseItemBoundsAndNullDefaults`.
+
+Test: `ConfigTest.ATensorSplitIsSavedAsAListOfNumbers`, `src/dashboard/tests/configTests.cpp:1516`.
+
+Command (ran alone):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.ATensorSplitIsSavedAsAListOfNumbers --gtest_output=json:/mm/task/logs/step4-item_update-ATensorSplitIsSavedAsAListOfNumbers.json --shots /mm/task/shots/falsification
+```
+
+Failed with:
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1538
+Expected equality of these values:
+  options()["tensor_split"]
+    Which is: [0.75,0.25]
+  nlohmann::json({3.0, 1.0})
+    Which is: [3.0,1.0]
+
+```
+
+Also failed (measured containing `ConfigTest.*` suite): `ConfigTest.EveryCatalogOptionEditReachesBothSavePaths`, `ConfigTest.SamplingOptionsAreSavedInTheSamplingObject`, `ConfigTest.NumericListBlurRejectsInvalidInput`, `ConfigTest.NumericListWidgetsKeepLengthOrderAndCancelledEdits`, `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`, `ConfigTest.RegisteredIntegerListsUseItemBoundsAndNullDefaults`.
+
+Containing-suite command:
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.* --gtest_output=json:/mm/task/logs/step4-item_update-suite.json --shots /mm/task/shots/falsification
+```
+
+#### Mutation `item_error`
+
+Exact break at `src/dashboard/panels/configPanel.cpp:458`:
+
+```cpp
+        if(!error.empty())
+        {
+            feedback(error);
+            return;
+        }
+        gweni::controls::DragNumber::commitEdit(refocus);
+// becomes
+        if(!error.empty())
+        {
+            if(!spec.value("list_item", false))
+                feedback(error);
+            return;
+        }
+        gweni::controls::DragNumber::commitEdit(refocus);
+```
+
+Containing suite: 64 ran, 60 passed, 4 failed, 17.572s. Snapshot SHA256: `cd95b3de77782148cd17016b148877a138cc23048bd1cad456d778eb055a201b`.
+
+Test: `ConfigTest.ListPropertyComposerConfirmsOrCancelsWholeValues`, `src/dashboard/tests/configTests.cpp:1718`.
+
+Command (ran alone):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.ListPropertyComposerConfirmsOrCancelsWholeValues --gtest_output=json:/mm/task/logs/step4-item_error-ListPropertyComposerConfirmsOrCancelsWholeValues.json --shots /mm/task/shots/falsification
+```
+
+Failed with:
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1736
+Value of: config().entries()[0].confirmProperty->isDisabled()
+  Actual: false
+Expected: true
+
+```
+
+Also failed (measured containing `ConfigTest.*` suite): `ConfigTest.ATensorSplitIsSavedAsAListOfNumbers`, `ConfigTest.NumericListBlurRejectsInvalidInput`, `ConfigTest.RegisteredIntegerListsUseItemBoundsAndNullDefaults`.
+
+Test: `ConfigTest.RegisteredIntegerListsUseItemBoundsAndNullDefaults`, `src/dashboard/tests/configTests.cpp:1760`.
+
+Command (ran alone):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.RegisteredIntegerListsUseItemBoundsAndNullDefaults --gtest_output=json:/mm/task/logs/step4-item_error-RegisteredIntegerListsUseItemBoundsAndNullDefaults.json --shots /mm/task/shots/falsification
+```
+
+Failed with:
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1789
+Value of: config().entries()[0].confirmProperty->isDisabled()
+  Actual: false
+Expected: true
+1
+
+```
+
+Also failed (measured containing `ConfigTest.*` suite): `ConfigTest.ATensorSplitIsSavedAsAListOfNumbers`, `ConfigTest.NumericListBlurRejectsInvalidInput`, `ConfigTest.ListPropertyComposerConfirmsOrCancelsWholeValues`.
+
+Containing-suite command:
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.* --gtest_output=json:/mm/task/logs/step4-item_error-suite.json --shots /mm/task/shots/falsification
+```
+
+### Step 4 remaining normalization experiment and shared-lease checkpoint
+
+The normalization experiment's standalone assertion ran, but its containing
+suite **did not start**. It is not a completed falsification record yet.
+
+Test: `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`,
+`src/dashboard/tests/configTests.cpp:1677`.
+
+Exact break at `src/dashboard/panels/configPanel.cpp:1801`: replace
+`line->newChild<RuntimeMultiline>()` with
+`line->newChild<gweni::controls::TextBoxMultiline>()`.
+
+Command (ran alone after a successful native build):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.StringListWidgetsPreserveEachItemAndOrder --gtest_output=json:/mm/task/logs/step4-line_normalization-StringListWidgetsPreserveEachItemAndOrder.json --shots /mm/task/shots/falsification
+```
+
+Observed assertion failure:
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1687
+Expected equality of these values:
+  list->items[2].field->getText()
+    Which is: "two\nlines\t"
+  "two\r\nlines\t"
+```
+
+Also failed: **not yet measured**. The following containing-suite request
+waited five minutes without starting and was cancelled with our own
+`kill -TERM 18396`; the driver reports exit 143, not an assertion failure:
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.* --gtest_output=json:/mm/task/logs/step4-line_normalization-suite.json --shots /mm/task/shots/falsification
+```
+
+The GPU holder was task 1106's Qwen inference check, lease `e49ef7395a0f`,
+since `2026-12-20T21:04:24Z`; task 1133's build was also queued.
+`mm lock status` again returned `worker: {}`, without version/release.
+No lock was bypassed. The cancelled waiter remained visible in a subsequent
+status response despite its client having exited; run teardown must withdraw
+any stale request.
+
+All four exact pre-break source snapshots compare byte-for-byte with the
+restored production file, whose SHA256 is
+`cd95b3de77782148cd17016b148877a138cc23048bd1cad456d778eb055a201b`.
+Working/staged diffs were inspected; the only retained change in this resumed
+run is this evidence document. No deliberate source break remains. The generated
+native `dashboard_tests`, `libdashboard_core.a` and
+`CMakeFiles/dashboard_core.dir/panels/configPanel.cpp.o` from the last mutation
+were removed so no executable mutation remains. **Rebuild the native target
+before any ordinary test run.** These ignored build artifacts are not committed.
+
+Step 4 remains **unfinished and unticked**, despite the successful current-source
+73-test run and visual PASS. Remaining work:
+
+- Rerun the normalization experiment through its measured containing suite,
+  restore exact source, and append its full recipe/other failures.
+- Rebuild the restored native binary and rerun the affected 73 tests.
+- Run `RuntimeOptionsShot:DashboardTest.WritesAPngPerTab` together into
+  `/mm/task/shots/after-step4`; the matching runtime image already exists in
+  the passing affected run, while the full two-test capture remains pending.
+- Build the latest source for WASM. Earlier intermediate WASM builds passed
+  but predate the final multiline/input changes.
+- Update this checkpoint with actual final results, make the finishing commit,
+  and tick step 4. Steps 5 and 6 remain later work.
+
+Continuation scripts are under `/mm/task`. Do not rerun `resume-step4.sh`
+unchanged: it repeats completed experiments. `run-step4-break.sh
+line_normalization StringListWidgetsPreserveEachItemAndOrder` performs the
+remaining experiment with exact restoration. `append-step4-break-evidence.py`
+can regenerate the narrow-record section once all four suite JSON files exist,
+but truncates everything after that section's heading; preserve this resumed
+verification/visual/checkpoint text first. The old baseline generators also
+rewrite their sections and must not erase later evidence.
