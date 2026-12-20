@@ -152,6 +152,13 @@ TEST_F(DashboardTest, ConfigPollRetriesAuxiliariesWithoutReloadingEditedConfig)
     EXPECT_FALSE(m_app->config().loaded());
     EXPECT_FALSE(m_app->config().addButton()->isDisabled());
     m_app->config().setContextSize(0, 8192);
+    auto *check=m_app->config().entries()[0].runtimeRows.at("flash_attn").check;
+    m_app->config().scroll()->setVerticalScrollOffset(
+        check->localPosToCanvas(gweni::Point(0, 0)).y-160);
+    frames(2);
+    click(check);
+    const nlohmann::json overrides=m_app->config().models()[0].runtimeOptions;
+    ASSERT_EQ(overrides["flash_attn"], false);
     frames(125);
     EXPECT_EQ(m_data.count(path), 2u);
     EXPECT_EQ(m_data.count("/api/server/config"), 1u);
@@ -160,6 +167,8 @@ TEST_F(DashboardTest, ConfigPollRetriesAuxiliariesWithoutReloadingEditedConfig)
     EXPECT_TRUE(m_app->config().loaded());
     EXPECT_EQ(m_data.count(path), 3u);
     EXPECT_EQ(m_app->config().models()[0].contextSize, 8192);
+    EXPECT_EQ(m_app->config().models()[0].runtimeOptions, overrides);
+    EXPECT_FALSE(m_app->config().entries()[0].runtimeRows.at("flash_attn").check->isChecked());
     gweni::controls::HorizontalSlider *slider=m_app->config().entries()[0].context;
     frames(240);
     EXPECT_EQ(m_data.count(path), 3u);

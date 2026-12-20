@@ -2123,3 +2123,312 @@ No implementation, fixtures, tests or captures changed, so the restored native
 73/73 tests, matched 2/2 capture tests and image-review PASS above remain
 applicable. No deliberate breaks remain. This supersedes the pending WASM
 checkpoint: step 4 is complete; steps 5 and 6 remain open.
+
+
+## Step 5: integration, asynchronous replies and documentation
+
+This step keeps property operations in memory and hardens the existing Config
+integration; it does not change the server schema or the separate API-format
+contract (#908). Original JSON fixtures remain untouched. Commands run directly
+inside the master-mind container; every build and headless run below uses its
+own `mm run --lock gpu` lease.
+
+### Test-first lifecycle regressions
+
+The baseline native build succeeded with unchanged production from `3af4744`
+(`configPanel.cpp` SHA256
+`cd95b3de77782148cd17016b148877a138cc23048bd1cad456d778eb055a201b`).
+`/mm/task/run-step5-baseline.sh` selected each of the four initial new tests
+alone and then ran the containing suite with the dependent app retry check:
+
+```sh
+mm run --lock gpu -- cmake --build build/linux_x64_debug/dashboard/native --target dashboard_tests -j 4
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.<name> --gtest_output=json:/mm/task/logs/step5-baseline-<name>.json --shots /mm/task/shots/step5-baseline
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests '--gtest_filter=ConfigTest.*:DashboardTest.ConfigPollRetriesAuxiliariesWithoutReloadingEditedConfig' --gtest_output=json:/mm/task/logs/step5-baseline-suite.json --shots /mm/task/shots/step5-baseline
+```
+
+Test: `ConfigTest.RebuiltPropertyComposerIgnoresDelayedInvalidEditorFeedback`
+
+- Baseline: unchanged `configPanel.cpp:1970` pending-property validity callback
+  assigns `pending->hasValue=valid` without checking form generation or entry
+  identity. The test starts real keyboard entry, rebuilds on a hardware reply,
+  then delivers a late commit from the old control before delayed deletion.
+- Selected alone: exit 1, assertion `configTests.cpp:1954`, expected confirmed
+  `n_gpu_layers` key present (`true`), actual absent (`false`). No compile,
+  collection or fixture failure.
+- Containing run: 69 tests, 67 passed, 2 failed (20.811s). Also failed:
+  `ConfigTest.UnavailableCatalogDisablesAddingAndRetainsThePendingDraftUntilRetry`.
+- Fix: all composer validity/submission/confirmation callbacks check generation,
+  stable entry ID and the specific pending draft. Retired controls cannot change
+  the validity of the new composer.
+
+Test: `ConfigTest.UnavailableCatalogDisablesAddingAndRetainsThePendingDraftUntilRetry`
+
+- Baseline: unchanged `configPanel.cpp:1909,2008` disables Add and shows catalog
+  status only when `m_catalog.empty()`. A malformed reply after a successful one
+  keeps the old nonempty metadata and incorrectly permits adding.
+- Selected alone: exit 1, assertion `configTests.cpp:1965`, expected unavailable
+  status label non-null, actual NULL. No fixture/compile failure.
+- Same containing run: also failed only
+  `ConfigTest.RebuiltPropertyComposerIgnoresDelayedInvalidEditorFeedback`.
+- Fix: catalog readiness/error state gates both picker and confirmation even
+  when old metadata is retained for existing editors. Pending values survive
+  retry and successfully empty catalogs; the test verifies exact `12345` returns
+  when metadata returns, with no config refetch or property write.
+
+### Test-first save/load parity and interrupted drag
+
+The following baselines include the two lifecycle fixes above but leave the
+save path and gesture retirement unchanged. Snapshots
+`/mm/task/step5-save-baseline-configPanel.cpp` and
+`/mm/task/step5-drag-baseline-configPanel.cpp` have identical SHA256
+`4696470247ed95074cffb073dfd20ecab5d28a6440f5fd150ecb44f20a2914cd`.
+There were no deliberate source breaks in these baseline runs.
+
+Test: `ConfigTest.HeldSaveUsesOneOverrideSnapshotWhileNewWidgetEditsStayInTheDraft`
+
+- Baseline: `configPanel.cpp:914` calls `saveAll(...)` only after the asynchronous
+  model-config reply, serializing the latest draft, while POST load uses the
+  `StartupModel entry` copied at click time.
+- Command: `bash /mm/task/run-step5-save-baseline.sh` builds natively, selects
+  `--gtest_filter=ConfigTest.HeldSaveUsesOneOverrideSnapshotWhileNewWidgetEditsStayInTheDraft`
+  alone, then selects
+  `'--gtest_filter=ConfigTest.*:DashboardTest.ConfigPollRetriesAuxiliariesWithoutReloadingEditedConfig'`.
+  Each command has its own GPU lease; outputs are
+  `/mm/task/logs/step5-save-baseline-{single,suite}.{log,json}`.
+- Selected alone: exit 1, assertion `configTests.cpp:2093`, expected PUT
+  `runtime_options={"flash_attn":true,"kv_cache_type_k":"q8_0"}` matching the
+  selected-entry load snapshot, actual PUT
+  `{"flash_attn":false,"kv_cache_type_k":"q8_0"}` after a real checkbox edit
+  during the held API-format reply. POST load still carried true.
+- Containing run: 70 tests, 69 passed, only this test failed (19.305s).
+  Also failed: none.
+- The initial harness assumed every held reply belonged to saving and saw an
+  additional missing-POST assertion. That preliminary run is retained as
+  `step5-save-baseline-initial-*`; the final baseline explicitly drains held
+  auxiliary replies and has only the intended value mismatch. The preliminary
+  missing-POST assertion is not claimed as falsification.
+- Fix: build the config PUT from the selected entry's save-time snapshot and
+  the other entries' current drafts. Removed entries are not resurrected, and
+  removed save targets are not subsequently applied. Later edits remain in the
+  selected entry's in-memory draft. Existing status/error handling remains.
+
+Test: `ConfigTest.RuntimeEditorsFollowTheSurvivorAcrossRemovalAndHeldAuxiliaryReplies`
+
+- The initial test passed unchanged production. Before implementing cancellation,
+  it was extended to hold a real numeric drag across the hardware reply after
+  removing the earlier startup entry with its actual Remove button.
+- Baseline: `configPanel.cpp:1292` retires controls and increments generation
+  without first cancelling their active numeric gesture. The old callback then
+  cannot restore its pre-drag value on Escape.
+- Command: `bash /mm/task/run-step5-drag-baseline.sh` builds natively, selects
+  `--gtest_filter=ConfigTest.RuntimeEditorsFollowTheSurvivorAcrossRemovalAndHeldAuxiliaryReplies`
+  alone, then runs the same containing filter as the save baseline.
+  Full results: `/mm/task/logs/step5-drag-baseline-{single,suite}.{log,json}`.
+- Selected alone: exit 1, assertion `configTests.cpp:2015`, expected surviving
+  `reasoning_budget=12345` after Escape, actual `12385` (the uncommitted drag).
+- Containing run: 70 tests, 68 passed (21.502s). Also failed:
+  `ConfigTest.HeldSaveUsesOneOverrideSnapshotWhileNewWidgetEditsStayInTheDraft`,
+  the already reproduced save-path mismatch; no unrelated failures.
+- Fix: cancel active runtime numeric gestures, including list items and pending
+  properties, while the previous form still owns its draft callbacks. Then
+  retire the generation and controls. Subsequent keyboard edits on the survivor
+  and held Vulkan/CUDA option replies preserve the exact values and stable ID.
+
+All cited lines are from their respective failing runs (later test additions
+move line numbers). These are assertion/value failures, not compilation,
+collection or fixture errors. The other new roundtrip test and changed app
+retry test require narrow mutation verification below; passing their initial
+baselines is not claimed as falsification.
+
+The exact expanded standalone baseline commands (each observed exit 1) are:
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.RebuiltPropertyComposerIgnoresDelayedInvalidEditorFeedback --gtest_output=json:/mm/task/logs/step5-baseline-RebuiltPropertyComposerIgnoresDelayedInvalidEditorFeedback.json --shots /mm/task/shots/step5-baseline
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.UnavailableCatalogDisablesAddingAndRetainsThePendingDraftUntilRetry --gtest_output=json:/mm/task/logs/step5-baseline-UnavailableCatalogDisablesAddingAndRetainsThePendingDraftUntilRetry.json --shots /mm/task/shots/step5-baseline
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.HeldSaveUsesOneOverrideSnapshotWhileNewWidgetEditsStayInTheDraft --gtest_output=json:/mm/task/logs/step5-save-baseline-single.json --shots /mm/task/shots/step5-baseline
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.RuntimeEditorsFollowTheSurvivorAcrossRemovalAndHeldAuxiliaryReplies --gtest_output=json:/mm/task/logs/step5-drag-baseline-single.json --shots /mm/task/shots/step5-baseline
+```
+
+### Narrow mutations for the passing baselines and guard isolation
+
+Test: `ConfigTest.ExplicitPropertyWidgetsSaveLoadAndReopenWithoutNormalizingUnknownValues`
+
+- Exact break: `configPanel.cpp:481`, in `StartupModel::toJson`, insert before
+  the locked flag serialization:
+
+  ```cpp
+  for(auto property=json["runtime_options"].begin(); property!=json["runtime_options"].end();)
+  {
+      if(property->is_object() && property->empty())
+          property=json["runtime_options"].erase(property);
+      else
+          ++property;
+  }
+  ```
+
+- Command: `bash /mm/task/run-step5-break.sh empty_objects`. The driver builds
+  natively, then runs these separate GPU-locked commands:
+
+  ```sh
+  mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.ExplicitPropertyWidgetsSaveLoadAndReopenWithoutNormalizingUnknownValues --gtest_output=json:/mm/task/logs/step5-empty_objects-single.json --shots /mm/task/shots/step5-falsification
+  mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests '--gtest_filter=ConfigTest.*' --gtest_output=json:/mm/task/logs/step5-empty_objects-suite.json --shots /mm/task/shots/step5-falsification
+  ```
+
+- Failed alone: exit 1, `configTests.cpp:2071`, persisted explicit options were
+  expected to include `"unknown":{}`, but actual JSON omitted it. Reopened
+  draft/body comparisons also failed for this same missing key. All other
+  values (false/zero/-1/default-equal/empty string/list, exact string items,
+  nested unsupported values and the other startup entry) were unchanged.
+- Containing suite: 69 ran, 68 passed, only this test failed (19.583s).
+  Also failed: none.
+- The shell driver was edited while its first invocation was running and
+  exited 2 after both completed test commands, with a shell parsing error.
+  This is not counted as a test failure. Its EXIT trap restored the exact
+  pre-break source; independent `cmp`, SHA256 and working/staged diff checks
+  confirmed restoration. Test JSON shows the intended assertion failures and
+  successful collection/execution, not a shell/fixture/compile failure.
+
+Test: `ConfigTest.RebuiltPropertyComposerIgnoresDelayedInvalidEditorFeedback`
+(additional isolation after proactive gesture cancellation was implemented)
+
+- The test now explicitly reopens the retired number before its late invalid
+  commit, ensuring that proactive cancellation alone cannot make this test pass.
+- Exact break: `configPanel.cpp:2014`, remove only the `if(!active()) return;`
+  guard inside the pending-property **validity** callback, leaving submission
+  and confirmation guards intact.
+- Command: `bash /mm/task/run-step5-break.sh composer_validity`. Exact runs:
+
+  ```sh
+  mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.RebuiltPropertyComposerIgnoresDelayedInvalidEditorFeedback --gtest_output=json:/mm/task/logs/step5-composer_validity-single.json --shots /mm/task/shots/step5-falsification
+  mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests '--gtest_filter=ConfigTest.*' --gtest_output=json:/mm/task/logs/step5-composer_validity-suite.json --shots /mm/task/shots/step5-falsification
+  ```
+
+- Failed alone: exit 1, `configTests.cpp:1956`, expected confirmed
+  `n_gpu_layers` key present (true), actual absent (false).
+- Containing suite: 69 ran, 68 passed, only this test failed (20.340s).
+  Also failed: none.
+- Both mutation sources restored byte-for-byte to SHA256
+  `dc431f8956cb3b386ac67b0ab9076458c41ec3f34408412b73dd145ea03c4d05`;
+  snapshots/recipes are `/mm/task/step5-pre-break-<mode>.cpp` and
+  `/mm/task/step5-break-<mode>.txt`. After restoration, diffs were inspected
+  before any further production changes. No deliberate mutation was retained.
+
+Test: `DashboardTest.ConfigPollRetriesAuxiliariesWithoutReloadingEditedConfig`
+
+- This existing app test now clicks the real configured Flash Attention checkbox
+  and verifies its explicit false value and checkbox state survive auxiliary
+  option failure/retry, in addition to its context/config-fetch assertions.
+- Exact break: `configPanel.cpp:783`, insert this normalization at the start of
+  `ConfigPanel::updateOptions`:
+
+  ```cpp
+  for(StartupModel &entry:m_models)
+  {
+      if(entry.runtimeOptions.contains("flash_attn"))
+          entry.runtimeOptions["flash_attn"]=true;
+  }
+  ```
+
+- Command: `bash /mm/task/run-step5-break.sh options_default`. Separate runs:
+
+  ```sh
+  mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=DashboardTest.ConfigPollRetriesAuxiliariesWithoutReloadingEditedConfig --gtest_output=json:/mm/task/logs/step5-options_default-single.json --shots /mm/task/shots/step5-falsification
+  mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests '--gtest_filter=DashboardTest.*' --gtest_output=json:/mm/task/logs/step5-options_default-suite.json --shots /mm/task/shots/step5-falsification
+  ```
+
+- Failed alone: exit 1, `appTests.cpp:170-171`, expected runtime JSON
+  `{"flash_attn":false,"kv_cache_type_k":"q8_0"}` and unchecked control,
+  actual `{"flash_attn":true,"kv_cache_type_k":"q8_0"}` and checked control.
+- Containing suite: 52 ran, 51 passed, only this test failed (78.080s).
+  Also failed: none. It acquired the GPU after 131 seconds behind task 1106's
+  repository tests; the worker supplied no version/release (`worker: {}`).
+- Exact source restoration verified with `cmp` and SHA256
+  `9b2b9795e10c30933965502651aa34130744e92c3be624738e81f112deb86777`,
+  plus working/staged diff inspection. The native binary still contained the
+  deliberate mutation until the next build; source did not.
+
+Test: `ConfigTest.RuntimeEditorsFollowTheSurvivorAcrossRemovalAndHeldAuxiliaryReplies`
+(additional isolated empty-catalog cancellation coverage)
+
+- This test additionally drags the surviving entry's budget, delivers a
+  successfully empty catalog, then presses Escape and restores usable metadata.
+  Cancellation must run before replacing the old validation metadata, as well
+  as before retiring controls. This avoids rejecting restoration of the old
+  value merely because its catalog entry just disappeared.
+- Exact break: `configPanel.cpp:702`, remove only the initial
+  `cancelRuntimeEdits();` from `ConfigPanel::updateCatalog`, retaining the
+  cancellation in `renderModels` and all identity/generation guards.
+- Command: `bash /mm/task/run-step5-break.sh catalog_cancel`. Exact runs:
+
+  ```sh
+  mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.RuntimeEditorsFollowTheSurvivorAcrossRemovalAndHeldAuxiliaryReplies --gtest_output=json:/mm/task/logs/step5-catalog_cancel-single.json --shots /mm/task/shots/step5-falsification
+  mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests '--gtest_filter=ConfigTest.*' --gtest_output=json:/mm/task/logs/step5-catalog_cancel-suite.json --shots /mm/task/shots/step5-falsification
+  ```
+
+- Failed alone: exit 1, `configTests.cpp:2040,2042,2053`, expected draft and
+  reopened control budget `23457`, actual `23497` (the cancelled drag value).
+- Containing suite: 69 ran, 68 passed, only this test failed (20.196s).
+  Also failed: none. Hardware cancellation, saved properties and the other
+  integration checks passed under this narrow break.
+- Source restored byte-for-byte (`cmp`, SHA256), including comparison with the
+  independently retained `options_default` pre-break snapshot. Both have SHA256
+  `9b2b9795e10c30933965502651aa34130744e92c3be624738e81f112deb86777`.
+  Working/staged diffs were inspected. No deliberate source changes remain.
+
+All five new Config tests and the one changed Dashboard app test have observed
+assertion/value failures alone and measured containing-suite runs. There are no
+falsification exemptions or silently unverified tests in this step. Full logs,
+JSON results, precise break text and pre-break snapshots remain outside git in
+`/mm/task`; replayable recipes and actual expected/actual values are recorded
+above. Report-only screenshots are also outside the repository.
+
+### Restored step 5 checks and visual evidence
+
+After every deliberate source mutation was removed, the final verification
+script `/mm/task/run-step5-final.sh` first compared production with the exact
+pre-`catalog_cancel` snapshot, then ran:
+
+```sh
+mm run --lock gpu -- cmake --build build/linux_x64_debug/dashboard/native --target dashboard_tests -j 4
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests '--gtest_filter=ConfigTest.*:ConfigInitializationTest.*:EachAuxiliary/*:DashboardTest.ConfigPollRetriesAuxiliariesWithoutReloadingEditedConfig:DashboardTest.CrossTabOverridesRefreshHardwareAndPreserveConfigEdits' --gtest_output=json:/mm/task/logs/step5-final-affected.json --shots /mm/task/shots/step5-final
+mm run --lock gpu -- cmake --build build/linux_x64_debug/dashboard/wasm --target dashboard_web -j 4
+```
+
+All commands exited 0. Native C++17 compilation/link passed; affected fixture
+checks passed **78/78** (21.792s), including the final independent stale-feedback
+replay and empty-catalog cancellation assertions. WASM compiled `web/main.cpp`,
+`app/dashboardApp.cpp` and `panels/configPanel.cpp`, linked the core library and
+`app.js`. Actual output is in `/mm/task/logs/step5-final-{native-build,affected,wasm-build}.log`.
+Final production SHA256 remains
+`9b2b9795e10c30933965502651aa34130744e92c3be624738e81f112deb86777`.
+Working/staged diffs and `git diff --check` were inspected; no deliberate source
+break remains, and the native/WASM outputs now both use restored production.
+All **24** original fixture JSON files were compared byte-for-byte with
+`73c8fbb^` (the pre-implementation version); none changed.
+
+The new metadata-error capture is
+`/mm/task/shots/step5-final/catalog-unavailable-retained.png`:
+
+- Route `/dashboard/config`, 1280x800, `DashboardTest::FixtureNow=1795392000`.
+- Original fixture inputs, with the inline test first selecting pending
+  `reasoning_budget=12345`, then supplying `{}` as a malformed catalog reply
+  after usable metadata had loaded. Both startup/LoRA forms remain expanded.
+- Existing page scroll, `reveal(first.runtimeNote)` anchor: the unavailable note
+  is placed 80px below the scroll origin using the fixture helper's normal
+  offset calculation. No nested scrolling was introduced.
+- Expected visual change: the unavailable message appears while saved rows and
+  the pending candidate stay visible; Add property and Add override are disabled.
+- Inspected locally with `view_image`. Foreground `mm codex-ask` under the
+  `image-review` skill exited 0 with **PASS**: readable red status, visible saved
+  rows/removal actions and exact pending value, disabled Add controls and usable
+  Cancel, no right-edge action clipping. Full review text:
+  `/mm/task/logs/step5-image-review.txt`.
+- PNG SHA256 `c2c9b446d154f4b5f148ae5ad63582a9e2a3dd5e91ac30eb361fe23bc60d0b98`;
+  it matches the earlier locally inspected step-5 verification capture exactly.
+  Report-only images remain outside git and are attached to the task.
+
+Step 5 is complete. Step 6 still owns the full dashboard binary, required
+`./build.sh` and `arbiterai_tests`, the final matched original-fixture Before/After
+captures and completion report. No full-task completion or repository-wide test
+pass is claimed by this step.

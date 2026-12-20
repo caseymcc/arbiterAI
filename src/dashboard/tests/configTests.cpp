@@ -1931,6 +1931,198 @@ TEST_F(ConfigTest, OnlyAnUnfinishedCatalogRequestSaysLoading)
     EXPECT_EQ(config().entries()[0].runtimeNote, nullptr);
 }
 
+TEST_F(ConfigTest, RebuiltPropertyComposerIgnoresDelayedInvalidEditorFeedback)
+{
+    start("/dashboard/config");
+    pick(config().entries()[0].addProperty, "(n_gpu_layers)");
+    auto *old=config().entries()[0].pendingProperty.number;
+    ASSERT_NE(old, nullptr);
+    reveal(old);
+    click(old);
+    ASSERT_TRUE(m_headless->key("return"));
+    m_headless->type("invalid");
+    const auto before=config().configBody();
+    config().updateHardware(loadFixture("hardware.json"));
+    // delayedDelete keeps the old focused control alive until the next frame.
+    old->beginEdit();
+    old->getEditBox()->setText("invalid");
+    old->commitEdit();
+    frames(2);
+    ASSERT_NE(config().entries()[0].confirmProperty, nullptr);
+    EXPECT_FALSE(config().entries()[0].confirmProperty->isDisabled());
+    EXPECT_EQ(config().configBody(), before);
+    reveal(config().entries()[0].confirmProperty);
+    click(config().entries()[0].confirmProperty);
+    EXPECT_TRUE(config().models()[0].runtimeOptions.contains("n_gpu_layers"));
+    EXPECT_TRUE(writes().empty());
+}
+
+TEST_F(ConfigTest, UnavailableCatalogDisablesAddingAndRetainsThePendingDraftUntilRetry)
+{
+    start("/dashboard/config");
+    pick(config().entries()[0].addProperty, "(reasoning_budget)");
+    numberText(config().entries()[0].pendingProperty.number, "12345");
+    const auto before=config().configBody();
+    config().updateCatalog(nlohmann::json::object());
+    ASSERT_NE(config().entries()[0].runtimeNote, nullptr);
+    EXPECT_EQ(config().entries()[0].runtimeNote->getText(),
+        "The runtime options are unavailable: the reply has no runtime_options list");
+    EXPECT_TRUE(config().entries()[0].addProperty->isDisabled());
+    ASSERT_NE(config().entries()[0].confirmProperty, nullptr);
+    EXPECT_TRUE(config().entries()[0].confirmProperty->isDisabled());
+    reveal(config().entries()[0].runtimeNote);
+    shot("catalog-unavailable-retained");
+    config().load();
+    frames(2);
+    EXPECT_EQ(m_data.count("/api/server/config"), 1u);
+    EXPECT_EQ(m_data.count("/api/runtime-options"), 2u);
+    EXPECT_EQ(config().configBody(), before);
+    ASSERT_NE(config().entries()[0].pendingProperty.number, nullptr);
+    EXPECT_EQ(config().entries()[0].pendingProperty.number->getText(), "12345");
+    EXPECT_FALSE(config().entries()[0].confirmProperty->isDisabled());
+    config().updateCatalog({{"runtime_options", nlohmann::json::array()}});
+    EXPECT_TRUE(config().entries()[0].addProperty->isDisabled());
+    EXPECT_EQ(config().entries()[0].confirmProperty, nullptr);
+    EXPECT_EQ(config().configBody(), before);
+    config().updateCatalog(loadFixture("runtimeOptions.json"));
+    ASSERT_NE(config().entries()[0].pendingProperty.number, nullptr);
+    EXPECT_EQ(config().entries()[0].pendingProperty.number->getText(), "12345");
+    reveal(config().entries()[0].confirmProperty);
+    click(config().entries()[0].confirmProperty);
+    EXPECT_EQ(config().models()[0].runtimeOptions["reasoning_budget"], 12345);
+    EXPECT_TRUE(writes().empty());
+}
+
+TEST_F(ConfigTest, RuntimeEditorsFollowTheSurvivorAcrossRemovalAndHeldAuxiliaryReplies)
+{
+    start("/dashboard");
+    m_data.hold(true);
+    click(m_app->tabButton(Tab::Config));
+    ASSERT_GE(m_data.heldCount(), 5u);
+    m_data.answerHeld(1); // server config before any metadata
+    const uint64_t survivor=config().models()[1].id;
+    reveal(config().entries()[0].remove);
+    click(config().entries()[0].remove);
+    m_data.answerHeld(0); // runtime metadata after the structural edit
+    EXPECT_EQ(config().models()[0].id, survivor);
+    ASSERT_EQ(config().entries().size(), 1u);
+    auto *old=config().entries()[0].runtimeRows.at("reasoning_budget").number;
+    numberText(old, "12345");
+    reveal(old);
+    const gweni::Point at=old->localPosToCanvas(gweni::Point(old->getWidth()/2, old->getHeight()/2));
+    m_headless->press(at.x, at.y);
+    m_headless->move(at.x+40, at.y);
+    EXPECT_NE(config().models()[0].runtimeOptions["reasoning_budget"], 12345);
+    m_data.answerHeld(0); // hardware rebuild; old controls await delayedDelete
+    m_headless->key("escape");
+    m_headless->release(at.x+40, at.y);
+    EXPECT_EQ(config().models()[0].runtimeOptions["reasoning_budget"], 12345);
+    frames(2);
+    auto *current=config().entries()[0].runtimeRows.at("reasoning_budget").number;
+    reveal(current);
+    click(current);
+    ASSERT_TRUE(m_headless->key("return"));
+    m_headless->type("23457");
+    ASSERT_TRUE(m_headless->key("return"));
+    m_data.answerHeld(0); // Vulkan options
+    m_data.answerHeld(0); // CUDA options
+    EXPECT_EQ(config().models()[0].id, survivor);
+    EXPECT_EQ(config().models()[0].runtimeOptions["reasoning_budget"], 23457);
+    current=config().entries()[0].runtimeRows.at("reasoning_budget").number;
+    reveal(current);
+    const gweni::Point atCatalog=current->localPosToCanvas(gweni::Point(current->getWidth()/2, current->getHeight()/2));
+    m_headless->press(atCatalog.x, atCatalog.y);
+    m_headless->move(atCatalog.x+40, atCatalog.y);
+    EXPECT_NE(config().models()[0].runtimeOptions["reasoning_budget"], 23457);
+    config().updateCatalog({{"runtime_options", nlohmann::json::array()}});
+    m_headless->key("escape");
+    m_headless->release(atCatalog.x+40, atCatalog.y);
+    EXPECT_EQ(config().models()[0].runtimeOptions["reasoning_budget"], 23457);
+    config().updateCatalog(loadFixture("runtimeOptions.json"));
+    EXPECT_EQ(config().entries()[0].runtimeRows.at("reasoning_budget").number->getNumber(), 23457);
+    pick(config().entries()[0].addProperty, "(tensor_split)");
+    reveal(config().entries()[0].cancelProperty);
+    click(config().entries()[0].cancelProperty);
+    EXPECT_FALSE(config().models()[0].runtimeOptions.contains("tensor_split"));
+    // Model removal retains its established unload/save behavior. Property edits
+    // made while those replies wait must not enqueue another write.
+    EXPECT_EQ(writes(), std::vector<std::string>({"POST /api/models/gpt-oss-120b/unload"}));
+    m_data.hold(false);
+    while(m_data.heldCount())
+        m_data.answerHeld(0);
+    EXPECT_EQ(config().models()[0].runtimeOptions["reasoning_budget"], 23457);
+}
+
+TEST_F(ConfigTest, ExplicitPropertyWidgetsSaveLoadAndReopenWithoutNormalizingUnknownValues)
+{
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    nlohmann::json expected={{"flash_attn", false}, {"n_gpu_layers", 0}, {"reasoning_budget", -1},
+        {"chat_template", ""}, {"tensor_split", nlohmann::json::array()},
+        {"sampling", {{"temperature", 0.8}, {"dry_sequence_breakers", {"", " ;,\\\r\n\t "}},
+            {"future", {{"raw", {nullptr, false, 0, ""}}}}}},
+        {"speculative", {{"future", {1, "exact"}}}}, {"unknown", nlohmann::json::object()}};
+    saved["startup_models"][0]["runtime_options"]=expected;
+    m_data.setJson("/api/server/config", saved);
+    ok("/api/models/config", "PUT");
+    ok("/api/server/config", "PUT");
+    ok("/api/models/gpt-oss-120b/load", "POST", {{"status", "loaded"}});
+    start("/dashboard/config");
+    reveal(config().entries()[0].runtimeRows.at("flash_attn").check);
+    click(config().entries()[0].runtimeRows.at("flash_attn").check);
+    expected["flash_attn"]=true;
+    addProperty(0, "kv_cache_type_k");
+    expected["kv_cache_type_k"]="f16";
+    reveal(config().entries()[0].runtimeRows.at("speculative.future").remove);
+    click(config().entries()[0].runtimeRows.at("speculative.future").remove);
+    expected.erase("speculative");
+    EXPECT_TRUE(writes().empty());
+    EXPECT_EQ(config().models()[0].runtimeOptions, expected);
+    reveal(config().entries()[0].save);
+    click(config().entries()[0].save);
+    ASSERT_NE(lastBody("PUT", "/api/server/config"), nullptr);
+    ASSERT_NE(lastBody("POST", "/api/models/gpt-oss-120b/load"), nullptr);
+    const nlohmann::json persisted=*lastBody("PUT", "/api/server/config");
+    EXPECT_EQ(persisted["startup_models"][0]["runtime_options"], expected);
+    EXPECT_EQ((*lastBody("POST", "/api/models/gpt-oss-120b/load"))["runtime_options"], expected);
+    EXPECT_EQ(persisted["startup_models"][1]["runtime_options"], saved["startup_models"][1]["runtime_options"]);
+    config().updateConfig(persisted);
+    frames(2);
+    EXPECT_EQ(config().models()[0].runtimeOptions, expected);
+    EXPECT_EQ(config().configBody()["startup_models"][0]["runtime_options"], expected);
+    EXPECT_FALSE(config().entries()[0].runtimeRows.at("sampling.future").supported);
+    EXPECT_EQ(config().entries()[0].runtimeRows.at("tensor_split").list->items.size(), 0u);
+    EXPECT_EQ(config().entries()[0].runtimeFields.at("chat_template")->getText(), "");
+    EXPECT_EQ(config().entries()[0].runtimeRows.count("speculative.future"), 0u);
+}
+
+TEST_F(ConfigTest, HeldSaveUsesOneOverrideSnapshotWhileNewWidgetEditsStayInTheDraft)
+{
+    ok("/api/models/config", "PUT");
+    ok("/api/server/config", "PUT");
+    ok("/api/models/gpt-oss-120b/load", "POST", {{"status", "loaded"}});
+    start("/dashboard/config");
+    const auto snapshot=config().models()[0].runtimeOptions;
+    m_data.hold(true);
+    reveal(config().entries()[0].save);
+    click(config().entries()[0].save);
+    ASSERT_EQ(m_data.heldCount(), 1u);
+    reveal(config().entries()[0].runtimeRows.at("flash_attn").check);
+    click(config().entries()[0].runtimeRows.at("flash_attn").check);
+    EXPECT_EQ(config().models()[0].runtimeOptions["flash_attn"], false);
+    EXPECT_EQ(writes(), std::vector<std::string>({"PUT /api/models/config"}));
+    m_data.answerHeld(0);
+    ASSERT_NE(lastBody("PUT", "/api/server/config"), nullptr);
+    EXPECT_EQ((*lastBody("PUT", "/api/server/config"))["startup_models"][0]["runtime_options"], snapshot);
+    m_data.hold(false);
+    while(m_data.heldCount())
+        m_data.answerHeld(0);
+    ASSERT_NE(lastBody("POST", "/api/models/gpt-oss-120b/load"), nullptr);
+    EXPECT_EQ((*lastBody("POST", "/api/models/gpt-oss-120b/load"))["runtime_options"], snapshot);
+    EXPECT_EQ(config().models()[0].runtimeOptions["flash_attn"], false);
+    EXPECT_EQ(config().entries()[0].status->getText(), "Model loaded successfully.");
+    EXPECT_FALSE(config().entries()[0].save->isDisabled());
+}
+
 TEST_F(ConfigTest, RuntimeOptionsShot)
 {
     start("/dashboard/config");

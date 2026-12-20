@@ -688,6 +688,7 @@ void ConfigPanel::updateConfig(const nlohmann::json &config)
     m_add->setDisabled(false);
     m_models.clear();
     m_statuses.clear();
+    m_pendingProperties.clear();
     if(config.contains("startup_models") && config["startup_models"].is_array())
     {
         for(const nlohmann::json &entry:config["startup_models"])
@@ -700,6 +701,7 @@ void ConfigPanel::updateConfig(const nlohmann::json &config)
 
 void ConfigPanel::updateCatalog(const nlohmann::json &catalog)
 {
+    cancelRuntimeEdits();
     if(!catalog.is_object())
         m_catalogError="the reply is not an object";
     else if(!catalog.contains("runtime_options"))
@@ -840,6 +842,7 @@ void ConfigPanel::removeModel(size_t index)
         return;
     const std::string name=m_models[index].model;
     m_statuses.erase(m_models[index].id);
+    m_pendingProperties.erase(m_models[index].id);
     m_models.erase(m_models.begin()+static_cast<std::ptrdiff_t>(index));
     renderModels();
 
@@ -909,13 +912,26 @@ void ConfigPanel::saveAndLoad(size_t index)
     // the catalog's api_format first (its outcome is not checked, as before)
     auto saveConfig=[this, entry, id, finish]()
     {
-        saveAll([this, entry, id, finish](bool ok, const std::string &error)
+        if(indexOf(id)>=m_models.size())
+            return;
+        // Save the same selected-entry snapshot that the load will apply.
+        // Other entries use their current drafts, including structural edits.
+        nlohmann::json body={{"startup_models", nlohmann::json::array()}};
+        for(const StartupModel &draft:m_models)
         {
-            if(!ok)
+            const StartupModel &saved=draft.id==id?entry:draft;
+            if(!saved.model.empty())
+                body["startup_models"].push_back(saved.toJson());
+        }
+        m_data.putJson("/api/server/config", body, [this, entry, id, finish](const Response &response)
+        {
+            if(!response.ok)
             {
-                finish("Failed to save config: "+error, palette::bad);
+                finish("Failed to save config: "+response.error, palette::bad);
                 return;
             }
+            if(indexOf(id)>=m_models.size())
+                return;
             setStatus(id, "Loading model...", palette::muted);
             const nlohmann::json body={{"variant", entry.variant}, {"context_size", entry.contextSize},
                 {"runtime_options", entry.runtimeOptions}, {"devices", entry.devices}, {"locked", entry.locked}};
@@ -1287,8 +1303,35 @@ void ConfigPanel::renderEntryContext(size_t index)
     }
 }
 
+void ConfigPanel::cancelRuntimeEdits()
+{
+    // Finish cancellations while the old form still owns its draft callbacks.
+    // A hardware/metadata reply can arrive between a drag update and Escape.
+    std::function<void(const Entry::RuntimeRow &)> cancelEditing;
+    cancelEditing=[&cancelEditing](const Entry::RuntimeRow &row)
+    {
+        if(row.number)
+        {
+            row.number->onKeyEscape(true);
+            row.number->cancelEdit(false);
+        }
+        if(row.list)
+        {
+            for(const Entry::RuntimeRow &item:row.list->items)
+                cancelEditing(item);
+        }
+    };
+    for(const Entry &view:m_entries)
+    {
+        for(const auto &property:view.runtimeRows)
+            cancelEditing(property.second);
+        cancelEditing(view.pendingProperty);
+    }
+}
+
 void ConfigPanel::renderModels()
 {
+    cancelRuntimeEdits();
     gweni::controls::Base::List previous=m_list->getChildren();
     for(gweni::controls::Base *child:previous)
         child->delayedDelete();
@@ -1888,6 +1931,7 @@ int ConfigPanel::addRuntimeProperties(Entry &view, size_t index)
     const uint64_t id=m_models[index].id;
     const uint64_t generation=m_runtimeGeneration;
     const nlohmann::json &overrides=m_models[index].runtimeOptions;
+    const bool canAdd=m_catalogRequest.complete && m_catalogError.empty() && !m_catalog.empty();
     addLine(view.box, "Runtime Options", LabelHeight);
     int height=LabelHeight;
     view.addProperty=view.box->newChild<gweni::controls::SearchComboBox>();
@@ -1906,11 +1950,11 @@ int ConfigPanel::addRuntimeProperties(Entry &view, size_t index)
         const std::string qualified=group.empty()?key:group+"."+key;
         view.addProperty->addOption(text(option, "label")+"  ("+qualified+")", qualified);
     }
-    view.addProperty->setDisabled(m_catalog.empty());
+    view.addProperty->setDisabled(!canAdd);
     height+=RowHeight;
-    view.addProperty->onSelection.addCallback(view.addProperty, [this, id, generation, picker=view.addProperty](gweni::event::Handler &, gweni::event::Info)
+    view.addProperty->onSelection.addCallback(view.addProperty, [this, id, generation, canAdd, picker=view.addProperty](gweni::event::Handler &, gweni::event::Info)
     {
-        if(generation!=m_runtimeGeneration || indexOf(id)>=m_models.size())
+        if(!canAdd || generation!=m_runtimeGeneration || indexOf(id)>=m_models.size())
             return;
         const nlohmann::json *option=nullptr;
         for(const nlohmann::json &registered:m_catalog)
@@ -1940,6 +1984,12 @@ int ConfigPanel::addRuntimeProperties(Entry &view, size_t index)
     if(pendingIt!=m_pendingProperties.end())
     {
         const auto pending=pendingIt->second;
+        const auto active=[this, id, generation, pending]()
+        {
+            const auto found=m_pendingProperties.find(id);
+            return generation==m_runtimeGeneration && indexOf(id)<m_models.size()
+                && found!=m_pendingProperties.end() && found->second==pending;
+        };
         const nlohmann::json *option=findCatalogOption(pending->group, pending->key);
         if(option)
         {
@@ -1954,23 +2004,25 @@ int ConfigPanel::addRuntimeProperties(Entry &view, size_t index)
             view.confirmProperty->setText("Add override");
             view.confirmProperty->setDock(gweni::DockPosition::Right);
             fixWidth(view.confirmProperty, 120);
-            view.confirmProperty->setDisabled(!pending->hasValue);
+            view.confirmProperty->setDisabled(!canAdd || !pending->hasValue);
             height+=RowHeight;
             height+=addRuntimeEditor(view.box, view.pendingProperty, *option, pending->value,
-                [this, id, generation, pending, spec=*option, confirm=view.confirmProperty](const nlohmann::json &value)
+                [active, canAdd, pending, spec=*option, confirm=view.confirmProperty](const nlohmann::json &value)
             {
-                if(generation!=m_runtimeGeneration)
+                if(!active())
                     return std::string("an active editor");
                 const std::string error=runtimeValueError(spec, value);
                 pending->hasValue=error.empty();
-                confirm->setDisabled(!pending->hasValue);
+                confirm->setDisabled(!canAdd || !pending->hasValue);
                 if(error.empty())
                     pending->value=value;
                 return error;
-            }, [pending, confirm=view.confirmProperty](bool valid)
+            }, [active, canAdd, pending, confirm=view.confirmProperty](bool valid)
             {
+                if(!active())
+                    return;
                 pending->hasValue=valid;
-                confirm->setDisabled(!valid);
+                confirm->setDisabled(!canAdd || !valid);
             }, [this, id, generation](int delta)
             {
                 if(generation==m_runtimeGeneration)
@@ -1985,9 +2037,9 @@ int ConfigPanel::addRuntimeProperties(Entry &view, size_t index)
                 m_pendingProperties.erase(id);
                 renderModels();
             });
-            view.confirmProperty->onPressCaller.addCallback(view.confirmProperty, [this, id, generation, pending, errorLabel=view.pendingProperty.error](gweni::event::Handler &, gweni::event::Info)
+            view.confirmProperty->onPressCaller.addCallback(view.confirmProperty, [this, id, active, canAdd, pending, errorLabel=view.pendingProperty.error](gweni::event::Handler &, gweni::event::Info)
             {
-                if(generation!=m_runtimeGeneration || !pending->hasValue)
+                if(!active() || !canAdd || !pending->hasValue)
                     return;
                 const std::string error=setRuntimeValue(indexOf(id), pending->group, pending->key, pending->value);
                 if(error.empty())
@@ -2002,10 +2054,8 @@ int ConfigPanel::addRuntimeProperties(Entry &view, size_t index)
                 }
             });
         }
-        else
-            m_pendingProperties.erase(pendingIt);
     }
-    if(m_catalog.empty())
+    if(!canAdd)
     {
         const std::string note=!m_catalogError.empty()?"The runtime options are unavailable: "+m_catalogError:
             m_catalogRequest.complete?"The server lists no runtime options.":"Loading the runtime options...";

@@ -99,7 +99,8 @@ public:
     /// PUT /api/models/config (api_format); with edited adapters, the model's
     /// config (GET /api/models/config/<model>) with them, PUT back; PUT
     /// /api/server/config, then POST /api/models/<model>/load; each step's
-    /// outcome in the entry's status
+    /// outcome in the entry's status. Both paths use the selected entry's
+    /// save-time snapshot; later edits remain in its draft.
     void saveAndLoad(size_t index);
     /// the edited entries as PUT /api/server/config takes them
     nlohmann::json configBody() const;
@@ -169,11 +170,13 @@ public:
             gweni::controls::Button *add=nullptr;
         };
         /// Only explicit overrides, indexed by qualified group.key identity.
+        /// Unsupported saved JSON also has a row and an exact-key removal action.
         std::map<std::string, RuntimeRow> runtimeRows;
         /// String field lookup, using qualified keys.
         std::map<std::string, gweni::controls::TextBox *> runtimeFields;
         std::map<std::string, gweni::controls::SearchComboBox *> runtimeChoices;
         gweni::controls::SearchComboBox *addProperty=nullptr;
+        /// Unconfirmed values stay outside StartupModel::runtimeOptions.
         RuntimeRow pendingProperty;
         gweni::controls::Button *confirmProperty=nullptr;
         gweni::controls::Button *cancelProperty=nullptr;
@@ -221,7 +224,9 @@ private:
         nlohmann::json value;
         bool hasValue=false;
     };
+    /// Stable entry IDs preserve unconfirmed values through metadata rebuilds.
     std::map<uint64_t, std::shared_ptr<PendingProperty>> m_pendingProperties;
+    /// Delayed deletion can deliver editor feedback from a previous form.
     uint64_t m_runtimeGeneration=0;
     /// the entry's LoRA adapter rows and their add button; \return their height
     int addLoraRows(Entry &view, size_t index);
@@ -229,6 +234,8 @@ private:
     void saveLora(const StartupModel &entry, std::function<void(bool ok, const std::string &error)> done);
     /// the devices' VRAM, or every GPU's with none chosen
     double devicesVram(const StartupModel &entry) const;
+    /// Restore gestures before retiring controls or replacing their metadata.
+    void cancelRuntimeEdits();
     void renderModels();
     void renderEntryContext(size_t index);
     /// the entry's context max, lowering its saved value to what its devices

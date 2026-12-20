@@ -3309,13 +3309,30 @@ Installing it (see [`POST /api/update/apply`](#post-apiupdateapply)):
 - **Config** — the startup models (model and variant, context size with the fit on the chosen
   devices, compute devices, API format, a local model's LoRA adapters (name, file, download URL and
   default scale, with add and remove; Save & Load writes them into the model's config with
-  `PUT /api/models/config` before the startup config), and one Runtime Options row per entry of
-  `GET /api/runtime-options`: a list for booleans, options with `valid_values` and the reasoning
-  budget presets, a text box for the other integers and strings, "Default (…)" for the
-  catalog's default; a number outside its type or range turns red and is not saved),
+  `PUT /api/models/config` before the startup config), and a compact **Runtime Options**
+  properties editor. It shows only keys explicitly saved in that startup entry's
+  `runtime_options`, including nested sampling and speculative properties; inherited model
+  settings and catalog defaults do not create rows. Explicit false, zero, supported -1,
+  default-equal values, empty strings and empty lists remain overrides.
+  **Add property**, above the rows, searches unset registered options by label or qualified
+  group/key. Select an option, edit its value and confirm **Add override**, or **Cancel**.
+  A catalog default is only an editable suggestion; a null default requires a value.
+  Booleans use checkboxes, string enums use searchable lists, and numbers support dragging
+  and exact keyboard entry (including arbitrary valid integer reasoning budgets).
+  Chat templates support multiple lines. Array editors support any number of ordered items
+  with add, remove, Up and Down controls; string items preserve whitespace and delimiters.
+  Invalid types, ranges and item values show an error and retain the last valid draft;
+  Escape cancels a numeric gesture. **Remove override** deletes the exact key, allowing
+  inheritance to resume when saved. Unknown saved properties remain visible as unsupported
+  JSON and can be removed without catalog metadata),
   **Save & Load** (saves `/api/server/config`, then loads the model; the outcome is shown on the
-  entry) and **Remove**, and the VRAM overrides. It loads when first opened and is not polled, so
-  edits are not overwritten.
+  entry) and **Remove**, and the VRAM overrides. Property add/edit/remove operations change
+  only the in-memory draft; **Save & Load** persists and applies the explicit overrides.
+  Opening the tab and receiving metadata do not add defaults or overwrite these drafts.
+  Missing or malformed runtime metadata and an empty catalog have explicit status messages;
+  adding is disabled until usable metadata arrives. Failed auxiliary requests retry without
+  refetching a successfully loaded server configuration. Returning to Config refreshes hardware
+  while preserving edits.
 - **Server log** — a panel under every tab: the last 200 entries of `/api/logs`, a level filter,
   **Live** (off freezes the view so lines can be selected while the server keeps logging), and
   **Copy selected** to the clipboard.
