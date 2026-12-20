@@ -159,14 +159,14 @@ public:
     ErrorCode tokenizePrompt(llama_model *model,
         const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
         std::vector<int32_t> &tokens, std::string &formattedPrompt,
-        std::shared_ptr<ChatSession> *session=nullptr);
+        std::shared_ptr<ChatSession> *session=nullptr, PromptCheckpointPlan *checkpoints=nullptr);
 
     /// Same preparation with captured inputs; performs no runtime getter calls.
     /// Caller protects model/vocab/template lifetime, e.g. with ResidentRead.
     ErrorCode tokenizePrompt(llama_model *model, const std::shared_ptr<ChatFormat> &format,
         const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
         std::vector<int32_t> &tokens, std::string &formattedPrompt,
-        std::shared_ptr<ChatSession> *session=nullptr);
+        std::shared_ptr<ChatSession> *session=nullptr, PromptCheckpointPlan *checkpoints=nullptr);
 
     /// Tokenize a prompt with images into \p prompt's chunks, on the
     /// tokenizer thread like tokenizePrompt (mtmd_tokenize is thread-safe on a
@@ -177,7 +177,7 @@ public:
     ErrorCode tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmdCtx,
         const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
         MultimodalPrompt &prompt, std::string &formattedPrompt,
-        std::shared_ptr<ChatSession> *session=nullptr);
+        std::shared_ptr<ChatSession> *session=nullptr, PromptCheckpointPlan *checkpoints=nullptr);
 
     /// The reply of a request without a ChatSession (an api_format override):
     /// \p result as its content, split on <think> tags with api_format think_tags.
@@ -192,7 +192,7 @@ public:
         const std::vector<int32_t> &promptTokens, std::optional<int> reasoningBudget, ChatSession *session,
         std::string &result, std::function<void(const ChatDelta &)> deltaCallback,
         std::function<bool()> shouldAbort, const MultimodalPrompt *multimodal,
-        std::shared_ptr<LlamaGeneration> &generation);
+        std::shared_ptr<LlamaGeneration> &generation, const PromptCheckpointPlan *checkpoints=nullptr);
 
     /// Run inference with pre-tokenized prompt on a slot of \p engine, and
     /// wait for it (SlotEngine::run: \p waitCallback while it waits for a
@@ -211,7 +211,8 @@ public:
         std::function<bool()> shouldAbort=nullptr,
         const MultimodalPrompt *multimodal=nullptr,
         const std::function<void()> &waitCallback=nullptr,
-        std::chrono::milliseconds startTimeout=std::chrono::milliseconds(0));
+        std::chrono::milliseconds startTimeout=std::chrono::milliseconds(0),
+        const PromptCheckpointPlan *checkpoints=nullptr);
 
 private:
     bool validateImageParts(const std::vector<Message> &messages);
@@ -222,10 +223,12 @@ private:
     /// Render the request's prompt: the chat template's (starting \p session),
     /// or our harmony prompt.
     ErrorCode renderPrompt(const CompletionRequest &request, const ModelInfo &modelInfo,
-        std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session);
+        std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session,
+        PromptCheckpointPlan *checkpoints=nullptr);
     ErrorCode renderPrompt(llama_model *model, const std::shared_ptr<ChatFormat> &format,
         const CompletionRequest &request, const ModelInfo &modelInfo,
-        std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session);
+        std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session,
+        PromptCheckpointPlan *checkpoints=nullptr);
 
     /// Format messages into harmony special token format for gpt-oss models.
     std::string formatHarmonyPrompt(const CompletionRequest &request,

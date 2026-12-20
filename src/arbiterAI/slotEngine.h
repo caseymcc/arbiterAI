@@ -8,6 +8,7 @@
 #include "arbiterAI/modelScheduling.h"
 #include "arbiterAI/cacheObservation.h"
 #include "arbiterAI/inferenceProgress.h"
+#include "arbiterAI/promptCheckpoint.h"
 
 #include <atomic>
 #include <chrono>
@@ -138,6 +139,7 @@ struct SlotJob {
     int32_t priority=0;
     /// The prompt's tokens; with \p multimodal it is prefilled from its chunks instead.
     const std::vector<int32_t> *promptTokens=nullptr;
+    PromptCheckpointPlan promptCheckpoints;
     const MultimodalPrompt *multimodal=nullptr;
     /// Keep the KV prefix the slot's record shares with the prompt (cache_prompt).
     bool cachePrompt=false;

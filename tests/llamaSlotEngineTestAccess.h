@@ -66,6 +66,11 @@ struct SlotEngineTestAccess {
         return result;
     }
 
+    // Called by backend callbacks on the engine thread.
+    static PromptCheckpointPlan activeCheckpoints(const SlotEngine &engine)
+    {
+        return engine.m_slots[0].job?engine.m_slots[0].job->promptCheckpoints:PromptCheckpointPlan{};
+    }
     static void checkpointStep(SlotEngine &engine, int cells) { engine.m_checkpointConfig.minStep=cells; }
     static bool exclusive(SlotEngine &engine, const std::function<void()> &task) { return engine.runExclusive(task); }
 

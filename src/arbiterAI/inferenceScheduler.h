@@ -100,6 +100,7 @@ struct InferenceJob {
     /// the text tokens of multimodal.
     std::vector<int32_t> tokens;
     std::string formattedPrompt;
+    PromptCheckpointPlan promptCheckpoints;
 
     /// The prompt's text and image chunks when the request carries images.
     MultimodalPrompt multimodal;

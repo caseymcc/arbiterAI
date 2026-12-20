@@ -6985,6 +6985,140 @@ protected:
     }
 };
 
+class LlamaPortableMappingTest : public LlamaReasoningBudgetTest {
+protected:
+    void verify(const char *variable)
+    {
+        const std::filesystem::path file=modelFileFromEnv(variable);
+        ASSERT_FALSE(file.empty());
+        for(const std::string &mode:{"", "think_tags"})
+        {
+            const std::string name="portable-mapping-"+mode;
+            ASSERT_TRUE(registerModelFile(file, name, "test", {{"api_format", mode}}));
+            RuntimeOptions options;
+            options.nParallel=1;
+            options.nGpuLayers=0;
+            options.nThreads=4;
+            options.nThreadsBatch=4;
+            options.nBatch=256;
+            options.nUbatch=64;
+            options.noKvOffload=true;
+            options.flashAttn=false;
+            options.ctxCheckpoints=0;
+            options.specTypes=std::vector<std::string>{"none"};
+            ASSERT_EQ(ArbiterAI::instance().loadModel(name, "test", 1024, &options), ErrorCode::Success);
+            const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(name);
+            ASSERT_NE(engine, nullptr);
+            const std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(name);
+            ASSERT_TRUE(info.has_value());
+            CompletionRequest input;
+            input.model=name;
+            input.max_tokens=0;
+            input.cache_prompt=true;
+            input.messages={{"system", "  stable <|im_end|> guidelines  "},
+                {"user", "project rules"}, {"user", "new task"}};
+            input.messages[0].cacheCheckpoint=true;
+            input.messages[1].cacheCheckpoint=true;
+            input.messages[2].cacheCheckpoint=true;
+            Llama provider;
+            std::vector<int32_t> tokens;
+            std::string rendered;
+            std::shared_ptr<ChatSession> session;
+            PromptCheckpointPlan plan;
+            ASSERT_EQ(provider.tokenizePrompt(engine->model(), input, *info, std::nullopt,
+                tokens, rendered, &session, &plan), ErrorCode::Success);
+            ASSERT_EQ(plan.endpoints.size(), 2u)<<nlohmann::json(plan.skipped).dump();
+            EXPECT_TRUE(plan.skipped.empty());
+            EXPECT_EQ(session==nullptr, mode=="think_tags");
+            EXPECT_EQ(rendered.find("stable <|im_end|> guidelines"), std::string::npos);
+            const llama_vocab *vocab=llama_model_get_vocab(engine->model());
+            for(const PromptCheckpoint &endpoint:plan.endpoints)
+            {
+                std::string prefix;
+                for(size_t i=0; i<endpoint.offset; ++i)
+                {
+                    char piece[256];
+                    int count=llama_token_to_piece(vocab, tokens[i], piece, sizeof(piece), 0, true);
+                    ASSERT_GT(count, 0);
+                    prefix.append(piece, count);
+                }
+                EXPECT_EQ(rendered.compare(0, prefix.size(), prefix), 0);
+                EXPECT_EQ(prefix.substr(prefix.size()-11), "<|im_end|>\n");
+                EXPECT_LT(endpoint.offset, tokens.size());
+                EXPECT_EQ(endpoint.messageIndex, &endpoint==&plan.endpoints[0]?0u:1u);
+            }
+            CompletionRequest unmarked=input;
+            for(Message &message:unmarked.messages)
+                message.cacheCheckpoint=false;
+            std::vector<int32_t> unmarkedTokens;
+            std::string unmarkedText;
+            ASSERT_EQ(provider.tokenizePrompt(engine->model(), unmarked, *info, std::nullopt,
+                unmarkedTokens, unmarkedText), ErrorCode::Success);
+            EXPECT_EQ(tokens, unmarkedTokens);
+            EXPECT_EQ(rendered, unmarkedText);
+
+            std::string result;
+            std::shared_ptr<LlamaGeneration> generation;
+            ASSERT_EQ(provider.prepareGeneration(*engine, input, *info, tokens, std::nullopt,
+                session.get(), result, nullptr, nullptr, nullptr, generation, &plan), ErrorCode::Success);
+            ASSERT_EQ(generation->promptCheckpoints.endpoints.size(), 2u);
+            EXPECT_EQ(generation->promptCheckpoints.endpoints[1].offset, plan.endpoints[1].offset);
+
+            std::vector<PromptCheckpointPlan> observed;
+            SlotEngineTestAccess::inject(*engine, [&](SlotEngineTestAccess::BackendCall call)
+            {
+                if(call==SlotEngineTestAccess::BackendCall::Target)
+                    observed.push_back(SlotEngineTestAccess::activeCheckpoints(*engine));
+                return 0;
+            });
+            auto expectDelivered=[&]()
+            {
+                ASSERT_FALSE(observed.empty());
+                ASSERT_EQ(observed[0].endpoints.size(), 2u);
+                EXPECT_EQ(observed[0].endpoints[0].offset, plan.endpoints[0].offset);
+                EXPECT_EQ(observed[0].endpoints[1].offset, plan.endpoints[1].offset);
+                observed.clear();
+            };
+            CompletionResponse direct;
+            ASSERT_EQ(ArbiterAI::instance().completion(input, direct), ErrorCode::Success);
+            EXPECT_EQ(direct.usage.prompt_tokens, static_cast<int>(tokens.size()));
+            ASSERT_NO_FATAL_FAILURE(expectDelivered());
+            std::shared_ptr<InferenceJob> job=schedule(input);
+            ASSERT_EQ(job->result, ErrorCode::Success)<<job->errorDetail;
+            ASSERT_EQ(job->promptCheckpoints.endpoints.size(), 2u);
+            EXPECT_EQ(job->tokens, tokens);
+            EXPECT_EQ(job->promptTokens, static_cast<int>(tokens.size()));
+            ASSERT_NO_FATAL_FAILURE(expectDelivered());
+            std::string streamed;
+            ASSERT_EQ(ArbiterAI::instance().streamingCompletion(input,
+                [&](const std::string &piece) { streamed+=piece; }), ErrorCode::Success);
+            ASSERT_NO_FATAL_FAILURE(expectDelivered());
+
+            input.cache_prompt=false;
+            ASSERT_EQ(ArbiterAI::instance().completion(input, direct), ErrorCode::Success);
+            ASSERT_FALSE(observed.empty());
+            EXPECT_TRUE(observed[0].endpoints.empty());
+            SlotEngineTestAccess::inject(*engine, nullptr);
+            InferenceScheduler::instance().shutdown();
+            ASSERT_EQ(ModelRuntime::instance().unloadModel(name), ErrorCode::Success);
+        }
+    }
+};
+
+TEST_F(LlamaPortableMappingTest, AttentionEndpointsReachLibraryAndSchedulerSlots)
+{
+    if(modelFileFromEnv("NOTHINK_MODEL_PATH").empty())
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH required";
+    verify("NOTHINK_MODEL_PATH");
+}
+
+TEST_F(LlamaPortableMappingTest, HybridEndpointsReachLibraryAndSchedulerSlots)
+{
+    if(modelFileFromEnv("MTP_MODEL_PATH").empty())
+        GTEST_SKIP()<<"MTP_MODEL_PATH required";
+    verify("MTP_MODEL_PATH");
+}
+
 // Step-1 acceptance regression: enable with the boundary-capture implementation.
 TEST_F(LlamaRuntimeSessionCacheTest, DISABLED_NonterminalSystemPrefixSurvivesHybridSourceOverwrite)
 {

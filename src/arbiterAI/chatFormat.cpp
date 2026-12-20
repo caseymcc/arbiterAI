@@ -1,4 +1,5 @@
 #include "arbiterAI/chatFormat.h"
+#include "arbiterAI/chatBoundaryTemplates.h"
 
 #include <chat.h>
 #include <spdlog/spdlog.h>
@@ -6,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <iomanip>
 #include <random>
 #include <sstream>
@@ -124,7 +126,184 @@ size_t stopPrefixLength(const std::string &text, const std::string &stop)
     return 0;
 }
 
+PromptCheckpointPlan renderedCheckpoints(const ChatInputs &inputs, const std::string &source,
+    const std::string &prompt)
+{
+    PromptCheckpointPlan plan;
+    std::string metadataError;
+    if(!checkMessageCheckpoints(inputs.messages, metadataError))
+    {
+        plan.skipped.push_back(metadataError);
+        return plan;
+    }
+    size_t systemEnd=0;
+    while(systemEnd<inputs.messages.size()&&inputs.messages[systemEnd].role=="system")
+        ++systemEnd;
+    for(size_t i=0; i+1<inputs.messages.size(); ++i)
+    {
+        bool initialSystem=systemEnd>0&&i==systemEnd-1;
+        if(initialSystem||inputs.messages[i].cacheCheckpoint)
+            plan.endpoints.push_back({i, 0, initialSystem, inputs.messages[i].cacheCheckpoint});
+    }
+    if(plan.endpoints.empty())
+        return plan;
+    auto skip=[&](const std::string &reason)
+    {
+        for(const PromptCheckpoint &endpoint:plan.endpoints)
+            plan.skipped.push_back("messages["+std::to_string(endpoint.messageIndex)
+                +"]: checkpoint skipped: "+reason);
+        plan.endpoints.clear();
+        return plan;
+    };
+    bool simple=source==boundaryTemplates::SimpleChatML;
+    bool qwen25=source==boundaryTemplates::Qwen25;
+    bool qwen=qwen25||source==boundaryTemplates::Qwen35||source==boundaryTemplates::Qwen3;
+    if(!simple&&!qwen)
+        return skip("template source has no audited message mapping");
+
+    auto ambiguous=[](const std::string &text)
+    {
+        return text.find("<|im_start|>")!=std::string::npos
+            ||text.find("<|im_end|>")!=std::string::npos;
+    };
+    // Inspect every rendered field, including tool names/arguments and schemas.
+    // Content has already been sanitized on the provider path.
+    for(const common_chat_msg &message:toCommonMessages(inputs.messages))
+    {
+        if(ambiguous(message.role)||ambiguous(message.content)||ambiguous(message.tool_name)
+            ||ambiguous(message.tool_call_id))
+            return skip("ambiguous message delimiter");
+        for(const common_chat_tool_call &call:message.tool_calls)
+            if(ambiguous(call.name)||ambiguous(call.id)||ambiguous(call.arguments))
+                return skip("ambiguous tool-call delimiter");
+    }
+    if(inputs.toolChoice!="none")
+        for(const common_chat_tool &tool:toCommonTools(inputs.tools))
+            if(ambiguous(tool.name)||ambiguous(tool.description)||ambiguous(tool.parameters))
+                return skip("ambiguous tool-definition delimiter");
+    for(const Message &message:inputs.messages)
+    {
+        if(!message.parts.empty())
+            return skip("content parts are outside text message mapping");
+        if(message.role!="system"&&message.role!="user"&&message.role!="assistant"&&message.role!="tool")
+            return skip("unsupported message role");
+    }
+
+    size_t at=0;
+    auto consume=[&](const std::string &role)
+    {
+        std::string start="<|im_start|>"+role;
+        if(prompt.compare(at, start.size(), start)!=0)
+            return false;
+        size_t body=at+start.size();
+        if(body>=prompt.size()||prompt[body]!='\n')
+            return false;
+        size_t end=prompt.find("<|im_end|>\n", body);
+        size_t nested=prompt.find("<|im_start|>", body);
+        if(end==std::string::npos||(nested!=std::string::npos&&nested<end))
+            return false;
+        at=end+std::string("<|im_end|>\n").size();
+        return true;
+    };
+    std::vector<size_t> offsets(inputs.messages.size(), 0);
+    size_t begin=0;
+    bool firstSystem=!inputs.messages.empty()&&inputs.messages[0].role=="system";
+    bool tools=!inputs.tools.empty()&&inputs.toolChoice!="none";
+    if(qwen&&(firstSystem||tools||qwen25))
+    {
+        if(!consume("system"))
+            return skip("rendered system prologue does not match audited structure");
+        if(firstSystem)
+        {
+            offsets[0]=at;
+            begin=1;
+        }
+    }
+    for(size_t i=begin; i<inputs.messages.size(); ++i)
+    {
+        size_t last=i;
+        std::string role=inputs.messages[i].role;
+        if(qwen&&role=="tool")
+        {
+            role="user";
+            while(last+1<inputs.messages.size()&&inputs.messages[last+1].role=="tool")
+                ++last;
+        }
+        if(!consume(role))
+            return skip("rendered message order does not match audited structure");
+        offsets[last]=at;
+        i=last;
+    }
+    std::string tail=prompt.substr(at);
+    if(tail!="<|im_start|>assistant\n"&&tail!="<|im_start|>assistant\n<think>\n"
+        &&tail!="<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        return skip("unsupported generation header");
+
+    std::vector<PromptCheckpoint> mapped;
+    for(PromptCheckpoint endpoint:plan.endpoints)
+    {
+        endpoint.offset=offsets[endpoint.messageIndex];
+        if(endpoint.offset==0)
+            plan.skipped.push_back("messages["+std::to_string(endpoint.messageIndex)
+                +"]: checkpoint skipped: message is internal to a grouped tool turn");
+        else
+            mapped.push_back(endpoint);
+    }
+    plan.endpoints=std::move(mapped);
+    return plan;
+}
+
 } // namespace
+
+PromptCheckpointPlan resolveCheckpointTokens(const PromptCheckpointPlan &rendered,
+    const std::string &prompt, const std::vector<std::string> &pieces,
+    size_t automaticLeadingTokens, size_t automaticTrailingTokens)
+{
+    PromptCheckpointPlan result=rendered;
+    result.endpoints.clear();
+    size_t bytes=0;
+    bool exact=true;
+    std::vector<size_t> ends;
+    ends.reserve(pieces.size());
+    if(automaticLeadingTokens>pieces.size()
+        ||automaticTrailingTokens>pieces.size()-automaticLeadingTokens)
+        exact=false;
+    size_t last=exact?pieces.size()-automaticTrailingTokens:0;
+    for(size_t i=automaticLeadingTokens; i<last; ++i)
+    {
+        const std::string &piece=pieces[i];
+        if(piece.empty()||prompt.compare(bytes, piece.size(), piece)!=0)
+        {
+            exact=false;
+            break;
+        }
+        bytes+=piece.size();
+        ends.push_back(bytes);
+    }
+    exact=exact&&bytes==prompt.size();
+    for(PromptCheckpoint endpoint:rendered.endpoints)
+    {
+        auto end=std::lower_bound(ends.begin(), ends.end(), endpoint.offset);
+        size_t tokens=static_cast<size_t>(end-ends.begin())+1+automaticLeadingTokens;
+        if(!exact||endpoint.offset==0||endpoint.offset>=prompt.size()
+            ||end==ends.end()||*end!=endpoint.offset||tokens>=pieces.size())
+        {
+            result.skipped.push_back("messages["+std::to_string(endpoint.messageIndex)
+                +"]: checkpoint skipped: "+(!exact?"token pieces do not round-trip the rendered prompt"
+                    :"message end is not an exact nonterminal token boundary"));
+            continue;
+        }
+        endpoint.offset=tokens;
+        if(!result.endpoints.empty()&&result.endpoints.back().offset==endpoint.offset)
+        {
+            result.endpoints.back().initialSystem|=endpoint.initialSystem;
+            result.endpoints.back().explicitHint|=endpoint.explicitHint;
+        }
+        else
+            result.endpoints.push_back(endpoint);
+    }
+    return result;
+}
 
 // ── ChatSession ───────────────────────────────────────────────
 
@@ -481,6 +660,10 @@ std::unique_ptr<ChatSession> ChatFormat::start(const ChatInputs &inputs, std::st
     }
 
     session->m_prompt=session->m_session->prompt().str();
+    auto boundaryStart=std::chrono::steady_clock::now();
+    session->m_checkpoints=renderedCheckpoints(inputs, source(), session->m_prompt);
+    session->m_checkpoints.preparationMs=std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now()-boundaryStart).count();
     session->m_userGrammar=inputs.grammar;
     session->m_stops=inputs.stop;
     for(const std::string &stop:session->additionalStops())

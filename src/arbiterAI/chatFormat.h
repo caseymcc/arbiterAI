@@ -2,6 +2,7 @@
 #define _arbiterAI_chatFormat_h_
 
 #include "arbiterAI/arbiterAI.h"
+#include "arbiterAI/promptCheckpoint.h"
 
 #include <llama.h>
 
@@ -74,6 +75,7 @@ public:
 
     /// The rendered prompt to tokenize.
     const std::string &prompt() const { return m_prompt; }
+    const PromptCheckpointPlan &checkpoints() const { return m_checkpoints; }
 
     /// The start of the assistant turn the prompt ends with (Qwen3 with
     /// thinking off closes an empty <think></think> here).
@@ -131,6 +133,7 @@ private:
 
     std::unique_ptr<common_chat_session> m_session;
     std::string m_prompt;
+    PromptCheckpointPlan m_checkpoints;
     std::string m_userGrammar;
     std::vector<std::string> m_stops;
     /// generated text not parsed yet, with the token of each piece on its first byte

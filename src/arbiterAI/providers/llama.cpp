@@ -792,10 +792,11 @@ ErrorCode Llama::runInference(SlotEngine &engine,
     std::vector<llama_token> tokensList;
     MultimodalPrompt multimodal;
     std::shared_ptr<ChatSession> chatSession;
+    PromptCheckpointPlan checkpoints;
     ErrorCode tokenizeResult=hasImageContent(request.messages)
         ?tokenizeMultimodalPrompt(engine.model(), ModelRuntime::instance().getMtmdContext(request.model), request, modelInfo,
             reasoningBudget, multimodal, prompt, &chatSession)
-        :tokenizePrompt(engine.model(), request, modelInfo, reasoningBudget, tokensList, prompt, &chatSession);
+        :tokenizePrompt(engine.model(), request, modelInfo, reasoningBudget, tokensList, prompt, &chatSession, &checkpoints);
     if(tokenizeResult!=ErrorCode::Success)
     {
         return tokenizeResult;
@@ -804,7 +805,7 @@ ErrorCode Llama::runInference(SlotEngine &engine,
     ErrorCode code=runInferenceWithTokens(engine, request, modelInfo,
         multimodal.valid()?multimodal.textTokens():tokensList, reasoningBudget, chatSession.get(),
         result, promptTokens, completionTokens, promptTimeMs, generationTimeMs, deltaCallback,
-        nullptr, multimodal.valid()?&multimodal:nullptr, waitCallback, startTimeout);
+        nullptr, multimodal.valid()?&multimodal:nullptr, waitCallback, startTimeout, &checkpoints);
     if(code!=ErrorCode::Success)
     {
         return code;
@@ -897,17 +898,20 @@ ErrorCode Llama::validateThinkingRequest(const CompletionRequest &request, const
 }
 
 ErrorCode Llama::renderPrompt(const CompletionRequest &originalRequest, const ModelInfo &modelInfo,
-    std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session)
+    std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session,
+    PromptCheckpointPlan *checkpoints)
 {
     ModelRuntime &runtime=ModelRuntime::instance();
     return renderPrompt(runtime.getLlamaModel(originalRequest.model), runtime.getChatFormat(originalRequest.model),
-        originalRequest, modelInfo, reasoningBudget, formattedPrompt, session);
+        originalRequest, modelInfo, reasoningBudget, formattedPrompt, session, checkpoints);
 }
 
 ErrorCode Llama::renderPrompt(llama_model *model, const std::shared_ptr<ChatFormat> &format,
     const CompletionRequest &originalRequest, const ModelInfo &modelInfo,
-    std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session)
+    std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session, PromptCheckpointPlan *checkpoints)
 {
+    if(checkpoints)
+        *checkpoints={};
     if(!validateMessageCheckpoints(originalRequest.messages))
         return ErrorCode::InvalidRequest;
     if(!validateThinkingMode(originalRequest, modelInfo))
@@ -922,6 +926,16 @@ ErrorCode Llama::renderPrompt(llama_model *model, const std::shared_ptr<ChatForm
     if(harmonyMode)
     {
         formattedPrompt=formatHarmonyPrompt(request, modelInfo);
+        if(checkpoints)
+        {
+            size_t systemEnd=0;
+            while(systemEnd<request.messages.size()&&request.messages[systemEnd].role=="system")
+                ++systemEnd;
+            for(size_t i=0; i+1<request.messages.size(); ++i)
+                if(request.messages[i].cacheCheckpoint||(systemEnd>0&&i==systemEnd-1))
+                    checkpoints->skipped.push_back("messages["+std::to_string(i)
+                        +"]: checkpoint skipped: Harmony override has no audited message mapping");
+        }
     }
     else
     {
@@ -967,6 +981,8 @@ ErrorCode Llama::renderPrompt(llama_model *model, const std::shared_ptr<ChatForm
             return ErrorCode::InvalidRequest;
         }
         formattedPrompt=started->prompt();
+        if(checkpoints)
+            *checkpoints=started->checkpoints();
         spdlog::debug("[llama] prompt rendered by the chat template (parser: {})", started->formatName());
         // api_format think_tags: the template renders the prompt, but its
         // parser and grammar are not used; the reply is split on <think> tags
@@ -979,19 +995,19 @@ ErrorCode Llama::renderPrompt(llama_model *model, const std::shared_ptr<ChatForm
 ErrorCode Llama::tokenizePrompt(llama_model *model,
     const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
     std::vector<int32_t> &tokens, std::string &formattedPrompt,
-    std::shared_ptr<ChatSession> *session)
+    std::shared_ptr<ChatSession> *session, PromptCheckpointPlan *checkpoints)
 {
     return tokenizePrompt(model, ModelRuntime::instance().getChatFormat(request.model),
-        request, modelInfo, reasoningBudget, tokens, formattedPrompt, session);
+        request, modelInfo, reasoningBudget, tokens, formattedPrompt, session, checkpoints);
 }
 
 ErrorCode Llama::tokenizePrompt(llama_model *model, const std::shared_ptr<ChatFormat> &format,
     const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
-    std::vector<int32_t> &tokens, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session)
+    std::vector<int32_t> &tokens, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session, PromptCheckpointPlan *checkpoints)
 {
     const llama_vocab *vocab=llama_model_get_vocab(model);
 
-    ErrorCode rendered=renderPrompt(model, format, request, modelInfo, reasoningBudget, formattedPrompt, session);
+    ErrorCode rendered=renderPrompt(model, format, request, modelInfo, reasoningBudget, formattedPrompt, session, checkpoints);
     if(rendered!=ErrorCode::Success)
     {
         return rendered;
@@ -1014,6 +1030,36 @@ ErrorCode Llama::tokenizePrompt(llama_model *model, const std::shared_ptr<ChatFo
         }
     }
     tokens.resize(nTokens);
+    if(checkpoints)
+    {
+        auto boundaryStart=std::chrono::steady_clock::now();
+        if(!checkpoints->endpoints.empty())
+        {
+            std::vector<std::string> pieces;
+            pieces.reserve(tokens.size());
+            for(int32_t token:tokens)
+            {
+                std::string piece(32, '\0');
+                int count=llama_token_to_piece(vocab, token, piece.data(), piece.size(), 0, true);
+                if(count<0)
+                {
+                    piece.resize(-count);
+                    count=llama_token_to_piece(vocab, token, piece.data(), piece.size(), 0, true);
+                }
+                piece.resize(std::max(0, count));
+                pieces.push_back(std::move(piece));
+            }
+            size_t leading=llama_vocab_get_add_bos(vocab)&&!tokens.empty()
+                &&tokens.front()==llama_vocab_bos(vocab)?1:0;
+            size_t trailing=llama_vocab_get_add_eos(vocab)&&!tokens.empty()
+                &&tokens.back()==llama_vocab_eos(vocab)?1:0;
+            *checkpoints=resolveCheckpointTokens(*checkpoints, formattedPrompt, pieces, leading, trailing);
+        }
+        checkpoints->preparationMs+=std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now()-boundaryStart).count();
+        for(const std::string &reason:checkpoints->skipped)
+            spdlog::debug("[llama] {}", reason);
+    }
     return ErrorCode::Success;
 }
 
@@ -1098,7 +1144,7 @@ void MultimodalPrompt::reset(mtmd_context *ctx, mtmd_input_chunks *chunks)
 ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmdCtx,
     const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
     MultimodalPrompt &prompt, std::string &formattedPrompt,
-    std::shared_ptr<ChatSession> *session)
+    std::shared_ptr<ChatSession> *session, PromptCheckpointPlan *checkpoints)
 {
     if(!validateThinkingMode(request, modelInfo))
         return ErrorCode::InvalidRequest;
@@ -1262,7 +1308,7 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     const std::vector<int32_t> &promptTokens, std::optional<int> reasoningBudget, ChatSession *session,
     std::string &result, std::function<void(const ChatDelta &)> deltaCallback,
     std::function<bool()> shouldAbort, const MultimodalPrompt *multimodal,
-    std::shared_ptr<LlamaGeneration> &generation)
+    std::shared_ptr<LlamaGeneration> &generation, const PromptCheckpointPlan *checkpoints)
 {
     if(!validateMessageCheckpoints(request.messages))
         return ErrorCode::InvalidRequest;
@@ -1335,6 +1381,8 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     LlamaGeneration::State *state=generation->m_state.get();
 
     generation->promptTokens=&promptTokens;
+    if(checkpoints&&!multimodal&&request.cache_prompt.value_or(true))
+        generation->promptCheckpoints=*checkpoints;
     generation->priority=request.priority.value_or(0);
     generation->multimodal=multimodal&&multimodal->valid()?multimodal:nullptr;
     generation->cachePrompt=request.cache_prompt.value_or(true);
@@ -1388,12 +1436,12 @@ ErrorCode Llama::runInferenceWithTokens(SlotEngine &engine,
     std::function<bool()> shouldAbort,
     const MultimodalPrompt *multimodal,
     const std::function<void()> &waitCallback,
-    std::chrono::milliseconds startTimeout)
+    std::chrono::milliseconds startTimeout, const PromptCheckpointPlan *checkpoints)
 {
     completionTokens=0;
     std::shared_ptr<LlamaGeneration> generation;
     ErrorCode prepared=prepareGeneration(engine, request, modelInfo, promptTokens, reasoningBudget, session,
-        result, std::move(deltaCallback), std::move(shouldAbort), multimodal, generation);
+        result, std::move(deltaCallback), std::move(shouldAbort), multimodal, generation, checkpoints);
     if(prepared!=ErrorCode::Success)
         return prepared;
 
@@ -1459,13 +1507,14 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     MultimodalPrompt multimodal;
     std::string formattedPrompt;
     std::shared_ptr<ChatSession> session;
+    PromptCheckpointPlan checkpoints;
     const std::optional<int> reasoningBudget=completionReasoningBudget(request,
         runtime.getActiveOptions(request.model).reasoningBudget);
     Llama call;
     ErrorCode tokenizeResult=hasImageContent(request.messages)
         ?call.tokenizeMultimodalPrompt(engine->model(), runtime.getMtmdContext(request.model), request, *modelInfo,
             reasoningBudget, multimodal, formattedPrompt, &session)
-        :call.tokenizePrompt(engine->model(), request, *modelInfo, reasoningBudget, tokensList, formattedPrompt, &session);
+        :call.tokenizePrompt(engine->model(), request, *modelInfo, reasoningBudget, tokensList, formattedPrompt, &session, &checkpoints);
     if(tokenizeResult!=ErrorCode::Success)
     {
         setLastErrorDetail(call.lastErrorDetail());
@@ -1483,7 +1532,8 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
 
     ErrorCode code=call.runInferenceWithTokens(*engine, request, *modelInfo,
         tokens, reasoningBudget, session.get(), resultText, promptTokens, completionTokens, promptTimeMs, generationTimeMs,
-        contentOf(callback), nullptr, multimodal.valid()?&multimodal:nullptr, waitCallback);
+        contentOf(callback), nullptr, multimodal.valid()?&multimodal:nullptr, waitCallback,
+        std::chrono::milliseconds(0), &checkpoints);
     double totalTimeMs=promptTimeMs+generationTimeMs;
 
     runtime.endInference(request.model);

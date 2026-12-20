@@ -546,7 +546,7 @@ bool InferenceScheduler::tokenize(const std::shared_ptr<InferenceJob> &job)
     {
         tokenizeResult=llamaProvider.tokenizePrompt(
             llamaModel, job->request, *modelInfo, job->reasoningBudget, job->tokens, job->formattedPrompt,
-            &job->chatSession);
+            &job->chatSession, &job->promptCheckpoints);
     }
 
     if(tokenizeResult!=ErrorCode::Success)
@@ -692,7 +692,8 @@ void InferenceScheduler::handOff(AcceleratorQueue &queue, const std::shared_ptr<
     std::shared_ptr<LlamaGeneration> generation;
     ErrorCode code=llamaProvider.prepareGeneration(*engine, job->request, *modelInfo,
         job->tokens, job->reasoningBudget, job->chatSession.get(), job->resultText,
-        deltaCallback, abortCheck, job->multimodal.valid()?&job->multimodal:nullptr, generation);
+        deltaCallback, abortCheck, job->multimodal.valid()?&job->multimodal:nullptr, generation,
+        &job->promptCheckpoints);
     if(code!=ErrorCode::Success)
     {
         job->errorDetail=llamaProvider.lastErrorDetail();
