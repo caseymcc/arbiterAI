@@ -6,6 +6,7 @@
 #include "arbiterAI/modelScheduling.h"
 #include "arbiterAI/slotEngine.h"
 #include "arbiterAI/providers/llama.h"
+#include "routes.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -128,6 +129,8 @@ struct SchedulingTestAccess {
         entry.state=ModelState::Loaded;
         entry.engine=engine;
     }
+
+    static void publish(SlotEngine &engine) { engine.publishStatus(); }
 
     static void finishScheduler(const std::shared_ptr<InferenceJob> &job, ErrorCode result)
     {
@@ -668,6 +671,12 @@ TEST(ModelSchedulingLifecycleTest, ConcurrentHandoffAndAcquisitionSnapshotsConse
 TEST(ModelSchedulingLifecycleTest, RuntimeSnapshotsCopyLiveGenerationAndUnloadOmitsScheduling)
 {
     ModelRuntime::reset();
+    ModelManager::reset();
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson({
+        {"model", "runtime-scheduling"}, {"provider", "llama"}, {"mode", "chat"},
+        {"context_window", 4096}, {"max_tokens", 16}
+    }, error))<<error;
     std::timed_mutex gpu;
     int64_t timeMs=0;
     auto now=[&]() { return EngineDemand::Clock::time_point(std::chrono::milliseconds(timeMs)); };
@@ -733,6 +742,42 @@ TEST(ModelSchedulingLifecycleTest, RuntimeSnapshotsCopyLiveGenerationAndUnloadOm
     early->cancelWaiting();
     EXPECT_EQ(replacement->schedulingSnapshot().waitingRequests, 0u);
     ModelRuntime::reset();
+}
+
+TEST(ModelSchedulingLifecycleTest, LiveEmbeddingEngineOmitsSchedulingAndPreservesLegacySlots)
+{
+    ModelRuntime::reset();
+    ModelManager::reset();
+    std::timed_mutex gpu;
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson({
+        {"model", "embedding-scheduling"}, {"provider", "llama"}, {"mode", "embedding"},
+        {"context_window", 4096}, {"max_tokens", 16}
+    }, error))<<error;
+    std::shared_ptr<SlotEngine> engine=SchedulingTestAccess::engine(2, gpu, "embedding-scheduling");
+    SchedulingTestAccess::install("embedding-scheduling", engine);
+    SchedulingTestAccess::publish(*engine);
+
+    const std::optional<LoadedModel> single=ModelRuntime::instance().getModelState("embedding-scheduling");
+    const std::vector<LoadedModel> all=ModelRuntime::instance().getModelStates();
+    ASSERT_TRUE(single.has_value());
+    ASSERT_EQ(all.size(), 1u);
+    for(const LoadedModel *snapshot:{&*single, &all[0]})
+    {
+        EXPECT_FALSE(snapshot->scheduling.has_value());
+        EXPECT_FALSE(snapshot->engine);
+        EXPECT_EQ(snapshot->slots.size(), 2u);
+        const nlohmann::json json=server::loadedModelToJson(*snapshot);
+        EXPECT_FALSE(json.contains("scheduling"));
+        ASSERT_TRUE(json.contains("slots"));
+        ASSERT_EQ(json.at("slots").size(), 2u);
+        EXPECT_EQ(json.at("slots").at(0).at("state"), "idle");
+        EXPECT_TRUE(json.at("slots").at(0).at("job_id").is_null());
+        EXPECT_EQ(json.at("slots").at(0).at("tokens_used"), 0);
+    }
+    EXPECT_EQ(engine->schedulingSnapshot().capacity, 2u);
+    ModelRuntime::reset();
+    ModelManager::reset();
 }
 
 // A monotonic clock controlled by the test; no sleeping or backend timing.

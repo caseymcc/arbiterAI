@@ -1730,6 +1730,21 @@ ErrorCode ModelRuntime::swapModel(
     return result;
 }
 
+// Caller holds the runtime mutex, as for other runtime-to-model-manager lookups.
+// Copy engine observations before dropping the handle; serialization takes no locks.
+static void snapshotExecutionState(LoadedModel &state)
+{
+    state.scheduling.reset();
+    if(state.engine)
+    {
+        state.slots=state.engine->slotStatus();
+        const std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(state.modelName);
+        if(!state.providerManaged&&info&&info->provider=="llama"&&info->mode=="chat")
+            state.scheduling=state.engine->schedulingSnapshot();
+    }
+    state.engine.reset();
+}
+
 std::vector<LoadedModel> ModelRuntime::getModelStates() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -1739,12 +1754,7 @@ std::vector<LoadedModel> ModelRuntime::getModelStates() const
     for(const auto &pair:m_models)
     {
         result.push_back(pair.second);
-        if(result.back().engine)
-        {
-            result.back().slots=result.back().engine->slotStatus();
-            result.back().scheduling=result.back().engine->schedulingSnapshot();
-        }
-        result.back().engine.reset();
+        snapshotExecutionState(result.back());
     }
     return result;
 }
@@ -1757,12 +1767,7 @@ std::optional<LoadedModel> ModelRuntime::getModelState(const std::string &model)
     if(it!=m_models.end())
     {
         LoadedModel state=it->second;
-        if(state.engine)
-        {
-            state.slots=state.engine->slotStatus();
-            state.scheduling=state.engine->schedulingSnapshot();
-        }
-        state.engine.reset();
+        snapshotExecutionState(state);
         return state;
     }
     return std::nullopt;
