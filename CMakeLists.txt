@@ -451,6 +451,7 @@ endif()
             tests/llamaSequenceStateTests.cpp
             tests/slotSessionStateTests.cpp
             tests/sessionCacheBenchmarkTests.cpp
+            tests/coldPrefillBenchmarkTests.cpp
             tests/llamaVisionTests.cpp
             tests/inferenceSchedulerTests.cpp
             tests/modelSchedulingTests.cpp
