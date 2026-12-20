@@ -6727,11 +6727,15 @@ public:
         for(const Turn &turn:turns)
         {
             for(const Observation &slot:turn.slots)
-                std::cout<<"PRIORITY_TURN turn="<<turnIndex<<" mixed="<<turn.mixed
+            {
+                std::ostringstream line;
+                line<<"PRIORITY_TURN turn="<<turnIndex<<" mixed="<<turn.mixed
                     <<" priority_turn="<<turn.priority<<" job="<<slot.jobId<<" rank="<<slot.priority
                     <<" anchor="<<slot.anchor<<" prefill="<<slot.prefilling<<" cells="<<slot.cells
                     <<"/"<<slot.promptCells<<" prefill_added="<<slot.prefillTokens
-                    <<" decode_added="<<slot.decodeTokens<<" ms="<<turn.ms<<std::endl;
+                    <<" decode_added="<<slot.decodeTokens<<" ms="<<turn.ms;
+                std::cout<<line.str()<<std::endl;
+            }
             ++turnIndex;
             if(!turn.mixed)
                 continue;
@@ -6922,5 +6926,163 @@ INSTANTIATE_TEST_SUITE_P(LocalPriority, LlamaPriorityWorkloadTest, ::testing::Ra
         return std::string(info.param>=4?"Yield50":"Yield0")+((info.param&2)?"Scheduler":"Direct")
             +((info.param&1)?"Streaming":"Ordinary");
     });
+
+class LlamaPriorityLoraTest : public LlamaLoraTest, public ::testing::WithParamInterface<int> {
+protected:
+    void TearDown() override
+    {
+        InferenceScheduler::instance().shutdown();
+        LlamaLoraTest::TearDown();
+    }
+};
+
+TEST_P(LlamaPriorityLoraTest, DifferentAdaptersAndDraftsKeepMakingUsefulProgress)
+{
+    registerModel("priority-draft", std::nullopt);
+    registerModel("priority-lora", 0.0);
+    RuntimeOptions options;
+    options.nParallel=2;
+    options.nBatch=128;
+    options.nUbatch=128;
+    options.nGpuLayers=0;
+    options.nThreads=1;
+    options.nThreadsBatch=1;
+    options.prefillYield=GetParam();
+    options.specTypes=std::vector<std::string>{"draft"};
+    options.specDraftModel="priority-draft";
+    options.specNMax=4;
+    ASSERT_EQ(ModelRuntime::instance().loadModel("priority-lora", "Q8_0", 4096, options), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine("priority-lora");
+    CompletionRequest urgent=story("priority-lora", std::vector<LoraRequest>{{0, 1.0}});
+    urgent.priority=0;
+    urgent.ignore_eos=true;
+    urgent.max_tokens=64;
+    urgent.messages={{"user", std::string(160, ' ')+"Once upon a time, a lighthouse keeper"}};
+    CompletionResponse alone;
+    ASSERT_EQ(ArbiterAI::instance().completion(urgent, alone), ErrorCode::Success);
+    ASSERT_GT(alone.usage.draft_tokens, 0);
+    ASSERT_FALSE(alone.text.empty());
+    CompletionRequest plain=urgent;
+    plain.lora=std::vector<LoraRequest>{{0, 0.0}};
+    CompletionResponse unadapted;
+    ASSERT_EQ(ArbiterAI::instance().completion(plain, unadapted), ErrorCode::Success);
+    ASSERT_NE(alone.text, unadapted.text);
+
+    CompletionRequest background=story("priority-lora", std::vector<LoraRequest>{{0, 0.0}});
+    background.priority=10;
+    background.ignore_eos=true;
+    background.max_tokens=1000;
+    std::string notes;
+    for(int i=0; i<400; ++i)
+        notes+="The lamp was bright. ";
+    background.messages={{"user", notes}};
+    SlotServiceTrace trace(engine);
+    InferenceScheduler::instance().initialize({});
+    std::shared_ptr<InferenceJob> running=InferenceScheduler::instance().submit(background, false);
+    ASSERT_TRUE(trace.first());
+    std::future<std::pair<ErrorCode, std::string>> direct=std::async(std::launch::async, [urgent]()
+    {
+        std::string text;
+        const ErrorCode result=ArbiterAI::instance().streamingCompletion(urgent,
+            [&text](const std::string &chunk) { text+=chunk; });
+        return std::make_pair(result, text);
+    });
+    const SlotServiceTrace::Clock::time_point deadline=SlotServiceTrace::Clock::now()+std::chrono::seconds(30);
+    while(SlotEngineProgressTestAccess::queued(*engine)==0&&SlotServiceTrace::Clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const bool queued=SlotEngineProgressTestAccess::queued(*engine)==1;
+    trace.release();
+    if(!queued)
+        engine->stop();
+    EXPECT_TRUE(queued);
+    const bool complete=direct.wait_for(std::chrono::seconds(60))==std::future_status::ready;
+    if(!complete)
+        engine->stop();
+    const std::pair<ErrorCode, std::string> result=direct.get();
+    EXPECT_TRUE(complete);
+    EXPECT_EQ(result.first, ErrorCode::Success);
+    EXPECT_EQ(result.second, alone.text);
+    InferenceScheduler::instance().cancel(running->id);
+    {
+        std::unique_lock<std::mutex> lock(running->completionMutex);
+        EXPECT_TRUE(running->completionCv.wait_for(lock, std::chrono::seconds(30),
+            [&running]() { return running->complete.load(); }));
+    }
+    EXPECT_EQ(running->result, ErrorCode::Cancelled);
+    const std::vector<SlotServiceTrace::Turn> turns=trace.turns();
+    SlotServiceTrace::checkMixedProgress(turns);
+    int speculativeTurns=0;
+    for(const SlotServiceTrace::Turn &turn:turns)
+    {
+        if(!turn.mixed)
+            continue;
+        int useful=0;
+        for(const SlotServiceTrace::Observation &slot:turn.slots)
+        {
+            if(slot.prefillTokens+slot.decodeTokens>0)
+                ++useful;
+            if(slot.decodeTokens>1)
+                ++speculativeTurns;
+        }
+        EXPECT_EQ(useful, 1)<<"different adapters require separate compatible backend batches";
+    }
+    EXPECT_GT(speculativeTurns, 0);
+    std::cout<<"PRIORITY_LORA yield="<<GetParam()<<" slots=2 n_batch=128 speculation=draft n_max=4"
+        <<" adapters=0,1 speculative_turns="<<speculativeTurns<<" output_matches_solo=true"<<std::endl;
+}
+
+INSTANTIATE_TEST_SUITE_P(LocalPriority, LlamaPriorityLoraTest, ::testing::Values(0, 50));
+
+class LlamaPriorityOccupiedSlotTest : public LlamaParallelSlotsTest {};
+
+TEST_F(LlamaPriorityOccupiedSlotTest, PriorityWaitsForAnOccupiedSlotAndCancellationFreesIt)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadParallel(1), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(NOTHINK_MODEL_NAME);
+    SlotServiceTrace trace(engine, 2);
+    CompletionRequest background=longRequest(1000);
+    background.priority=std::numeric_limits<int32_t>::max();
+    std::shared_ptr<InferenceJob> running=submitStreaming(background);
+    ASSERT_TRUE(trace.first());
+    CompletionRequest urgent=repeatRequest("4817");
+    urgent.priority=std::numeric_limits<int32_t>::min();
+    std::shared_ptr<InferenceJob> waiting=InferenceScheduler::instance().submit(urgent, false);
+    const bool queued=waitFor([&engine]() { return SlotEngineProgressTestAccess::queued(*engine)==1; },
+        std::chrono::seconds(30));
+    EXPECT_TRUE(queued);
+    EXPECT_FALSE(waiting->complete.load());
+    trace.release();
+    ASSERT_TRUE(trace.waitForTurn(2));
+    EXPECT_EQ(SlotEngineProgressTestAccess::queued(*engine), 1u);
+    EXPECT_EQ(waiting->stage.load(), InferenceStage::WaitingAccelerator);
+    const std::vector<SlotServiceTrace::Turn> before=trace.turns();
+    ASSERT_EQ(before.size(), 2u);
+    ASSERT_EQ(before.back().slots.size(), 1u);
+    EXPECT_EQ(before.back().slots.front().jobId, running->id);
+    EXPECT_GT(before.back().slots.front().decodeTokens, 0);
+    InferenceScheduler::instance().cancel(running->id);
+    trace.release();
+    EXPECT_TRUE(waitForJob(running, std::chrono::seconds(30)));
+    EXPECT_EQ(running->result, ErrorCode::Cancelled);
+    ASSERT_TRUE(waitForJob(waiting, std::chrono::seconds(30)));
+    EXPECT_EQ(waiting->result, ErrorCode::Success);
+    EXPECT_NE(waiting->resultText.find("4817"), std::string::npos);
+    bool served=false;
+    for(const SlotServiceTrace::Turn &turn:trace.turns())
+    {
+        EXPECT_FALSE(turn.mixed);
+        for(const SlotServiceTrace::Observation &slot:turn.slots)
+        {
+            if(slot.jobId==waiting->id)
+            {
+                EXPECT_EQ(slot.priority, std::numeric_limits<int32_t>::min());
+                served=true;
+            }
+        }
+    }
+    EXPECT_TRUE(served);
+}
 
 } // namespace arbiterAI
