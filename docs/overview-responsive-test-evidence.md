@@ -1,8 +1,123 @@
 # Overview responsive dashboard evidence
 
 Task #1127 is split into baseline, dependency update, layout, and final validation.
-This record starts with the baseline; it does not claim the responsive layout is
-implemented.
+The local responsive layout is implemented through step 3. Final validation and
+completion remain in step 4; the original baseline record is preserved below.
+
+## Step 3: local responsive layout
+
+The implementation adds `OverviewCards` in `overviewPanel.cpp`, using the selected
+gweni revision's dimension-specific measure/arrange and owner-placement APIs.
+Only this container places the three existing cards. Neither the chart nor its
+series/history is replaced during layout. Shared card helpers and other sections'
+layout policies are unchanged.
+
+The width used for layout is `OverviewCards::getWidth()`: the content control's
+arranged width inside the Overview scroll viewport. In this composition it equals
+`OverviewPanel::scroll()->getViewport().w`, after all root/tab/page padding,
+scroll-control padding, inner-panel margins and the vertical scrollbar gutter.
+Horizontal scrolling is disabled. `setAutoHideBars(false)` reserves the vertical
+gutter even when the viewport is tall enough not to need scrolling. Gweni measures
+the bar and its margins; the reflow code does not guess their width or read the
+canvas width.
+
+In gweni's `ScrollControl::placeContents()`, that viewport width is:
+
+```
+scroll width - scroll horizontal padding - inner-panel horizontal margins
+             - measured vertical-bar width - vertical-bar horizontal margins
+```
+
+The inner-panel margins are 5 on each side. The cards retain actual margins
+`(left=0, top=0, right=12, bottom=12)` from `addCard`; fit calculations read those
+margins, including the last card's right margin. For these margins:
+
+| Available content width C | Arrangement | Top-section height |
+| --- | --- | --- |
+| C < 744 | Performance, Memory, chart in separate full-width rows | 522 |
+| 744 <= C < 1116 | Two 360-wide statistics cards, then full-width chart | 372 |
+| C >= 1116 | Two 360-wide statistics cards, then chart on the same row | 222 |
+
+Two statistics cards need `2*360 + 2*12 = 744` units. All three need
+`2*360 + 360 + 3*12 = 1116` units. A full-width card is `C-12` wide; the inline
+chart is `C-744-12` wide, and therefore exactly 360 at C=1116. The 360 chart
+minimum remains the initial implementation default; exact-minimum visual review
+and breakpoint-edge tests are part of step 4.
+
+Statistics cards request fixed vertical heights of 138, preserving the former
+150-unit statistics row including bottom margin. The chart card is 210 high,
+plus its 12-unit bottom margin. Two separate bottom-docked legend labels explain
+the left/blue prompt and right/green generation series. Its title, plot and axes
+use the remaining height. The top section measures the maximum child height plus
+margins in each actual row, then sums its rows. The content's obsolete requested
+height is removed: normal docking measures its children and margins, so following
+sections and the scroll range track their actual extents. Gweni retains/clamps
+logical scroll offsets when content changes.
+
+At the representative harness widths, the observed content width is canvas width
+minus 74. This is an observation of the current UI insets/gutter, not an
+implementation breakpoint. It implies representative canvas breakpoints 818 and
+1190; step 4 must exercise 817/818/819 and 1189/1190/1191 and record their actual
+viewport/control geometry.
+
+Observed initial geometry with the final step-3 code:
+
+| Canvas | Content C | Performance / Memory widths | Chart width | Card y positions | Vertical scroll range |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 566 | 554 / 554 | 554 | 65 / 215 / 365 | 998 |
+| 900 | 826 | 360 / 360 | 814 | 65 / 65 / 215 | 848 |
+| 1280 | 1206 | 360 / 360 | 450 | 65 / 65 / 65 | 698 |
+| 1920 | 1846 | 360 / 360 | 1090 | 65 / 65 / 65 | 698 |
+
+### Step 3 checks and test falsification
+
+Only the existing reflow specification was modified: the `DISABLED_` prefix and
+its temporary baseline-stage comment were removed. Its assertions and four
+parameters are unchanged. The old and new selectors differ solely by this prefix:
+
+```
+Viewports/OverviewViewportTest.DISABLED_CardsReflowWithinTheOverviewViewport/Width640
+Viewports/OverviewViewportTest.CardsReflowWithinTheOverviewViewport/Width640
+```
+
+The same mapping applies to Width900, Width1280 and Width1920. All four assertion
+sets were observed failing individually and in the containing suite during
+step 1: unchanged baseline for Width640/900, Performance width 360 -> 359 for
+Width1280/1920. The exact selectors, commands, actual values and other failures
+are recorded below and in the step-1 task comments. Enabling the test adds no
+assertions requiring a new mutation. No other tests were changed in step 3 and
+no mutations were left in production.
+
+Final step-3 commands:
+
+```sh
+mm run --lock gpu -- cmake --build build/linux_x64_debug \
+  --target dashboard_native dashboard_web -j 6
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests \
+  --gtest_filter='OverviewTest.*:Viewports/OverviewViewportTest.*' \
+  --gtest_output=xml:"$MM_TASK_DIR/evidence/reflow/overview-verified.xml" \
+  --shots "$MM_TASK_DIR/shots/reflow"
+```
+
+Both targets built successfully. The containing Overview run passed **32 tests
+across two suites**, zero disabled, in 34.497 seconds. This includes the existing
+repeated resize/offset-200/chart-identity/both-series/subsequent-update assertions
+and the now-enabled representative-width geometry specifications. The CMake
+cache still has `ARBITERAI_WEB_DASHBOARD=ON` and `BUILD_TESTING=ON`.
+
+All 12 populated top/middle/bottom images use the unchanged baseline capture
+recipe. Image review returned PASS on matched 640/900 top pairs, 1280/1920 after
+views, and the 900 after bottom view: full chart title, both axes, both legend
+lines and useful plot area are visible; GPUs follow without new overlap; lower
+populated sections are reachable. Existing narrow GPU-row overlap remains
+issue #1129. Before captures are preserved untouched.
+
+Raw build/test logs, XML and image-review verdict live under
+`$MM_TASK_DIR/evidence/reflow`; screenshots under `$MM_TASK_DIR/shots/reflow`.
+The evidence reference `task1127-overview-step3-evidence` preserves both for the
+next run. These are implementation-stage checks. Exact edge/stability/clamping
+assertions, full dashboard regression, `./build.sh`, `arbiterai_tests` and final
+matched evidence/completion remain for step 4.
 
 ## Baseline and capture recipe
 

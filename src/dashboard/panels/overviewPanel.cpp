@@ -12,9 +12,105 @@ namespace dashboard
 namespace
 {
 
-const int TopRowHeight=150;
+const int StatisticsWidth=360;
+const int ChartMinimumWidth=360;
 const int TableHeight=170;
 const int LoraTableHeight=110;
+
+class OverviewCards: public gweni::controls::Base
+{
+    GWENI_CONTROL_INLINE(OverviewCards, gweni::controls::Base) {}
+
+public:
+    GWENI_DRAWS_NOTHING
+
+protected:
+    void onChildAdded(Base *child) override
+    {
+        child->setPlacement(gweni::controls::Placement::Owner);
+        Base::onChildAdded(child);
+    }
+
+    void calculateSize(gweni::skin::Base *skin, gweni::Dim dim) override
+    {
+        Base::calculateSize(skin, dim);
+        if(dim==gweni::Dim::X)
+        {
+            m_preferredSize.width=0;
+            return;
+        }
+        int y=0;
+        int rowHeight=0;
+        size_t index=0;
+        for(Base *card:m_children)
+        {
+            if(startsRow(index++))
+            {
+                y+=rowHeight;
+                rowHeight=0;
+            }
+            const gweni::Margin &margin=card->getMargin();
+            rowHeight=std::max(rowHeight, card->getPreferredSize().height+margin.top+margin.bottom);
+        }
+        m_preferredSize.height=y+rowHeight;
+    }
+
+    void arrange(gweni::skin::Base *skin, gweni::Dim dim) override
+    {
+        int x=0;
+        int y=0;
+        int rowHeight=0;
+        size_t index=0;
+        for(Base *card:getChildren())
+        {
+            if(startsRow(index))
+            {
+                x=0;
+                y+=rowHeight;
+                rowHeight=0;
+            }
+            const gweni::Margin &margin=card->getMargin();
+            const int width=index<2 && statisticsFit()?StatisticsWidth:
+                std::max(0, getWidth()-x-margin.left-margin.right);
+            const int height=card->getPreferredSize().height;
+            if(dim==gweni::Dim::X)
+                placeChild(card, x+margin.left, card->getY(), width, card->getHeight());
+            else
+                placeChild(card, card->getX(), y+margin.top, card->getWidth(), height);
+            x+=width+margin.left+margin.right;
+            rowHeight=std::max(rowHeight, height+margin.top+margin.bottom);
+            ++index;
+        }
+        Base::arrange(skin, dim);
+    }
+
+private:
+    bool statisticsFit() const
+    {
+        return getWidth()>=2*StatisticsWidth+horizontalMargins(2);
+    }
+
+    bool startsRow(size_t index) const
+    {
+        if(index==0)
+            return false;
+        if(index==1)
+            return !statisticsFit();
+        return getWidth()<2*StatisticsWidth+ChartMinimumWidth+horizontalMargins(3);
+    }
+
+    int horizontalMargins(size_t count) const
+    {
+        int width=0;
+        for(Base *card:m_children)
+        {
+            if(count--==0)
+                break;
+            width+=card->getMargin().left+card->getMargin().right;
+        }
+        return width;
+    }
+};
 
 std::string heapToolTip(const nlohmann::json &gpu)
 {
@@ -114,20 +210,21 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
     m_scroll=page->newChild<gweni::controls::ScrollControl>();
     m_scroll->setDock(gweni::DockPosition::Center);
     m_scroll->setScroll(false, true);
+    m_scroll->setAutoHideBars(false);
 
     gweni::controls::Base *content=m_scroll->newChild<gweni::controls::Base>();
     content->setDock(gweni::DockPosition::Top);
-    content->setHeight(TopRowHeight+12+170+12+TableHeight+40+12+TableHeight+40+12+LoraTableHeight+40+12+TableHeight+60+12+TableHeight+40);
 
-    gweni::controls::Base *topRow=content->newChild<gweni::controls::Base>();
+    gweni::controls::Base *topRow=content->newChild<OverviewCards>();
     topRow->setDock(gweni::DockPosition::Top);
-    topRow->setHeight(TopRowHeight);
 
-    gweni::controls::Base *performance=addCard(topRow, "PERFORMANCE", gweni::DockPosition::Left, 360, 0);
+    gweni::controls::Base *performance=addCard(topRow, "PERFORMANCE", gweni::DockPosition::None, 0, 138);
+    performance->setSizeFlags({gweni::SizeFlag::Expand, gweni::SizeFlag::Fixed});
     for(const char *name:{"Prompt Speed", "Generation Speed", "Active Requests", "Total Inferences", "Model Swaps"})
         m_stats.emplace_back(name, addStatRow(performance, name));
 
-    gweni::controls::Base *memory=addCard(topRow, "SYSTEM MEMORY", gweni::DockPosition::Left, 360, 0);
+    gweni::controls::Base *memory=addCard(topRow, "SYSTEM MEMORY", gweni::DockPosition::None, 0, 138);
+    memory->setSizeFlags({gweni::SizeFlag::Expand, gweni::SizeFlag::Fixed});
     for(const char *name:{"Total RAM", "Free RAM", "CPU Cores", "CPU Usage"})
         m_stats.emplace_back(name, addStatRow(memory, name));
     m_cpuBar=memory->newChild<gweni::controls::ProgressBar>();
@@ -136,7 +233,8 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
     m_cpuBar->setAutoLabel(false);
     m_cpuBar->setProgress(0.0f);
 
-    gweni::controls::Base *speed=addCard(topRow, "PROCESSING SPEED OVER TIME", gweni::DockPosition::Center, 0, 0);
+    gweni::controls::Base *speed=addCard(topRow, "PROCESSING SPEED OVER TIME", gweni::DockPosition::None, 0, 210);
+    speed->setSizeFlags({gweni::SizeFlag::Expand, gweni::SizeFlag::Fixed});
     m_chart=speed->newChild<gweni::controls::Chart>();
     m_chart->setDock(gweni::DockPosition::Center);
     m_promptSeries=m_chart->addSeries("Prompt (tokens in/s)", gweni::controls::ChartSeriesType::Line, gweni::controls::ChartAxisSide::Left);
@@ -144,10 +242,13 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
     m_chart->setXAxisType(gweni::controls::ChartXAxisType::Value);
     m_chart->setXRange(0.0, static_cast<double>(ChartPoints-1));
     m_chart->setLegendVisible(false);
-    gweni::controls::Label *legend=speed->newChild<gweni::controls::Label>();
-    legend->setText("Left axis, blue: prompt tokens in/s      Right axis, green: generation tokens out/s");
-    legend->setTextColor(palette::muted);
-    legend->setDock(gweni::DockPosition::Bottom);
+    for(const char *text:{"Right axis, green: generation tokens out/s", "Left axis, blue: prompt tokens in/s"})
+    {
+        gweni::controls::Label *legend=speed->newChild<gweni::controls::Label>();
+        legend->setText(text);
+        legend->setTextColor(palette::muted);
+        legend->setDock(gweni::DockPosition::Bottom);
+    }
 
     gweni::controls::Base *gpus=addCard(content, "GPUS", gweni::DockPosition::Top, 0, 170);
     m_gpuList=gpus->newChild<gweni::controls::Base>();

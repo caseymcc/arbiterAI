@@ -160,9 +160,7 @@ TEST_P(OverviewViewportTest, ResizeKeepsTheExistingSceneAndUpdates)
     shot("overview-"+std::to_string(GetParam())+"-resized");
 }
 
-// Enabled with --gtest_also_run_disabled_tests to record the missing layout
-// against the baseline; enable normally when Overview gains reflow.
-TEST_P(OverviewViewportTest, DISABLED_CardsReflowWithinTheOverviewViewport)
+TEST_P(OverviewViewportTest, CardsReflowWithinTheOverviewViewport)
 {
     start();
     gweni::controls::Base *performance=cardWithHeading(m_headless->canvas(), "PERFORMANCE");
