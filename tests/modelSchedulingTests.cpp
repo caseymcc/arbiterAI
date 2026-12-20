@@ -1,6 +1,7 @@
 #include "configTestSupport.h"
 #include "arbiterAI/inferenceScheduler.h"
 #include "arbiterAI/modelManager.h"
+#include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/computeGate.h"
 #include "arbiterAI/modelScheduling.h"
 #include "arbiterAI/slotEngine.h"
@@ -9,6 +10,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <future>
+#include <thread>
 
 namespace arbiterAI
 {
@@ -87,6 +89,46 @@ struct SchedulingTestAccess {
         engine.workerLoop();
     }
 
+    static void launchWorker(SlotEngine &engine)
+    {
+        engine.m_thread=std::thread(&SlotEngine::workerLoop, &engine);
+    }
+
+    static void launchTokenizer()
+    {
+        InferenceScheduler &scheduler=InferenceScheduler::instance();
+        scheduler.m_tokenizerThread=std::thread(&InferenceScheduler::tokenizerLoop, &scheduler);
+    }
+
+    static void handOffWithoutEngine(const std::shared_ptr<InferenceJob> &job)
+    {
+        InferenceScheduler &scheduler=InferenceScheduler::instance();
+        {
+            std::lock_guard<std::mutex> lock(scheduler.m_tokenizerMutex);
+            scheduler.m_tokenizerQueue.clear();
+        }
+        AcceleratorQueue queue;
+        job->stage=InferenceStage::WaitingAccelerator;
+        scheduler.handOff(queue, job);
+    }
+
+    static bool queueEmpty(SlotEngine &engine)
+    {
+        std::lock_guard<std::mutex> lock(engine.m_mutex);
+        return engine.m_queue.empty();
+    }
+
+    static void install(const std::string &model, const std::shared_ptr<SlotEngine> &engine)
+    {
+        ModelRuntime &runtime=ModelRuntime::instance();
+        std::lock_guard<std::mutex> lock(runtime.m_mutex);
+        LoadedModel &entry=runtime.m_models[model];
+        entry.modelName=model;
+        entry.provider="llama";
+        entry.state=ModelState::Loaded;
+        entry.engine=engine;
+    }
+
     static void finishScheduler(const std::shared_ptr<InferenceJob> &job, ErrorCode result)
     {
         InferenceScheduler &scheduler=InferenceScheduler::instance();
@@ -97,6 +139,20 @@ struct SchedulingTestAccess {
         scheduler.finishJob(job, result);
     }
 };
+
+// Only a deadlock watchdog: assertions never depend on elapsed wall time.
+template<typename Predicate>
+bool rendezvous(Predicate ready)
+{
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    while(!ready())
+    {
+        if(std::chrono::steady_clock::now()>=deadline)
+            return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
 
 struct StopScheduler {
     ~StopScheduler() { InferenceScheduler::instance().shutdown(); }
@@ -344,6 +400,339 @@ TEST(ModelSchedulingTest, WorkerShutdownDrainsEngineDemandAndPreservesEarlierSch
     EXPECT_EQ(replacement->schedulingSnapshot().waitingRequests, 1u);
     early->cancelWaiting();
     EXPECT_EQ(replacement->schedulingSnapshot().waitingRequests, 0u);
+}
+
+TEST(ModelSchedulingLifecycleTest, BothSchedulerResponsePathsShareEngineOwnershipAndCancellation)
+{
+    ModelManager::reset();
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson({
+        {"model", "handoff-paths"}, {"provider", "llama"}, {"ranking", 1},
+        {"context_window", 4096}, {"max_tokens", 16},
+        {"variants", nlohmann::json::array({{{"quantization", "Q4_K_M"}, {"file_size_mb", 1}}})}
+    }, error))<<error;
+    std::timed_mutex gpu;
+    std::unique_ptr<SlotEngine> engine=SchedulingTestAccess::engine(1, gpu, "handoff-paths");
+    std::unique_ptr<SlotEngine> other=SchedulingTestAccess::engine(2, gpu, "handoff-other");
+    SchedulingTestAccess::acceptWithoutWorkers();
+    StopScheduler cleanup;
+    std::vector<int32_t> prompt{1};
+    for(bool streaming:{false, true})
+    {
+        CompletionRequest request;
+        request.model="handoff-paths";
+        request.max_tokens=1;
+        std::shared_ptr<InferenceJob> job=InferenceScheduler::instance().submit(request, streaming);
+        std::shared_ptr<SlotJob> generation=std::make_shared<SlotJob>();
+        generation->promptTokens=&prompt;
+        generation->jobId=job->id;
+        generation->scheduling=job->scheduling;
+        std::shared_ptr<SlotJob> library=std::make_shared<SlotJob>();
+        library->promptTokens=&prompt;
+        ASSERT_EQ(engine->submit(library), ErrorCode::Success);
+        ASSERT_EQ(engine->submit(generation), ErrorCode::Success);
+        EXPECT_EQ(engine->schedulingSnapshot().waitingRequests, 2u);
+        EXPECT_EQ(SchedulingTestAccess::dequeue(*engine), library);
+        SchedulingTestAccess::occupy(*engine, library);
+        EXPECT_EQ(engine->schedulingSnapshot().busySlots, 1u);
+        EXPECT_EQ(engine->schedulingSnapshot().waitingRequests, 1u);
+        SchedulingTestAccess::release(*engine, ErrorCode::Success);
+        EXPECT_EQ(SchedulingTestAccess::dequeue(*engine), generation);
+        SchedulingTestAccess::occupy(*engine, generation);
+        InferenceScheduler::instance().cancel(job->id);
+        // Cancellation of running work cannot advertise a free slot early.
+        EXPECT_EQ(engine->schedulingSnapshot().busySlots, 1u);
+        EXPECT_EQ(engine->schedulingSnapshot().waitingRequests, 0u);
+        SchedulingTestAccess::release(*engine, ErrorCode::Cancelled);
+        SchedulingTestAccess::finishScheduler(job, ErrorCode::Cancelled);
+        EXPECT_TRUE(job->complete.load());
+        EXPECT_EQ(job->result, ErrorCode::Cancelled);
+        if(streaming)
+        {
+            EXPECT_TRUE(job->channel->isDone());
+            EXPECT_EQ(job->channel->getResult(), ErrorCode::Cancelled);
+        }
+        EXPECT_EQ(engine->schedulingSnapshot().busySlots, 0u);
+        EXPECT_EQ(engine->schedulingSnapshot().waitingRequests, 0u);
+
+        job=InferenceScheduler::instance().submit(request, streaming);
+        generation=std::make_shared<SlotJob>();
+        generation->promptTokens=&prompt;
+        generation->scheduling=job->scheduling;
+        InferenceScheduler::instance().cancel(job->id);
+        EXPECT_EQ(engine->submit(generation), ErrorCode::Cancelled);
+        EXPECT_EQ(engine->schedulingSnapshot().waitingRequests, 0u);
+        SchedulingTestAccess::finishScheduler(job, ErrorCode::Cancelled);
+        EXPECT_EQ(other->schedulingSnapshot().waitingRequests, 0u);
+        EXPECT_EQ(other->schedulingSnapshot().busySlots, 0u);
+    }
+    ModelManager::reset();
+}
+
+TEST(ModelSchedulingLifecycleTest, RealWorkerKeepsPausedTransitDemandUntilCancelled)
+{
+    std::timed_mutex gpu;
+    std::unique_ptr<SlotEngine> engine=SchedulingTestAccess::engine(1, gpu, "paused-worker");
+    std::vector<int32_t> prompt{1};
+    std::shared_ptr<SlotJob> job=std::make_shared<SlotJob>();
+    job->promptTokens=&prompt;
+    std::atomic<bool> cancelled{false};
+    job->shouldAbort=[&]() { return cancelled.load(); };
+    std::promise<ErrorCode> ended;
+    job->onFinish=[&](ErrorCode code)
+    {
+        EXPECT_EQ(engine->schedulingSnapshot().waitingRequests, 0u);
+        EXPECT_EQ(engine->schedulingSnapshot().busySlots, 0u);
+        ended.set_value(code);
+    };
+    ComputeGate::instance().close("worker admission rendezvous");
+    EXPECT_EQ(engine->submit(job), ErrorCode::Success);
+    SchedulingTestAccess::launchWorker(*engine);
+    EXPECT_TRUE(rendezvous([&]() { return SchedulingTestAccess::queueEmpty(*engine); }));
+    // The real worker has removed the job into its local starting vector.
+    SchedulingSnapshot paused=engine->schedulingSnapshot();
+    EXPECT_EQ(paused.waitingRequests, 1u);
+    EXPECT_EQ(paused.busySlots, 0u);
+    EXPECT_FALSE(paused.estimatedWaitMs.has_value());
+    cancelled=true;
+    ComputeGate::instance().open();
+    std::future<ErrorCode> result=ended.get_future();
+    EXPECT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    engine->stop();
+    EXPECT_EQ(result.get(), ErrorCode::Cancelled);
+    EXPECT_EQ(engine->schedulingSnapshot().waitingRequests, 0u);
+}
+
+TEST(ModelSchedulingLifecycleTest, TokenizerLoadFailureAndUnavailableHandoffReleaseAcceptedDemand)
+{
+    ModelRuntime::reset();
+    ModelManager::reset();
+    const nlohmann::json config={
+        {"model", "scheduler-failures"}, {"provider", "llama"}, {"ranking", 1},
+        {"context_window", 4096}, {"max_tokens", 16},
+        {"variants", nlohmann::json::array({{{"quantization", "Q4_K_M"}, {"file_size_mb", 1}}})}
+    };
+    std::shared_ptr<EngineDemand> observed=std::make_shared<EngineDemand>(modelDemand("scheduler-failures"), 1);
+    InferenceScheduler &scheduler=InferenceScheduler::instance();
+    StopScheduler cleanup;
+    for(bool streaming:{false, true})
+    {
+        std::string error;
+        ASSERT_TRUE(ModelManager::instance().addModelFromJson(config, error))<<error;
+        SchedulingTestAccess::acceptWithoutWorkers();
+        CompletionRequest request;
+        request.model="scheduler-failures";
+        request.max_tokens=1;
+        std::shared_ptr<InferenceJob> job=scheduler.submit(request, streaming);
+        EXPECT_EQ(observed->snapshot().waitingRequests, 1u);
+        // Disappear before the real tokenizer's load, without model/backend work.
+        ASSERT_TRUE(ModelManager::instance().removeModel(request.model));
+        SchedulingTestAccess::launchTokenizer();
+        {
+            std::unique_lock<std::mutex> lock(job->completionMutex);
+            EXPECT_TRUE(job->completionCv.wait_for(lock, std::chrono::seconds(5),
+                [&]() { return job->complete.load(); }));
+        }
+        scheduler.shutdown();
+        EXPECT_EQ(job->result, ErrorCode::ModelNotFound);
+        EXPECT_EQ(observed->snapshot().waitingRequests, 0u);
+        EXPECT_EQ(observed->snapshot().busySlots, 0u);
+        if(streaming)
+        {
+            EXPECT_TRUE(job->channel->isDone());
+            EXPECT_EQ(job->channel->getResult(), ErrorCode::ModelNotFound);
+        }
+
+        ASSERT_TRUE(ModelManager::instance().addModelFromJson(config, error))<<error;
+        SchedulingTestAccess::acceptWithoutWorkers();
+        job=scheduler.submit(request, streaming);
+        EXPECT_EQ(observed->snapshot().waitingRequests, 1u);
+        SchedulingTestAccess::handOffWithoutEngine(job);
+        EXPECT_TRUE(job->complete.load());
+        EXPECT_EQ(job->result, ErrorCode::ModelNotLoaded);
+        EXPECT_EQ(observed->snapshot().waitingRequests, 0u);
+        scheduler.shutdown();
+        ModelManager::reset();
+    }
+    ModelRuntime::reset();
+}
+
+TEST(ModelSchedulingLifecycleTest, RealWorkerAccountsComputeTransitAndPreparationFailures)
+{
+    std::timed_mutex gpu;
+    std::unique_ptr<SlotEngine> engine=SchedulingTestAccess::engine(4, gpu, "blocked-worker");
+    std::vector<int32_t> prompt{1};
+    std::atomic<int> ended{0};
+    for(int i=0; i<2; ++i)
+    {
+        std::shared_ptr<SlotJob> job=std::make_shared<SlotJob>();
+        job->promptTokens=&prompt; // zero test context forces real start() rejection
+        job->onFinish=[&](ErrorCode code)
+        {
+            EXPECT_EQ(code, ErrorCode::GenerationError);
+            EXPECT_EQ(engine->schedulingSnapshot().busySlots, 0u);
+            ++ended;
+        };
+        ASSERT_EQ(engine->submit(job), ErrorCode::Success);
+    }
+    gpu.lock();
+    SchedulingTestAccess::launchWorker(*engine);
+    EXPECT_TRUE(rendezvous([&]() { return SchedulingTestAccess::queueEmpty(*engine); }));
+    // Spare slots would otherwise permit zero without history. Rendezvous on
+    // the real worker observing the held compute mutex, not elapsed time.
+    EXPECT_TRUE(rendezvous([&]() { return !engine->schedulingSnapshot().estimatedWaitMs.has_value(); }));
+    SchedulingSnapshot blocked=engine->schedulingSnapshot();
+    EXPECT_EQ(blocked.capacity, 4u);
+    EXPECT_EQ(blocked.busySlots, 0u);
+    EXPECT_EQ(blocked.waitingRequests, 2u);
+    EXPECT_FALSE(blocked.estimatedWaitMs.has_value());
+    gpu.unlock();
+    EXPECT_TRUE(rendezvous([&]() { return ended.load()==2; }));
+    engine->stop();
+    EXPECT_EQ(engine->schedulingSnapshot().busySlots, 0u);
+    EXPECT_EQ(engine->schedulingSnapshot().waitingRequests, 0u);
+}
+
+TEST(ModelSchedulingLifecycleTest, DirectRunTimeoutAndCompletionReleaseDemandAndDetachCallbacks)
+{
+    std::timed_mutex gpu;
+    std::unique_ptr<SlotEngine> engine=SchedulingTestAccess::engine(1, gpu, "run-lifecycle");
+    std::vector<int32_t> prompt{1};
+    SlotJob job;
+    job.promptTokens=&prompt;
+    std::future<ErrorCode> result=std::async(std::launch::async, [&]()
+    {
+        return engine->run(job, nullptr, std::chrono::milliseconds(1));
+    });
+    EXPECT_EQ(result.get(), ErrorCode::ServerOverloaded);
+    EXPECT_EQ(engine->schedulingSnapshot().waitingRequests, 0u);
+    EXPECT_EQ(engine->schedulingSnapshot().busySlots, 0u);
+    EXPECT_FALSE(job.onStart);
+    EXPECT_FALSE(job.onFinish);
+
+    result=std::async(std::launch::async, [&]() { return engine->run(job); });
+    const bool queued=rendezvous([&]() { return !SchedulingTestAccess::queueEmpty(*engine); });
+    EXPECT_TRUE(queued);
+    if(queued)
+    {
+        EXPECT_EQ(engine->schedulingSnapshot().waitingRequests, 1u);
+        std::shared_ptr<SlotJob> submitted=SchedulingTestAccess::dequeue(*engine);
+        SchedulingTestAccess::endQueued(submitted, ErrorCode::Cancelled);
+    }
+    EXPECT_EQ(result.get(), ErrorCode::Cancelled);
+    EXPECT_EQ(engine->schedulingSnapshot().waitingRequests, 0u);
+    EXPECT_FALSE(job.onStart);
+    EXPECT_FALSE(job.onFinish);
+}
+
+TEST(ModelSchedulingLifecycleTest, ConcurrentHandoffAndAcquisitionSnapshotsConserveAcceptedDemand)
+{
+    constexpr uint64_t count=32;
+    std::shared_ptr<EngineDemand> engine=std::make_shared<EngineDemand>(modelDemand("concurrent"), count);
+    std::vector<std::shared_ptr<SchedulingRequest>> requests;
+    for(uint64_t i=0; i<count; ++i)
+        requests.push_back(SchedulingRequest::accept("concurrent"));
+    std::promise<void> proceed;
+    std::shared_future<void> ready=proceed.get_future().share();
+    std::atomic<bool> acquired{false};
+    std::thread worker([&]()
+    {
+        ready.wait();
+        for(const std::shared_ptr<SchedulingRequest> &request:requests)
+        {
+            EXPECT_TRUE(request->handOff(engine));
+            EXPECT_TRUE(request->acquire());
+        }
+        acquired=true;
+    });
+    EXPECT_EQ(engine->snapshot().waitingRequests, count);
+    // Observe throughout both transitions; the final state is checked as well.
+    size_t observations=0;
+    proceed.set_value();
+    do
+    {
+        SchedulingSnapshot snapshot=engine->snapshot();
+        EXPECT_EQ(snapshot.capacity, count);
+        EXPECT_LE(snapshot.busySlots, count);
+        EXPECT_EQ(snapshot.busySlots+snapshot.waitingRequests, count);
+        ++observations;
+    } while(!acquired.load());
+    worker.join();
+    EXPECT_GT(observations, 0u);
+    EXPECT_EQ(engine->snapshot().busySlots, count);
+    EXPECT_EQ(engine->snapshot().waitingRequests, 0u);
+    requests.clear();
+    EXPECT_EQ(engine->snapshot().busySlots, 0u);
+}
+
+TEST(ModelSchedulingLifecycleTest, RuntimeSnapshotsCopyLiveGenerationAndUnloadOmitsScheduling)
+{
+    ModelRuntime::reset();
+    std::timed_mutex gpu;
+    int64_t timeMs=0;
+    auto now=[&]() { return EngineDemand::Clock::time_point(std::chrono::milliseconds(timeMs)); };
+    std::shared_ptr<SlotEngine> engine=SchedulingTestAccess::engine(1, gpu, "runtime-scheduling", now);
+    SchedulingTestAccess::install("runtime-scheduling", engine);
+    std::vector<int32_t> prompt{1};
+    std::shared_ptr<SlotJob> active;
+    for(int i=0; i<4; ++i)
+    {
+        active=std::make_shared<SlotJob>();
+        active->promptTokens=&prompt;
+        ASSERT_EQ(engine->submit(active), ErrorCode::Success);
+        SchedulingTestAccess::dequeue(*engine);
+        SchedulingTestAccess::occupy(*engine, active);
+        if(i<3)
+        {
+            timeMs+=100;
+            SchedulingTestAccess::release(*engine, ErrorCode::Success);
+        }
+    }
+    std::shared_ptr<SchedulingRequest> early=SchedulingRequest::accept("runtime-scheduling");
+    std::optional<LoadedModel> single=ModelRuntime::instance().getModelState("runtime-scheduling");
+    std::vector<LoadedModel> all=ModelRuntime::instance().getModelStates();
+    ASSERT_TRUE(single.has_value());
+    ASSERT_TRUE(single->scheduling.has_value());
+    ASSERT_EQ(all.size(), 1u);
+    ASSERT_TRUE(all[0].scheduling.has_value());
+    EXPECT_FALSE(single->engine);
+    EXPECT_FALSE(all[0].engine);
+    EXPECT_EQ(single->scheduling->capacity, 1u);
+    EXPECT_EQ(single->scheduling->busySlots, 1u);
+    EXPECT_EQ(single->scheduling->waitingRequests, 1u);
+    EXPECT_EQ(single->scheduling->estimatedWaitMs, 100u);
+    EXPECT_EQ(all[0].scheduling->capacity, 1u);
+    EXPECT_EQ(all[0].scheduling->busySlots, 1u);
+    EXPECT_EQ(all[0].scheduling->waitingRequests, 1u);
+    EXPECT_EQ(all[0].scheduling->estimatedWaitMs, 100u);
+    SchedulingTestAccess::stopWorker(*engine);
+    EXPECT_EQ(ModelRuntime::instance().unloadModel("runtime-scheduling"), ErrorCode::Success);
+    EXPECT_FALSE(ModelRuntime::instance().getModelState("runtime-scheduling")->scheduling.has_value());
+    EXPECT_FALSE(ModelRuntime::instance().getModelStates()[0].scheduling.has_value());
+    EXPECT_EQ(single->scheduling->busySlots, 1u); // earlier observations remain plain values
+
+    std::shared_ptr<SlotEngine> replacement=SchedulingTestAccess::engine(2, gpu, "runtime-scheduling", now);
+    SchedulingTestAccess::install("runtime-scheduling", replacement);
+    std::optional<LoadedModel> reloaded=ModelRuntime::instance().getModelState("runtime-scheduling");
+    ASSERT_TRUE(reloaded->scheduling.has_value());
+    EXPECT_EQ(reloaded->scheduling->capacity, 2u);
+    EXPECT_EQ(reloaded->scheduling->busySlots, 0u);
+    EXPECT_EQ(reloaded->scheduling->waitingRequests, 1u);
+    EXPECT_EQ(reloaded->scheduling->estimatedWaitMs, 0u);
+    for(int i=0; i<2; ++i)
+    {
+        active=std::make_shared<SlotJob>();
+        active->promptTokens=&prompt;
+        ASSERT_EQ(replacement->submit(active), ErrorCode::Success);
+        SchedulingTestAccess::dequeue(*replacement);
+        SchedulingTestAccess::occupy(*replacement, active, i);
+    }
+    EXPECT_FALSE(ModelRuntime::instance().getModelState("runtime-scheduling")->scheduling->estimatedWaitMs.has_value());
+    SchedulingTestAccess::stopWorker(*replacement);
+    EXPECT_EQ(replacement->schedulingSnapshot().waitingRequests, 1u);
+    early->cancelWaiting();
+    EXPECT_EQ(replacement->schedulingSnapshot().waitingRequests, 0u);
+    ModelRuntime::reset();
 }
 
 // A monotonic clock controlled by the test; no sleeping or backend timing.
