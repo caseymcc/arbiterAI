@@ -2556,6 +2556,178 @@ TEST_F(LlamaReasoningBudgetTest, ZeroTurnsThinkingOffOnTheSchedulerPath)
     EXPECT_LT(job->completionTokens.load(), 40);
 }
 
+TEST_F(LlamaReasoningBudgetTest, RequestOverridesStayLocalAcrossDirectAndScheduledPaths)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    for(const std::optional<int> configured:{std::optional<int>(0), std::optional<int>(32), std::optional<int>()})
+    {
+        ASSERT_EQ(load(THINK_MODEL_NAME, configured), ErrorCode::Success);
+        const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME);
+        for(const std::optional<bool> enabled:{std::optional<bool>(), std::optional<bool>(false),
+            std::optional<bool>(true), std::optional<bool>()})
+        {
+            SCOPED_TRACE("budget="+std::to_string(configured.value_or(-1))+
+                ", override="+(enabled.has_value()?(*enabled?"true":"false"):"omitted"));
+            CompletionRequest question=request(THINK_MODEL_NAME);
+            question.max_tokens=2048;
+            question.enable_thinking=enabled;
+            question.cache_prompt=true;
+            const bool off=enabled.has_value()?!*enabled:configured==0;
+            // Issue #1121 tracks late tags after a short positive cap.
+            const bool expectNoTags=off||configured!=32;
+            CompletionResponse direct;
+            ASSERT_EQ(ArbiterAI::instance().completion(question, direct), ErrorCode::Success);
+            EXPECT_EQ(direct.reasoningContent.empty(), off)<<direct.reasoningContent;
+            EXPECT_NE(direct.text.find("391"), std::string::npos)<<direct.text;
+            if(expectNoTags)
+                EXPECT_EQ(direct.text.find("think>"), std::string::npos)<<direct.text;
+            if(off)
+                EXPECT_LT(direct.usage.completion_tokens, 40);
+            else if(configured==32)
+                EXPECT_NEAR(tokenCount(THINK_MODEL_NAME, direct.reasoningContent), 32, 4);
+            else
+                EXPECT_GT(direct.usage.completion_tokens, 40);
+
+            std::string streamed;
+            ASSERT_EQ(ArbiterAI::instance().streamingCompletion(question,
+                [&streamed](const std::string &chunk) { streamed+=chunk; }), ErrorCode::Success);
+            EXPECT_NE(streamed.find("391"), std::string::npos)<<streamed;
+            if(expectNoTags)
+                EXPECT_EQ(streamed.find("think>"), std::string::npos)<<streamed;
+            streamed.clear();
+            ASSERT_EQ(ArbiterAI::instance().streamingCompletion(question,
+                [&streamed](const std::string &chunk) { streamed+=chunk; }, []() {}), ErrorCode::Success);
+            EXPECT_NE(streamed.find("391"), std::string::npos)<<streamed;
+            if(expectNoTags)
+                EXPECT_EQ(streamed.find("think>"), std::string::npos)<<streamed;
+
+            InferenceScheduler &scheduler=InferenceScheduler::instance();
+            if(!scheduler.isRunning())
+                scheduler.initialize({});
+            std::shared_ptr<InferenceJob> normal=scheduler.submit(question, false);
+            CompletionRequest opposite=question;
+            opposite.enable_thinking=off;
+            // Queue both requests before either finishes to expose shared-state changes.
+            std::shared_ptr<InferenceJob> interleaved=scheduler.submit(opposite, true);
+            for(const std::shared_ptr<InferenceJob> &job:{normal, interleaved})
+            {
+                std::unique_lock<std::mutex> lock(job->completionMutex);
+                ASSERT_TRUE(job->completionCv.wait_for(lock, std::chrono::minutes(5),
+                    [&job]() { return job->complete.load(); }));
+                ASSERT_EQ(job->result, ErrorCode::Success)<<job->errorDetail;
+            }
+            EXPECT_NE(normal->reply.content.find("391"), std::string::npos)<<normal->reply.content;
+            if(expectNoTags)
+                EXPECT_EQ(normal->reply.content.find("think>"), std::string::npos)<<normal->reply.content;
+            EXPECT_EQ(normal->reply.reasoningContent.empty(), off);
+            if(off)
+                EXPECT_LT(normal->completionTokens.load(), 40);
+            else if(configured==32)
+                EXPECT_NEAR(tokenCount(THINK_MODEL_NAME, normal->reply.reasoningContent), 32, 4);
+            EXPECT_EQ(normal->reasoningBudget, completionReasoningBudget(question, configured));
+            EXPECT_EQ(interleaved->reasoningBudget, completionReasoningBudget(opposite, configured));
+            ASSERT_NE(normal->chatSession, nullptr);
+            ASSERT_NE(interleaved->chatSession, nullptr);
+            EXPECT_EQ(normal->chatSession->generationPrompt().find("</think>")!=std::string::npos, off);
+            EXPECT_EQ(interleaved->chatSession->generationPrompt().find("</think>")!=std::string::npos, !off);
+            EXPECT_NE(normal->tokens, interleaved->tokens);
+            EXPECT_EQ(interleaved->reply.reasoningContent.empty(), !off);
+            std::string content, reasoning;
+            ChatDelta delta;
+            while(interleaved->channel->pop(delta, std::chrono::milliseconds(10)))
+            {
+                content+=delta.content;
+                reasoning+=delta.reasoningContent;
+                delta=ChatDelta();
+            }
+            EXPECT_EQ(content, interleaved->reply.content);
+            EXPECT_EQ(reasoning, interleaved->reply.reasoningContent);
+            EXPECT_NE(content.find("391"), std::string::npos)<<content;
+            if(!off||configured!=32)
+                EXPECT_EQ(content.find("think>"), std::string::npos)<<content;
+            EXPECT_EQ(ModelRuntime::instance().getActiveOptions(THINK_MODEL_NAME).reasoningBudget, configured);
+            EXPECT_EQ(ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME), engine);
+        }
+    }
+}
+
+TEST_F(LlamaReasoningBudgetTest, ExplicitOverridesRejectKnownNonReasoningTemplate)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    for(bool enabled:{false, true})
+    {
+        CompletionRequest question=request(NOTHINK_MODEL_NAME);
+        question.enable_thinking=enabled;
+        CompletionResponse response;
+        EXPECT_EQ(ArbiterAI::instance().completion(question, response), ErrorCode::InvalidRequest);
+        EXPECT_EQ(schedule(question)->result, ErrorCode::InvalidRequest);
+    }
+}
+
+TEST_F(LlamaReasoningBudgetTest, ResponseCacheSeparatesOverridesAndChecksLoadedTemplate)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(THINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    const std::filesystem::path directory=test::configTestRoot()/"thinking-responses";
+    ArbiterAI ai(true, directory, std::chrono::hours(1));
+    ai.initialized=true;
+    CacheManager cache(directory, std::chrono::hours(1));
+    ChatConfig config;
+    config.model=THINK_MODEL_NAME;
+    config.enableCache=true;
+    const ModelInfo model=ModelManager::instance().getModelInfo(THINK_MODEL_NAME).value();
+    ChatClient client(config, std::make_shared<Llama>(), model);
+    const std::filesystem::path clientDirectory=std::filesystem::temp_directory_path()
+        /"arbiterai_cache"/client.getSessionId();
+    CacheManager clientCache(clientDirectory, config.cacheTTL);
+    for(const std::optional<bool> enabled:{std::optional<bool>(), std::optional<bool>(true), std::optional<bool>(false)})
+    {
+        CompletionRequest question=request(THINK_MODEL_NAME);
+        question.enable_thinking=enabled;
+        CompletionResponse cached{};
+        cached.text=enabled.has_value()?(*enabled?"on":"off"):"default";
+        cache.put(question, cached);
+        clientCache.put(question, cached);
+    }
+    for(int pass=0; pass<2; ++pass)
+    {
+        SCOPED_TRACE(pass);
+        for(const std::optional<bool> enabled:{std::optional<bool>(false), std::optional<bool>(true), std::optional<bool>()})
+        {
+            SCOPED_TRACE(enabled.has_value()?(*enabled?"true":"false"):"omitted");
+            CompletionRequest question=request(THINK_MODEL_NAME);
+            question.enable_thinking=enabled;
+            const std::string expected=enabled.has_value()?(*enabled?"on":"off"):"default";
+            const bool unsupported=pass==1&&enabled.has_value();
+            CompletionResponse response;
+            EXPECT_EQ(ai.completion(question, response),
+                unsupported?ErrorCode::InvalidRequest:ErrorCode::Success);
+            EXPECT_EQ(response.text, unsupported?"":expected);
+            const std::vector<CompletionResponse> batch=ai.batchCompletion({question});
+            ASSERT_EQ(batch.size(), 1u);
+            EXPECT_EQ(batch.front().text, unsupported?"":expected);
+            response={};
+            EXPECT_EQ(client.completion(question, response),
+                unsupported?ErrorCode::InvalidRequest:ErrorCode::Success);
+            EXPECT_EQ(response.text, unsupported?"":expected);
+        }
+        if(pass==0)
+        {
+            RuntimeOptions unknown;
+            unknown.chatTemplate="{% for message in messages %}{{ message.content }}{% endfor %}"
+                "{% if add_generation_prompt %}assistant: {% endif %}";
+            ASSERT_EQ(ArbiterAI::instance().loadModel(THINK_MODEL_NAME, "test", 4096, &unknown),
+                ErrorCode::Success);
+        }
+    }
+    clientCache.clear();
+    std::filesystem::remove_all(clientDirectory);
+}
+
 TEST_F(LlamaReasoningBudgetTest, UnsupportedFormatsRejectBeforeLoadAndMultimodalPreparation)
 {
     for(const std::string &mode:{"harmony", "think_tags"})
@@ -2719,6 +2891,28 @@ TEST_F(LlamaOpenBlockBudgetTest, ZeroClosesTheBlockThePromptOpened)
     EXPECT_EQ(off.text.find("think>"), std::string::npos)<<off.text;
     EXPECT_NE(off.text.find("391"), std::string::npos)<<off.text;
     EXPECT_LT(off.usage.completion_tokens, 40);
+}
+
+TEST_F(LlamaOpenBlockBudgetTest, RequestFalseClosesTheExistingPrefixWithoutChangingDefault)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadOpenBlock(std::nullopt), ErrorCode::Success);
+    CompletionRequest question=request(THINK_MODEL_NAME);
+    question.enable_thinking=false;
+    CompletionResponse off;
+    ASSERT_EQ(ArbiterAI::instance().completion(question, off), ErrorCode::Success);
+    EXPECT_EQ(off.reasoningContent.find_first_not_of(" \n"), std::string::npos)<<off.reasoningContent;
+    EXPECT_EQ(off.text.find("think>"), std::string::npos)<<off.text;
+    EXPECT_NE(off.text.find("391"), std::string::npos)<<off.text;
+    EXPECT_LT(off.usage.completion_tokens, 40);
+    std::shared_ptr<InferenceJob> job=schedule(question);
+    ASSERT_EQ(job->result, ErrorCode::Success)<<job->errorDetail;
+    ASSERT_NE(job->chatSession, nullptr);
+    EXPECT_EQ(job->chatSession->generationPrompt(), "<|im_start|>assistant\n<think>\n");
+    EXPECT_EQ(job->reply.content, off.text);
+    EXPECT_LT(job->completionTokens.load(), 40);
+    EXPECT_FALSE(ModelRuntime::instance().getActiveOptions(THINK_MODEL_NAME).reasoningBudget.has_value());
 }
 
 TEST_F(LlamaOpenBlockBudgetTest, TheCapCountsFromTheFirstGeneratedToken)

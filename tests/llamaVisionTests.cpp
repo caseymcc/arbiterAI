@@ -929,6 +929,52 @@ TEST_F(LlamaVisionColourTest, Qwen35NamesTheColourOfAnImage)
     EXPECT_EQ(log.find(" of 1 images)"), std::string::npos)<<log;
 }
 
+TEST_F(LlamaVisionColourTest, RequestThinkingBudgetIsSharedByMultimodalRenderingAndSampling)
+{
+    m_file=modelFileFromEnv("QWEN35_VL_PATH");
+    if(m_file.empty())
+        GTEST_SKIP()<<"QWEN35_VL_PATH not set or file missing";
+    ASSERT_TRUE(registerVisionModel(m_file, "mmproj-Qwen3.5-0.8B-Q8_0.gguf", Model));
+    RuntimeOptions options;
+    options.reasoningBudget=32;
+    ASSERT_EQ(ModelRuntime::instance().loadModel(Model, "test", 4096, options), ErrorCode::Success);
+    const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(Model);
+    for(const std::optional<bool> enabled:{std::optional<bool>(false), std::optional<bool>(true), std::optional<bool>()})
+    {
+        SCOPED_TRACE(enabled.has_value()?(*enabled?"true":"false"):"omitted");
+        CompletionRequest question=request(solidPng(64, 230, 20, 20),
+            "What colour is this image? Answer with one word.");
+        question.enable_thinking=enabled;
+        question.max_tokens=128;
+        CompletionResponse direct;
+        ASSERT_EQ(ArbiterAI::instance().completion(question, direct), ErrorCode::Success);
+        EXPECT_FALSE(direct.text.empty());
+        EXPECT_EQ(direct.text.find("think>"), std::string::npos)<<direct.text;
+        if(enabled==false)
+        {
+            EXPECT_TRUE(direct.reasoningContent.empty())<<direct.reasoningContent;
+            EXPECT_LT(direct.usage.completion_tokens, 40);
+        }
+        std::string streamed;
+        ASSERT_EQ(ArbiterAI::instance().streamingCompletion(question,
+            [&streamed](const std::string &chunk) { streamed+=chunk; }), ErrorCode::Success);
+        EXPECT_EQ(streamed, direct.text);
+        streamed.clear();
+        ASSERT_EQ(ArbiterAI::instance().streamingCompletion(question,
+            [&streamed](const std::string &chunk) { streamed+=chunk; }, []() {}), ErrorCode::Success);
+        EXPECT_EQ(streamed, direct.text);
+        const std::shared_ptr<InferenceJob> job=schedule(question);
+        ASSERT_EQ(job->result, ErrorCode::Success)<<job->errorDetail;
+        EXPECT_TRUE(job->multimodal.valid());
+        EXPECT_EQ(job->reasoningBudget, enabled==false?std::optional<int>(0):std::optional<int>(32));
+        EXPECT_EQ(job->reply.content, direct.text);
+        EXPECT_EQ(job->reply.reasoningContent, direct.reasoningContent);
+        EXPECT_EQ(scheduleStreaming(question), direct.text);
+        EXPECT_EQ(ModelRuntime::instance().getActiveOptions(Model).reasoningBudget, 32);
+        EXPECT_EQ(ModelRuntime::instance().getSlotEngine(Model), engine);
+    }
+}
+
 // M-RoPE: an image takes fewer positions than cells, so its slot fills its
 // cells before its positions; it ends alone, and its neighbour goes on
 TEST_F(LlamaVisionTest, AnImageSlotThatFillsItsCellsEndsAlone)

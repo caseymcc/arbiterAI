@@ -139,6 +139,11 @@ public:
     /// generation failed rather than just the error code. Empty on success.
     std::string lastErrorDetail() const;
 
+    /// Validate an explicit thinking override against the loaded template.
+    /// May load an unloaded model normally; never changes runtime options.
+    /// Cache hits and direct HTTP streaming use this before acknowledging work.
+    ErrorCode validateThinkingRequest(const CompletionRequest &request, const ModelInfo &modelInfo);
+
     /// Why the last successful generation on this instance ended: "length"
     /// when it reached max_tokens, "stop" otherwise (an end-of-generation
     /// token or a stop sequence).

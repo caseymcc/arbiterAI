@@ -6,6 +6,9 @@
 #include "arbiterAI/chatClient.h"
 #include "arbiterAI/providers/baseProvider.h"
 #include "arbiterAI/cacheManager.h"
+#ifdef ARBITERAI_ENABLE_LLAMA
+#include "arbiterAI/providers/llama.h"
+#endif
 
 #include <random>
 #include <sstream>
@@ -100,6 +103,15 @@ ErrorCode ChatClient::completion(const CompletionRequest& request, CompletionRes
         auto cached = m_cache->get(fullRequest);
         if (cached.has_value())
         {
+#ifdef ARBITERAI_ENABLE_LLAMA
+            if(fullRequest.enable_thinking.has_value())
+            {
+                Llama validation;
+                const ErrorCode valid=validation.validateThinkingRequest(fullRequest, m_modelInfo);
+                if(valid!=ErrorCode::Success)
+                    return valid;
+            }
+#endif
             response = cached.value();
             response.fromCache = true;
             m_stats.cachedResponses++;

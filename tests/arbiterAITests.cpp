@@ -58,21 +58,25 @@ TEST_F(ArbiterAITest, ThinkingRejectsUnsupportedDispatchBeforeCache)
     test::CompletionTestProvider *provider=owned.get();
     ai.providers["openai"]=std::move(owned);
     CacheManager cache(cacheDir, std::chrono::hours(1));
-    for(bool enabled:{false, true})
+    for(const std::string &name:{model.model, std::string("owned-unregistered-thinking")})
     {
-        CompletionRequest request;
-        request.model=model.model;
-        request.messages={{"user", "answer"}};
-        request.enable_thinking=enabled;
-        CompletionResponse stale{};
-        stale.model="stale";
-        cache.put(request, stale);
-        CompletionResponse response;
-        EXPECT_EQ(ai.completion(request, response), ErrorCode::InvalidRequest);
-        EXPECT_NE(response.model, stale.model);
-        EXPECT_EQ(ai.streamingCompletion(request, [](const std::string &) {}), ErrorCode::InvalidRequest);
-        EXPECT_EQ(ai.streamingCompletion(request, [](const std::string &) {}, []() {}), ErrorCode::InvalidRequest);
-        EXPECT_TRUE(ai.batchCompletion({request}).front().model.empty());
+        for(bool enabled:{false, true})
+        {
+            SCOPED_TRACE(name);
+            CompletionRequest request;
+            request.model=name;
+            request.messages={{"user", "answer"}};
+            request.enable_thinking=enabled;
+            CompletionResponse stale{};
+            stale.model="stale";
+            cache.put(request, stale);
+            CompletionResponse response;
+            EXPECT_EQ(ai.completion(request, response), ErrorCode::InvalidRequest);
+            EXPECT_NE(response.model, stale.model);
+            EXPECT_EQ(ai.streamingCompletion(request, [](const std::string &) {}), ErrorCode::InvalidRequest);
+            EXPECT_EQ(ai.streamingCompletion(request, [](const std::string &) {}, []() {}), ErrorCode::InvalidRequest);
+            EXPECT_TRUE(ai.batchCompletion({request}).front().model.empty());
+        }
     }
     EXPECT_EQ(provider->completionCalls, 0);
     EXPECT_EQ(provider->streamCalls, 0);

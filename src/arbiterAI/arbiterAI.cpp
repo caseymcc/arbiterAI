@@ -269,7 +269,7 @@ ErrorCode ArbiterAI::completion(const CompletionRequest &request, CompletionResp
     }
 
     std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(request.model);
-    if(modelInfo&&!validCompletionThinking(request, modelInfo->provider, modelInfo->apiFormat))
+    if(!validCompletionThinking(request, modelInfo?modelInfo->provider:"", modelInfo?modelInfo->apiFormat:""))
         return ErrorCode::InvalidRequest;
     if(!validCompletionOutputLimit(request, modelInfo?modelInfo->provider:""))
         return ErrorCode::InvalidRequest;
@@ -282,6 +282,15 @@ ErrorCode ArbiterAI::completion(const CompletionRequest &request, CompletionResp
         auto cachedResponse=m_cacheManager->get(request);
         if(cachedResponse)
         {
+#ifdef ARBITERAI_ENABLE_LLAMA
+            if(modelInfo&&request.enable_thinking.has_value())
+            {
+                Llama validation;
+                const ErrorCode valid=validation.validateThinkingRequest(request, *modelInfo);
+                if(valid!=ErrorCode::Success)
+                    return valid;
+            }
+#endif
             response=*cachedResponse;
             return ErrorCode::Success;
         }
@@ -352,7 +361,7 @@ ErrorCode ArbiterAI::streamingCompletion(const CompletionRequest &request,
     }
 
     std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(request.model);
-    if(modelInfo&&!validCompletionThinking(request, modelInfo->provider, modelInfo->apiFormat))
+    if(!validCompletionThinking(request, modelInfo?modelInfo->provider:"", modelInfo?modelInfo->apiFormat:""))
         return ErrorCode::InvalidRequest;
     if(!validCompletionOutputLimit(request, modelInfo?modelInfo->provider:""))
         return ErrorCode::InvalidRequest;
@@ -398,7 +407,7 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
     {
         originalIndices[i]=i;
         std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(requests[i].model);
-        if(modelInfo&&!validCompletionThinking(requests[i], modelInfo->provider, modelInfo->apiFormat))
+        if(!validCompletionThinking(requests[i], modelInfo?modelInfo->provider:"", modelInfo?modelInfo->apiFormat:""))
             continue;
         if(!validCompletionOutputLimit(requests[i], modelInfo?modelInfo->provider:""))
             continue;
@@ -411,6 +420,14 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
             auto cachedResponse=m_cacheManager->get(requests[i]);
             if(cachedResponse)
             {
+#ifdef ARBITERAI_ENABLE_LLAMA
+                if(modelInfo&&requests[i].enable_thinking.has_value())
+                {
+                    Llama validation;
+                    if(validation.validateThinkingRequest(requests[i], *modelInfo)!=ErrorCode::Success)
+                        continue;
+                }
+#endif
                 allResponses[i]=*cachedResponse;
                 continue;
             }

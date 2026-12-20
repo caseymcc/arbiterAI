@@ -876,6 +876,22 @@ bool Llama::validateThinkingMode(const CompletionRequest &request, const ModelIn
     return false;
 }
 
+ErrorCode Llama::validateThinkingRequest(const CompletionRequest &request, const ModelInfo &modelInfo)
+{
+    if(!validateThinkingMode(request, modelInfo))
+        return ErrorCode::InvalidRequest;
+    if(!request.enable_thinking.has_value())
+        return ErrorCode::Success;
+    ModelRuntime &runtime=ModelRuntime::instance();
+    const ErrorCode loaded=runtime.loadModel(request.model);
+    if(loaded!=ErrorCode::Success)
+        return loaded;
+    const std::optional<int> budget=completionReasoningBudget(request,
+        runtime.getActiveOptions(request.model).reasoningBudget);
+    std::string prompt;
+    return renderPrompt(request, modelInfo, budget, prompt, nullptr);
+}
+
 ErrorCode Llama::renderPrompt(const CompletionRequest &originalRequest, const ModelInfo &modelInfo,
     std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session)
 {
