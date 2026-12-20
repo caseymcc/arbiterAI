@@ -19,9 +19,20 @@ Step 2 disposition: **unnecessary; no adaptive engine policy implemented**.
 The existing fixed setting satisfies all nine declared per-generator comparisons,
 so the conditional implementation gate is not met. No scheduling seam, adaptive
 eligibility/debt logic or tests for an unimplemented policy are added. Existing
-fixed scheduling remains unchanged. Step 3's conditional option wiring is left
-for its own step disposition; lifecycle coverage and transition/returning-turn
-diagnostics remain required in later steps.
+fixed scheduling remains unchanged.
+
+Step 3 disposition: **unnecessary; no new load-time option exposed or wired**.
+Step 2 did not introduce an adaptive policy, so adding a boolean, registry entry,
+schema field or dashboard catalog entry would expose unsupported behavior.
+The recommendation uses the existing `prefill_yield` load-time option (default 0,
+range 0..90). Its fresh-load construction forwards the requested value; its
+Ready-to-Loaded recreation forwards the active load options. No option parsing,
+merge/output, validation, schema, catalog or propagation code changes are needed.
+No new option-contract tests are added, so new-test falsification is inapplicable
+to this documentation-only disposition. Verification of the existing fixed
+option through lifecycle paths remains part of step 4, and final registry,
+catalog and schema checks remain part of step 6. Lifecycle coverage and
+transition/returning-turn diagnostics remain required in later steps.
 
 Protection costs a longer cold start. Across all three trials, mean cold TTFT
 increased from 84.09 s at fixed 25 to 129.01 s at fixed 50 (+53.4%). Mean total
@@ -165,7 +176,7 @@ The full Debug binary passed 936 tests with
 round-trip, load-time separation, catalog, dashboard fixture and schema checks
 passed. Fixture-dependent skips are not model-backed performance evidence.
 
-Remaining task work includes the step 3 conditional-option disposition, multi-generator
+Remaining task work includes multi-generator
 speculation OFF/ON lifecycle coverage on embedded and scheduler/HTTP paths,
 returning short-turn and lone-prefill diagnostics, further entry/exit/tail
 analysis, final server guidance and final verification. No adaptive-policy result,
