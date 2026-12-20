@@ -309,6 +309,8 @@ nlohmann::json OpenAI::createRequestBody(const CompletionRequest &request, bool 
         // OpenAI itself rejects unrecognised request arguments.
         body["cache_prompt"]=request.cache_prompt.value();
     }
+    if(request.priority.has_value())
+        body["priority"]=request.priority.value();
 
     // Serialize tools in OpenAI function-calling format
     if(request.tools.has_value() && !request.tools->empty())

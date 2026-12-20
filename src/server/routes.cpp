@@ -1739,6 +1739,13 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
 
     try
     {
+        if(parseCompletionPriority(requestJson, arbiterRequest.priority)!=ErrorCode::Success)
+        {
+            res.status=400;
+            res.set_content(errorJson("priority must be an integer in [-2147483648, 2147483647]",
+                "invalid_request_error", "priority", "invalid_request").dump(), "application/json");
+            return;
+        }
         arbiterRequest.model=requestJson.at("model");
         spdlog::info("Chat completion from {} ({}): model='{}' stream={}",
             req.remote_addr, req.get_header_value("User-Agent"), arbiterRequest.model,

@@ -258,6 +258,77 @@ TEST_F(ClientInstanceTest, ChatSessionRecordsHistoryAndUsage)
     expectRequest(false);
 }
 
+TEST_F(ClientInstanceTest, FacadeForwardsOnlyExplicitPriorityInBothModes)
+{
+    for(bool streaming:{false, true})
+    {
+        for(std::optional<int32_t> priority:{std::optional<int32_t>{}, {0}, {-10}, {10}, {INT32_MIN}, {INT32_MAX}})
+        {
+            SCOPED_TRACE(std::to_string(streaming)+"/"+(priority?std::to_string(*priority):"absent"));
+            CompletionRequest sent=request();
+            sent.priority=priority;
+            CompletionResponse response;
+            std::string text;
+            if(streaming)
+            {
+                ASSERT_EQ(m_client.streamingCompletion(sent, [&](const std::string &chunk) { text+=chunk; }),
+                    ErrorCode::Success);
+                EXPECT_EQ(text, tests::HttpTestServer::completionText);
+            }
+            else
+            {
+                ASSERT_EQ(m_client.completion(sent, response), ErrorCode::Success);
+                EXPECT_EQ(response.text, tests::HttpTestServer::completionText);
+            }
+            nlohmann::json expected={{"model", sent.model}, {"messages", sent.messages},
+                {"max_tokens", 32}, {"stream", streaming}};
+            if(priority)
+                expected["priority"]=*priority;
+            EXPECT_EQ(m_server.requests().back().body, expected);
+        }
+    }
+    EXPECT_EQ(m_server.requests().size(), 12u);
+    EXPECT_EQ(m_wrongProviderCalls, 0);
+}
+
+TEST_F(ClientInstanceTest, ChatForwardsOnlyExplicitPriorityInBothModes)
+{
+    for(bool streaming:{false, true})
+    {
+        for(std::optional<int32_t> priority:{std::optional<int32_t>{}, {0}, {-10}, {10}, {INT32_MIN}, {INT32_MAX}})
+        {
+            SCOPED_TRACE(std::to_string(streaming)+"/"+(priority?std::to_string(*priority):"absent"));
+            ChatConfig config;
+            config.model=tests::HttpTestServer::model;
+            config.maxTokens=32;
+            std::shared_ptr<ChatClient> client=m_client.createChatClient(config);
+            ASSERT_NE(client, nullptr);
+            CompletionRequest sent=request();
+            sent.priority=priority;
+            CompletionResponse response;
+            std::string text;
+            if(streaming)
+            {
+                ASSERT_EQ(client->streamingCompletion(sent, [&](const std::string &chunk, bool) { text+=chunk; }),
+                    ErrorCode::Success);
+                EXPECT_EQ(text, tests::HttpTestServer::completionText);
+            }
+            else
+            {
+                ASSERT_EQ(client->completion(sent, response), ErrorCode::Success);
+                EXPECT_EQ(response.text, tests::HttpTestServer::completionText);
+            }
+            nlohmann::json expected={{"model", sent.model}, {"messages", sent.messages},
+                {"max_tokens", 32}, {"stream", streaming}};
+            if(priority)
+                expected["priority"]=*priority;
+            EXPECT_EQ(m_server.requests().back().body, expected);
+        }
+    }
+    EXPECT_EQ(m_server.requests().size(), 12u);
+    EXPECT_EQ(m_wrongProviderCalls, 0);
+}
+
 TEST_F(ClientInstanceTest, ChatSecondTurnSendsPriorContext)
 {
     ChatConfig config;

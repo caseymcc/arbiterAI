@@ -20,6 +20,7 @@
 #include <optional>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <variant>
 
 #include <nlohmann/json.hpp>
@@ -580,6 +581,7 @@ struct CompletionRequest
     std::vector<Message> messages;
     std::optional<double> temperature;
     std::optional<int> max_tokens;                     ///< Output limit; unset uses default, zero warms local llama prompts, negatives invalid.
+    std::optional<int32_t> priority;                   ///< Lower values run earlier locally; absent means 0. Forwarded only when explicitly set.
     std::optional<std::string> api_key;
     std::optional<std::string> provider;
     std::optional<double> top_p;
@@ -627,6 +629,33 @@ struct CompletionRequest
     std::optional<int> speculative_n_max;                       ///< "speculative.n_max": the most tokens a draft holds (local models that speculate; at most the load-time n_max)
     std::optional<int> speculative_n_min;                       ///< "speculative.n_min": a shorter draft is not checked
 };
+
+/// Check the wire representation before converting: JSON floats and unsigned
+/// integers outside int32 must never be coerced or narrowed into a priority.
+inline ErrorCode parseCompletionPriority(const nlohmann::json &j, std::optional<int32_t> &priority)
+{
+    priority.reset();
+    if(!j.contains("priority"))
+        return ErrorCode::Success;
+    const nlohmann::json &value=j.at("priority");
+    if(!value.is_number_integer())
+        return ErrorCode::InvalidRequest;
+    if(value.is_number_unsigned())
+    {
+        const uint64_t integer=value.get<uint64_t>();
+        if(integer > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+            return ErrorCode::InvalidRequest;
+        priority=static_cast<int32_t>(integer);
+    }
+    else
+    {
+        const int64_t integer=value.get<int64_t>();
+        if(integer < std::numeric_limits<int32_t>::min() || integer > std::numeric_limits<int32_t>::max())
+            return ErrorCode::InvalidRequest;
+        priority=static_cast<int32_t>(integer);
+    }
+    return ErrorCode::Success;
+}
 
 /// Explicit zero requires local llama inference; omitted limits use the model default.
 inline bool validCompletionOutputLimit(const CompletionRequest &request, const std::string &provider)
@@ -712,6 +741,7 @@ inline void to_json(nlohmann::json &j, const CompletionRequest &r)
     };
     if (r.temperature.has_value()) j["temperature"] = r.temperature.value();
     if (r.max_tokens.has_value()) j["max_tokens"] = r.max_tokens.value();
+    if(r.priority.has_value()) j["priority"]=r.priority.value();
     if (r.api_key.has_value()) j["api_key"] = r.api_key.value();
     if (r.provider.has_value()) j["provider"] = r.provider.value();
     if (r.top_p.has_value()) j["top_p"] = r.top_p.value();
@@ -732,6 +762,9 @@ inline void to_json(nlohmann::json &j, const CompletionRequest &r)
 
 inline void from_json(const nlohmann::json &j, CompletionRequest &r)
 {
+    if(parseCompletionPriority(j, r.priority)!=ErrorCode::Success)
+        throw nlohmann::json::type_error::create(302,
+            "priority must be an integer in [-2147483648, 2147483647]", &j);
     j.at("model").get_to(r.model);
     j.at("messages").get_to(r.messages);
     if (j.contains("temperature")) r.temperature = j.at("temperature").get<double>();

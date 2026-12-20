@@ -5,6 +5,7 @@
 #include "arbiterAI/costManager.h"
 #include "configTestSupport.h"
 #include "completionTestProvider.h"
+#include "priorityTestSupport.h"
 #include "arbiterAI/providers/openai.h"
 #include "arbiterAI/providers/anthropic.h"
 #include "arbiterAI/providers/deepseek.h"
@@ -267,6 +268,47 @@ TEST(CompletionRequestJson, SeedRoundTrips)
     requestJson=request;
     EXPECT_FALSE(requestJson.contains("seed"));
     EXPECT_FALSE(requestJson.get<CompletionRequest>().seed.has_value());
+}
+
+TEST(CompletionRequestJson, PriorityRoundTripsAndClearsWhenAbsent)
+{
+    CompletionRequest request;
+    request.model="m";
+    for(int32_t priority:{INT32_MIN, -10, 0, 10, INT32_MAX})
+    {
+        SCOPED_TRACE(priority);
+        request.priority=priority;
+        nlohmann::json encoded=request;
+        EXPECT_EQ(encoded.value("priority", nlohmann::json()), nlohmann::json(priority));
+        EXPECT_EQ(encoded.get<CompletionRequest>().priority, request.priority);
+        // Positive integers parsed from a wire body have unsigned JSON representation.
+        EXPECT_EQ(nlohmann::json::parse(encoded.dump()).get<CompletionRequest>().priority, request.priority);
+    }
+    request.priority.reset();
+    nlohmann::json encoded=request;
+    EXPECT_FALSE(encoded.contains("priority"));
+    request.priority=10;
+    encoded.get_to(request);
+    EXPECT_FALSE(request.priority.has_value());
+    EXPECT_FALSE(encoded.get<CompletionRequest>().priority.has_value());
+}
+
+TEST(CompletionRequestJson, PriorityRejectsNonInt32JsonBeforeNarrowing)
+{
+    for(const nlohmann::json &priority:tests::invalidPriorities())
+    {
+        SCOPED_TRACE(priority.dump());
+        nlohmann::json encoded={{"model", "m"}, {"messages", nlohmann::json::array()}, {"priority", priority}};
+        try
+        {
+            encoded.get<CompletionRequest>();
+            ADD_FAILURE()<<"expected priority validation to reject "<<priority.dump();
+        }
+        catch(const nlohmann::json::exception &error)
+        {
+            EXPECT_NE(std::string(error.what()).find("priority"), std::string::npos);
+        }
+    }
 }
 
 TEST(CompletionRequestJson, SamplingFieldsRoundTrip)

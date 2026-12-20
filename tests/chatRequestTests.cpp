@@ -1,5 +1,12 @@
 #include "chatRequest.h"
 #include "imageHeaderFixtures.h"
+#include "priorityTestSupport.h"
+#include "completionTestProvider.h"
+#include "routes.h"
+#ifdef ARBITERAI_ENABLE_LLAMA
+#include "arbiterAI/inferenceScheduler.h"
+#include "arbiterAI/modelRuntime.h"
+#endif
 
 #include "arbiterAI/base64.h"
 #include "arbiterAI/modelManager.h"
@@ -55,6 +62,118 @@ protected:
 };
 
 } // namespace
+
+TEST_F(ChatRequestTest, ValidPriorityReachesProviderInBothModes)
+{
+    ArbiterAI &ai=ArbiterAI::instance();
+    struct Restore {
+        ArbiterAI &ai;
+        bool initialized;
+        std::map<std::string, std::unique_ptr<BaseProvider>> providers;
+        ~Restore()
+        {
+            ai.providers=std::move(providers);
+            ai.initialized=initialized;
+        }
+    } restore{ai, ai.initialized, std::move(ai.providers)};
+    ai.providers.clear();
+    ai.initialized=true;
+    std::unique_ptr<test::CompletionTestProvider> owned=std::make_unique<test::CompletionTestProvider>();
+    test::CompletionTestProvider *provider=owned.get();
+    ai.providers["mock"]=std::move(owned);
+    for(bool streaming:{false, true})
+    {
+        for(std::optional<int32_t> priority:{std::optional<int32_t>{}, {0}, {-10}, {10}, {INT32_MIN}, {INT32_MAX}})
+        {
+            SCOPED_TRACE(std::to_string(streaming)+"/"+(priority?std::to_string(*priority):"absent"));
+            nlohmann::json body={{"model", "text-model"}, {"messages", {{{"role", "user"},
+                {"content", "Hello"}}}}, {"stream", streaming}};
+            if(priority)
+                body["priority"]=*priority;
+            httplib::Request http;
+            http.body=body.dump();
+            httplib::Response response;
+            response.status=200;
+            handleChatCompletions(http, response);
+            ASSERT_EQ(response.status, 200)<<response.body;
+            if(streaming)
+            {
+                ASSERT_TRUE(response.content_provider_);
+                std::string wire;
+                httplib::DataSink sink;
+                sink.write=[&wire](const char *data, size_t length)
+                {
+                    wire.append(data, length);
+                    return true;
+                };
+                sink.done=[]() {};
+                ASSERT_TRUE(response.content_provider_(0, 0, sink));
+                EXPECT_NE(wire.find("reply"), std::string::npos);
+            }
+            else
+                EXPECT_EQ(nlohmann::json::parse(response.body)["choices"][0]["message"]["content"], "reply");
+            EXPECT_EQ(provider->lastRequest.priority, priority);
+        }
+    }
+    EXPECT_EQ(provider->completionCalls, 6);
+    EXPECT_EQ(provider->streamCalls, 6);
+}
+
+#ifdef ARBITERAI_ENABLE_LLAMA
+TEST_F(ChatRequestTest, InvalidPriorityRefusesBeforeVariantLoadQueueOrSse)
+{
+    ModelRuntime::reset();
+    ModelInfo local;
+    local.model="priority-local";
+    local.provider="llama";
+    ModelManager::instance().addModel(local);
+    InferenceScheduler &scheduler=InferenceScheduler::instance();
+    scheduler.initialize({});
+    struct Restore {
+        ~Restore()
+        {
+            InferenceScheduler::instance().shutdown();
+            ModelRuntime::reset();
+        }
+    } restore;
+    CompletionRequest sentinel;
+    sentinel.model="unregistered-priority-sentinel";
+    std::shared_ptr<InferenceJob> before=scheduler.submit(sentinel, false);
+    for(bool streaming:{false, true})
+    {
+        for(const nlohmann::json &priority:tests::invalidPriorities())
+        {
+            for(const std::string &model:{"text-model:Q8_0", "priority-local"})
+            {
+                SCOPED_TRACE(model+"/"+priority.dump()+"/stream="+std::to_string(streaming));
+                httplib::Request http;
+                // Mock variant loads are observable; the local model has no files to infer with.
+                http.body=nlohmann::json{{"model", model}, {"messages", {{{"role", "user"},
+                    {"content", "Hello"}}}}, {"priority", priority}, {"stream", streaming}}.dump();
+                httplib::Response response;
+                handleChatCompletions(http, response);
+                EXPECT_EQ(response.status, 400)<<response.body;
+                EXPECT_EQ(response.get_header_value("Content-Type"), "application/json");
+                EXPECT_FALSE(response.content_provider_);
+                EXPECT_FALSE(response.is_chunked_content_provider_);
+                nlohmann::json body=nlohmann::json::parse(response.body, nullptr, false);
+                EXPECT_TRUE(body.is_object())<<response.body;
+                if(body.is_object())
+                {
+                    EXPECT_EQ(body["error"]["type"], "invalid_request_error");
+                    EXPECT_EQ(body["error"]["code"], "invalid_request");
+                    EXPECT_EQ(body["error"]["param"], "priority");
+                    EXPECT_NE(body["error"]["message"].get<std::string>().find("priority"), std::string::npos);
+                }
+                EXPECT_FALSE(ModelRuntime::instance().getModelState("text-model").has_value());
+                EXPECT_FALSE(ModelRuntime::instance().getModelState(local.model).has_value());
+            }
+        }
+    }
+    std::shared_ptr<InferenceJob> after=scheduler.submit(sentinel, false);
+    EXPECT_EQ(after->id, before->id+1);
+}
+#endif
 
 TEST_F(ChatRequestTest, AcceptsDataUriImageForVisionModel)
 {
