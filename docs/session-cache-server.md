@@ -25,7 +25,8 @@ snapshot. It includes `cap_bytes`, `retained_bytes`, `reserved_bytes`,
 `peak_owned_bytes`, `entries`, `hits`, `misses`, `evictions`, `save_failures` and
 `restore_failures`. Values are JSON integers without MB rounding or floating-point
 conversion. Retained pinned entries stay charged even when no longer searchable;
-entry count is searchable entries only. Peak is retained plus reserved bytes.
+entry count is searchable entries only. Peak is the high-water mark of retained
+plus reserved bytes.
 These host allocations are independent of device KV/recurrent-state telemetry.
 Reading the endpoint does not reset the cache or counters.
 
@@ -71,6 +72,61 @@ preserves this history; recreation starts new counters. This differs from the
 shared host history, which survives engine unload and shutdown until runtime
 reset or process exit. A zero host cap disables host snapshots only; validated
 resident prompt and checkpoint reuse still count.
+
+## Additive API slot diagnostics
+
+Both `/api/stats`'s `models` and `/api/models/loaded` use the same copied runtime
+execution snapshot and serializer. Each live slot adds nullable `checkpoints`
+and `reuse` objects, leaving `id`, `state`, `job_id` and `tokens_used` intact:
+
+```json
+{
+  "checkpoints": {
+    "applicable": true, "enabled": true, "max_per_slot": 8,
+    "count": 2, "payload_bytes": 1048576
+  },
+  "reuse": {
+    "resident": {"events": 4, "last_success_age_ms": 1250},
+    "host_session": {"events": 1, "last_success_age_ms": 9000},
+    "checkpoint": {"events": 2, "last_success_age_ms": 1250}
+  }
+}
+```
+
+`payload_bytes` is the sum of serialized target, draft-context and drafter
+vector sizes of resident checkpoints. It excludes live KV/recurrent allocations
+and host snapshots, and does not measure allocator overhead or total process RAM.
+Byte values are exact integers; MiB means 1,048,576 bytes. `max_per_slot` is a
+per-slot count limit, never a shared byte allowance. `applicable=false` identifies
+memory without limited rollback; applicable but disabled identifies a disabled
+count limit. Enabled-but-empty is distinct from either.
+
+`events` are exact integers. `last_success_age_ms` is elapsed whole milliseconds
+from the copied monotonic timestamp at serialization, clamped to zero if a
+snapshot's timestamp is ahead of the observation clock. No raw monotonic
+timestamp or wall-clock date is exposed. Idle ages advance on reads; reads do
+not publish new engine state. Null age with zero events means **Never used**.
+Null age with positive events means **Unavailable age**. Null objects (or missing
+objects from older APIs) mean unavailable telemetry, never zero counts. Models
+without live slot metadata, including unsupported providers and Ready/unloaded
+engines, contribute no live summaries. Recompute current-slot totals on each
+successful response; if any live checkpoint summary is unavailable, label totals
+incomplete rather than presenting a complete zero.
+
+The shared ten-field host summary remains independent: `retained_bytes` includes
+pinned entries retired from lookup, `reserved_bytes` covers in-progress
+allocations, `peak_owned_bytes` is the retained-plus-reserved high-water mark,
+and `entries` counts searchable entries only. Do not sum host bytes, resident
+checkpoint payloads and device allocations into a purported cache-RAM total or
+count host embedded rollback anchors again.
+
+Host snapshots and resident checkpoints have **No TTL**. Host snapshots are
+capacity/LRU managed and invalidated with the engine generation. Resident
+checkpoints are pruned/replaced with prompt-state and checkpoint-limit changes
+and cleared on invalidation. Configured affinity protection is a soft replacement
+preference, not a retention guarantee or expiry timer. Neither endpoint exposes
+individual saved objects, prompt/token records, affinity keys or response bodies.
+Reads preserve runtime locking/ownership and copy bounded published scalars only.
 
 The seven model-free `ServerSessionCacheTest.*` cases are compiled into the
 ordinary `arbiterai_tests` binary and included in the explicit host-session CI

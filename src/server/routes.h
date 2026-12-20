@@ -6,6 +6,7 @@
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
+#include <chrono>
 
 namespace arbiterAI
 {
@@ -15,7 +16,9 @@ namespace server
 {
 
 /// Shared measured allocation and runtime fields for loaded-model and stats responses.
-nlohmann::json loadedModelToJson(const LoadedModel &model);
+/// Reuse ages are calculated from copied timestamps at the observation time.
+nlohmann::json loadedModelToJson(const LoadedModel &model,
+    std::chrono::steady_clock::time_point now=std::chrono::steady_clock::now());
 
 /// Use this controller for drain routes; also pass it to registerRoutes().
 void setDrainController(DrainController *drainController);

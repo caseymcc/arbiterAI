@@ -135,6 +135,88 @@ TEST(ServerSessionCacheTest, StatsReadsTheLiveSharedRuntimeSnapshotWithoutResett
     }
 }
 
+TEST(ServerSlotTelemetryTest, SerializesExactBoundedMetadataAndPreservesLegacySlotFields)
+{
+    const auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(100));
+    LoadedModel model;
+    model.slots={{3, "idle", 0, 128}};
+    model.slots[0].checkpoints=SlotCheckpointStatus{true, true, 7, 2,
+        std::numeric_limits<size_t>::max()};
+    SlotReuseStatus reuse;
+    reuse.resident={std::numeric_limits<uint64_t>::max(), now-std::chrono::milliseconds(1234)};
+    reuse.hostSession={3, now-std::chrono::milliseconds(5678)};
+    reuse.checkpoint={2, now-std::chrono::milliseconds(9012)};
+    model.slots[0].reuse=reuse;
+    const nlohmann::json expected={
+        {"id", 3}, {"state", "idle"}, {"job_id", nullptr}, {"tokens_used", 128},
+        {"checkpoints", {{"applicable", true}, {"enabled", true}, {"max_per_slot", 7},
+            {"count", 2}, {"payload_bytes", std::numeric_limits<size_t>::max()}}},
+        {"reuse", {
+            {"resident", {{"events", std::numeric_limits<uint64_t>::max()}, {"last_success_age_ms", 1234}}},
+            {"host_session", {{"events", 3}, {"last_success_age_ms", 5678}}},
+            {"checkpoint", {{"events", 2}, {"last_success_age_ms", 9012}}}
+        }}
+    };
+    const nlohmann::json actual=loadedModelToJson(model, now).at("slots").at(0);
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(nlohmann::json::parse(actual.dump()), expected);
+    ASSERT_TRUE(actual.contains("checkpoints"));
+    EXPECT_TRUE(actual.at("checkpoints").at("payload_bytes").is_number_unsigned());
+    EXPECT_TRUE(actual.at("reuse").at("resident").at("events").is_number_unsigned());
+}
+
+TEST(ServerSlotTelemetryTest, DistinguishesUnavailableInapplicableDisabledEmptyAndNeverUsed)
+{
+    LoadedModel model;
+    model.slots={{0, "idle", 0, 0}};
+    nlohmann::json slot=loadedModelToJson(model).at("slots").at(0);
+    ASSERT_TRUE(slot.contains("checkpoints"));
+    EXPECT_TRUE(slot.at("checkpoints").is_null());
+    ASSERT_TRUE(slot.contains("reuse"));
+    EXPECT_TRUE(slot.at("reuse").is_null());
+    for(const SlotCheckpointStatus status:{
+        SlotCheckpointStatus{false, false, 8, 0, 0},
+        SlotCheckpointStatus{true, false, 0, 0, 0},
+        SlotCheckpointStatus{true, true, 8, 0, 0}})
+    {
+        model.slots[0].checkpoints=status;
+        model.slots[0].reuse=SlotReuseStatus{};
+        slot=loadedModelToJson(model).at("slots").at(0);
+        EXPECT_EQ(slot.at("checkpoints"), (nlohmann::json{
+            {"applicable", status.applicable}, {"enabled", status.enabled},
+            {"max_per_slot", status.maxPerSlot}, {"count", 0}, {"payload_bytes", 0}}));
+        for(const std::string path:{"resident", "host_session", "checkpoint"})
+            EXPECT_EQ(slot.at("reuse").at(path), (nlohmann::json{
+                {"events", 0}, {"last_success_age_ms", nullptr}}));
+    }
+    model.slots[0].reuse->resident.count=4;
+    slot=loadedModelToJson(model).at("slots").at(0);
+    EXPECT_EQ(slot.at("reuse").at("resident").at("events"), 4);
+    EXPECT_TRUE(slot.at("reuse").at("resident").at("last_success_age_ms").is_null());
+    model.slots.clear();
+    EXPECT_FALSE(loadedModelToJson(model).contains("slots"));
+}
+
+TEST(ServerSlotTelemetryTest, IdleAgesAdvanceOnReadsWithoutChangingPublishedEvents)
+{
+    const auto last=std::chrono::steady_clock::time_point(std::chrono::seconds(100));
+    LoadedModel model;
+    model.slots={{0, "idle", 0, 8}};
+    model.slots[0].reuse=SlotReuseStatus{};
+    model.slots[0].reuse->resident={5, last};
+    const nlohmann::json first=loadedModelToJson(model, last+std::chrono::milliseconds(1250));
+    const nlohmann::json second=loadedModelToJson(model, last+std::chrono::milliseconds(3250));
+    ASSERT_TRUE(first.at("slots").at(0).contains("reuse"));
+    EXPECT_EQ(first.at("slots").at(0).at("reuse").at("resident").at("last_success_age_ms"), 1250);
+    EXPECT_EQ(second.at("slots").at(0).at("reuse").at("resident").at("last_success_age_ms"), 3250);
+    EXPECT_EQ(loadedModelToJson(model, last+std::chrono::milliseconds(3250)), second);
+    EXPECT_EQ(loadedModelToJson(model, last-std::chrono::milliseconds(1))
+        .at("slots").at(0).at("reuse").at("resident").at("last_success_age_ms"), 0);
+    EXPECT_EQ(model.slots[0].reuse->resident.count, 5u);
+    EXPECT_EQ(model.slots[0].reuse->resident.lastSuccess, last);
+    EXPECT_FALSE(model.slots[0].reuse->hostSession.lastSuccess);
+}
+
 #ifndef _WIN32
 namespace
 {

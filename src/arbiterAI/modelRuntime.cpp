@@ -1736,6 +1736,7 @@ ErrorCode ModelRuntime::swapModel(
 static void snapshotExecutionState(LoadedModel &state)
 {
     state.scheduling.reset();
+    state.slots.clear();
     if(state.engine)
     {
         state.slots=state.engine->slotStatus();

@@ -859,7 +859,7 @@ std::string modelStateToString(ModelState state)
 
 } // anonymous namespace
 
-nlohmann::json loadedModelToJson(const LoadedModel &m)
+nlohmann::json loadedModelToJson(const LoadedModel &m, std::chrono::steady_clock::time_point now)
 {
     nlohmann::json gpuIndices=nlohmann::json::array();
     for(int idx:m.gpuIndices)
@@ -948,12 +948,45 @@ nlohmann::json loadedModelToJson(const LoadedModel &m)
         nlohmann::json slots=nlohmann::json::array();
         for(const SlotStatus &slot:m.slots)
         {
-            slots.push_back({
+            nlohmann::json status={
                 {"id", slot.id},
                 {"state", slot.state},
                 {"job_id", slot.jobId>0?nlohmann::json(slot.jobId):nlohmann::json()},
-                {"tokens_used", slot.tokens}
-            });
+                {"tokens_used", slot.tokens},
+                {"checkpoints", nullptr},
+                {"reuse", nullptr}
+            };
+            if(slot.checkpoints)
+            {
+                const SlotCheckpointStatus &checkpoints=*slot.checkpoints;
+                status["checkpoints"]={
+                    {"applicable", checkpoints.applicable},
+                    {"enabled", checkpoints.enabled},
+                    {"max_per_slot", checkpoints.maxPerSlot},
+                    {"count", checkpoints.count},
+                    {"payload_bytes", checkpoints.payloadBytes}
+                };
+            }
+            if(slot.reuse)
+            {
+                const auto eventJson=[now](const SlotReuseEventStatus &event)
+                {
+                    nlohmann::json age=nullptr;
+                    if(event.lastSuccess)
+                    {
+                        const auto elapsed=std::max(now-*event.lastSuccess,
+                            std::chrono::steady_clock::duration::zero());
+                        age=std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+                    }
+                    return nlohmann::json{{"events", event.count}, {"last_success_age_ms", age}};
+                };
+                status["reuse"]={
+                    {"resident", eventJson(slot.reuse->resident)},
+                    {"host_session", eventJson(slot.reuse->hostSession)},
+                    {"checkpoint", eventJson(slot.reuse->checkpoint)}
+                };
+            }
+            slots.push_back(std::move(status));
         }
         j["slots"]=slots;
     }

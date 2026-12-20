@@ -12,6 +12,18 @@ struct SlotEngineTestAccess {
     using Progress=SlotEngine::KvProgress;
     using BackendCall=SlotEngine::BackendCall;
 
+    // A published scalar fixture, with no worker, backend or inference.
+    static std::shared_ptr<SlotEngine> telemetryEngine(std::timed_mutex &gpuLock)
+    {
+        return std::shared_ptr<SlotEngine>(new SlotEngine(1, gpuLock, nullptr));
+    }
+
+    static void publishedStatus(SlotEngine &engine, const std::vector<SlotStatus> &status)
+    {
+        std::lock_guard<std::mutex> lock(engine.m_recordMutex);
+        engine.m_status=status;
+    }
+
     static void inject(SlotEngine &engine, std::function<int32_t(BackendCall)> failure)
     {
         engine.m_backendFailureForTest=std::move(failure);

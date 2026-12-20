@@ -1578,7 +1578,8 @@ List currently loaded or tracked models.
 
 Model states: `Unloaded`, `Downloading`, `Ready`, `Loaded`, `Unloading`.
 
-`slots` (a loaded local model; `n_parallel` of them) as of the model's last decode step:
+`slots` (a loaded local model; `n_parallel` of them) contains copied engine observations.
+The legacy state/job/token fields retain their last-decode semantics:
 
 | Field | Description |
 |-------|-------------|
@@ -1586,6 +1587,49 @@ Model states: `Unloaded`, `Downloading`, `Ready`, `Loaded`, `Unloading`.
 | `state` | `idle`, `prefill` (its prompt is being decoded) or `generating`. |
 | `job_id` | The `/api/scheduler/jobs` job on the slot; `null` when idle or for a library request (`ArbiterAI::completion`). |
 | `tokens_used` | The slot's current position while busy; once idle, its retained record-cell count for `cache_prompt`, including a confirmed prefix after cancellation or a safe error. Model positions can differ from record-cell counts for images/M-RoPE. |
+| `checkpoints` | Bounded resident checkpoint summary below, or `null` when unavailable. |
+| `reuse` | Confirmed current-engine/slot event measures below, or `null` when unavailable. |
+
+`checkpoints` contains `applicable` and `enabled` booleans, `max_per_slot` (the configured
+checkpoint count limit for **each slot**), `count`, and `payload_bytes`. Count and payload
+bytes are exact nonnegative JSON integers, updated on published engine lifecycle changes.
+Payload bytes sum serialized target context,
+draft context and drafter vectors; they are not exact allocator usage, total process RAM,
+live device KV/recurrent allocations, or a second charge for host snapshots' embedded anchors.
+`applicable=false` means this engine does not need limited-rollback checkpoints.
+`applicable=true, enabled=false` means checkpointing is disabled by its count limit.
+An enabled empty summary has `count=0, payload_bytes=0`.
+
+`reuse` contains `resident`, `host_session` and `checkpoint`, each with exact integer
+`events` and nullable `last_success_age_ms` (elapsed whole milliseconds, calculated at
+response serialization, including while idle). Zero events with null age means **Never used**.
+A positive count with null age means age is unavailable; do not invent a timestamp.
+`resident` counts admitted starts with a validated resident prompt prefix. `checkpoint`
+is the subset that successfully restores a resident checkpoint, including final target/draft
+validation. Do not add these overlapping measures. `host_session` counts confirmed host
+restores at the shared hit boundary, including a restore followed by cancellation; transferred
+host rollback anchors do not also count as resident checkpoint restores. Failed attempts,
+candidate inspection and polling do not count.
+
+These event counts belong to the current engine incarnation, not individual saved objects.
+Invalidation clears retained checkpoint metadata but preserves its event history; recreation
+starts fresh. Ready/unloaded entries have no live slot summaries. The shared `session_cache`
+history in `/api/stats` survives unload, Ready and shutdown until runtime reset or process exit.
+Its ten fields and byte accounting are unchanged. A zero shared host cap disables only host
+snapshots, independently of resident prompt reuse and checkpointing.
+
+Older APIs can omit these fields; missing/null metadata is **Unavailable**, never an implied
+zero. Unsupported models without slot telemetry have no live summary. Consumers must rebuild
+current-engine totals from each successful response and identify partial totals when any
+displayed live slot lacks checkpoint metadata. Count limits remain per slot, not a combined
+capacity. Telemetry reads copy published scalars; they do not inspect live llama memory,
+serialize payloads or change cache policy.
+
+Host snapshots and resident checkpoints have **No TTL**. Host snapshots are capacity/LRU
+managed and invalidated with their engine generation. Resident checkpoints are pruned/replaced
+as prompt state or count limits change and cleared on invalidation. Configured affinity
+protection is a soft replacement preference, not guaranteed retention or expiry. See
+[session-cache-server.md](session-cache-server.md) for shared host accounting and event semantics.
 
 `lora_adapters` (a loaded local model with adapters): each adapter's `id` (its index in the config's
 `lora_adapters`, the `id` of a request's `lora`), `name` and current `scale` (see `GET /api/models/:name/lora`).

@@ -5,6 +5,8 @@
 #include "arbiterAI/hardwareDetector.h"
 #include "arbiterAI/storageManager.h"
 #include "routes.h"
+#include "sessionCacheConfig.h"
+#include "llamaSlotEngineTestAccess.h"
 #include <gtest/gtest.h>
 #include <gguf.h>
 #include <spdlog/spdlog.h>
@@ -130,7 +132,97 @@ protected:
     {
         return std::unique_lock<std::mutex>(ModelRuntime::instance().m_activeInferenceMutex);
     }
+
+    void installTelemetryEngine(const std::shared_ptr<SlotEngine> &engine,
+        ModelState state=ModelState::Loaded, bool staleSlots=false)
+    {
+        ModelRuntime &runtime=ModelRuntime::instance();
+        std::lock_guard<std::mutex> lock(runtime.m_mutex);
+        LoadedModel &entry=runtime.m_models["test-local-7b"];
+        entry.modelName="test-local-7b";
+        entry.provider="llama";
+        entry.mode="chat";
+        entry.state=state;
+        entry.engine=engine;
+        if(staleSlots)
+            entry.slots={{99, "idle", 0, 99}};
+    }
 };
+
+TEST_F(ModelRuntimeTest, SlotTelemetrySnapshotsFollowLiveEngineAndDropPreviousIncarnations)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    std::timed_mutex inference;
+    std::shared_ptr<SlotEngine> engine=SlotEngineTestAccess::telemetryEngine(inference);
+    installTelemetryEngine(engine);
+    SlotStatus status{0, "idle", 0, 128};
+    status.checkpoints=SlotCheckpointStatus{true, true, 8, 2, 321};
+    status.reuse=SlotReuseStatus{};
+    status.reuse->resident={4, std::chrono::steady_clock::now()-std::chrono::seconds(10)};
+    SlotEngineTestAccess::publishedStatus(*engine, {status});
+    runtime.setSessionCacheRamCap(0);
+    const nlohmann::json hostBefore=server::sessionCacheToJson(runtime.getSessionCacheSnapshot());
+    const auto read=[&](size_t count, size_t bytes, uint64_t events)
+    {
+        const std::optional<LoadedModel> one=runtime.getModelState("test-local-7b");
+        ASSERT_TRUE(one);
+        EXPECT_FALSE(one->engine);
+        ASSERT_EQ(one->slots.size(), 1u);
+        ASSERT_TRUE(one->slots[0].checkpoints);
+        EXPECT_EQ(one->slots[0].checkpoints->count, count);
+        EXPECT_EQ(one->slots[0].checkpoints->payloadBytes, bytes);
+        ASSERT_TRUE(one->slots[0].reuse);
+        EXPECT_EQ(one->slots[0].reuse->resident.count, events);
+        const std::vector<LoadedModel> all=runtime.getModelStates();
+        ASSERT_EQ(all.size(), 1u);
+        EXPECT_FALSE(all[0].engine);
+        EXPECT_EQ(all[0].slots[0].reuse->resident.count, events);
+        for(const auto handler:{server::handleGetStats, server::handleGetLoadedModels})
+        {
+            httplib::Response response;
+            handler(httplib::Request(), response);
+            const nlohmann::json body=nlohmann::json::parse(response.body);
+            ASSERT_EQ(body.at("models").size(), 1u);
+            const nlohmann::json &slot=body.at("models").at(0).at("slots").at(0);
+            ASSERT_TRUE(slot.contains("checkpoints"));
+            EXPECT_EQ(slot.at("checkpoints").at("count"), count);
+            EXPECT_EQ(slot.at("checkpoints").at("payload_bytes"), bytes);
+            EXPECT_EQ(slot.at("reuse").at("resident").at("events"), events);
+            if(body.contains("session_cache"))
+                EXPECT_EQ(body.at("session_cache"), hostBefore);
+        }
+    };
+    {
+        std::lock_guard<std::timed_mutex> heldInference(inference);
+        read(2, 321, 4);
+        read(2, 321, 4);
+    }
+    EXPECT_EQ(engine->slotStatus()[0].reuse->resident.lastSuccess, status.reuse->resident.lastSuccess);
+    const LoadedModel old=*runtime.getModelState("test-local-7b");
+    status.checkpoints->count=0;
+    status.checkpoints->payloadBytes=0;
+    SlotEngineTestAccess::publishedStatus(*engine, {status});
+    read(0, 0, 4);
+    EXPECT_EQ(old.slots[0].checkpoints->count, 2u);
+
+    ASSERT_EQ(runtime.pinModel("test-local-7b"), ErrorCode::Success);
+    ASSERT_EQ(runtime.unloadModel("test-local-7b"), ErrorCode::Success);
+    EXPECT_EQ(runtime.getModelState("test-local-7b")->state, ModelState::Ready);
+    EXPECT_TRUE(runtime.getModelState("test-local-7b")->slots.empty());
+    installTelemetryEngine(nullptr, ModelState::Unloaded, true);
+    EXPECT_TRUE(runtime.getModelState("test-local-7b")->slots.empty());
+    EXPECT_FALSE(server::loadedModelToJson(*runtime.getModelState("test-local-7b")).contains("slots"));
+
+    std::shared_ptr<SlotEngine> fresh=SlotEngineTestAccess::telemetryEngine(inference);
+    status.checkpoints=SlotCheckpointStatus{false, false, 8, 0, 0};
+    status.reuse=SlotReuseStatus{};
+    SlotEngineTestAccess::publishedStatus(*fresh, {status});
+    installTelemetryEngine(fresh);
+    read(0, 0, 0);
+    EXPECT_FALSE(runtime.getModelState("test-local-7b")->slots[0].reuse->resident.lastSuccess);
+    EXPECT_EQ(server::sessionCacheToJson(runtime.getSessionCacheSnapshot()), hostBefore);
+    runtime.shutdown();
+}
 
 // --- Basic load/unload ---
 
