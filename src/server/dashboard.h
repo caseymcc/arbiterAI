@@ -1682,6 +1682,13 @@ function renderComputePause(compute)
         compute.paused_seconds!==undefined?"(for "+formatPauseDuration(compute.paused_seconds)+")":"");
 }
 
+function formatJobMetric(value, elapsed=false)
+{
+    if(typeof value!=="number" || !Number.isFinite(value) || value<0)
+        return "—";
+    return elapsed?formatElapsedMs(value):value.toFixed(1);
+}
+
 function renderActiveRequests(activeJobs)
 {
     const el=document.getElementById("activeRequestTable");
@@ -1717,9 +1724,9 @@ function renderActiveRequests(activeJobs)
             <td>${stageBadge}</td>
             <td>${promptToks.toLocaleString()}</td>
             <td>${compToks.toLocaleString()}</td>
-            <td>—</td>
-            <td>—</td>
-            <td>—</td>
+            <td>${formatJobMetric(j.prompt_tokens_per_second)}</td>
+            <td>${formatJobMetric(j.generation_tokens_per_second)}</td>
+            <td>${formatJobMetric(j.latency_ms, true)}</td>
             <td>${elapsed}s</td>
         </tr>`;
     }

@@ -2627,6 +2627,12 @@ snapshot. The endpoint neither reads mutable final-only provider results nor
 polls the engine, and publishes no per-token network updates. A short request
 can finish between dashboard polls.
 
+Both Overview (native/WebAssembly) and `/dashboard/classic` display these API
+values in Active Requests at their existing two-second polling cadence. Rates
+use one decimal place; latency uses milliseconds below one second, then seconds
+or minutes. Unknown or older-server missing fields display a dash; numeric zero
+remains visible.
+
 #### `GET /api/stats/swaps`
 
 Model swap history.

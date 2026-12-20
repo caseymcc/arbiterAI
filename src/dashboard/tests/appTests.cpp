@@ -177,6 +177,86 @@ TEST_F(DashboardTest, NewStatsReplaceTheOldOnTheNextPoll)
     EXPECT_EQ(m_app->overview().stat("Active Requests"), "7");
 }
 
+TEST_F(DashboardTest, ActiveRequestsAdvanceThroughSuccessiveTimerPolls)
+{
+    const std::string path="/api/scheduler/jobs";
+    nlohmann::json jobs=loadFixture("jobs.json");
+    jobs[0]["stage"]="waiting";
+    jobs[0]["completion_tokens"]=0;
+    for(const char *field:{"prompt_tokens_per_second", "generation_tokens_per_second", "latency_ms"})
+        jobs[0].erase(field); // older servers
+    m_data.setJson(path, jobs);
+    start();
+    auto cell=[&](int row, int column) { return m_app->overview().jobsTable()->getRow(row)->getCellText(column); };
+    auto expectMetrics=[&](const std::string &output, const std::string &prompt, const std::string &generation, const std::string &latency)
+    {
+        ASSERT_EQ(m_app->overview().jobsTable()->rowCount(), 2);
+        EXPECT_EQ(cell(0, 4), output);
+        EXPECT_EQ(cell(0, 5), prompt);
+        EXPECT_EQ(cell(0, 6), generation);
+        EXPECT_EQ(cell(0, 7), latency);
+        EXPECT_EQ(cell(1, 0), "#114");
+        EXPECT_EQ(cell(1, 4), "0");
+        EXPECT_EQ(cell(1, 5), "-");
+        EXPECT_EQ(cell(1, 6), "-");
+        EXPECT_EQ(cell(1, 7), "-");
+    };
+    expectMetrics("0", "-", "-", "-");
+    EXPECT_EQ(cell(0, 2), "Waiting");
+    frames(60);
+    EXPECT_EQ(m_data.count(path), 1u);
+
+    jobs[0]["stage"]="inferring"; // slot acquired, prefill still active
+    jobs[0]["latency_ms"]=0.0;
+    m_data.setJson(path, jobs);
+    frames(65);
+    EXPECT_EQ(m_data.count(path), 2u);
+    EXPECT_EQ(cell(0, 2), "Inferring");
+    expectMetrics("0", "-", "-", "0ms");
+
+    jobs[0]["completion_tokens"]=2;
+    jobs[0]["prompt_tokens_per_second"]=1000.0;
+    jobs[0]["generation_tokens_per_second"]=4.0;
+    jobs[0]["elapsed_ms"]=9000;
+    m_data.setJson(path, jobs);
+    frames(120);
+    EXPECT_EQ(m_data.count(path), 3u);
+    expectMetrics("2", "1000.0", "4.0", "0ms");
+    EXPECT_EQ(cell(0, 8), "9.0s");
+
+    jobs[0]["completion_tokens"]=6;
+    jobs[0]["generation_tokens_per_second"]=3.0;
+    jobs[0]["elapsed_ms"]=11000;
+    m_data.setJson(path, jobs);
+    // A pending response must leave the previous coherent row visible.
+    m_data.hold(true);
+    frames(120);
+    EXPECT_EQ(m_data.count(path), 4u);
+    expectMetrics("2", "1000.0", "4.0", "0ms");
+    m_data.hold(false);
+    while(m_data.heldCount())
+        m_data.answerHeld(0);
+    expectMetrics("6", "1000.0", "3.0", "0ms");
+    EXPECT_EQ(cell(0, 8), "11.0s");
+
+    m_data.setFailure(path, 503, "retry");
+    frames(120);
+    EXPECT_EQ(m_data.count(path), 5u);
+    expectMetrics("6", "1000.0", "3.0", "0ms");
+    m_data.setJson(path, nlohmann::json::array({jobs[1]}));
+    frames(120);
+    EXPECT_EQ(m_data.count(path), 6u);
+    ASSERT_EQ(m_app->overview().jobsTable()->rowCount(), 1);
+    EXPECT_EQ(cell(0, 0), "#114");
+    m_data.setJson(path, nlohmann::json::array());
+    frames(120);
+    EXPECT_EQ(m_data.count(path), 7u);
+    std::string placeholder;
+    for(int column=0; column<9; ++column)
+        placeholder+=cell(0, column);
+    EXPECT_EQ(placeholder, "No active requests");
+}
+
 TEST_F(DashboardTest, FailedFetchShowsDisconnectedAndRecovers)
 {
     m_data.setFailure("/api/stats", 0, "");

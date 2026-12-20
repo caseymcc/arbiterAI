@@ -6,11 +6,9 @@ const path=require("node:path");
 const http=require("node:http");
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||"playwright");
 
-async function main()
+async function withClassicDashboard(run)
 {
     const root=path.resolve(__dirname, "..");
-    const output=path.resolve(process.argv[2]);
-    fs.mkdirSync(output, {recursive:true});
     const source=fs.readFileSync(path.join(root, "src/server/dashboard.h"), "utf8");
     const html=source.match(/DASHBOARD_HTML=R"HTML\(([\s\S]*?)\)HTML";/)[1];
     const fixtureDir=path.join(root, "src/dashboard/tests/fixtures");
@@ -26,6 +24,7 @@ async function main()
         "/api/server/config":"serverConfig.json"
     };
     const requests=[];
+    let jobs=JSON.parse(fs.readFileSync(path.join(fixtureDir, "jobs.json"), "utf8"));
     const server=http.createServer((req, res)=>
     {
         requests.push(req.url);
@@ -36,6 +35,11 @@ async function main()
             return;
         }
         res.setHeader("Content-Type", "application/json");
+        if(req.url==="/api/scheduler/jobs")
+        {
+            res.end(JSON.stringify(jobs));
+            return;
+        }
         const fixture=fixtures[req.url];
         res.end(fixture?fs.readFileSync(path.join(fixtureDir, fixture)):"{}");
     });
@@ -54,17 +58,7 @@ async function main()
         await page.goto(`http://127.0.0.1:${server.address().port}/dashboard/classic`);
         await page.locator("#activeRequestTable tr").filter({hasText:"#113"}).waitFor();
         await page.locator("#downloadProgressSection").getByText(/42.5%/).waitFor();
-        const card=page.locator(".card").filter({has:page.locator("#activeRequestTable")});
-        await card.scrollIntoViewIfNeeded();
-        await card.screenshot({path:path.join(output, "classic-active-requests.png"), animations:"disabled"});
-        fs.writeFileSync(path.join(output, "classic-capture.json"), JSON.stringify({
-            viewport:{width:1280, height:800}, now:"2026-11-23T00:00:00Z",
-            browser:browser.version(),
-            jobs:JSON.parse(fs.readFileSync(path.join(fixtureDir, "jobs.json"), "utf8")),
-            scroll:await page.evaluate(()=>({x:scrollX, y:scrollY})),
-            rows:await page.locator("#activeRequestTable tr").allTextContents(),
-            requests
-        }, null, 2)+"\n");
+        await run({page, browser, requests, jobs, setJobs:value=>{ jobs=value; }});
     }
     finally
     {
@@ -74,9 +68,32 @@ async function main()
     }
 }
 
-const deadline=setTimeout(()=>process.exit(1), 30000);
-main().catch(error=>
+async function main()
 {
-    console.error(error);
-    process.exitCode=1;
-}).finally(()=>clearTimeout(deadline));
+    const output=path.resolve(process.argv[2]);
+    fs.mkdirSync(output, {recursive:true});
+    await withClassicDashboard(async ({page, browser, requests, jobs})=>
+    {
+        const card=page.locator(".card").filter({has:page.locator("#activeRequestTable")});
+        await card.scrollIntoViewIfNeeded();
+        await card.screenshot({path:path.join(output, "classic-active-requests.png"), animations:"disabled"});
+        fs.writeFileSync(path.join(output, "classic-capture.json"), JSON.stringify({
+            viewport:{width:1280, height:800}, now:"2026-11-23T00:00:00Z",
+            browser:browser.version(), jobs,
+            scroll:await page.evaluate(()=>({x:scrollX, y:scrollY})),
+            rows:await page.locator("#activeRequestTable tr").allTextContents(),
+            requests
+        }, null, 2)+"\n");
+    });
+}
+
+module.exports={withClassicDashboard};
+if(require.main===module)
+{
+    const deadline=setTimeout(()=>process.exit(1), 30000);
+    main().catch(error=>
+    {
+        console.error(error);
+        process.exitCode=1;
+    }).finally(()=>clearTimeout(deadline));
+}

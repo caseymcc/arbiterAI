@@ -665,8 +665,11 @@ TEST_F(OverviewTest, ActiveRequestsAndDownloads)
     start();
     gweni::controls::DataTable *jobs=overview().jobsTable();
     ASSERT_EQ(jobs->rowCount(), 2);
-    EXPECT_EQ(rowCells(jobs, 0), std::vector<std::string>({"#113", "gpt-oss-120b", "Inferring", "15,234", "412", "-", "-", "-", "8.3s"}));
+    EXPECT_EQ(rowCells(jobs, 0), std::vector<std::string>({"#113", "gpt-oss-120b", "Inferring", "15,234", "412", "1000.0", "60.0", "300ms", "8.3s"}));
     EXPECT_EQ(rowCells(jobs, 1)[2], "Queued");
+    EXPECT_EQ(rowCells(jobs, 1)[5], "-");
+    EXPECT_EQ(rowCells(jobs, 1)[6], "-");
+    EXPECT_EQ(rowCells(jobs, 1)[7], "-");
 
     gweni::controls::Base::List downloads=overview().downloads()->getChildren();
     ASSERT_EQ(downloads.size(), 1u);
@@ -681,6 +684,31 @@ TEST_F(OverviewTest, ActiveRequestsAndDownloads)
     ASSERT_EQ(texts.size(), 2u);
     EXPECT_EQ(texts[0], "qwen3-32b Q4_K_M  Downloading");
     EXPECT_EQ(texts[1], "42.5%   8.0 GB / 18.8 GB   95.3 MB/s   ~122s left");
+}
+
+TEST_F(OverviewTest, ActiveRequestMetricsDistinguishUnknownAndZero)
+{
+    start();
+    nlohmann::json jobs=loadFixture("jobs.json");
+    for(const auto &sample:std::vector<std::pair<nlohmann::json, std::vector<std::string>>>{
+        {12.26, {"12.3", "12.3", "12ms"}},
+        {0.0, {"0.0", "0.0", "0ms"}},
+        {1260.0, {"1260.0", "1260.0", "1.3s"}},
+        {61000.0, {"61000.0", "61000.0", "1m 1s"}},
+        {nullptr, {"-", "-", "-"}}})
+    {
+        SCOPED_TRACE(sample.first.dump());
+        for(const char *field:{"prompt_tokens_per_second", "generation_tokens_per_second", "latency_ms"})
+            jobs[0][field]=sample.first;
+        overview().updateJobs(jobs);
+        const std::vector<std::string> cells=rowCells(overview().jobsTable(), 0);
+        EXPECT_EQ(std::vector<std::string>(cells.begin()+5, cells.begin()+8), sample.second);
+    }
+    for(const char *field:{"prompt_tokens_per_second", "generation_tokens_per_second", "latency_ms"})
+        jobs[0].erase(field);
+    overview().updateJobs(jobs);
+    const std::vector<std::string> cells=rowCells(overview().jobsTable(), 0);
+    EXPECT_EQ(std::vector<std::string>(cells.begin()+5, cells.begin()+8), std::vector<std::string>({"-", "-", "-"}));
 }
 
 TEST_F(OverviewTest, RecentInferencesAndSwapsNewestFirst)
