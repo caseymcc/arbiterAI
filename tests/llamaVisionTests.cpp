@@ -1,4 +1,5 @@
 #include "configTestSupport.h"
+#include "llamaSlotEngineTestAccess.h"
 #include <gtest/gtest.h>
 
 #include "arbiterAI/arbiterAI.h"
@@ -699,6 +700,73 @@ TEST_F(LlamaVisionTest, SpeculativePrefillKeepsBothImageStreamsGenerating)
         for(size_t image=0; image<imageTokens.size(); ++image)
             EXPECT_EQ(tokensBeforePrefill[step][image], tokensBeforePrefill[0][image]+static_cast<int>(step))
                 <<"image "<<image<<" after prefill step "<<step;
+}
+
+TEST_F(LlamaVisionTest, OpaqueImageFailureInvalidatesConfirmedPrefixAndCheckpoints)
+{
+    if(!useTinyGemma())
+        GTEST_SKIP()<<"TINYGEMMA3_PATH not set or file missing";
+    RuntimeOptions options;
+    options.nBatch=16;
+    options.nUbatch=16;
+    ASSERT_EQ(ModelRuntime::instance().loadModel(Model, "test", 1024, options), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(Model);
+    ASSERT_NE(engine, nullptr);
+    std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(Model);
+    ASSERT_TRUE(info.has_value());
+    CompletionRequest vision=request(testImage("8_cat"));
+    MultimodalPrompt prompt;
+    std::string formatted;
+    Llama provider;
+    ASSERT_EQ(provider.tokenizeMultimodalPrompt(engine->model(), ModelRuntime::instance().getMtmdContext(Model),
+        vision, info.value(), std::nullopt, prompt, formatted), ErrorCode::Success);
+    ASSERT_FALSE(prompt.textTokens().empty());
+    for(bool mutate:{false, true})
+    {
+        SCOPED_TRACE(mutate);
+        SlotJob job;
+        job.multimodal=&prompt;
+        int failures=0;
+        job.shouldAbort=[&]()
+        {
+            SlotEngineTestAccess::inject(*engine, [&](SlotEngineTestAccess::BackendCall call)
+            {
+                if(call!=SlotEngineTestAccess::BackendCall::Image)
+                    return 0;
+                ++failures;
+                SlotEngineTestAccess::Snapshot progress=SlotEngineTestAccess::progress(*engine);
+                EXPECT_GT(progress.prompt, 0);
+                EXPECT_GT(progress.attempted, 0);
+                SlotEngineTestAccess::addCheckpoint(*engine, progress.prompt);
+                if(mutate)
+                {
+                    // Simulate an opaque helper error after one real KV cell was written.
+                    llama_batch_ext *partial=llama_batch_ext_init(engine->context());
+                    int index=llama_batch_ext_add_token(partial, 0, prompt.textTokens().front());
+                    llama_pos pos=progress.position;
+                    llama_batch_ext_set_pos(partial, index, &pos);
+                    EXPECT_EQ(llama_process(engine->context(), LLAMA_PROCESS_TYPE_DECODE, partial), 0);
+                    llama_batch_ext_free(partial);
+                    EXPECT_EQ(llama_memory_seq_pos_max(llama_get_memory(engine->context()), 0), pos);
+                }
+                return 1;
+            });
+            return false;
+        };
+        EXPECT_EQ(engine->run(job), ErrorCode::GenerationError);
+        EXPECT_EQ(failures, 1);
+        EXPECT_NE(job.errorDetail.find("mtmd_helper_eval_chunk_single result=1"), std::string::npos);
+        EXPECT_TRUE(engine->kvRecord(0).empty());
+        EXPECT_TRUE(engine->checkpointCells(0).empty());
+        EXPECT_EQ(SlotEngineTestAccess::recordPromptCells(*engine), 0);
+        SlotJob retry;
+        retry.multimodal=&prompt;
+        retry.cachePrompt=true;
+        retry.shouldAbort=[&]() { SlotEngineTestAccess::inject(*engine, {}); return false; };
+        ASSERT_EQ(engine->run(retry), ErrorCode::Success);
+        EXPECT_EQ(retry.cachedCells, 0);
+        EXPECT_EQ(engine->kvRecord(0), prompt.kvRecord());
+    }
 }
 
 TEST_F(LlamaVisionTest, AnImageThatDoesNotDecodeIsRefused)

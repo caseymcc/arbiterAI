@@ -521,6 +521,7 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
     slot.lastDecode=0;
     slot.speculating=speculating;
     slot.draftInSync=speculating;
+    slot.draftAttempted=false;
     slot.history.clear();
     slot.draft.clear();
     slot.draftIndices.clear();
@@ -566,8 +567,10 @@ bool SlotEngine::evalImages(Slot &slot, int nBatch)
 
         llama_pos newPast=0;
         slot.confirmed.attemptedPromptCells=static_cast<int>(mtmd_input_chunk_get_n_tokens(chunk));
-        int32_t evaluated=mtmd_helper_eval_chunk_single(job.multimodal->context(), m_ctx, chunk, slot.nPast, slot.id,
-            nBatch, slot.chunk+1==chunkCount, &newPast);
+        int32_t evaluated=m_backendFailureForTest?m_backendFailureForTest(BackendCall::Image):0;
+        if(evaluated==0)
+            evaluated=mtmd_helper_eval_chunk_single(job.multimodal->context(), m_ctx, chunk, slot.nPast, slot.id,
+                nBatch, slot.chunk+1==chunkCount, &newPast);
         if(evaluated!=0)
         {
             slot.confirmed.invalidate();
@@ -854,6 +857,8 @@ void SlotEngine::step()
     const int share=yieldShare(lora);
     const bool generate=share<=0;
     const std::chrono::steady_clock::time_point stepStart=std::chrono::steady_clock::now();
+    for(Slot &slot:m_slots)
+        slot.draftAttempted=false;
     if(m_speculative&&generate)
         draftSlots(nBatch);
 
@@ -878,6 +883,8 @@ void SlotEngine::step()
             if(static_cast<int>(slot.promptRecord.size()+slot.generatedInKv.size())>=m_slotContext)
             {
                 // it ends alone, before a decode that would fail its neighbours too
+                if(slot.draftAttempted||(slot.speculating&&!slot.draftInSync))
+                    slot.confirmed.invalidate();
                 slot.job->errorDetail="the request's context is full ("+std::to_string(m_slotContext)
                     +" cells) after "+std::to_string(slot.generated)+" generated tokens";
                 spdlog::error("[llama] slot {}: {}", slot.id, slot.job->errorDetail);
@@ -938,12 +945,14 @@ void SlotEngine::step()
     for(Slot *slot:decoded)
         slot->lastDecode=m_steps;
 
-    int32_t result=llama_process(m_ctx, LLAMA_PROCESS_TYPE_DECODE, m_batch);
+    int32_t result=m_backendFailureForTest?m_backendFailureForTest(BackendCall::Target):0;
+    if(result==0)
+        result=llama_process(m_ctx, LLAMA_PROCESS_TYPE_DECODE, m_batch);
     if(result!=0)
     {
         for(Slot *slot:decoded)
         {
-            slot->confirmed.invalidate();
+            slot->confirmed.rejectTarget(result, !slot->speculating||(!slot->draftAttempted&&slot->draftInSync));
             if(slot->state==SlotState::Prefill)
             {
                 slot->job->errorDetail="llama backend failed to process the prompt (llama_process result="
@@ -964,7 +973,7 @@ void SlotEngine::step()
     }
 
     // the draft model decodes what the model did
-    if(m_speculative&&!m_speculative->process())
+    if(m_speculative&&((m_backendFailureForTest&&m_backendFailureForTest(BackendCall::Draft)!=0)||!m_speculative->process()))
     {
         for(Slot *slot:decoded)
         {
@@ -1071,6 +1080,7 @@ void SlotEngine::draftSlots(int budget)
         if(nMax<=0)
             continue;
         slot.draft.clear();
+        slot.draftAttempted=true;
         m_speculative->request(slot.id, &slot.history, slot.pending, slot.nPast, nMax, &slot.draft);
         drafting=true;
     }
@@ -1151,7 +1161,8 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
         spdlog::info("[llama] slot {}: speculative decoding kept {} of {} drafted tokens", slot.id,
             job.acceptedTokens, job.draftTokens);
 
-    const bool retain=(result==ErrorCode::Success||result==ErrorCode::Cancelled)&&slot.confirmed.valid;
+    const bool retain=(result==ErrorCode::Success||result==ErrorCode::Cancelled||result==ErrorCode::GenerationError)
+        &&slot.confirmed.valid;
     std::vector<int32_t> record;
     const int promptCells=retain?slot.confirmed.promptCells:0;
     if(retain)
@@ -1177,6 +1188,7 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
     slot.generatedInKv.clear();
     slot.history.clear();
     slot.draft.clear();
+    slot.draftAttempted=false;
     slot.draftIndices.clear();
     slot.checkpointAt.clear();
     slot.hasPending=false;

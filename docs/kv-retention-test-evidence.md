@@ -818,3 +818,358 @@ lifecycle validation. They do not claim executed target/draft/image fault
 recovery, adapter isolation, limited-rollback retention, scheduler telemetry
 equivalence, or full-feature final validation. Those belong to steps 4–7.
 Model-dependent skips will be listed separately from execution evidence.
+
+## Step 4: safe errors and uncertain state
+
+This run starts at `1e50aaf43172ac8534100ae6a52158991b9ddc6e`, with
+`origin/main` still `9f9ee317e86aead135a76445172e53765a77962f`. The installed
+llama receipt remains `12977#1`, ABI
+`de7abb951633b212c81daa7723e965ecc2677edcdf8c5a2dfd6825d995266357`.
+The b12977 sources inspected in step 1 still apply. No dependency change or
+new full KV snapshot is introduced. Builds and all test executions in this
+step use `mm run --lock gpu --`.
+
+`KvProgress::rejectTarget` drops attempted contributions and permits the
+already confirmed boundary only for target results `-1` and `1`, with unchanged
+auxiliary state. It never revives an invalid ledger. Other results, including
+abort `2`, fatal `-2` and unknown `17`, invalidate the attempted sequences.
+`finish(GenerationError)` now uses that validity decision and publishes the
+same confirmed record/prompt-length/producing-LoRA/checkpoint metadata as
+cancellation before completing the job. The backend's result/detail remains
+unchanged; this does not convert an error into success.
+
+Draft requests are tracked separately from proposal length. If drafting ran
+before a failed target call, the safe target result alone cannot certify the
+draft context or auxiliary state, even for an empty proposal. That boundary
+is invalidated conservatively. The context-full path checks this condition
+too; currently a full slot has no draft budget, so it does not request one.
+Draft catch-up failure remains opaque and invalidates the participating
+speculative sequences; independently successful nonspeculative participants
+still commit their own work. Every image-helper error invalidates its sequence,
+including codes which would be nonmutating for a single target call: the helper
+can have completed earlier calls. Speculative removal/restore/accept validity
+is deliberately the following compatibility step, not claimed solved here.
+
+A private friend-accessible error hook covers target decode, draft catch-up
+and image evaluation. Zero means call the actual backend; a nonzero result
+injects an error and can follow explicit partial backend work. There is no
+public fault or cache API. `llamaSlotEngineTestAccess.h` shares the existing
+friend accessor between provider and vision tests without duplicate class
+definitions. Hooks are configured/cleared on the engine thread.
+
+Fixtures were searched and retrieved again through `mm ref`:
+`qwen-gguf-reasoning-test` supplies Qwen3-0.6B-Q8_0 (THINK_MODEL_PATH) and
+Qwen2.5-1.5B-Instruct-Q4_K_M (NOTHINK_MODEL_PATH); `tinygemma3-vision-test`
+supplies tinygemma3-Q8_0.gguf, its projector and labelled CIFAR-10 images
+(TINYGEMMA3_PATH). The two new speculative failure tests additionally register
+the same Qwen3 fixture under separate target/draft model names and execute
+both `ngram_cache` and a real draft-model setup. This self-draft pairing tests
+failure bookkeeping/alignment; it is not evidence for a different model pair's
+quality or performance.
+
+The uncertain target injection decodes 16 cells of a planned 32-cell batch
+using the real linked backend, then reports `2`, `-2` or `17`. Assertions establish
+32 previously confirmed cells, 32 attempted cells, attempted position 64, and
+actual memory maximum 47. The engine must invalidate, not publish either 64
+attempted cells or a prefix inferred from 47. A synthetic existing checkpoint
+at 32 is also removed. The image injection runs both before any image mutation
+and after one real sequence KV cell is written at the image's starting position;
+that cell uses a valid text token to simulate opaque helper mutation. It does
+not claim to inject a CLIP encoder failure or to execute a partially aborted
+embedding decode. The same test retries through actual image evaluation after
+clearing the hook. The policy intentionally needs no knowledge of the opaque
+helper's partially written contents.
+
+### Test-first failures on old retention
+
+The test-first build includes only the private injection seam in the production
+engine; retention is otherwise unchanged from `1e50aaf`. Its executable SHA-256
+is `250c9f8d6b86e99e6b9bbbbe383314f6af37d69021135938a5569728695f4b69`, verified
+unchanged after all four runs. `compiled-tests-first.patch` and
+`old-slotEngine.{h,cpp}` in the step-4 evidence reproduce this setup.
+`tests-first.patch` additionally contains the two subsequently written
+speculative tests; it precedes the shared-accessor move and unit/image tests. The first four model tests were
+compiled in this executable; later speculative/image/unit tests are falsified
+with the targeted mutations below.
+
+All commands in this step run in `/app`. In the following blocks, `RUN` expands
+to the exact common command prefix (no wrapper script is required to replay):
+
+```sh
+mm run --lock gpu -- env \
+  THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf \
+  NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf \
+  TINYGEMMA3_PATH=/refs/tinygemma3-vision-test/tinygemma3-Q8_0.gguf \
+  ./build/linux_x64_debug/arbiterai_tests
+```
+
+```text
+test: LlamaSlotEngineTest.SafeTargetFailuresRetainOnlyConfirmedPrefill
+break: old retention at 1e50aaf; with seam, slotEngine.cpp:950 unconditionally
+  invalidates after target error; :1158 excludes GenerationError publication.
+command: RUN --gtest_filter='LlamaSlotEngineTest.SafeTargetFailuresRetainOnlyConfirmedPrefill'
+failed with: callback record expected32/96 confirmed prompt cells, actual{};
+  recordPromptCells expected32/96, actual0; retry.cachedCells expected32/96,
+  actual0. Both -1 and1 and reused0/64 execute.
+also failed: SafeGenerationFailureExcludesAttemptedPendingToken and
+  ContextFullRetainsCommittedPrefix in LlamaSlotEngineTest.* (12pass/3fail/0skip).
+logs: old-prefill.{log,xml}, old-suite.{log,xml}
+```
+
+```text
+test: LlamaSlotEngineTest.SafeGenerationFailureExcludesAttemptedPendingToken
+break: same old unconditional invalidation and nonpublication at :950/:1158.
+command: RUN --gtest_filter='LlamaSlotEngineTest.SafeGenerationFailureExcludesAttemptedPendingToken'
+failed with: expected8prompt+2committed=10 cells, actual{};
+  recordPromptCells expected8, actual0; retry.cachedCells expected9, actual0.
+also failed: SafeTargetFailuresRetainOnlyConfirmedPrefill and
+  ContextFullRetainsCommittedPrefix in the same containing-suite run.
+logs: old-generation.{log,xml}, old-suite.{log,xml}
+```
+
+```text
+test: LlamaSlotEngineTest.ContextFullRetainsCommittedPrefix
+break: old finish excludes GenerationError publication at slotEngine.cpp:1158.
+command: RUN --gtest_filter='LlamaSlotEngineTest.ContextFullRetainsCommittedPrefix'
+failed with: expected508prompt+4committed=512 cells, actual{};
+  recordPromptCells expected508, actual0; retry.cachedCells expected507, actual0.
+also failed: SafeTargetFailuresRetainOnlyConfirmedPrefill and
+  SafeGenerationFailureExcludesAttemptedPendingToken in the same suite run.
+logs: old-context.{log,xml}, old-suite.{log,xml}
+```
+
+Each single test ran **0 passed/1 failed/0 skipped** (1.361/0.837/1.108 s,
+respectively). The containing `RUN --gtest_filter='LlamaSlotEngineTest.*'`
+ran **15 tests: 12 passed/3 failed/0 skipped** (19.668 s); these were the only
+three failures, read from its XML. The uncertain-target test passed this
+conservative old behavior, so it needs the explicit invalidation mutation.
+A separate pending-token mutation below distinguishes safe-error retention
+from exclusion of the attempted pending token.
+
+The first restored focused run passed nine tests (the three accounting cases,
+four target-error cases and two speculative failure cases), then aborted in
+the image test's retry: tinygemma's non-causal image batches require
+`n_ubatch >= n_batch`, while the new fixture initially used8/16. This was a
+fixture configuration error, not an assertion falsification. The fixture was
+corrected to16/16 without changing production recovery. The interrupted run
+is retained as `focused.{log,err}` (exit134, no XML), and is not counted as a
+complete passing selection. The corrected run is recorded separately below.
+
+### Auxiliary-state guard mutation (m1)
+
+```text
+test: SlotKvProgressTest.TargetFailureRequiresNonmutatingResultAndUnchangedAuxiliaryState
+break: src/arbiterAI/slotEngine.h:241 in rejectTarget(), replace
+  `||!auxiliaryUnchanged` with `||(!auxiliaryUnchanged&&false)`.
+command: RUN --gtest_filter='SlotKvProgressTest.TargetFailureRequiresNonmutatingResultAndUnchangedAuxiliaryState'
+failed with: progress.valid expectedfalse, actualtrue, for result-1/1 with
+  auxiliaryUnchanged=false. Confirmed counts still stay17; attempts clear.
+also failed: none, measured with RUN --gtest_filter='SlotKvProgressTest.*':
+  2 passed/1 failed/0 skipped (0s).
+logs: m1-unit.{log,xml}, m1-unit-suite.{log,xml}
+```
+
+```text
+test: LlamaSpeculativeTest.SafeTargetFailureAfterDraftingDisablesReuse
+break: the same m1 rejectTarget auxiliary guard mutation at slotEngine.h:241.
+command: RUN --gtest_filter='LlamaSpeculativeTest.SafeTargetFailureAfterDraftingDisablesReuse'
+failed with: record.empty expectedtrue, actualfalse; retry.cachedCells
+  expected0, actual63. Both ngram_cache and real Qwen3 self-draft execute.
+also failed: none, measured with RUN --gtest_filter='LlamaSpeculativeTest.*':
+  7 passed/1 failed/6 skipped (25.178s).
+logs: m1-spec.{log,xml}, m1-spec-suite.{log,xml}
+```
+
+Both single tests ran **0 passed/1 failed/0 skipped** (0s and2.072s).
+The missing distinct draft-target/MOE/MTP fixtures and opt-in benchmark skips in
+the containing suite are not execution evidence. The failure-path integration
+uses its explicitly registered same-GGUF target/draft pair. `m1.patch` is the
+exact compiling mutation; `build-m1.{log,err}` records the successful locked
+build. cpp/header were restored byte-for-byte before m2;
+`m1-restored.sha256` records the matching hashes. These two tests need no
+falsification exemption.
+
+### Uncertain target result mutation (m2)
+
+```text
+test: LlamaSlotEngineTest.UncertainTargetFailureInvalidatesPartiallyMutatedSequence
+break: src/arbiterAI/slotEngine.cpp:955 replace
+  `slot->confirmed.rejectTarget(result, ...)` with
+  `slot->confirmed.rejectTarget(1, ...)`, preserving the actual error detail.
+command: RUN --gtest_filter='LlamaSlotEngineTest.UncertainTargetFailureInvalidatesPartiallyMutatedSequence'
+failed with: record.empty and checkpointCells.empty expectedtrue, actualfalse;
+  recordPromptCells and retry.cachedCells expected0, actual32, for2/-2/17.
+  Setup assertions still pass:32confirmed,32attempted,nPast64,backendmax47.
+also failed: none, measured with RUN --gtest_filter='LlamaSlotEngineTest.*':
+  14 passed/1 failed/0 skipped (19.461s).
+logs: m2-single.{log,xml}, m2-suite.{log,xml}
+```
+
+Single result: **0 passed/1 failed/0 skipped** (0.924s). This is an assertion
+failure after real partial processing, not a fixture/build failure. Exact
+mutation `m2.patch`, successful locked build `build-m2.{log,err}` and
+byte-matched restoration `m2-restored.sha256` are retained. The synthetic
+checkpoint at32 remains applicable in size under the mutation and is therefore
+wrongly preserved; the correct invalidation removes it regardless of size.
+
+### Opaque draft catch-up mutation (m3)
+
+```text
+test: LlamaSpeculativeTest.OpaqueDraftFailureInvalidatesConfirmedPrefix
+break: src/arbiterAI/slotEngine.cpp:982 omit only `slot->confirmed.invalidate();`
+  immediately before the draft-failure errorDetail assignment.
+command: RUN --gtest_filter='LlamaSpeculativeTest.OpaqueDraftFailureInvalidatesConfirmedPrefix'
+failed with: record.empty and checkpointCells.empty expectedtrue, actualfalse;
+  recordPromptCells/retry.cachedCells expected0, actual32. Both ngram_cache
+  and the real draft-model setup execute. Actual target max63 with32confirmed
+  establishes successful target work before the injected opaque draft failure.
+also failed: none, measured with RUN --gtest_filter='LlamaSpeculativeTest.*':
+  7 passed/1 failed/6 skipped (25.149s).
+logs: m3-single.{log,xml}, m3-suite.{log,xml}
+```
+
+Single result: **0 passed/1 failed/0 skipped** (2.526s). The original error
+code/detail assertions remain passing. `m3.patch`, successful locked
+`build-m3.{log,err}`, and `m3-restored.sha256` are retained; source was restored
+byte-for-byte before m4. The same six unavailable/opt-in cases skip as in m1.
+
+### Opaque image-helper mutation (m4)
+
+```text
+test: LlamaVisionTest.OpaqueImageFailureInvalidatesConfirmedPrefixAndCheckpoints
+break: src/arbiterAI/slotEngine.cpp:576 omit only `slot.confirmed.invalidate();`
+  immediately before the image-helper failure errorDetail assignment.
+command: RUN --gtest_filter='LlamaVisionTest.OpaqueImageFailureInvalidatesConfirmedPrefixAndCheckpoints'
+failed with: record.empty and checkpointCells.empty expectedtrue, actualfalse;
+  recordPromptCells and retry.cachedCells expected0, actual5. Both no-mutation
+  and one-real-KV-cell mutation variants fail these assertions. The actual
+  image retry still succeeds after clearing the hook.
+also failed: none, measured with RUN --gtest_filter='LlamaVisionTest.*':
+  13 passed/1 failed/1 skipped (7.883s).
+logs: m4-single.{log,xml}, m4-suite.{log,xml}
+```
+
+Single result: **0 passed/1 failed/0 skipped** (0.685s). The skipped Qwen3.5
+context-full fixture was not supplied in this step; tinygemma's other13 tests
+passed. `m4.patch`, successful locked `build-m4.{log,err}` and
+`m4-restored.sha256` are retained. cpp/header were restored byte-for-byte before
+m5. All eight added tests have now been observed failing their own assertions;
+none needs an exemption. m5 separately proves pending-token exclusion on safe
+errors, rather than relying only on the old empty-record failure.
+
+### Safe-error pending-token mutation (m5)
+
+```text
+test: LlamaSlotEngineTest.SafeGenerationFailureExcludesAttemptedPendingToken
+break: src/arbiterAI/slotEngine.cpp:955, immediately after rejectTarget(), add
+  `if(slot->state==SlotState::Generating&&slot->confirmed.valid)`
+  `    slot->generatedInKv.push_back(slot->pending);`
+  This falsely commits pending only on the safe target-error path.
+command: RUN --gtest_filter='LlamaSlotEngineTest.SafeGenerationFailureExcludesAttemptedPendingToken'
+failed with: expected8prompt+2committed=10 record cells, actual11 including
+  sampled-but-undecoded token9707. The two committed tokens are1479,198.
+also failed: none, measured with RUN --gtest_filter='LlamaSlotEngineTest.*':
+  14 passed/1 failed/0 skipped (19.314s).
+logs: m5-single.{log,xml}, m5-suite.{log,xml}
+```
+
+Single result: **0 passed/1 failed/0 skipped** (1.058s). This separates pending
+exclusion from the old nonpublication failure of the same test. `m5.patch`,
+successful locked `build-m5.{log,err}` and `m5-restored.sha256` are retained.
+After restoration, `sha256sum -c good-source.sha256` reports both production
+files OK and `git diff --check` passes. None of the eight new tests is exempt
+from falsification; every mutation compiled, hit test assertions, ran its
+containing suite, and was restored byte-for-byte.
+
+### Restored validation and observed reuse
+
+The final restored `mm run --lock gpu -- ./build.sh` passed
+(`build-final.{log,err}`). Both source files still match `good-source.sha256`,
+and the rebuilt executable hash is saved in `final-binary.sha256`. The
+corrected focused selection (`focused-corrected.{log,xml}`) passed
+**10 tests/0 failed/0 skipped** (8.112s): three model-independent cases,
+four target/context-full cases, both speculative failure cases and the image
+failure/retry case. No production or test behavior changed after that run;
+m1–m5 were restored to the same source bytes. The initial image configuration
+abort is recorded above and is not substituted for a failing assertion.
+
+| Error boundary | Retained record cells | Retry prompt cells | Retry cached cells | Retry processed cells |
+| --- | ---: | ---: | ---: | ---: |
+| Target-1/1 after one 32-cell batch, no initial reuse | 32 | 160 | 32 | 128 |
+| Target-1/1 after 64 reused +32 newly decoded cells | 96 | 160 | 96 | 64 |
+| Target1 during generation, third sample still pending | 10 (8 prompt+2 generated) | 10 | 9 | 1 |
+| Context-full after 508 prompt+4 generated cells | 512 | 508 | 507 | 1 |
+| Uncertain target2/-2/17 after partial batch mutation | 0 | 160 | 0 | 160 |
+| Opaque image1, before/after simulated mutation | 0 | 274 | 0 | 274 |
+
+These are record assertions and `promptCells-cachedCells`, supported by existing
+logs such as `reusing 32 of 160`, `reusing 96 of 160`, `reusing 9 of 10` and
+`reusing 507 of 508`. A complete 160-cell prefill would process160; safe retention
+avoids32/96 of those cells. Fresh logits still require at least one cell.
+No timing threshold, throughput claim, benchmark framework or generation
+resumption is introduced. Scheduler telemetry/cold output equivalence remains
+the dedicated integration step.
+
+The final affected selection used `RUN` with:
+
+```sh
+--gtest_filter='SlotKvProgressTest.*:LlamaSlotEngineTest.*:LlamaParallelSlotsTest.*:LlamaLoraTest.*:LlamaSpeculativeTest.*:LlamaCheckpointTest.*:LlamaVisionTest.*'
+```
+
+Result: **72 tests, 49 passed/0 failed/23 skipped** (71.029s),
+`affected-final.{log,xml}`. Per-suite results read from XML:
+
+| Suite | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| SlotKvProgressTest | 3 | 0 | 0 |
+| LlamaSlotEngineTest | 15 | 0 | 0 |
+| LlamaParallelSlotsTest | 9 | 0 | 2 |
+| LlamaSpeculativeTest | 8 | 0 | 6 |
+| LlamaVisionTest | 14 | 0 | 1 |
+| LlamaLoraTest | 0 | 0 | 12 |
+| LlamaCheckpointTest | 0 | 0 | 2 |
+
+Executed paths include normal dense cancellation/lifecycle tests, all new safe
+and uncertain target errors, n-gram strategies, real Qwen3 self-draft failure
+paths, the other supported speculative successes, and actual tinygemma image
+inference/retry. Missing fixtures/opt-ins account for 23 skips: twelve adapter/MOE
+cases; long-prompt MTP yielding and the parallel throughput benchmark; two
+distinct-draft-target cases, one incompatible-vocabulary MOE case, two MTP cases
+and the speculative benchmark; two limited-rollback checkpoint cases; and
+Qwen3.5's image-context-full case. Skips do not validate those paths. M-RoPE,
+adapter cancellation, complete speculative cleanup and limited-rollback recovery
+remain step5, and neighbour/scheduler/telemetry equivalence remains step6.
+
+The required full binary then ran with GGUF fixture variables removed:
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='*' --gtest_output=xml:/mm/task/step4/full-final.xml
+```
+
+Result: **987 tests/128 suites, 829 passed/0 failed/158 skipped** (121.993s),
+`full-final.{log,xml}`. The new model-independent validity test executes here;
+the seven new model-dependent cases skip here and have their executed evidence
+in the corrected focused and affected selections. No skips are substituted for
+execution. The executable remained byte-identical between the final affected
+and full runs (`sha256sum -c final-binary.sha256`: OK). Both production files
+still match the pre-mutation good source hashes. These runs span
+2026-12-19–20 UTC on the same Linux/Vulkan environment described above.
+
+Before committing, staged and unstaged diffs were inspected and
+`git diff --check` passed. No mutation is retained in the working tree or index.
+Only the safe-error policy, private fault seam, eight regression tests, shared
+test accessor and this evidence are included. Step4 ends here; speculative
+removal/restore/accept compatibility, the remaining fixtures, integration and
+public documentation remain steps5–7.
+
+All step-4 replay patches, compiled-stage source reconstruction, good/old
+production source copies, build logs, single/containing-suite logs/XML,
+restoration hashes and final validation are in task attachment **4184**,
+`step4-evidence.tar.gz`, SHA-256
+`c63a4f224e47523b40b47532561f93ad343ef58191aa2fffa4cfaf06d41c32fd`.
+Retrieve it with `mm attachment 4184`; same-host artifacts remain in
+`$MM_TASK_DIR/step4`. `results.txt` lists every run and its actual failures;
+`compiled-tests-first.patch` recreates the four initial model tests on
+`1e50aaf`, and `m1.patch`–`m5.patch` replay against this step's final code.
+The archive's `final.patch` predates only this attachment-reference paragraph.

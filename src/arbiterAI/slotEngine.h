@@ -184,7 +184,7 @@ public:
     void stop();
 
     /// A copy of the confirmed cells the idle slot keeps for cache_prompt, including after
-    /// cancellation; an image's as MultimodalPrompt records it. Empty while
+    /// cancellation or a safe error; an image's as MultimodalPrompt records it. Empty while
     /// the slot is running, after stop(), or for a slot that does not exist.
     std::vector<int32_t> kvRecord(int slot) const;
 
@@ -203,6 +203,10 @@ public:
 
 private:
     friend struct SlotEngineTestAccess;
+
+    enum class BackendCall { Target, Draft, Image };
+    // Tests can return an error, optionally after doing partial backend work.
+    std::function<int32_t(BackendCall)> m_backendFailureForTest;
 
     // Record cells, not model positions: an image may advance these differently.
     struct KvProgress {
@@ -228,6 +232,14 @@ private:
         {
             valid=false;
             attemptedPromptCells=0;
+        }
+
+        void rejectTarget(int32_t result, bool auxiliaryUnchanged)
+        {
+            // Only these pinned llama_process errors restore pre-call memory.
+            attemptedPromptCells=0;
+            if((result!=-1&&result!=1)||!auxiliaryUnchanged)
+                invalidate();
         }
     };
 
@@ -280,6 +292,7 @@ private:
         std::vector<int32_t> draft;         // decoded with pending, not yet verified
         std::vector<int> draftIndices;      // batch indices of pending and of each draft token
         bool draftInSync=true;              // the draft context holds the slot's cells (a draft model's)
+        bool draftAttempted=false;          // this step may have changed draft/auxiliary state before target decode
 
         // context checkpoints, oldest first; written under m_recordMutex
         std::vector<Checkpoint> checkpoints;
