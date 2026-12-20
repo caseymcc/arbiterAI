@@ -2,6 +2,7 @@
 #include "widgets.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -288,7 +289,7 @@ bool numberList(const std::string &text, std::vector<double> &values)
             part.erase(part.find_last_not_of(' ')+1);
             char *end=nullptr;
             const double value=std::strtod(part.c_str(), &end);
-            if(part.empty() || *end!='\0')
+            if(part.empty() || end!=part.c_str()+part.size())
                 return false;
             values.push_back(value);
         }
@@ -299,13 +300,70 @@ bool numberList(const std::string &text, std::vector<double> &values)
 /// \p text as a whole number; false for anything else
 bool integerValue(const std::string &text, long long &value)
 {
-    if(text.empty() || text.size()>10)
+    if(text.empty())
         return false;
-    const size_t digits=text[0]=='-'?1:0;
-    if(digits==text.size() || text.find_first_not_of("0123456789", digits)!=std::string::npos)
-        return false;
-    value=std::stoll(text);
-    return true;
+    const std::from_chars_result parsed=std::from_chars(text.data(), text.data()+text.size(), value);
+    return parsed.ec==std::errc() && parsed.ptr==text.data()+text.size();
+}
+
+/// Validate a complete JSON value before touching the startup draft. For arrays,
+/// the catalog's bounds and allowed values describe each item.
+std::string runtimeValueError(const nlohmann::json &spec, const nlohmann::json &value)
+{
+    const std::string type=text(spec, "type");
+    if(type=="array")
+    {
+        if(!value.is_array())
+            return "a list";
+        const std::string items=text(spec, "items");
+        if(items!="number" && items!="integer" && items!="string")
+            return "a supported list item type";
+        nlohmann::json itemSpec=spec;
+        itemSpec["type"]=items;
+        for(size_t i=0; i<value.size(); ++i)
+        {
+            const std::string error=runtimeValueError(itemSpec, value[i]);
+            if(!error.empty())
+                return "item "+std::to_string(i+1)+" must be "+error;
+        }
+        return std::string();
+    }
+    if(type=="boolean")
+    {
+        if(!value.is_boolean())
+            return "true or false";
+    }
+    else if(type=="integer")
+    {
+        if(!value.is_number_integer())
+            return "a whole number";
+    }
+    else if(type=="number")
+    {
+        if(!value.is_number())
+            return "a number";
+    }
+    else if(type=="string")
+    {
+        if(!value.is_string())
+            return "text";
+    }
+    else
+        return "a supported catalog type";
+
+    if(value.is_number())
+    {
+        if(!std::isfinite(value.get<double>()))
+            return "a finite number";
+        if(spec.contains("minimum") && spec["minimum"].is_number() && value<spec["minimum"])
+            return "at least "+spec["minimum"].dump();
+        if(spec.contains("maximum") && spec["maximum"].is_number() && value>spec["maximum"])
+            return "at most "+spec["maximum"].dump();
+    }
+    if(spec.contains("valid_values") && spec["valid_values"].is_array()
+        && std::find(spec["valid_values"].begin(), spec["valid_values"].end(), value)==spec["valid_values"].end())
+        return "one of "+spec["valid_values"].dump();
+    return std::string();
 }
 
 std::string selectedName(gweni::controls::ComboBox *combo)
@@ -570,9 +628,26 @@ void ConfigPanel::updateCatalog(const nlohmann::json &catalog)
 
 const nlohmann::json *ConfigPanel::findCatalogOption(const std::string &name) const
 {
+    const nlohmann::json *found=nullptr;
     for(const nlohmann::json &option:m_catalog)
     {
-        if(text(option, "name")==name)
+        const std::string group=text(option, "group");
+        const std::string key=text(option, "name");
+        if(key==name || (!group.empty() && group+"."+key==name))
+        {
+            if(found)
+                return nullptr;
+            found=&option;
+        }
+    }
+    return found;
+}
+
+const nlohmann::json *ConfigPanel::findCatalogOption(const std::string &group, const std::string &key) const
+{
+    for(const nlohmann::json &option:m_catalog)
+    {
+        if(text(option, "group")==group && text(option, "name")==key)
             return &option;
     }
     return nullptr;
@@ -915,6 +990,49 @@ std::string ConfigPanel::setLoraField(size_t index, size_t adapter, const std::s
     return std::string();
 }
 
+std::string ConfigPanel::setRuntimeValue(size_t index, const std::string &group, const std::string &key, const nlohmann::json &value)
+{
+    if(index>=m_models.size())
+        return "no such entry";
+    const nlohmann::json *spec=findCatalogOption(group, key);
+    if(!spec)
+        return "not in the server's catalog";
+    const std::string error=runtimeValueError(*spec, value);
+    if(!error.empty())
+        return error;
+    nlohmann::json &options=m_models[index].runtimeOptions;
+    if(!options.is_object())
+        return "runtime options must be an object";
+    if(!group.empty() && options.contains(group) && !options[group].is_object())
+        return group+" must be an object";
+    if(group.empty())
+        options[key]=value;
+    else
+        options[group][key]=value;
+    return std::string();
+}
+
+void ConfigPanel::removeRuntimeOption(size_t index, const std::string &group, const std::string &key)
+{
+    if(index>=m_models.size())
+        return;
+    nlohmann::json &options=m_models[index].runtimeOptions;
+    if(!options.is_object())
+        return;
+    if(group.empty())
+    {
+        options.erase(key);
+        return;
+    }
+    auto parent=options.find(group);
+    if(parent==options.end() || !parent->is_object())
+        return;
+    if(parent->erase(key)==0)
+        return;
+    if(parent->empty())
+        options.erase(parent);
+}
+
 std::string ConfigPanel::setRuntimeOption(size_t index, const std::string &option, const std::string &value)
 {
     if(index>=m_models.size())
@@ -922,84 +1040,60 @@ std::string ConfigPanel::setRuntimeOption(size_t index, const std::string &optio
     const nlohmann::json *spec=findCatalogOption(option);
     if(!spec)
         return "not in the server's catalog";
-    nlohmann::json &runtimeOptions=m_models[index].runtimeOptions;
-    if(!runtimeOptions.is_object())
-        runtimeOptions=nlohmann::json::object();
     const std::string group=text(*spec, "group");
-    if(!group.empty() && (!runtimeOptions.contains(group) || !runtimeOptions[group].is_object()))
-        runtimeOptions[group]=nlohmann::json::object();
-    nlohmann::json &options=group.empty()?runtimeOptions:runtimeOptions[group];
-    if(value.empty())
+    const std::string key=text(*spec, "name");
+    const std::string type=text(*spec, "type");
+    // Temporary adapter for the exhaustive controls; typed editors never infer
+    // absence from a value, including empty strings and arrays.
+    if(value.empty() && type!="string")
     {
-        options.erase(option);
-        if(!group.empty() && options.empty())
-            runtimeOptions.erase(group);
+        removeRuntimeOption(index, group, key);
         return std::string();
     }
-
-    const std::string type=text(*spec, "type");
-    if(type=="boolean")
+    nlohmann::json parsed;
+    if(type=="string")
+        parsed=value;
+    else if(type=="boolean")
     {
         if(value!="true" && value!="false")
             return "true or false";
-        options[option]=value=="true";
+        parsed=value=="true";
     }
     else if(type=="integer")
     {
-        long long parsed=0;
-        if(!integerValue(value, parsed))
+        long long number=0;
+        if(!integerValue(value, number))
             return "a whole number";
-        if(spec->contains("minimum") && parsed<(*spec)["minimum"].get<long long>())
-            return "at least "+(*spec)["minimum"].dump();
-        if(spec->contains("maximum") && parsed>(*spec)["maximum"].get<long long>())
-            return "at most "+(*spec)["maximum"].dump();
-        options[option]=parsed;
+        parsed=number;
     }
     else if(type=="number")
     {
         char *end=nullptr;
-        const double parsed=std::strtod(value.c_str(), &end);
-        if(*end!='\0')
+        const double number=std::strtod(value.c_str(), &end);
+        if(value.empty() || end!=value.c_str()+value.size())
             return "a number";
-        if(spec->contains("minimum") && parsed<(*spec)["minimum"].get<double>())
-            return "at least "+(*spec)["minimum"].dump();
-        if(spec->contains("maximum") && parsed>(*spec)["maximum"].get<double>())
-            return "at most "+(*spec)["maximum"].dump();
-        options[option]=parsed;
+        parsed=number;
     }
     else if(type=="array" && text(*spec, "items")=="string")
     {
         std::vector<std::string> strings;
         if(!stringList(value, strings))
             return "strings separated by ;";
-        if(spec->contains("valid_values") && (*spec)["valid_values"].is_array())
-        {
-            const nlohmann::json &valid=(*spec)["valid_values"];
-            for(const std::string &item:strings)
-            {
-                if(std::find(valid.begin(), valid.end(), item)==valid.end())
-                    return "names of "+stringListText(valid);
-            }
-        }
-        options[option]=strings;
+        parsed=strings;
     }
     else if(type=="array")
     {
         std::vector<double> numbers;
         if(!numberList(value, numbers))
             return "numbers separated by commas";
-        for(double number:numbers)
-        {
-            if(spec->contains("minimum") && number<(*spec)["minimum"].get<double>())
-                return "numbers of at least "+(*spec)["minimum"].dump();
-        }
-        options[option]=numbers;
+        parsed=numbers;
     }
     else
-    {
-        options[option]=value;
-    }
-    return std::string();
+        return "a supported catalog type";
+    const std::string error=setRuntimeValue(index, group, key, parsed);
+    if(type=="array" && text(*spec, "items")=="number" && error.find(" must be at least ")!=std::string::npos)
+        return "numbers of at least "+(*spec)["minimum"].dump();
+    return error;
 }
 
 void ConfigPanel::setStatus(uint64_t id, const std::string &text, const gweni::Color &color)
@@ -1356,6 +1450,9 @@ int ConfigPanel::addLoraRows(Entry &view, size_t index)
 int ConfigPanel::addRuntimeRow(Entry &view, size_t index, const nlohmann::json &option)
 {
     const std::string name=text(option, "name");
+    const std::string group=text(option, "group");
+    const std::string qualified=group.empty()?name:group+"."+name;
+    const uint64_t id=m_models[index].id;
     const std::string type=text(option, "type");
     const std::string label=text(option, "label").empty()?name:text(option, "label");
     const std::string tip=name+": "+text(option, "description")+(text(option, "apply")=="live"?" Applies to a loaded model on Save & Load.":"");
@@ -1391,9 +1488,13 @@ int ConfigPanel::addRuntimeRow(Entry &view, size_t index, const nlohmann::json &
             items.push_back({saved+unit, saved});
         gweni::controls::ComboBox *combo=addChoice(view.box, label, items, saved);
         combo->setToolTipText(tip);
-        combo->onSelection.addCallback(combo, [this, index, combo, name](gweni::event::Handler &, gweni::event::Info)
+        combo->onSelection.addCallback(combo, [this, id, combo, group, name, qualified](gweni::event::Handler &, gweni::event::Info)
         {
-            setRuntimeOption(index, name, selectedName(combo));
+            const size_t current=indexOf(id);
+            if(selectedName(combo).empty())
+                removeRuntimeOption(current, group, name);
+            else
+                setRuntimeOption(current, qualified, selectedName(combo));
         });
         view.runtimeChoices[name]=combo;
         return RowHeight+2;
@@ -1403,9 +1504,9 @@ int ConfigPanel::addRuntimeRow(Entry &view, size_t index, const nlohmann::json &
     field->setPlaceholder(defaultLabel(option));
     field->setToolTipText(tip);
     const gweni::Color normal=field->getTextColor();
-    field->onTextChangedCaller.addCallback(field, [this, index, field, name, label, tip, normal](gweni::event::Handler &, gweni::event::Info)
+    field->onTextChangedCaller.addCallback(field, [this, id, field, qualified, label, tip, normal](gweni::event::Handler &, gweni::event::Info)
     {
-        const std::string error=setRuntimeOption(index, name, field->getText());
+        const std::string error=setRuntimeOption(indexOf(id), qualified, field->getText());
         // not saved until it is valid: the saved value stays
         field->setTextColor(error.empty()?normal:palette::bad);
         field->setToolTipText(error.empty()?tip:label+" must be "+error);

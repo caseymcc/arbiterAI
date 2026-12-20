@@ -927,6 +927,192 @@ TEST_F(ConfigTest, EmptyStringEditKeepsOtherExplicitValues)
     EXPECT_TRUE(writes().empty());
 }
 
+TEST_F(ConfigTest, InvalidRuntimeEditsPreserveTheCompleteDraft)
+{
+    start("/dashboard/config");
+    const nlohmann::json before=config().configBody();
+    gweni::controls::TextBox *topP=config().entries()[0].runtimeFields.at("top_p");
+    topP->setText("1.5");
+    EXPECT_EQ(config().configBody(), before)<<"invalid nested edits must not create an empty group";
+    EXPECT_TRUE(topP->getTextColor()==palette::bad);
+
+    gweni::controls::TextBox *temperature=config().entries()[0].runtimeFields.at("temperature");
+    temperature->setText("0.5");
+    const nlohmann::json valid=config().configBody();
+    for(const std::string &invalid:{"nan", "inf", "1e999", "-0.1", "broken"})
+    {
+        temperature->setText(invalid);
+        EXPECT_EQ(config().configBody(), valid)<<invalid;
+        EXPECT_TRUE(temperature->getTextColor()==palette::bad)<<invalid;
+    }
+    EXPECT_TRUE(writes().empty());
+}
+
+TEST_F(ConfigTest, TypedRuntimeValuesPreservePresenceAndUnsupportedKeys)
+{
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    const nlohmann::json unknown={{"future", {{"raw", {false, 0, "", nullptr}}}},
+        {"sampling", {{"future_sampler", {" a;\\b\n", ""}}}},
+        {"speculative", {{"future_setting", {{"nested", true}}}}}};
+    saved["startup_models"][0]["runtime_options"]=unknown;
+    m_data.setJson("/api/server/config", saved);
+    start("/dashboard/config");
+    const nlohmann::json other=config().models()[1].toJson();
+    gweni::controls::TextBox *retained=config().entries()[0].runtimeFields.at("n_gpu_layers");
+    struct Value {
+        std::string group;
+        std::string key;
+        nlohmann::json value;
+    };
+    const std::vector<Value> values={
+        {"", "flash_attn", false}, {"", "n_gpu_layers", 0}, {"", "reasoning_budget", -1},
+        {"", "kv_cache_type_k", "f16"}, {"", "chat_template", ""},
+        {"", "tensor_split", nlohmann::json::array()},
+        {"sampling", "temperature", 0.8}, {"sampling", "samplers", nlohmann::json::array()},
+        {"sampling", "dry_sequence_breakers", {" a;b ", "\\n", "", "\n", "a,b"}},
+        {"", "tensor_split", {0, 1, 2, 3, 4, 5.25}},
+        {"sampling", "samplers", {"temperature", "top_k", "temperature"}},
+        {"", "chat_template", "  {{ message }}\n; , \\n\n"}, {"", "chat_template", ""},
+        {"", "reasoning_budget", 12345}};
+    nlohmann::json expected=unknown;
+    for(const Value &value:values)
+    {
+        SCOPED_TRACE(value.group+"."+value.key+"="+value.value.dump());
+        EXPECT_EQ(config().setRuntimeValue(0, value.group, value.key, value.value), "");
+        (value.group.empty()?expected:expected[value.group])[value.key]=value.value;
+        EXPECT_EQ(config().models()[0].runtimeOptions, expected);
+        EXPECT_EQ(config().configBody()["startup_models"][0]["runtime_options"], expected);
+    }
+    EXPECT_EQ(config().models()[1].toJson(), other);
+    EXPECT_EQ(config().entries()[0].runtimeFields.at("n_gpu_layers"), retained);
+    EXPECT_TRUE(writes().empty());
+}
+
+TEST_F(ConfigTest, TypedRuntimeValidationRejectsCompleteValuesAtomically)
+{
+    nlohmann::json catalog=loadFixture("runtimeOptions.json");
+    catalog["runtime_options"].push_back({{"name", "future_weights"}, {"group", "sampling"},
+        {"label", "Future weights"}, {"type", "array"}, {"items", "integer"},
+        {"minimum", 0}, {"maximum", 5}, {"valid_values", {0, 2, 5}}, {"default", nullptr}});
+    m_data.setJson("/api/runtime-options", catalog);
+    start("/dashboard/config");
+    const nlohmann::json before=config().configBody();
+    const double nan=std::numeric_limits<double>::quiet_NaN();
+    const double inf=std::numeric_limits<double>::infinity();
+    struct Invalid {
+        std::string group;
+        std::string key;
+        nlohmann::json value;
+        std::string error;
+    };
+    const std::vector<Invalid> invalid={
+        {"", "flash_attn", 0, "true or false"}, {"", "flash_attn", "false", "true or false"},
+        {"", "flash_attn", nullptr, "true or false"},
+        {"", "n_gpu_layers", 1.5, "a whole number"}, {"", "n_gpu_layers", "2", "a whole number"},
+        {"", "n_gpu_layers", std::numeric_limits<uint64_t>::max(), "at most"},
+        {"", "reasoning_budget", -2, "at least"}, {"", "n_threads", 513, "at most"},
+        {"sampling", "top_p", -0.1, "at least"}, {"sampling", "top_p", 1.1, "at most"},
+        {"sampling", "temperature", nan, "a finite number"},
+        {"sampling", "temperature", inf, "a finite number"},
+        {"sampling", "temperature", -inf, "a finite number"},
+        {"sampling", "temperature", "0.8", "a number"},
+        {"", "chat_template", false, "text"}, {"", "kv_cache_type_k", "bogus", "one of"},
+        {"", "tensor_split", 2, "a list"}, {"", "tensor_split", {0, "2"}, "item 2"},
+        {"", "tensor_split", {0, -1}, "item 2"}, {"", "tensor_split", {0, nan}, "item 2"},
+        {"sampling", "samplers", {"top_k", "bogus"}, "item 2"},
+        {"sampling", "dry_sequence_breakers", {"", 1}, "item 2"},
+        {"sampling", "future_weights", {0, 2, 6}, "at most"},
+        {"sampling", "future_weights", {0, 2.5}, "a whole number"},
+        {"sampling", "future_weights", {0, 3}, "one of"},
+        {"sampling", "unregistered", true, "not in"}};
+    for(const Invalid &value:invalid)
+    {
+        SCOPED_TRACE(value.group+"."+value.key+"="+value.value.dump());
+        const std::string error=config().setRuntimeValue(0, value.group, value.key, value.value);
+        EXPECT_NE(error.find(value.error), std::string::npos)<<error;
+        EXPECT_EQ(config().configBody(), before);
+    }
+    EXPECT_EQ(config().setRuntimeValue(99, "", "flash_attn", false), "no such entry");
+    EXPECT_EQ(config().configBody(), before);
+    EXPECT_EQ(config().setRuntimeValue(0, "sampling", "future_weights", {0, 2, 5}), "");
+    EXPECT_EQ(config().models()[0].runtimeOptions.at("sampling").at("future_weights"), nlohmann::json({0, 2, 5}));
+    EXPECT_EQ(config().setRuntimeValue(0, "sampling", "future_weights", nlohmann::json::array()), "");
+    EXPECT_EQ(config().models()[0].runtimeOptions.at("sampling").at("future_weights"), nlohmann::json::array());
+    EXPECT_TRUE(writes().empty());
+}
+
+TEST_F(ConfigTest, RuntimeRemovalUsesQualifiedIdentityWithoutCatalog)
+{
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    nlohmann::json expected={{"same", "root"}, {"sampling", {{"same", "nested"}, {"sibling", {"", "x"}}}},
+        {"speculative", {{"same", {{"raw", nullptr}}}}}, {"unknown_group", {{"only", {1, false}}}},
+        {"empty_group", nlohmann::json::object()}};
+    saved["startup_models"][0]["runtime_options"]=expected;
+    m_data.setJson("/api/server/config", saved);
+    m_data.setFailure("/api/runtime-options", 503, "offline");
+    start("/dashboard/config");
+    const nlohmann::json other=config().models()[1].toJson();
+    config().removeRuntimeOption(0, "sampling", "same");
+    expected["sampling"].erase("same");
+    EXPECT_EQ(config().models()[0].runtimeOptions, expected);
+    config().removeRuntimeOption(0, "speculative", "same");
+    expected.erase("speculative");
+    EXPECT_EQ(config().models()[0].runtimeOptions, expected);
+    config().removeRuntimeOption(0, "", "same");
+    expected.erase("same");
+    EXPECT_EQ(config().models()[0].runtimeOptions, expected);
+    config().removeRuntimeOption(0, "sampling", "sibling");
+    expected.erase("sampling");
+    EXPECT_EQ(config().models()[0].runtimeOptions, expected);
+    config().removeRuntimeOption(0, "unknown_group", "only");
+    expected.erase("unknown_group");
+    EXPECT_EQ(config().models()[0].runtimeOptions, expected);
+    config().removeRuntimeOption(0, "absent", "same");
+    config().removeRuntimeOption(0, "empty_group", "absent");
+    config().removeRuntimeOption(0, "", "absent");
+    config().removeRuntimeOption(99, "", "same");
+    EXPECT_EQ(config().models()[0].runtimeOptions, expected);
+    config().removeRuntimeOption(0, "", "empty_group");
+    EXPECT_EQ(config().models()[0].runtimeOptions, nlohmann::json::object());
+    EXPECT_EQ(config().models()[1].toJson(), other);
+    EXPECT_TRUE(writes().empty());
+}
+
+TEST_F(ConfigTest, RuntimeCatalogIdentityUsesGroupAndKey)
+{
+    nlohmann::json catalog=loadFixture("runtimeOptions.json");
+    for(const std::string &group:{"", "sampling", "speculative"})
+    {
+        catalog["runtime_options"].push_back({{"name", "shared_key"}, {"group", group},
+            {"label", "Same label"}, {"type", "string"}, {"default", nullptr},
+            {"valid_values", group.empty()?nlohmann::json({"root"}):
+                group=="sampling"?nlohmann::json({"sampler", "qualified"}):nlohmann::json({"draft"})}});
+    }
+    m_data.setJson("/api/runtime-options", catalog);
+    start("/dashboard/config");
+    ASSERT_EQ(config().setRuntimeValue(0, "", "shared_key", "root"), "");
+    ASSERT_EQ(config().setRuntimeValue(0, "sampling", "shared_key", "sampler"), "");
+    ASSERT_EQ(config().setRuntimeValue(0, "speculative", "shared_key", "draft"), "");
+    const nlohmann::json before=config().configBody();
+    EXPECT_FALSE(config().setRuntimeOption(0, "shared_key", "ambiguous").empty());
+    EXPECT_EQ(config().configBody(), before);
+    EXPECT_EQ(config().setRuntimeOption(0, "sampling.shared_key", "qualified"), "");
+    const nlohmann::json &options=config().models()[0].runtimeOptions;
+    EXPECT_EQ(options.at("shared_key"), "root");
+    EXPECT_EQ(options.at("sampling").at("shared_key"), "qualified");
+    EXPECT_EQ(options.at("speculative").at("shared_key"), "draft");
+    EXPECT_FALSE(config().setRuntimeValue(0, "unknown", "shared_key", "x").empty());
+    EXPECT_EQ(config().setRuntimeValue(0, "", "chat_template", std::string("a\0b", 3)), "");
+    EXPECT_EQ(config().models()[0].runtimeOptions.at("chat_template"), std::string("a\0b", 3));
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    saved["startup_models"][0]["runtime_options"]["sampling"]="unsupported saved group";
+    config().updateConfig(saved);
+    const nlohmann::json collision=config().configBody();
+    EXPECT_EQ(config().setRuntimeValue(0, "sampling", "temperature", 0.5), "sampling must be an object");
+    EXPECT_EQ(config().configBody(), collision);
+    EXPECT_TRUE(writes().empty());
+}
+
 TEST_F(ConfigTest, EveryCatalogOptionEditReachesBothSavePaths)
 {
     ok("/api/models/config", "PUT");

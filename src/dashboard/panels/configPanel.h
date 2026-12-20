@@ -30,6 +30,8 @@ struct StartupModel {
     std::string variant;
     /// 0: the largest that fits the devices (the server's "auto")
     int contextSize=0;
+    /// Explicit startup overrides, including unsupported saved keys. This is
+    /// the in-memory draft; catalog defaults and model values are never merged.
     nlohmann::json runtimeOptions=nlohmann::json::object();
     std::vector<int> devices;
     std::string apiFormat;
@@ -105,9 +107,16 @@ public:
     void setDevice(size_t index, int gpu, bool on);
     void setApiFormat(size_t index, const std::string &format);
     void setLocked(size_t index, bool locked);
-    /// \p option a catalog option; \p value "" (default: the key is removed) or
-    /// the value as text, stored as the catalog's type. \return why \p value
-    /// is not valid ("a whole number"), empty when it was stored
+    /// Validate a complete value against the catalog before changing the draft.
+    /// Empty strings/lists are values; only removeRuntimeOption erases a key.
+    /// \return an error, or empty when stored. Neither operation rebuilds controls
+    /// or sends requests. An empty group identifies a top-level property.
+    std::string setRuntimeValue(size_t index, const std::string &group, const std::string &key, const nlohmann::json &value);
+    /// Remove even an unsupported saved key; erase its enclosing group if empty.
+    void removeRuntimeOption(size_t index, const std::string &group, const std::string &key);
+    /// Transitional text adapter for existing controls/callers. Names may be
+    /// qualified as group.key; unqualified names must be unique in the catalog.
+    /// Empty non-string text removes an override; empty string text is stored.
     std::string setRuntimeOption(size_t index, const std::string &option, const std::string &value);
     /// a new adapter (scale 1) at the end of the entry's list
     void addLoraAdapter(size_t index);
@@ -170,6 +179,7 @@ private:
     void loadHardware();
     const nlohmann::json *findOption(const std::string &model, const std::string &variant) const;
     const nlohmann::json *findCatalogOption(const std::string &name) const;
+    const nlohmann::json *findCatalogOption(const std::string &group, const std::string &key) const;
     /// the row of catalog \p option for entry \p index; \return its height
     int addRuntimeRow(Entry &view, size_t index, const nlohmann::json &option);
     /// the entry's LoRA adapter rows and their add button; \return their height
