@@ -4,6 +4,7 @@
 #include "arbiterAI/runtimeOptions.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -105,25 +106,37 @@ public:
     /// when it failed.
     bool process();
 
-    /// The engine dropped \p seq's cells from \p p0 to \p p1 (-1: the end).
-    void removeCells(int seq, int p0, int p1);
+    /// Drop \p seq's draft cells from \p p0 to \p p1 (-1: the end).
+    /// A refusal disables reuse until a full sequence clear succeeds.
+    bool removeCells(int seq, int p0, int p1);
+    bool valid(int seq) const { return m_valid.at(seq); }
+    bool requiresBoundaryState() const { return m_requiresDrafterState; }
     /// The engine dropped every cell.
     void clearCells();
 
     /// For a context checkpoint of \p seq: the draft context's state that its
-    /// memory cannot roll back, and the drafter's own.
-    void saveState(int seq, std::vector<uint8_t> &context, std::vector<uint8_t> &drafter) const;
-    /// Restores what saveState saved; false when the draft context refuses it.
+    /// memory cannot roll back, and the drafter's own; false if required
+    /// state is unavailable or the sequence is inconsistent.
+    bool saveState(int seq, std::vector<uint8_t> &context, std::vector<uint8_t> &drafter) const;
+    /// Restore a complete saveState snapshot, checking the drafter's readback.
+    /// PARTIAL_ONLY snapshots cannot repair an inconsistent ordinary KV prefix.
     bool loadState(int seq, const std::vector<uint8_t> &context, const std::vector<uint8_t> &drafter);
 
 private:
-    LlamaSpeculative(common_speculative *speculative, llama_context *target, llama_context *draft, int maxDraft);
+    LlamaSpeculative(common_speculative *speculative, llama_context *target, llama_context *draft, int maxDraft,
+        bool requiresDrafterState);
+    void resetBoundaryState(int seq);
 
+    friend struct SlotEngineTestAccess;
     common_speculative *m_speculative;
     llama_context *m_draftCtx;          // owned: the draft model's or the MTP context; null for n-gram types
     int m_maxDraft;
     std::unique_ptr<common_batch> m_batch;
     std::vector<std::pair<int, int>> m_requested; // the sequences of the next draft(), with their pos
+    std::vector<bool> m_valid;
+    std::vector<bool> m_inBatch;
+    bool m_requiresDrafterState;
+    std::function<bool(int, int, int)> m_removeFailureForTest;
 };
 
 } // namespace arbiterAI

@@ -429,7 +429,7 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
     int reused=reuseLength(slot, job);
     // the draft context holds a slot's cells only after jobs that speculate
     const bool speculating=m_speculative&&!multimodal;
-    if(speculating&&!slot.draftInSync)
+    if(speculating&&(!slot.draftInSync||!m_speculative->valid(slot.id)))
         reused=0;
 
     const int sharedCells=reused;
@@ -437,7 +437,9 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
     bool restored=false;
     if(reused>0)
     {
-        if(!m_limitedRollback||multimodal||rollbackReaches(slot.id, reused))
+        const bool rewindDrafter=speculating&&m_speculative->requiresBoundaryState()
+            &&reused<static_cast<int>(slot.record.size());
+        if(!rewindDrafter&&(!m_limitedRollback||multimodal||rollbackReaches(slot.id, reused)))
             kept=removeCells(slot.id, reused, -1);
         else if(m_checkpointing)
         {
@@ -659,9 +661,8 @@ void SlotEngine::applyLora(const LoraSet &lora)
 bool SlotEngine::removeCells(int seq, int p0, int p1)
 {
     const bool removed=llama_memory_seq_rm(llama_get_memory(m_ctx), seq, p0, p1);
-    if(m_speculative)
-        m_speculative->removeCells(seq, p0, p1);
-    return removed;
+    const bool draftRemoved=!m_speculative||m_speculative->removeCells(seq, p0, p1);
+    return removed&&draftRemoved;
 }
 
 void SlotEngine::clearCells()
@@ -687,6 +688,8 @@ int SlotEngine::restoreCheckpoint(Slot &slot, int cells)
         if(checkpoint.posMax>cells||(checkpoint.posMin>=threshold&&checkpoint.posMin!=0))
             continue;
         const int keep=std::min(cells, std::max(checkpoint.posMin+1, checkpoint.posMax));
+        if(slot.draftInSync&&m_speculative&&m_speculative->requiresBoundaryState()&&keep!=checkpoint.cells)
+            continue;
         if(keep<=0)
             return 0;
         if(llama_state_seq_set_data_ext(m_ctx, checkpoint.context.data(), checkpoint.context.size(), slot.id,
@@ -750,8 +753,8 @@ void SlotEngine::saveCheckpoint(Slot &slot)
         return;
     }
     checkpoint.context.resize(written);
-    if(slot.speculating)
-        m_speculative->saveState(slot.id, checkpoint.draftContext, checkpoint.drafter);
+    if(slot.speculating&&!m_speculative->saveState(slot.id, checkpoint.draftContext, checkpoint.drafter))
+        return;
 
     std::lock_guard<std::mutex> lock(m_recordMutex);
     std::vector<Checkpoint> &list=slot.checkpoints;
@@ -861,6 +864,15 @@ void SlotEngine::step()
         slot.draftAttempted=false;
     if(m_speculative&&generate)
         draftSlots(nBatch);
+    for(Slot &slot:m_slots)
+    {
+        if(slot.state!=SlotState::Idle&&slot.speculating&&!m_speculative->valid(slot.id))
+        {
+            slot.confirmed.invalidate();
+            slot.job->errorDetail="the draft context failed to remove an unverified suffix";
+            finish(slot, ErrorCode::GenerationError);
+        }
+    }
 
     llama_batch_ext_clear(m_batch);
     if(m_speculative)
@@ -1068,7 +1080,8 @@ void SlotEngine::draftSlots(int budget)
     bool drafting=false;
     for(Slot &slot:m_slots)
     {
-        if(!slot.speculating||slot.state!=SlotState::Generating||!slot.hasPending||slot.job->lora!=m_lora)
+        if(!slot.speculating||slot.state!=SlotState::Generating||!slot.hasPending||slot.job->lora!=m_lora
+            ||!m_speculative->valid(slot.id))
             continue;
         // the draft fits the slot's context and the request's max_tokens, past
         // the pending token, and the context can drop it again
@@ -1100,21 +1113,28 @@ void SlotEngine::verifyDraft(Slot &slot)
     SlotJob &job=*slot.job;
     std::vector<int32_t> tokens=job.sampler->sampleAndAccept(m_ctx, slot.draftIndices, slot.draft);
     const int kept=static_cast<int>(tokens.size())-1;
-    m_speculative->accept(slot.id, kept);
     job.draftTokens+=static_cast<int>(slot.draft.size());
     job.acceptedTokens+=kept;
     slot.draft.clear();
     slot.draftIndices.clear();
 
     // nPast is past the pending token; the kept draft tokens follow it
-    removeCells(slot.id, slot.nPast+kept, -1);
+    // Report the boundary the caller actually kept, including an early stop
+    // inside the verified block. MTP's deferred row must describe that boundary.
+    int committed=0;
+    const auto completeDraft=[&]()
+    {
+        if(!removeCells(slot.id, slot.nPast, -1))
+            slot.confirmed.invalidate();
+        m_speculative->accept(slot.id, committed);
+    };
 
     slot.generatedInKv.push_back(slot.pending);
     slot.history.push_back(slot.pending);
     slot.hasPending=false;
     if(++slot.generated>=job.maxTokens)
     {
-        removeCells(slot.id, slot.nPast, -1);
+        completeDraft();
         finish(slot, ErrorCode::Success);
         return;
     }
@@ -1123,7 +1143,7 @@ void SlotEngine::verifyDraft(Slot &slot)
         if(job.onToken(tokens[i]))
         {
             // the cells end with the last token the generation keeps
-            removeCells(slot.id, slot.nPast, -1);
+            completeDraft();
             job.stopped=true;
             finish(slot, ErrorCode::Success);
             return;
@@ -1131,14 +1151,16 @@ void SlotEngine::verifyDraft(Slot &slot)
         slot.generatedInKv.push_back(tokens[i]);
         slot.history.push_back(tokens[i]);
         ++slot.nPast;
+        ++committed;
         if(++slot.generated>=job.maxTokens)
         {
-            removeCells(slot.id, slot.nPast, -1);
+            completeDraft();
             finish(slot, ErrorCode::Success);
             return;
         }
     }
 
+    completeDraft();
     const int32_t next=tokens.back();
     if(job.onToken(next))
     {
@@ -1162,7 +1184,7 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
             job.acceptedTokens, job.draftTokens);
 
     const bool retain=(result==ErrorCode::Success||result==ErrorCode::Cancelled||result==ErrorCode::GenerationError)
-        &&slot.confirmed.valid;
+        &&slot.confirmed.valid&&(!slot.speculating||m_speculative->valid(slot.id));
     std::vector<int32_t> record;
     const int promptCells=retain?slot.confirmed.promptCells:0;
     if(retain)

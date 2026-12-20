@@ -702,6 +702,72 @@ TEST_F(LlamaVisionTest, SpeculativePrefillKeepsBothImageStreamsGenerating)
                 <<"image "<<image<<" after prefill step "<<step;
 }
 
+TEST_F(LlamaVisionTest, CancellationRetainsCompleteImagesAndRespectsMRope)
+{
+    if(modelFileFromEnv("QWEN35_VL_PATH").empty())
+        GTEST_SKIP()<<"QWEN35_VL_PATH not set or file missing";
+    if(!useTinyGemma())
+        GTEST_SKIP()<<"TINYGEMMA3_PATH not set or file missing";
+    const std::vector<uint8_t> image=testImage("8_cat");
+    for(bool mRope:{false, true})
+    {
+        SCOPED_TRACE(mRope);
+        ModelRuntime::instance().unloadModel(Model);
+        if(mRope)
+        {
+            m_file=modelFileFromEnv("QWEN35_VL_PATH");
+            ASSERT_FALSE(m_file.empty())<<"QWEN35_VL_PATH required for M-RoPE coverage";
+            ASSERT_TRUE(ModelManager::instance().removeModel(Model));
+            ASSERT_TRUE(registerVisionModel(m_file, "mmproj-Qwen3.5-0.8B-Q8_0.gguf", Model));
+        }
+        RuntimeOptions options;
+        options.nBatch=16;
+        options.nUbatch=16;
+        ASSERT_EQ(ModelRuntime::instance().loadModel(Model, "test", 1024, options), ErrorCode::Success);
+        std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(Model);
+        std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(Model);
+        ASSERT_TRUE(info.has_value());
+        CompletionRequest vision=request(image);
+        vision.messages[0].parts.back().text=std::string(400, 'a');
+        MultimodalPrompt prompt;
+        std::string formatted;
+        Llama provider;
+        ASSERT_EQ(provider.tokenizeMultimodalPrompt(engine->model(), ModelRuntime::instance().getMtmdContext(Model),
+            vision, info.value(), std::nullopt, prompt, formatted), ErrorCode::Success);
+        ASSERT_EQ(prompt.imageSpans().size(), 1u);
+        const ImageSpan span=prompt.imageSpans().front();
+        ASSERT_GT(prompt.kvRecord().size(), span.second+16);
+        for(bool afterImage:{false, true})
+        {
+            SCOPED_TRACE(afterImage);
+            int confirmed=0;
+            SlotJob job;
+            job.multimodal=&prompt;
+            job.shouldAbort=[&]()
+            {
+                SlotEngineTestAccess::Snapshot progress=SlotEngineTestAccess::progress(*engine);
+                if(progress.prompt<(afterImage?span.second:span.first))
+                    return false;
+                confirmed=progress.prompt;
+                if(mRope&&afterImage)
+                    EXPECT_NE(progress.position, confirmed);
+                return true;
+            };
+            ASSERT_EQ(engine->run(job), ErrorCode::Cancelled);
+            EXPECT_TRUE(confirmed<=span.first||confirmed>=span.second);
+            EXPECT_EQ(engine->kvRecord(0), std::vector<int32_t>(prompt.kvRecord().begin(),
+                prompt.kvRecord().begin()+confirmed));
+            EXPECT_EQ(SlotEngineTestAccess::recordPromptCells(*engine), confirmed);
+            SlotJob retry;
+            retry.multimodal=&prompt;
+            retry.cachePrompt=true;
+            ASSERT_EQ(engine->run(retry), ErrorCode::Success);
+            EXPECT_EQ(retry.cachedCells, mRope&&afterImage?0:confirmed);
+            EXPECT_EQ(engine->kvRecord(0), prompt.kvRecord());
+        }
+    }
+}
+
 TEST_F(LlamaVisionTest, OpaqueImageFailureInvalidatesConfirmedPrefixAndCheckpoints)
 {
     if(!useTinyGemma())

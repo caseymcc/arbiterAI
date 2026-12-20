@@ -230,15 +230,18 @@ std::unique_ptr<LlamaSpeculative> LlamaSpeculative::create(const RuntimeOptions 
     }
     spdlog::info("[llama] speculative decoding: {} (at most {} tokens drafted per step)",
         common_speculative_type_name_str(params.types), common_speculative_n_max(speculative));
-    return std::unique_ptr<LlamaSpeculative>(new LlamaSpeculative(speculative, ctx, draftCtx, maxDraft));
+    return std::unique_ptr<LlamaSpeculative>(new LlamaSpeculative(speculative, ctx, draftCtx, maxDraft, usesMtp));
 }
 
 LlamaSpeculative::LlamaSpeculative(common_speculative *speculative, llama_context *target, llama_context *draft,
-    int maxDraft):
+    int maxDraft, bool requiresDrafterState):
     m_speculative(speculative),
     m_draftCtx(draft),
     m_maxDraft(maxDraft),
-    m_batch(std::make_unique<common_batch>(target))
+    m_batch(std::make_unique<common_batch>(target)),
+    m_valid(llama_n_seq_max(target), true),
+    m_inBatch(llama_n_seq_max(target), false),
+    m_requiresDrafterState(requiresDrafterState)
 {
 }
 
@@ -287,49 +290,116 @@ void LlamaSpeculative::accept(int seq, int accepted)
 void LlamaSpeculative::clearBatch()
 {
     m_batch->clear();
+    std::fill(m_inBatch.begin(), m_inBatch.end(), false);
 }
 
 void LlamaSpeculative::add(int32_t token, int pos, int seq)
 {
     m_batch->add(token, pos, seq, false);
+    m_inBatch.at(seq)=true;
 }
 
 bool LlamaSpeculative::process()
 {
-    return m_batch->size()==0||common_speculative_process(m_speculative, *m_batch);
+    for(size_t seq=0; seq<m_valid.size(); ++seq)
+    {
+        if(m_inBatch[seq]&&!m_valid[seq])
+            return false;
+    }
+    if(m_batch->size()==0||common_speculative_process(m_speculative, *m_batch))
+        return true;
+    for(size_t seq=0; seq<m_valid.size(); ++seq)
+    {
+        if(m_inBatch[seq])
+            m_valid[seq]=false;
+    }
+    return false;
 }
 
-void LlamaSpeculative::removeCells(int seq, int p0, int p1)
+bool LlamaSpeculative::removeCells(int seq, int p0, int p1)
 {
-    if(m_draftCtx)
-        llama_memory_seq_rm(llama_get_memory(m_draftCtx), seq, p0, p1);
+    const bool removed=!(m_removeFailureForTest&&m_removeFailureForTest(seq, p0, p1))
+        &&(!m_draftCtx||llama_memory_seq_rm(llama_get_memory(m_draftCtx), seq, p0, p1));
+    if(!removed)
+        m_valid.at(seq)=false;
+    else if(p0<=0&&p1<0)
+    {
+        m_valid.at(seq)=true;
+        resetBoundaryState(seq);
+    }
+    return removed;
 }
 
 void LlamaSpeculative::clearCells()
 {
     if(m_draftCtx)
         llama_memory_clear(llama_get_memory(m_draftCtx), true);
+    std::fill(m_valid.begin(), m_valid.end(), true);
+    for(size_t seq=0; seq<m_valid.size(); ++seq)
+        resetBoundaryState(static_cast<int>(seq));
+    m_requested.clear();
 }
 
-void LlamaSpeculative::saveState(int seq, std::vector<uint8_t> &context, std::vector<uint8_t> &drafter) const
+void LlamaSpeculative::resetBoundaryState(int seq)
+{
+    if(!m_requiresDrafterState)
+        return;
+    std::vector<uint8_t> state;
+    if(!common_speculative_get_state(m_speculative, seq, state)||state.empty())
+    {
+        m_valid.at(seq)=false;
+        return;
+    }
+    std::fill(state.begin(), state.end(), 0);
+    common_speculative_set_state(m_speculative, seq, state);
+}
+
+bool LlamaSpeculative::saveState(int seq, std::vector<uint8_t> &context, std::vector<uint8_t> &drafter) const
 {
     context.clear();
+    drafter.clear();
+    if(!valid(seq))
+        return false;
     if(m_draftCtx)
     {
-        context.resize(llama_state_seq_get_size_ext(m_draftCtx, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-        context.resize(llama_state_seq_get_data_ext(m_draftCtx, context.data(), context.size(), seq,
-            LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        const size_t size=llama_state_seq_get_size_ext(m_draftCtx, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        context.resize(size);
+        if(size==0||llama_state_seq_get_data_ext(m_draftCtx, context.data(), size, seq,
+            LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)!=size)
+        {
+            context.clear();
+            return false;
+        }
     }
-    drafter.clear();
-    common_speculative_get_state(m_speculative, seq, drafter);
+    const bool saved=common_speculative_get_state(m_speculative, seq, drafter);
+    return !m_requiresDrafterState||(saved&&!drafter.empty());
 }
 
 bool LlamaSpeculative::loadState(int seq, const std::vector<uint8_t> &context, const std::vector<uint8_t> &drafter)
 {
-    if(m_draftCtx&&!context.empty()&&llama_state_seq_set_data_ext(m_draftCtx, context.data(), context.size(), seq,
-        LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)==0)
+    // PARTIAL_ONLY cannot repair arbitrary damage to the ordinary KV prefix.
+    if(!valid(seq)||(m_draftCtx&&context.empty())||(!m_draftCtx&&!context.empty())
+        ||(m_requiresDrafterState&&drafter.empty()))
+    {
+        m_valid.at(seq)=false;
         return false;
+    }
+    if(m_draftCtx&&llama_state_seq_set_data_ext(m_draftCtx, context.data(), context.size(), seq,
+        LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)!=context.size())
+    {
+        m_valid.at(seq)=false;
+        return false;
+    }
     common_speculative_set_state(m_speculative, seq, drafter);
+    if(m_requiresDrafterState)
+    {
+        std::vector<uint8_t> restored;
+        if(!common_speculative_get_state(m_speculative, seq, restored)||restored!=drafter)
+        {
+            m_valid.at(seq)=false;
+            return false;
+        }
+    }
     return true;
 }
 

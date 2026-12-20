@@ -2,6 +2,7 @@
 #define _ARBITERAI_LLAMA_SLOT_ENGINE_TEST_ACCESS_H_
 
 #include "arbiterAI/slotEngine.h"
+#include "arbiterAI/llamaSpeculative.h"
 
 namespace arbiterAI
 {
@@ -14,6 +15,18 @@ struct SlotEngineTestAccess {
     {
         engine.m_backendFailureForTest=std::move(failure);
     }
+
+    static LlamaSpeculative &speculative(SlotEngine &engine) { return *engine.m_speculative; }
+    static llama_context *draftContext(SlotEngine &engine) { return engine.m_speculative->m_draftCtx; }
+
+    static void failDraftRemoval(SlotEngine &engine, std::function<bool(int, int, int)> failure)
+    {
+        engine.m_speculative->m_removeFailureForTest=std::move(failure);
+    }
+
+    static int outputIndex(const SlotEngine &engine) { return engine.m_slots[0].outputIndex; }
+    static void checkpointStep(SlotEngine &engine, int cells) { engine.m_checkpointConfig.minStep=cells; }
+    static bool exclusive(SlotEngine &engine, const std::function<void()> &task) { return engine.runExclusive(task); }
 
     static void addCheckpoint(SlotEngine &engine, int cells)
     {

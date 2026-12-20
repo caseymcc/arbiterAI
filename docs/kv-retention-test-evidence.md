@@ -1173,3 +1173,306 @@ Retrieve it with `mm attachment 4184`; same-host artifacts remain in
 `compiled-tests-first.patch` recreates the four initial model tests on
 `1e50aaf`, and `m1.patch`–`m5.patch` replay against this step's final code.
 The archive's `final.patch` predates only this attachment-reference paragraph.
+
+## Step 5 — speculative, image, adapter and rollback compatibility
+
+Started on 2026-12-20 from clean `3e99acf16ec284ff7a7e20973381967a77174db0`;
+`origin/main` was `df5f025260ba369f6434a3a17f69623b61fdb3ba`.
+Read the task context, mastermind skill and CLAUDE.md; no AGENTS.md was present.
+The installed linked receipt remains llama-cpp `12977#1`, ABI
+`de7abb951633b212c81daa7723e965ecc2677edcdf8c5a2dfd6825d995266357`.
+Every build and test in this step uses `mm run --lock gpu --`. Shared-lock
+waiting is excluded from the Google Test times below.
+
+### State policy implemented
+
+* Draft suffix removal returns its result and leaves a persistent per-sequence
+  invalid flag after a refusal. An empty/below-minimum proposal cannot hide that
+  refusal. The engine stops the affected slot before target decoding; both
+  target and draft removal results participate in reuse/verification cleanup.
+  Batch processing refuses an invalid draft sequence; an opaque catch-up
+  failure invalidates all participating draft sequences. A full sequence clear
+  can establish a fresh boundary, including a zeroed MTP carry row.
+* Verification reports the number of draft tokens actually committed after
+  callbacks, rather than the initially verified count. Target/draft suffixes
+  are trimmed once at that final boundary; MTP `accept` selects the hidden row
+  for that same boundary. Failed cleanup disables record/checkpoint retention.
+  Existing verified/accepted usage counters retain their meaning.
+* Checkpoint saves check draft-context writes and require MTP's auxiliary row.
+  Loads require complete required snapshots, check exact context-load size and
+  read back the auxiliary row because upstream's generic setter returns void.
+  A failed/missing/malformed restore invalidates the draft sequence; partial
+  snapshots cannot repair arbitrary ordinary-KV corruption. Stateless n-gram
+  and simple draft-model proposers legitimately have no auxiliary snapshot.
+* A shortened MTP retry needs an applicable boundary checkpoint, otherwise full
+  prefill; erasing KV alone does not rewind its carry row. Direct reuse of the
+  whole confirmed record into a longer prompt keeps the aligned row. A restored
+  boundary must equal the saved checkpoint boundary for stateful drafting.
+  The existing hybrid `rollbackReaches` check is conservative even within the
+  backend's short rollback budget; this step does not broaden that check.
+* Complete-image accounting remains in record-cell units, with matching image
+  identities and the existing M-RoPE restriction. The producing LoRA metadata,
+  cache_prompt:false behavior, lifecycle invalidation and safe/uncertain-error
+  policy from earlier steps remain in force. No public cache API or full KV
+  copy was added. Completion/status snapshot issue #1068 is unchanged.
+
+### Fixtures, environment and supported paths
+
+Searched with `mm ref search lora`, `mm ref search qwen`,
+`mm ref search qwen35`, and `mm ref search draft`. This run explicitly retrieved:
+
+* `qwen-gguf-reasoning-test`: Qwen3-0.6B-Q8_0 and
+  qwen2.5-1.5b-instruct-q4_k_m.
+* `qwen35-0.8b-vision-test`: Qwen3.5-0.8B-Q8_0 (hybrid, MTP)
+  and mmproj-Qwen3.5-0.8B-Q8_0 (real M-RoPE image evaluation).
+* `tinygemma3-vision-test`: tinygemma3-Q8_0, mmproj-tinygemma3,
+  and test/8_cat.png (ordinary whole-image reuse).
+* `stories15m-moe` and `stories15m-moe-shakespeare-lora-restored`:
+  stories15M_MOE-Q8_0 and moe_shakespeare15M for real adapter tests.
+
+All replay commands below run after these environment assignments:
+
+```bash
+export THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf
+export NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf
+export DRAFT_TARGET_MODEL_PATH=$THINK_MODEL_PATH
+export MTP_MODEL_PATH=/refs/qwen35-0.8b-vision-test/Qwen3.5-0.8B-Q8_0.gguf
+export QWEN35_VL_PATH=$MTP_MODEL_PATH
+export TINYGEMMA3_PATH=/refs/tinygemma3-vision-test/tinygemma3-Q8_0.gguf
+export MOE_MODEL_PATH=/refs/stories15m-moe/stories15M_MOE-Q8_0.gguf
+export MOE_LORA_PATH=/refs/stories15m-moe-shakespeare-lora-restored/moe_shakespeare15M.gguf
+```
+
+The draft-model path uses two separately registered/loaded Qwen3 contexts with
+identical weights, not a distinct larger target model. This exercises real
+proposer inference, removal and catch-up. Distinct-weight compatible draft
+pairs, chained/shared-memory MTP architectures and a separate SWA-only model
+are not claimed as cancellation-recovery execution evidence. Qwen3.5 supplies
+real recurrent/hybrid checkpoint restore/fallback and MTP; tinygemma and
+Qwen3.5 supply image boundaries. Existing model-independent progress tests
+still run without GGUFs. There is no new benchmark framework or timing limit.
+
+### Test-development findings (not falsification)
+
+The first build found a private `runExclusive` test-helper access error; the
+friend helper fixed it before behavioral validation. Initial focused execution
+ran 7 tests: 5 passed/2 failed. The cancellation fixture initially used `run()`,
+which replaces `onFinish`, so its completion assertion did not execute; the
+initial green MTP hidden-row test is therefore not evidence. The vision fixture
+also attempted duplicate model registration, and a repeated-token n-gram
+prompt produced no proposals. Fixed the async fixtures with bounded submit/
+future completion, explicit registration cleanup, a real code-edit prompt and
+continuation retry. Corrected focused run: **7 passed/0 failed/0 skipped**, 20.251 s.
+
+The first cleanup mutation (`m1a`) compiled but the single test stayed green:
+the leftover real draft suffix extended through position 66; a later catch-up
+failed because it tried to start at position 64, producing the same broad
+GenerationError/empty-record result. No containing suite was run for this
+unsuccessful falsification attempt. Source was byte-restored and all good-source
+hashes checked. Strengthened the test to require the cleanup-specific error and
+zero target calls after removal refusal. The successful replay below uses
+those stronger assertions. This is why broad error/empty-record assertions
+alone are insufficient.
+
+The initial all-fixture affected selection ran **82 tests: 79 passed/1 failed/
+2 skipped**, 153.373 s. The sole failure is an existing CPU allocation assertion
+before speculation is enabled: `ADraftLoadPreservesTheTargetsDeviceAllocations`
+expects modelMb>0, actual 0 at its first specTypes=none/n_gpu_layers=0 load.
+Filed separate issue **#1116**, with portable evidence reference
+`r33681-task-step5-allocation-existing-failure.log`. No allocation code/test was
+changed. The two skips are opt-in throughput/speed benchmarks. This same
+baseline failure is identified explicitly in mutation-suite collateral below.
+
+### Per-test assertion falsification
+
+Apply exactly one archived `mN.patch` to this step's final source, then build
+with `mm run --lock gpu -- ./build.sh`. The environment above applies to every
+single-test and containing-suite command. Each mutation compiled, each named
+test assertion-failed, and each containing suite ran before byte-for-byte
+restoration. The archive includes the patches, complete stdout logs and XML,
+source copies and restoration hashes. No new test needs a non-falsifiable
+exemption.
+
+```text
+test:        LlamaSpeculativeTest.FailedDraftCleanupDisablesReuseEvenBelowMinimum
+break:       src/arbiterAI/llamaSpeculative.cpp:323: failed removal: m_valid.at(seq)=false -> true
+command:     mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaSpeculativeTest.FailedDraftCleanupDisablesReuseEvenBelowMinimum'
+failed with: targetCallsAfterDrafting expected 0, actual 1; errorDetail expected "the draft context failed to remove an unverified suffix", actual "the draft model failed to decode the batch (at position 64)". Both minimum 0 and 100 fail those assertions.
+also failed: LlamaSpeculativeTest.ADraftLoadPreservesTheTargetsDeviceAllocations
+```
+
+Single: **0 passed/1 failed/0 skipped, 2.728 s**. Containing command:
+`mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaSpeculativeTest.*'`:
+**15 passed/2 failed/1 skipped, 70.875 s**. Replay: `m1.patch`; restoration:
+`m1-restored.sha256`.
+
+The allocation failure is baseline issue #1116, also present without this mutation.
+
+```text
+test:        LlamaSpeculativeTest.MtpEarlyStopKeepsTheCommittedBoundaryHiddenState
+break:       src/arbiterAI/slotEngine.cpp:1129: accept(slot.id, committed) -> accept(slot.id, kept)
+command:     mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaSpeculativeTest.MtpEarlyStopKeepsTheCommittedBoundaryHiddenState'
+failed with: the saved 4096-byte MTP row must equal the actual target row at the callback-kept boundary. Expected first bytes 96,249,197,61; actual 220,243,30,62. The callback-count and stop-inside-accepted-block assertions execute.
+also failed: LlamaSpeculativeTest.ADraftLoadPreservesTheTargetsDeviceAllocations
+```
+
+Single: **0 passed/1 failed/0 skipped, 1.545 s**. Containing command:
+`mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaSpeculativeTest.*'`:
+**15 passed/2 failed/1 skipped, 72.415 s**. Replay: `m2.patch`; restoration:
+`m2-restored.sha256`.
+
+The allocation failure is baseline issue #1116, also present without this mutation.
+
+```text
+test:        LlamaSpeculativeTest.CheckpointRestoreRejectsMissingOrMalformedAuxiliaryState
+break:       src/arbiterAI/llamaSpeculative.cpp:380: before restore validation, return true only for MTP with an empty required context or drafter snapshot
+command:     mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaSpeculativeTest.CheckpointRestoreRejectsMissingOrMalformedAuxiliaryState'
+failed with: for missing context and missing drafter snapshots, loadState expected false/actual true, valid expected false/actual true, and saveState after the failed restore expected false/actual true. Malformed-row and cold-clear assertions still execute.
+also failed: LlamaSpeculativeTest.ADraftLoadPreservesTheTargetsDeviceAllocations
+```
+
+Single: **0 passed/1 failed/0 skipped, 1.63 s**. Containing command:
+`mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaSpeculativeTest.*'`:
+**15 passed/2 failed/1 skipped, 70.222 s**. Replay: `m3.patch`; restoration:
+`m3-restored.sha256`.
+
+The allocation failure is baseline issue #1116, also present without this mutation.
+
+```text
+test:        LlamaSpeculativeTest.CancelledSpeculationRetainsOnlyCommittedTokens
+break:       src/arbiterAI/slotEngine.cpp:1186: remove only result==ErrorCode::Cancelled from the finish retention predicate
+command:     mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaSpeculativeTest.CancelledSpeculationRetainsOnlyCommittedTokens'
+failed with: onFinish and post-completion records expected the nonempty prompt plus committed output prefix, actual {}; retry.cachedCells expected >0, actual 0, for ngram_cache, real self-draft and MTP. Cancelled and exactly-once completion still pass. Normal retained/cached boundaries were 159/139/145 cells.
+also failed: LlamaSpeculativeTest.ADraftLoadPreservesTheTargetsDeviceAllocations
+```
+
+Single: **0 passed/1 failed/0 skipped, 4.226 s**. Containing command:
+`mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaSpeculativeTest.*'`:
+**15 passed/2 failed/1 skipped, 65.709 s**. Replay: `m4.patch`; restoration:
+`m4-restored.sha256`.
+
+The allocation failure is baseline issue #1116, also present without this mutation.
+
+```text
+test:        LlamaCheckpointTest.CancelledPrefillRestoresAnEarlierCheckpointOrPrefillsAgain
+break:       src/arbiterAI/slotEngine.cpp:446: reused=restoreCheckpoint(slot, reused) -> reused=0
+command:     mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaCheckpointTest.CancelledPrefillRestoresAnEarlierCheckpointOrPrefillsAgain'
+failed with: with checkpoints enabled, retry.cachedCells expected 64, actual 0; the restore-log assertion expects a checkpoint message, actual absent. Both MTP/nonspeculative and shared 80/95-of-96 cases fail. Disabled-checkpoint fallback cases still pass.
+also failed: LlamaCheckpointTest.AFollowUpTurnResumesFromACheckpoint
+```
+
+Single: **0 passed/1 failed/0 skipped, 11.069 s**. Containing command:
+`mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaCheckpointTest.*'`:
+**1 passed/2 failed/0 skipped, 18.158 s**. Replay: `m5.patch`; restoration:
+`m5-restored.sha256`.
+
+```text
+test:        LlamaVisionTest.CancellationRetainsCompleteImagesAndRespectsMRope
+break:       src/arbiterAI/slotEngine.cpp:586: before image confirmation, attemptedPromptCells=newPast-slot.nPast instead of the image n_tokens
+command:     mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaVisionTest.CancellationRetainsCompleteImagesAndRespectsMRope'
+failed with: M-RoPE progress.position must differ from confirmed record cells: actual 23 vs 23 (not the mistakenly reported 17 vs 17 in the first task note). The completed retry record also differs from the full prompt record. Tinygemma ordinary-image cases pass.
+also failed: none
+```
+
+Single: **0 passed/1 failed/0 skipped, 2.209 s**. Containing command:
+`mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaVisionTest.*'`:
+**15 passed/1 failed/0 skipped, 14.129 s**. Replay: `m6.patch`; restoration:
+`m6-restored.sha256`.
+
+```text
+test:        LlamaLoraTest.CancelledRecordsKeepTheirProducingAdapterSet
+break:       src/arbiterAI/slotEngine.cpp:1200: recordLora=record.empty()?LoraSet():job.lora -> recordLora=LoraSet()
+command:     mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaLoraTest.CancelledRecordsKeepTheirProducingAdapterSet'
+failed with: same-producing-set retry.cachedCells expected 32, actual 0; different-set retry.cachedCells expected 0, actual 32. The mutation loses legitimate reuse and wrongly allows reuse of cells from another producing adapter set.
+also failed: LlamaLoraTest.CachePromptDoesNotReuseCellsAnotherAdapterSetMade
+```
+
+Single: **0 passed/1 failed/0 skipped, 0.385 s**. Containing command:
+`mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LlamaLoraTest.*'`:
+**11 passed/2 failed/0 skipped, 11.843 s**. Replay: `m7.patch`; restoration:
+`m7-restored.sha256`.
+
+
+### Restored validation and observed compatibility reuse
+
+Execution environment: x86_64 Linux 6.19.14-061914-generic, Ubuntu GCC 13.3.0,
+Debug build, Vulkan AMD Radeon 8060S / RADV GFX1151. The archive contains the
+complete environment and linked dependency receipt. All mutation files were
+restored byte-for-byte; `good-source.sha256` verifies the seven source/header
+files, and `final-binary.sha256` identifies the restored executable used for
+all final runs. The final locked `./build.sh` passed.
+
+The final focused selection contains the seven selectable tests named above:
+**7 passed/0 failed/0 skipped**, 21.397 s. Its exact selection and command are
+in `final-validation.py` and `focused-final.log`.
+
+The final affected command, with every fixture environment variable above set:
+
+```bash
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='SlotKvProgressTest.*:LlamaSlotEngineTest.*:LlamaParallelSlotsTest.*:LlamaLoraTest.*:LlamaSpeculativeTest.*:LlamaCheckpointTest.*:LlamaVisionTest.*:MultimodalReuse.*'
+```
+
+Result: **79 passed/1 failed/2 skipped** of 82, 147.480 s. The sole failure is
+unchanged allocation-reporting issue #1116, described above; the two skips are
+`LlamaParallelSlotsTest.AggregateThroughputOnOneAndFourSlots` and
+`LlamaSpeculativeTest.BenchGenerationSpeedWithAndWithoutSpeculation`. All seven
+new tests execute and pass with real fixtures. The initial and final affected
+runs agree on pass/fail/skip counts.
+
+The focused restored logs and assertions show these prompt-work counts. The
+processed column is total prompt-record cells minus reported cached cells;
+it does not substitute model positions for image record-cell counts.
+
+| Path after cancellation | Confirmed/retained cells | Retry total | Cached | Prompt cells processed on retry |
+| --- | ---: | ---: | ---: | ---: |
+| ngram_cache continuation | 159 | 160 | 159 | 1 |
+| real self-draft continuation | 139 | 140 | 139 | 1 |
+| MTP continuation | 145 | 146 | 145 | 1 |
+| same producing LoRA set | 32 | 96 | 32 | 64 |
+| different LoRA set | 32 | 96 | 0 | 96 |
+| hybrid/MTP, earlier checkpoint enabled | 96 | 160 | 64 | 96 |
+| hybrid/MTP, no checkpoint | 96 | 160 | 0 | 160 |
+| ordinary image, cancelled before image | 5 | 318 | 5 | 313 |
+| ordinary image, cancelled after whole image | 277 | 318 | 277 | 41 |
+| M-RoPE image, cancelled before image | 4 | 72 | 4 | 68 |
+| M-RoPE image, cancelled after whole image | complete image boundary | 72 | 0 | 72 |
+
+Checkpoint tests diverge at 80 or 95 cells of the 96-cell retained record,
+restoring the applicable 64-cell checkpoint in both MTP and nonspeculative
+hybrid configurations. The ordinary-image retained prefix includes exactly
+zero/one complete matching image. M-RoPE after-image reuse conservatively
+falls back to full prefill. Assertions compare the full retained record and
+prompt metadata, independently of the abort log's model-position cursor.
+These are compatibility/reuse observations, not a speed claim. The controlled
+long-prompt cancellation/retry versus cold-output comparison, scheduler
+isolation and telemetry integration remain step 6.
+
+
+The required full binary ran on the same restored executable, with only this
+step's eight fixture environment variables unset (normal model-independent
+configuration):
+
+```bash
+unset THINK_MODEL_PATH NOTHINK_MODEL_PATH DRAFT_TARGET_MODEL_PATH MTP_MODEL_PATH
+unset QWEN35_VL_PATH TINYGEMMA3_PATH MOE_MODEL_PATH MOE_LORA_PATH
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests
+```
+
+Result: **829 passed/0 failed/165 skipped** of 994, 122.721 s. Optional-model
+skips in that full run are not counted as model execution evidence; the
+all-fixture affected run above supplies that evidence, including its explicit
+baseline failure. Source and executable hashes matched after every final test
+run. `git diff --check`, unstaged source/test review and staged diff review
+precede the step commit. All seven new tests have individual assertion-level
+falsification and measured containing-suite collateral; none is exempted.
+
+
+Portable evidence: task attachment **4190**, `step5-evidence.tar.gz`, SHA-256
+`dc5471c94a60a78812efa8bb3bc30bbba82a6e898c4b72941f80e34f982dffce`.
+It contains every successful mutation's replay patch, build/single/suite logs
+and XML, byte-restoration hashes, initial development attempts, final build/
+focused/affected/full results, fixtures/environment, source copies and the
+final source diff. The archived diff omits only this self-referential archive
+paragraph. `/mm/task/step5` is the local retained artifact directory; the
+attachment is the portable copy for another host.
