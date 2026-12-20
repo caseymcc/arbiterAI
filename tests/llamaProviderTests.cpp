@@ -402,6 +402,28 @@ TEST_F(LlamaThinkingControlHttpTest, RejectsNonBooleanMemberBeforeDispatchAndSse
     EXPECT_EQ(provider->streamCalls, 0);
 }
 
+TEST_F(LlamaThinkingControlHttpTest, RejectsMalformedOverrideBeforeRequestedVariantLoad)
+{
+    for(bool streaming:{false, true})
+    {
+        for(bool invalidContainer:{false, true})
+        {
+            SCOPED_TRACE("stream="+std::to_string(streaming)+" container="+std::to_string(invalidContainer));
+            ModelRuntime::reset();
+            ASSERT_FALSE(ModelRuntime::instance().getModelState(modelName).has_value());
+            nlohmann::json body=request(streaming);
+            body["model"]=modelName+":Q8_0";
+            body["chat_template_kwargs"]=invalidContainer
+                ?nlohmann::json("invalid"):nlohmann::json{{"enable_thinking", "false"}};
+            expectInvalid(body, invalidContainer?"chat_template_kwargs":"chat_template_kwargs.enable_thinking");
+            EXPECT_FALSE(ModelRuntime::instance().getModelState(modelName).has_value())
+                <<"invalid thinking input must be rejected before the observable cloud variant load";
+        }
+    }
+    EXPECT_EQ(provider->completionCalls, 0);
+    EXPECT_EQ(provider->streamCalls, 0);
+}
+
 TEST_F(LlamaThinkingControlHttpTest, RejectsExplicitOverridesForUnsupportedProvider)
 {
     httplib::Client client("127.0.0.1", port);
