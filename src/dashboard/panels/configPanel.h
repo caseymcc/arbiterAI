@@ -170,9 +170,10 @@ public:
             gweni::controls::Button *add=nullptr;
         };
         /// Only explicit overrides, indexed by qualified group.key identity.
+        /// Literal dots/backslashes in either component are backslash-escaped.
         /// Unsupported saved JSON also has a row and an exact-key removal action.
         std::map<std::string, RuntimeRow> runtimeRows;
-        /// String field lookup, using qualified keys.
+        /// String/enum lookup, using the same escaped qualified keys.
         std::map<std::string, gweni::controls::TextBox *> runtimeFields;
         std::map<std::string, gweni::controls::SearchComboBox *> runtimeChoices;
         gweni::controls::SearchComboBox *addProperty=nullptr;

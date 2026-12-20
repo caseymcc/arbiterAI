@@ -1513,6 +1513,129 @@ TEST_F(ConfigTest, AnInvalidNumberIsNotSavedAndShowsWhy)
     EXPECT_FALSE(config().models()[0].runtimeOptions.contains("n_gpu_layers"));
 }
 
+TEST_F(ConfigTest, RemovingAnOverrideWithInvalidNumericInputDoesNotRestoreIt)
+{
+    start("/dashboard/config");
+    const nlohmann::json other=config().models()[0].toJson();
+    const auto &row=config().entries()[1].runtimeRows.at("reasoning_budget");
+    reveal(row.number);
+    click(row.number);
+    ASSERT_TRUE(m_headless->key("return"));
+    m_headless->type("invalid");
+    ASSERT_TRUE(m_headless->key("return"));
+    ASSERT_TRUE(row.number->isEditing());
+    ASSERT_FALSE(row.error->getText().empty());
+    reveal(row.remove);
+    shot("invalid-number-before-remove");
+    click(row.remove);
+    frames(2);
+    EXPECT_FALSE(config().models()[1].runtimeOptions.contains("reasoning_budget"));
+    EXPECT_EQ(config().entries()[1].runtimeRows.count("reasoning_budget"), 0u);
+    EXPECT_EQ(config().models()[0].toJson(), other);
+    EXPECT_TRUE(writes().empty());
+    reveal(config().entries()[1].addProperty);
+    shot("invalid-number-after-remove");
+}
+
+TEST_F(ConfigTest, RemovingAnOverrideWithInvalidNumericListInputDoesNotRestoreIt)
+{
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    saved["startup_models"][0]["runtime_options"]["tensor_split"]={0.75, 0.25};
+    m_data.setJson("/api/server/config", saved);
+    start("/dashboard/config");
+    const nlohmann::json other=config().models()[1].toJson();
+    nlohmann::json expected=config().models()[0].runtimeOptions;
+    expected.erase("tensor_split");
+    const auto &row=config().entries()[0].runtimeRows.at("tensor_split");
+    ASSERT_EQ(row.list->items.size(), 2u);
+    reveal(row.list->items[1].number);
+    click(row.list->items[1].number);
+    ASSERT_TRUE(m_headless->key("return"));
+    m_headless->type("invalid");
+    ASSERT_TRUE(m_headless->key("return"));
+    ASSERT_TRUE(row.list->items[1].number->isEditing());
+    ASSERT_FALSE(row.list->items[1].error->getText().empty());
+    reveal(row.remove);
+    click(row.remove);
+    frames(2);
+    EXPECT_EQ(config().models()[0].runtimeOptions, expected);
+    EXPECT_EQ(config().entries()[0].runtimeRows.count("tensor_split"), 0u);
+    EXPECT_EQ(config().models()[1].toJson(), other);
+    pick(config().entries()[0].addProperty, "(tensor_split)");
+    ASSERT_NE(config().entries()[0].confirmProperty, nullptr);
+    reveal(config().entries()[0].cancelProperty);
+    click(config().entries()[0].cancelProperty);
+    EXPECT_EQ(config().models()[0].runtimeOptions, expected);
+    EXPECT_TRUE(writes().empty());
+}
+
+TEST_F(ConfigTest, DottedUnsupportedKeysKeepNestedDragCancellationAcrossHeldRefreshes)
+{
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    const nlohmann::json expected={{"sampling", {{"temperature", 0.5}}},
+        {"sampling.temperature", "opaque saved top-level key"}};
+    saved["startup_models"][0]["runtime_options"]=expected;
+    m_data.setJson("/api/server/config", saved);
+    start("/dashboard");
+    m_data.hold(true);
+    click(m_app->tabButton(Tab::Config));
+    m_data.answerHeld(1); // server config
+    m_data.answerHeld(0); // catalog; hardware remains held
+    const nlohmann::json other=config().models()[1].toJson();
+    std::function<gweni::controls::DragNumber *(gweni::controls::Base *)> findNumber;
+    findNumber=[&findNumber](gweni::controls::Base *control)->gweni::controls::DragNumber *
+    {
+        if(auto *number=gweni::gweni_cast<gweni::controls::DragNumber>(control))
+            return number;
+        for(auto *child:control->getChildren())
+        {
+            if(auto *number=findNumber(child))
+                return number;
+        }
+        return nullptr;
+    };
+    for(bool hardware:{true, false})
+    {
+        SCOPED_TRACE(hardware?"held hardware reply":"catalog replacement");
+        auto *number=findNumber(config().entries()[0].box);
+        ASSERT_NE(number, nullptr);
+        reveal(number);
+        const gweni::Point at=number->localPosToCanvas(gweni::Point(number->getWidth()/2, number->getHeight()/2));
+        m_headless->press(at.x, at.y);
+        m_headless->move(at.x+40, at.y);
+        EXPECT_NE(config().models()[0].runtimeOptions["sampling"]["temperature"], 0.5);
+        if(hardware)
+            m_data.answerHeld(0);
+        else
+            config().updateCatalog(loadFixture("runtimeOptions.json"));
+        m_headless->key("escape");
+        m_headless->release(at.x+40, at.y);
+        frames(2);
+        EXPECT_EQ(config().models()[0].runtimeOptions, expected);
+    }
+    EXPECT_EQ(config().entries()[0].runtimeRows.size(), 2u);
+    // Remove the unsupported literal key without touching the nested override.
+    for(const auto &property:config().entries()[0].runtimeRows)
+    {
+        if(!property.second.supported)
+        {
+            reveal(property.second.remove);
+            click(property.second.remove);
+            break;
+        }
+    }
+    frames(2);
+    EXPECT_FALSE(config().models()[0].runtimeOptions.contains("sampling.temperature"));
+    EXPECT_EQ(config().models()[0].runtimeOptions["sampling"]["temperature"], 0.5);
+    EXPECT_EQ(config().entries()[0].runtimeRows.size(), 1u);
+    EXPECT_EQ(config().models()[1].toJson(), other);
+    EXPECT_TRUE(writes().empty());
+    m_data.hold(false);
+    while(m_data.heldCount())
+        m_data.answerHeld(0);
+    EXPECT_EQ(config().models()[0].runtimeOptions["sampling"]["temperature"], 0.5);
+}
+
 TEST_F(ConfigTest, ATensorSplitIsSavedAsAListOfNumbers)
 {
     nlohmann::json saved=loadFixture("serverConfig.json");

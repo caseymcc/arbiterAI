@@ -18,6 +18,23 @@ namespace
 
 const int RowHeight=24;
 const int LabelHeight=18;
+
+std::string runtimePropertyKey(const std::string &group, const std::string &key)
+{
+    const auto escaped=[](const std::string &part)
+    {
+        std::string result;
+        for(char c:part)
+        {
+            if(c=='.' || c=='\\')
+                result+='\\';
+            result+=c;
+        }
+        return result;
+    };
+    return group.empty()?escaped(key):escaped(group)+"."+escaped(key);
+}
+
 std::string modelKey(const std::string &model, const std::string &variant)
 {
     return model+"||"+variant;
@@ -1888,6 +1905,8 @@ int ConfigPanel::addRuntimeRow(Entry &view, size_t index, const std::string &gro
     {
         if(generation!=m_runtimeGeneration || indexOf(id)>=m_models.size())
             return;
+        // Cancellation restores pre-edit JSON; finish it before erasing the key.
+        cancelRuntimeEdits();
         removeRuntimeOption(indexOf(id), group, key);
         renderModels();
     });
@@ -1918,11 +1937,12 @@ int ConfigPanel::addRuntimeRow(Entry &view, size_t index, const std::string &gro
         row.editor=raw;
     }
     holder->setHeight(height);
-    view.runtimeRows[qualified]=row;
+    const std::string identity=runtimePropertyKey(group, key);
+    view.runtimeRows[identity]=row;
     if(row.choice)
-        view.runtimeChoices[qualified]=row.choice;
+        view.runtimeChoices[identity]=row.choice;
     if(row.field)
-        view.runtimeFields[qualified]=row.field;
+        view.runtimeFields[identity]=row.field;
     return height;
 }
 

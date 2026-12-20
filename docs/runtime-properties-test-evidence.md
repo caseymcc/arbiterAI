@@ -2583,3 +2583,191 @@ affected and full dashboard suites, repository build and core suite pass with
 the opt-in skips disclosed above. All deliberate breaks were restored. No
 product decision or implementation work remains open for task #1134; optional
 fallback-font packaging is tracked independently as issue #1137.
+
+## Review corrections — step 7
+
+The independent review of `e1561c0` requested two fixes: numeric cancellation
+could resurrect a removed override, and literal dotted saved keys could hide a
+nested editor from the cancellation traversal. The records below supersede the
+previous statement that no implementation work remained. No optional review
+work or issue #1137 changes were included.
+
+The Remove override callback now cancels the existing numeric editors before
+erasing the exact key. Scalar and list cancellations therefore finish while the
+old JSON still exists. Row/string/enum handle maps now escape literal dots and
+backslashes in each group/key component before joining them with a dot:
+`sampling.temperature` identifies the nested property, while
+`sampling\.temperature` identifies the literal top-level key. Display labels and
+saved JSON are unchanged. Both rows remain tracked, so hardware/catalog rebuilds
+can cancel every numeric editor. Header comments document this internal lookup
+format.
+
+### Test-first falsification on unchanged production
+
+All three new tests use actual headless mouse/keyboard events. Tests were added
+before production edits, and all standalone runs and the complete Config suite
+used production `e1561c0`, retained byte-for-byte at
+`/mm/task/review-fix-baseline-configPanel.cpp`. No intentional production mutation
+was needed. Existing 69 Config tests were left unchanged.
+
+The baseline native build command was:
+
+```sh
+mm run --lock gpu -- cmake --build build/linux_x64_debug/dashboard/native --target dashboard_tests -j 4
+```
+
+It compiled/linked successfully. An earlier command selecting `dashboard_tests`
+in the outer `build/linux_x64_debug` directory returned “unknown target”; this
+was corrected to the native directory before any tests ran, and is not counted
+as falsification evidence.
+
+Each standalone command below exited 1 on the stated assertions. Their common
+containing-suite command also exited 1: **72 ran, 69 passed, exactly these three
+new tests failed** (22.072 seconds).
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests '--gtest_filter=ConfigTest.*' --gtest_output=json:/mm/task/logs/review-fix-baseline-suite.json --shots /mm/task/shots/review-fix-before
+```
+
+1. **`ConfigTest.RemovingAnOverrideWithInvalidNumericInputDoesNotRestoreIt`**
+   (`src/dashboard/tests/configTests.cpp:1516`).
+   - Break/baseline: unchanged `e1561c0`, `configPanel.cpp:1891–1892` erased
+     `reasoning_budget` before `renderModels` cancelled its invalid numeric edit
+     through `cancelRuntimeEdits` (`:1307–1330`, numeric Cancel callback `:1834`).
+   - Command:
+     `mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.RemovingAnOverrideWithInvalidNumericInputDoesNotRestoreIt --gtest_output=json:/mm/task/logs/review-fix-baseline-RemovingAnOverrideWithInvalidNumericInputDoesNotRestoreIt.json --shots /mm/task/shots/review-fix-before`
+   - Failed assertions at `configTests.cpp:1532–1533`: expected
+     `runtimeOptions.contains("reasoning_budget")==false`, actual `true`;
+     expected row count `0`, actual `1`. This follows Return/type `invalid`/
+     Return and clicking the visible Remove override button, with the numeric
+     edit still invalid. The sibling startup entry and no-write assertions pass.
+   - Also failed in measured containing suite: the list-removal and dotted-key
+     tests below; no existing test failed.
+
+2. **`ConfigTest.RemovingAnOverrideWithInvalidNumericListInputDoesNotRestoreIt`**
+   (`src/dashboard/tests/configTests.cpp:1540`).
+   - Break/baseline: unchanged `e1561c0`, the same Remove callback
+     (`configPanel.cpp:1891–1892`) erased `tensor_split` before cancelling its
+     invalid numeric item through the recursive cancellation traversal.
+   - Command:
+     `mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.RemovingAnOverrideWithInvalidNumericListInputDoesNotRestoreIt --gtest_output=json:/mm/task/logs/review-fix-baseline-RemovingAnOverrideWithInvalidNumericListInputDoesNotRestoreIt.json --shots /mm/task/shots/review-fix-before`
+   - Failed assertions at `configTests.cpp:1561–1565`: expected runtime JSON
+     `{"flash_attn":true,"kv_cache_type_k":"q8_0"}`, actual additionally contained
+     `"tensor_split":[0.75,0.25]`; expected row count `0`, actual `1`. Selecting
+     the removed property also found no confirmation control because it was
+     still considered set. This is an assertion failure after the list widget
+     input and removal events, not a fixture/compilation failure.
+   - Also failed in measured containing suite: scalar-removal and dotted-key
+     tests; no existing test failed.
+
+3. **`ConfigTest.DottedUnsupportedKeysKeepNestedDragCancellationAcrossHeldRefreshes`**
+   (`src/dashboard/tests/configTests.cpp:1572`).
+   - Break/baseline: unchanged `e1561c0`, `configPanel.cpp:1875/:1921` used the
+     same `sampling.temperature` handle-map key for both the nested numeric
+     property and unsupported literal top-level key; the latter overwrote the
+     former before cancellation enumerated `runtimeRows` at `:1326`.
+   - Command:
+     `mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.DottedUnsupportedKeysKeepNestedDragCancellationAcrossHeldRefreshes --gtest_output=json:/mm/task/logs/review-fix-baseline-DottedUnsupportedKeysKeepNestedDragCancellationAcrossHeldRefreshes.json --shots /mm/task/shots/review-fix-before`
+   - Failed assertions at `configTests.cpp:1614–1616`: expected exact JSON
+     `{"sampling":{"temperature":0.5},"sampling.temperature":"opaque saved top-level key"}`;
+     actual nested temperature `4.5` after a held hardware reply and `8.5`
+     after catalog replacement during successive mouse drags/Escape; expected
+     two tracked rows, actual one. After removing the unsupported literal key,
+     `:1629/:1636` still observed `8.5`, expected `0.5`. The opaque string,
+     sibling entry and no-write assertions pass.
+   - Also failed in measured containing suite: scalar- and list-removal tests;
+     no existing test failed.
+
+Full stdout/Google Test JSON for each command and the containing suite are
+`/mm/task/logs/review-fix-baseline-*.{log,json}`. The replay driver is
+`/mm/task/run-review-fix-baseline.sh`. Since this is a test-first baseline rather
+than a temporary mutation, there is no deliberate break to restore. The only
+production differences from the baseline snapshot are the reviewed fixes;
+working/staged diffs and whitespace checks are inspected before committing.
+
+### Restored verification and visual inspection
+
+After the two production fixes, the native C++17 target rebuilt successfully.
+The affected run exited **0**, **81/81 passed** (23.455 seconds):
+
+```sh
+mm run --lock gpu -- cmake --build build/linux_x64_debug/dashboard/native --target dashboard_tests -j 4
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests '--gtest_filter=ConfigTest.*:ConfigInitializationTest.*:EachAuxiliary/*:DashboardTest.ConfigPollRetriesAuxiliariesWithoutReloadingEditedConfig:DashboardTest.CrossTabOverridesRefreshHardwareAndPreserveConfigEdits' --gtest_output=json:/mm/task/logs/review-fix-affected.json --shots /mm/task/shots/review-fix-after
+mm run --lock gpu -- ./build.sh
+```
+
+The required repository build exited **0**, including compilation/link of the
+native and WASM dashboards, embedded assets, server and core test binary.
+Build stdout is `/mm/task/logs/review-fix-build.log`; affected stdout/JSON are
+`/mm/task/logs/review-fix-affected.{log,json}`. Existing external assembler
+GNU-stack linker warnings and fallback-font diagnostics remain unrelated to
+these fixes; #1137 already tracks the optional native-font packaging issue.
+
+All **24 original JSON fixtures** compare byte-for-byte with `73c8fbb^`.
+The baseline production snapshot compares byte-for-byte with `e1561c0`, SHA256
+`9b2b9795e10c30933965502651aa34130744e92c3be624738e81f112deb86777`.
+Current fixed production SHA256 is
+`d6f7f237f22bff496817cc9f6ffe7d0f2a8fe062582ebedab564b65e2b899825`.
+No deliberate production mutation was made in this run.
+
+Locally inspected the original matched Before runtime image, current matched
+After runtime image and both new removal-result images. Foreground
+`mm codex-ask` under the `image-review` skill inspected these four images and
+exited **0**, **PASS**, with no required fix:
+
+> After removal, the row disappears and the empty-overrides message appears.
+
+It found no overlapping text/actions, unintended clipping, missing controls,
+or black/loading frames. Full verdict:
+`/mm/task/logs/review-fix-image-review.txt`. The removal-result Before then After
+are attached to the task comment for this run. That pair uses original fixtures,
+`/dashboard/config`, 1280×800, `FixtureNow=1795392000`, expanded forms and the
+same keyboard/mouse sequence: enter invalid text in model2 Reasoning Budget,
+click Remove override, then reveal Add property. The corrected shorter content
+changes the final clamped page offset by 20px; the row is absent and the empty
+message is readable. Static images do not prove persistence or cancellation;
+those assertions use the real-widget tests above.
+
+The current matched After runtime capture is byte-identical to the previous
+step-6 After image, SHA256
+`32fa108de76bfafe9f4b580b9d8d38e5e9a723308cef98772c67d02c2ebb877d`.
+No report-only PNGs are in the working tree or commit.
+
+### Final review-fix repository checks
+
+The final verification driver `/mm/task/run-review-fix-final.sh` exited **0**.
+It takes a separate lock for each job; actual commands/results:
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_output=json:/mm/task/logs/review-fix-dashboard-full.json --shots /mm/task/shots/review-fix-full
+# 209/209 passed, 0 failed, 148.153 seconds.
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_output=json:/mm/task/logs/review-fix-core-full.json
+# 1,000 passed, 276 existing opt-in skips, 0 failed; 1,276 tests/178 suites, 139.135 seconds.
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.RuntimeOptionsShot:DashboardTest.WritesAPngPerTab --gtest_output=json:/mm/task/logs/review-fix-matched.json --shots /mm/task/shots/after-review-final
+# 2/2 passed, 0 failed, 4.548 seconds.
+```
+
+Full stdout/JSON are `/mm/task/logs/review-fix-{dashboard-full,core-full,matched}.{log,json}`.
+Core skips remain opt-in live-server/network/model/integration/benchmark checks;
+no benchmark or production server was started for this task. All three commands
+completed successfully from the same fixed production source used for the
+81-test affected run.
+
+Final `runtime-options.png` and `config.png` under
+`/mm/task/shots/after-review-final` were inspected locally and compare
+byte-for-byte with the step-6 reviewed captures. Their SHA256 values remain
+`32fa108de76bfafe9f4b580b9d8d38e5e9a723308cef98772c67d02c2ebb877d`
+and `b958877457d2e619d349b8b00d22092591994c803c25061380408094bcd7edc9`,
+respectively. The final runtime image also compares byte-for-byte with the
+current-run `image-review` input. Original Before images, original fixtures,
+1280×800 viewport, fixed clock, route, expansion state and scroll anchors are
+unchanged from the matched settings above. Before then final After accompany
+the completion report; the additional reviewed removal pair is in the task
+comment. Report-only images remain outside the repository.
+
+The baseline snapshot still exactly matches `e1561c0`; the current production
+checksum still matches the fixed source recorded above. Working/staged diffs
+and whitespace checks were inspected: only the two lifecycle/identity fixes,
+three test-first regressions, header comments and this evidence update are
+included. No deliberate test break or test artifact remains. Both required
+review findings are addressed; optional #1137 remains independently tracked.
