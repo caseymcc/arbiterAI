@@ -5,8 +5,11 @@
 GPU exclusion was held; required quiet exclusion was not enforced.
 Every numeric pass and miss remains retained, but these runs do not establish
 controlled acceptance or isolate variability. The same warning occurs in all
-18 earlier performance jobs. Fresh controlled collection is blocked until
-quiet is supported; see the [timing investigation](cold-prefill-timing-investigation.md).
+18 earlier performance jobs. Controlled collection requires quiet support;
+see the [timing investigation](cold-prefill-timing-investigation.md).
+The user later waived performance testing for acceptance on this shared host;
+the [step 6 disposition](cold-prefill-disposition.md) retains every miss and
+leaves the <=2x target unproven.
 
 **Fixed 50 misses the unchanged <=2x target in two of three new trials.**
 Trial 2 takes 2.004145–2.004172x baseline; trial 3 takes
@@ -182,6 +185,7 @@ overlap and functional correctness; it does not prove this numeric target.
 
 The user approved benchmark-only accounted/elapsed-time and host/runtime
 investigation. That work found the missing quiet prerequisite above; see the
-[follow-up report](cold-prefill-timing-investigation.md). Step 6 remains open
-until controlled collection and the target disposition are resolved. Final
-server guidance and repository-wide verification remain step 7.
+[follow-up report](cold-prefill-timing-investigation.md). The subsequent
+[user disposition](cold-prefill-disposition.md) closes step 6 by waiving
+performance acceptance on this host, without a target-success claim.
+Final server guidance and repository-wide verification remain step 7.

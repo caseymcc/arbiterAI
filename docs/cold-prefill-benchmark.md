@@ -5,14 +5,19 @@ generator below 2x baseline at fixed 50, with a longer cold start. Later
 validation recorded misses. A subsequent
 [control audit](cold-prefill-timing-investigation.md) found that all 27 earlier
 performance jobs requested quiet but the host ignored it. These retained
-observations do not establish controlled acceptance or a final recommendation.
+observations do not establish controlled performance acceptance.
 No adaptive policy or new option has been implemented.
+
+The user subsequently waived performance testing for acceptance on this
+shared host. The [step 6 disposition](cold-prefill-disposition.md) closes that
+decision without a new replay or a claim that the <=2x target is met.
+Functional verification and final documentation remain required.
 
 The later [step 5 validation](cold-prefill-diagnostics-results.md) contains a
 fixed-50 target miss against fresh baselines collected after the diagnostic
 block. The [step 6 interleaved replication](cold-prefill-replication-results.md)
-also contains fixed-50 misses. Those observations are retained; final delivery
-awaits a scope disposition. The original reference result is not a guarantee
+also contains fixed-50 misses. Those observations are retained under the
+disposition above. The original reference result is not a guarantee
 for every later trial.
 
 `ColdPrefillBenchmarkTest.ThreeGeneratorsAndOneColdTextPrefill` is an opt-in
@@ -28,12 +33,14 @@ requested, zero cold cached cells, successful fixed cold completion, and valid
 overlap. It rejects an invalid burst rather than publishing it as success.
 
 Run one process per measurement job, taking quiet and hardware locks for each
-process. **First verify that quiet is supported and actually granted.**
-If `mm` reports `'quiet' is not managed ... continuing without it`, stop
-performance collection: exit status zero does not prove the lock was held.
-The current localworker-native host has this problem (master-mind issue #1117);
-the loops below are replay instructions after that prerequisite is repaired,
-not authorization to work around missing quiet. In a master-mind project container:
+process for controlled performance evidence. **Verify that quiet is actually
+granted before describing a run as controlled.** If `mm` reports
+`'quiet' is not managed ... continuing without it`, exit status zero does not
+prove the lock was held. The current localworker-native host has this problem
+(master-mind issue #1117). The user permits continuing without quiet here and
+does not require performance tests for acceptance. Any optional shared-host
+replay must disclose this missing control; the commands below do not establish
+a performance guarantee. In a master-mind project container:
 
 ```bash
 mm ref get qwen35-0.8b-vision-test
@@ -210,7 +217,8 @@ For benchmark-only timing investigation, set `COLD_PREFILL_TRACE_TIMING=1`
 before the same replay loop. This enables a harness observer through existing
 test hooks and wraps each binary invocation in `scripts/monitorColdPrefill.py`
 **inside** that invocation's requested quiet/GPU locks. Both must be enforced
-for performance evidence; see the prerequisite above. Unset it for the original
+to describe performance evidence as controlled; the shared-host acceptance
+waiver above does not establish quiet. Unset it for the original
 uninstrumented reference. No production telemetry, scheduler option or timing
 threshold is added.
 

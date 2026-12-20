@@ -15,7 +15,9 @@ after the diagnostic block). The original results below remain accurate;
 their configuration-only decision is not a claim that every later comparison
 passes. [Step 6 interleaved replication](cold-prefill-replication-results.md)
 also misses at fixed 50 (2.004x and 5.804x for every generator in trials 2/3).
-Final delivery awaits disposition of that additional evidence.
+The subsequent [user disposition](cold-prefill-disposition.md) waives
+performance acceptance on this shared host and retains all observations;
+the <=2x target remains unproven.
 
 Recorded on 2026-12-20. Existing `prefill_yield=50` had observed ratios
 of <=2x baseline for every generator in all three paired trials. The nine

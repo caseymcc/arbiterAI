@@ -1,6 +1,11 @@
 # Accounted time and runtime variability — task #1110, step 6
 
-**Blocked by missing quiet enforcement, not a resolved target.** The host
+**Current disposition:** the user waived performance testing for acceptance
+on this shared host. [Step 6 is resolved](cold-prefill-disposition.md) without
+the planned replay; the <=2x target remains unproven. The investigation below
+records the blocker at the time it was performed.
+
+**Missing quiet enforcement, not a resolved target.** The host
 prints `mm: 'quiet' is not managed on this host; continuing without it`.
 The audit finds this exact warning in **all 27 earlier performance jobs**.
 GPU exclusion was granted, but the required quiet exclusion was not enforced.
@@ -130,8 +135,9 @@ and in their containing suite, with every collateral failure documented in
 the linked falsification report. The exact header was restored and compared;
 production source and index were inspected before committing. No mutation is
 retained. The paired timing-analysis script has syntax/CLI verification but
-has **not** analyzed a fresh traced baseline/cold set: that collection is
-blocked, so its intended full-data verification remains pending.
+has **not** analyzed a fresh traced baseline/cold set: that collection was
+blocked at the time and is now waived for acceptance. Full-data verification
+has not been performed.
 
 Portable task evidence includes current build/smoke/mutation stdout/backend
 logs, reduced raw JSON and host samples, exact replay/mutation/restore helpers,
@@ -143,9 +149,10 @@ The checkpoint archive is task attachment **4278**. Extracting it into a new
 directory and rerunning both smoke inspection and the 27-log audit reproduced
 their outputs byte for byte.
 
-## Resume and disposition
+## Historical replay prerequisite and current disposition
 
-Enable actual quiet exclusion on this host, or provide a host that enforces
+For a future controlled replay, enable actual quiet exclusion on this host,
+or provide a host that enforces
 the required quiet/GPU job locks. Verify this before any new performance job;
 `mm` exit status zero is insufficient when it says a requested lock is ignored.
 Then replay `timing/replay.sh` for all three predetermined baseline/50/25 groups,
@@ -153,8 +160,9 @@ retaining every valid result and independently checking delivery overlap and
 debt/elapsed traces. Do not replace the earlier observations or infer a fix
 from restoring this prerequisite.
 
-Step 6 stays open. The <=2x target is unchanged and unresolved; no adaptive
-policy, option, piece-size or threshold change is justified by this
-investigation. Final server guidance, repository-required Debug build/full
-test binary and final model-backed/catalog/schema verification remain step 7.
-No final acceptance or review is requested.
+The user's subsequent [acceptance disposition](cold-prefill-disposition.md)
+removes that replay as a delivery prerequisite and closes step 6.
+The <=2x target remains unproven; no adaptive policy, option, piece-size or
+threshold change is justified by this investigation. Final server guidance,
+repository-required Debug build/full test binary and final
+model-backed/catalog/schema verification remain step 7.

@@ -15,8 +15,10 @@ task before any scheduling scope change or target relaxation.
 The [original interleaved reference](cold-prefill-reference-results.md) remains
 an accurate nine-comparison pass at fixed 50 (1.892–1.955x); fixed 25 missed all
 nine (3.918–3.971x). The configuration-only decision was based on that evidence.
-This later block exposes its limits and requires a disposition before final
-delivery. The production scheduler and runtime options remain unchanged.
+This later block exposes its limits. The subsequent
+[user disposition](cold-prefill-disposition.md) waives performance acceptance
+on this shared host without claiming the target is met.
+The production scheduler and runtime options remain unchanged.
 An adaptive boost to 50 would intentionally have the same share during the
 initial contention and cannot be assumed to fix this miss.
 
@@ -166,6 +168,7 @@ byte for byte. The diagnostic summarizer reports the target miss explicitly.
 Step 5 reports the evidence without changing scheduling or thresholds.
 [Step 6 interleaved replication](cold-prefill-replication-results.md) also
 misses at fixed 50 (2.004x and 5.804x for every generator in trials 2/3).
-Its scope disposition remains open; final guidance/repository-wide verification
-is now step 7. The original unrecorded 4–5x agent report remains unverified;
+The [user disposition](cold-prefill-disposition.md) resolves step 6;
+final guidance/repository-wide verification remains step 7.
+The original unrecorded 4–5x agent report remains unverified;
 none of these results supplies an arbitrary-hardware guarantee.
