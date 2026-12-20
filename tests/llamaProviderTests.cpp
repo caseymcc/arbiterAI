@@ -4352,6 +4352,45 @@ class LlamaParallelSlotsTest : public LlamaSlotEngineTest {
 protected:
     using Clock=std::chrono::steady_clock;
 
+    struct StepGate {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool entered=false;
+        bool released=false;
+
+        ~StepGate() { release(); }
+        void pause()
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            entered=true;
+            cv.notify_all();
+            EXPECT_TRUE(cv.wait_for(lock, std::chrono::seconds(30), [&]() { return released; }));
+        }
+        bool wait()
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            return cv.wait_for(lock, std::chrono::seconds(30), [&]() { return entered; });
+        }
+        void release()
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            released=true;
+            cv.notify_all();
+        }
+    };
+
+    static bool eventually(const std::function<bool()> &condition)
+    {
+        const Clock::time_point deadline=Clock::now()+std::chrono::seconds(30);
+        while(!condition())
+        {
+            if(Clock::now()>=deadline)
+                return false;
+            std::this_thread::yield();
+        }
+        return true;
+    }
+
     /// One streamed request: its text, when its first piece came and when it ended.
     struct Streamed {
         std::string text;
@@ -4435,6 +4474,309 @@ protected:
         return true;
     }
 };
+
+TEST_F(LlamaParallelSlotsTest, QueuedCancellationPreservesOccupiedAndIdleRecords)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    RuntimeOptions options;
+    options.nParallel=2;
+    options.nBatch=32;
+    options.nUbatch=16;
+    ASSERT_EQ(ArbiterAI::instance().loadModel(THINK_MODEL_NAME, "test", 512, &options), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME);
+    std::vector<int32_t> warmPrompt(32, 14990);
+    SlotJob warm;
+    warm.promptTokens=&warmPrompt;
+    ASSERT_EQ(engine->run(warm), ErrorCode::Success);
+    ASSERT_EQ(engine->kvRecord(0), warmPrompt);
+
+    StepGate gate;
+    StepGate nextStep;
+    std::atomic<bool> cancelRunning{false};
+    CompletionRequest settings;
+    settings.temperature=0.0;
+    LlamaSampler sampler(engine->model(), settings, options, nullptr, std::nullopt);
+    ASSERT_TRUE(sampler.valid());
+    std::vector<int32_t> prompt(16, 14991);
+    std::shared_ptr<SlotJob> running=std::make_shared<SlotJob>();
+    running->promptTokens=&prompt;
+    running->sampler=&sampler;
+    running->maxTokens=16;
+    int samples=0;
+    running->shouldAbort=[&]() { if(samples>=3) nextStep.pause(); return cancelRunning.load(); };
+    running->onToken=[&](int32_t) { if(++samples==3) gate.pause(); return false; };
+    std::promise<ErrorCode> ended;
+    std::future<ErrorCode> result=ended.get_future();
+    running->onFinish=[&](ErrorCode code) { ended.set_value(code); };
+    ASSERT_EQ(engine->submit(running), ErrorCode::Success);
+    const bool paused=gate.wait();
+    std::vector<std::vector<int32_t>> before;
+    for(int id=0; id<2; ++id)
+        before.push_back(engine->kvRecord(id));
+    InferenceScheduler &scheduler=InferenceScheduler::instance();
+    if(!scheduler.isRunning())
+        scheduler.initialize({});
+    std::shared_ptr<InferenceJob> queued=scheduler.submit(request(THINK_MODEL_NAME), false);
+    const bool handed=eventually([&]() { return SlotEngineTestAccess::queued(*engine, queued->id); });
+    scheduler.cancel(queued->id);
+    gate.release();
+    const bool completed=waitForJob(queued, std::chrono::seconds(30));
+    EXPECT_TRUE(paused);
+    EXPECT_TRUE(handed);
+    EXPECT_TRUE(completed);
+    EXPECT_EQ(queued->result, ErrorCode::Cancelled);
+    EXPECT_EQ(queued->promptTokens, 0);
+    EXPECT_EQ(queued->cachedPromptTokens, 0);
+    EXPECT_EQ(queued->completionTokens.load(), 0);
+    for(int id=0; id<2; ++id)
+        EXPECT_EQ(engine->kvRecord(id), before[id])<<id;
+    EXPECT_EQ(before[0], warmPrompt);
+    EXPECT_TRUE(before[1].empty()); // occupied slot
+    cancelRunning.store(true);
+    nextStep.release();
+    if(result.wait_for(std::chrono::seconds(30))!=std::future_status::ready)
+        engine->stop();
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    EXPECT_EQ(result.get(), ErrorCode::Cancelled);
+    EXPECT_EQ(engine->kvRecord(0), warmPrompt);
+}
+
+TEST_F(LlamaParallelSlotsTest, CancelledSchedulerRetriesMatchColdOutputAndReportAvoidedPrefill)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    RuntimeOptions options;
+    options.nBatch=32;
+    options.nUbatch=16;
+    options.reasoningBudget=0;
+    ASSERT_EQ(ArbiterAI::instance().loadModel(THINK_MODEL_NAME, "test", 2048, &options), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME);
+    InferenceScheduler &scheduler=InferenceScheduler::instance();
+    scheduler.initialize({});
+    CompletionRequest input=request(THINK_MODEL_NAME);
+    input.max_tokens=16;
+    input.ignore_eos=true;
+    std::string text;
+    for(int i=0; i<128; ++i)
+        text+="The lighthouse keeper watches the sea. ";
+    input.messages={{"user", text+"Continue with one sentence."}};
+
+    for(bool duringGeneration:{false, true})
+    {
+        SCOPED_TRACE(duringGeneration?"generation":"prefill");
+        std::atomic<uint64_t> jobId{0};
+        bool cancelled=false;
+        int processed=0;
+        ASSERT_TRUE(SlotEngineTestAccess::exclusive(*engine, [&]()
+        {
+            SlotEngineTestAccess::inject(*engine, [&](SlotEngineTestAccess::BackendCall call)
+            {
+                if(call!=SlotEngineTestAccess::BackendCall::Target)
+                    return 0;
+                const SlotEngineTestAccess::Snapshot progress=SlotEngineTestAccess::progress(*engine);
+                processed+=progress.attempted;
+                if(!cancelled&&(duringGeneration?progress.generated>=3:progress.prompt>=64))
+                {
+                    EXPECT_TRUE(eventually([&]() { return jobId.load()!=0; }));
+                    scheduler.cancel(jobId.load());
+                    cancelled=true;
+                }
+                return 0;
+            });
+        }));
+        input.cache_prompt=false;
+        std::shared_ptr<InferenceJob> interrupted=scheduler.submit(input, false);
+        jobId.store(interrupted->id);
+        ASSERT_TRUE(waitForJob(interrupted, std::chrono::seconds(60)));
+        EXPECT_EQ(interrupted->result, ErrorCode::Cancelled);
+        EXPECT_TRUE(cancelled);
+        const int retained=static_cast<int>(engine->kvRecord(0).size());
+        EXPECT_GT(retained, 0);
+        EXPECT_EQ(retained, processed+(duringGeneration?interrupted->completionTokens.load()-1:0));
+        if(!duringGeneration)
+            EXPECT_EQ(retained, 96);
+        EXPECT_GT(interrupted->promptTokens, 512);
+        const int expectedCached=std::min(retained, interrupted->promptTokens-1);
+        ASSERT_TRUE(SlotEngineTestAccess::exclusive(*engine, [&]() { processed=0; cancelled=true; }));
+        input.cache_prompt=true;
+        LogCapture log;
+        std::shared_ptr<InferenceJob> retry=scheduler.submit(input, false);
+        ASSERT_TRUE(waitForJob(retry, std::chrono::seconds(60)));
+        ASSERT_EQ(retry->result, ErrorCode::Success)<<retry->errorDetail;
+        EXPECT_EQ(retry->cachedPromptTokens, expectedCached);
+        EXPECT_EQ(processed, retry->promptTokens-expectedCached);
+        const int retryProcessed=processed;
+        EXPECT_NE(log.text().find("cache_prompt: reusing "+std::to_string(expectedCached)), std::string::npos);
+        std::vector<InferenceStats> history;
+        ASSERT_TRUE(eventually([&]()
+        {
+            history=TelemetryCollector::instance().getHistory(std::chrono::minutes(5));
+            return std::any_of(history.begin(), history.end(),
+                [&](const InferenceStats &stats) { return stats.jobId==retry->id; });
+        }));
+        const InferenceStats &stats=*std::find_if(history.begin(), history.end(),
+            [&](const InferenceStats &entry) { return entry.jobId==retry->id; });
+        EXPECT_EQ(stats.cachedPromptTokens, expectedCached);
+        EXPECT_EQ(stats.promptTokens, retry->promptTokens);
+        EXPECT_EQ(stats.completionTokens, retry->completionTokens.load());
+        EXPECT_FALSE(stats.cancelled);
+        EXPECT_NE(log.text().find("prompt="+std::to_string(retry->promptTokens)
+            +" ("+std::to_string(expectedCached)+" cached"), std::string::npos);
+        EXPECT_EQ(std::count_if(history.begin(), history.end(),
+            [&](const InferenceStats &entry) { return entry.jobId==interrupted->id&&entry.cancelled; }), 1);
+        ASSERT_TRUE(SlotEngineTestAccess::exclusive(*engine, [&]() { processed=0; }));
+        input.cache_prompt=false;
+        std::shared_ptr<InferenceJob> cold=scheduler.submit(input, false);
+        ASSERT_TRUE(waitForJob(cold, std::chrono::seconds(60)));
+        ASSERT_EQ(cold->result, ErrorCode::Success)<<cold->errorDetail;
+        EXPECT_EQ(cold->cachedPromptTokens, 0);
+        EXPECT_EQ(processed, cold->promptTokens);
+        EXPECT_EQ(retry->resultText, cold->resultText);
+        EXPECT_EQ(retry->completionTokens.load(), cold->completionTokens.load());
+        ASSERT_TRUE(eventually([&]()
+        {
+            history=TelemetryCollector::instance().getHistory(std::chrono::minutes(5));
+            return std::any_of(history.begin(), history.end(),
+                [&](const InferenceStats &entry) { return entry.jobId==cold->id; });
+        }));
+        const InferenceStats &coldStats=*std::find_if(history.begin(), history.end(),
+            [&](const InferenceStats &entry) { return entry.jobId==cold->id; });
+        EXPECT_EQ(coldStats.cachedPromptTokens, 0);
+        EXPECT_EQ(coldStats.promptTokens, cold->promptTokens);
+        // Also exercise the synchronous library provider on the same engine/settings.
+        CompletionResponse library;
+        ASSERT_EQ(ArbiterAI::instance().completion(input, library), ErrorCode::Success);
+        EXPECT_EQ(library.text, cold->reply.content);
+        EXPECT_EQ(library.usage.prompt_tokens, cold->promptTokens);
+        std::cout<<(duringGeneration?"generation":"prefill")<<" cancellation: retained="<<retained
+            <<", prompt="<<retry->promptTokens<<", cached="<<retry->cachedPromptTokens
+            <<", retry processed="<<retryProcessed<<", cold processed="<<cold->promptTokens
+            <<", output=["<<retry->resultText<<"]"<<std::endl;
+        ASSERT_TRUE(SlotEngineTestAccess::exclusive(*engine, [&]() { SlotEngineTestAccess::inject(*engine, {}); }));
+    }
+}
+
+TEST_F(LlamaParallelSlotsTest, CancellationAndContextFullRetainRecordsWhileANeighbourCompletes)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    for(bool overflow:{false, true})
+    {
+        SCOPED_TRACE(overflow?"context full":"cancellation");
+        RuntimeOptions options;
+        options.nParallel=3;
+        options.nBatch=32;
+        options.nUbatch=16;
+        ASSERT_EQ(ArbiterAI::instance().loadModel(THINK_MODEL_NAME, "test", 512, &options), ErrorCode::Success);
+        {
+            std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME);
+            std::vector<int32_t> idlePrompt(32, 14989);
+            SlotJob warm;
+            warm.promptTokens=&idlePrompt;
+            ASSERT_EQ(engine->run(warm), ErrorCode::Success);
+            StepGate gate;
+            int targetCalls=0;
+            ASSERT_TRUE(SlotEngineTestAccess::exclusive(*engine, [&]()
+            {
+                SlotEngineTestAccess::inject(*engine, [&](SlotEngineTestAccess::BackendCall call)
+                {
+                    if(call==SlotEngineTestAccess::BackendCall::Target&&++targetCalls==1)
+                        gate.pause();
+                    return 0;
+                });
+            }));
+            CompletionRequest settings;
+            settings.temperature=0.0;
+            LlamaSampler affectedSampler(engine->model(), settings, options, nullptr, std::nullopt);
+            LlamaSampler neighbourSampler(engine->model(), settings, options, nullptr, std::nullopt);
+            ASSERT_TRUE(affectedSampler.valid());
+            ASSERT_TRUE(neighbourSampler.valid());
+            std::vector<int32_t> affectedPrompt(overflow?508:64, 14990);
+            std::vector<int32_t> neighbourPrompt(16, 14991);
+            std::vector<int32_t> affectedTokens;
+            std::vector<int32_t> neighbourTokens;
+            std::vector<int32_t> atFinish;
+            int finishes=0;
+            bool neighbourFinished=false;
+            std::shared_ptr<SlotJob> affected=std::make_shared<SlotJob>();
+            affected->promptTokens=&affectedPrompt;
+            affected->sampler=&affectedSampler;
+            affected->maxTokens=32;
+            affected->onToken=[&](int32_t token) { affectedTokens.push_back(token); return false; };
+            affected->shouldAbort=[&]() { return !overflow&&affectedTokens.size()==3; };
+            std::promise<ErrorCode> affectedEnded;
+            std::future<ErrorCode> affectedResult=affectedEnded.get_future();
+            affected->onFinish=[&](ErrorCode code)
+            {
+                ++finishes;
+                atFinish=engine->kvRecord(1);
+                EXPECT_EQ(engine->kvRecord(0), idlePrompt);
+                EXPECT_FALSE(neighbourFinished);
+                EXPECT_GT(neighbourTokens.size(), 0u);
+                EXPECT_LT(neighbourTokens.size(), 64u);
+                EXPECT_TRUE(engine->kvRecord(2).empty());
+                affectedEnded.set_value(code);
+            };
+            std::shared_ptr<SlotJob> neighbour=std::make_shared<SlotJob>();
+            neighbour->promptTokens=&neighbourPrompt;
+            neighbour->sampler=&neighbourSampler;
+            // Enough work to remain live through the affected slot's prefill.
+            neighbour->maxTokens=64;
+            neighbour->onToken=[&](int32_t token) { neighbourTokens.push_back(token); return false; };
+            std::promise<ErrorCode> neighbourEnded;
+            std::future<ErrorCode> neighbourResult=neighbourEnded.get_future();
+            neighbour->onFinish=[&](ErrorCode code)
+            {
+                neighbourFinished=true;
+                neighbourEnded.set_value(code);
+            };
+            ASSERT_EQ(engine->submit(affected), ErrorCode::Success);
+            const bool paused=gate.wait();
+            const ErrorCode submitted=engine->submit(neighbour);
+            gate.release();
+            EXPECT_TRUE(paused);
+            EXPECT_EQ(submitted, ErrorCode::Success);
+            if(affectedResult.wait_for(std::chrono::seconds(60))!=std::future_status::ready
+                ||neighbourResult.wait_for(std::chrono::seconds(60))!=std::future_status::ready)
+                engine->stop();
+            ASSERT_EQ(affectedResult.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+            ASSERT_EQ(neighbourResult.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+            EXPECT_EQ(affectedResult.get(), overflow?ErrorCode::GenerationError:ErrorCode::Cancelled);
+            EXPECT_EQ(neighbourResult.get(), ErrorCode::Success)<<neighbour->errorDetail;
+            EXPECT_EQ(finishes, 1);
+            ASSERT_EQ(affectedTokens.size(), overflow?5u:3u);
+            std::vector<int32_t> expected=affectedPrompt;
+            expected.insert(expected.end(), affectedTokens.begin(), affectedTokens.end()-1);
+            EXPECT_EQ(atFinish, expected);
+            EXPECT_EQ(engine->kvRecord(1), expected);
+            EXPECT_EQ(engine->kvRecord(0), idlePrompt);
+            if(overflow)
+                EXPECT_EQ(affected->errorDetail, "the request's context is full (512 cells) after 4 generated tokens");
+            ASSERT_EQ(neighbourTokens.size(), 64u);
+            std::vector<int32_t> healthy=neighbourPrompt;
+            healthy.insert(healthy.end(), neighbourTokens.begin(), neighbourTokens.end());
+            EXPECT_EQ(engine->kvRecord(2), healthy);
+            ASSERT_TRUE(eventually([&]()
+            {
+                const std::vector<SlotStatus> status=engine->slotStatus();
+                return std::all_of(status.begin(), status.end(),
+                    [](const SlotStatus &slot) { return slot.state=="idle"; });
+            }));
+            for(const SlotStatus &slot:engine->slotStatus())
+                EXPECT_EQ(slot.tokens, static_cast<int>(engine->kvRecord(slot.id).size()));
+            ASSERT_TRUE(SlotEngineTestAccess::exclusive(*engine, [&]() { SlotEngineTestAccess::inject(*engine, {}); }));
+            SlotJob retry;
+            retry.promptTokens=&affectedPrompt;
+            retry.cachePrompt=true;
+            ASSERT_EQ(engine->run(retry), ErrorCode::Success);
+            EXPECT_EQ(retry.cachedCells, static_cast<int>(affectedPrompt.size())-1);
+            EXPECT_EQ(engine->kvRecord(0), idlePrompt);
+            EXPECT_EQ(engine->kvRecord(2), healthy);
+        }
+        ASSERT_EQ(ArbiterAI::instance().unloadModel(THINK_MODEL_NAME), ErrorCode::Success);
+    }
+}
 
 TEST_F(LlamaParallelSlotsTest, FourConcurrentRequestsEachGetTheirOwnNumber)
 {

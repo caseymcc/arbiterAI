@@ -1479,6 +1479,9 @@ attachment is the portable copy for another host.
 
 ## Step 6 — isolation, observable reuse and deterministic cold controls
 
+The first section records interrupted run33733. Its pending status is historical;
+the completion run and its final replay/validation results follow below.
+
 This run starts from clean `f71c675f156e5cb89dd34607f0aafb1ba5bffbac`;
 `origin/main` is `df5f025260ba369f6434a3a17f69623b61fdb3ba`. The installed
 llama receipt remains `12977#1` with ABI
@@ -1668,3 +1671,160 @@ green baseline/build logs and XML, m1's compiling patch/build/single
 failure, the cancelled suite-wait log, source-restoration hashes, pending
 mutation runner, environment, lock snapshot and this document's diff.
 The archived diff omits only this self-referential archive paragraph.
+
+### Step 6 completion run33860
+
+Resumed from clean `1f487203dbe6f0f465dca5724179cf2c90a288db` on the same
+branch; `origin/main` remains `df5f025260ba369f6434a3a17f69623b61fdb3ba`.
+Re-read mastermind and `CLAUDE.md`, and searched/retrieved the same
+`qwen-gguf-reasoning-test` reference. The installed llama receipt, compiler,
+Debug configuration and Vulkan device are unchanged from the environment
+above. All build/test commands below hold their own `gpu` lease.
+
+Restored the saved three tests, and tightened the neighbour completion
+callback to require `0 < neighbourTokens.size() < 64`. Its final independent
+record contains all 64 generated tokens. The other new helper only reads
+the engine queue under `m_mutex`; there are no production changes in this
+step. The scheduler/library/disconnect integration audit above still applies.
+The normal eventual idle-status check remains separate from completion;
+#1068 is unchanged.
+
+Each compiling mutation below was applied separately, built with
+`mm run --lock gpu -- ./build.sh`, run singly and with the full containing
+suite, then restored from its exact pre-mutation bytes. Each command sources
+the two-model `env.sh` above. Replay scripts, patches, stdout/stderr and
+Google Test XML are saved in `/mm/task/step6`.
+
+```text
+test: LlamaParallelSlotsTest.QueuedCancellationPreservesOccupiedAndIdleRecords
+break: src/arbiterAI/slotEngine.cpp:265
+    if((*it)->shouldAbort&&(*it)->shouldAbort())
+    -> if((*it)->shouldAbort&&(*it)->shouldAbort()&&false)
+command: mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=LlamaParallelSlotsTest.QueuedCancellationPreservesOccupiedAndIdleRecords
+failed with: queued->promptTokens expected0 actual24; warm idle record expected32 copies of14990, actualempty immediately after queued completion and at final check.
+single: 0passed/1failed/0skipped, 0.839s.
+also failed: none, measured by LlamaParallelSlotsTest.*: 11passed/1failed/2skipped of14, 20.217s.
+```
+
+Unlike run33733's cancelled lock wait, the replay containing suite actually
+executed and produced XML. Its only failure is the selected test's assertions.
+Queue admission and both bounded gate checks pass. `m1-replay-restored.sha256`
+verifies all five source/test files after exact restoration.
+
+```text
+test: LlamaParallelSlotsTest.CancellationAndContextFullRetainRecordsWhileANeighbourCompletes
+break: src/arbiterAI/slotEngine.cpp:1186
+    ...||result==ErrorCode::GenerationError) -> ...||false)
+    Only safe GenerationError retention is disabled.
+command: mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=LlamaParallelSlotsTest.CancellationAndContextFullRetainRecordsWhileANeighbourCompletes
+failed with: context-full atFinish and post-completion records expected512cells(508prompt+4committed), actualempty; retry.cachedCells expected507 actual0.
+single: 0passed/1failed/0skipped, 2.506s.
+also failed: none, measured by LlamaParallelSlotsTest.*: 11passed/1failed/2skipped of14, 20.618s.
+```
+
+The cancellation half, pending-token exclusion, exact context-full error,
+exactly-once completion, warm idle record and positive live-neighbour
+progress assertions still pass under this mutation. `m2-restored.sha256`
+verifies exact restoration of all five source/test files.
+
+```text
+test: LlamaParallelSlotsTest.CancelledSchedulerRetriesMatchColdOutputAndReportAvoidedPrefill
+break: src/arbiterAI/inferenceScheduler.cpp:679
+    job->cachedPromptTokens=generation.cachedCells;
+    -> job->cachedPromptTokens=0;
+command: mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=LlamaParallelSlotsTest.CancelledSchedulerRetriesMatchColdOutputAndReportAvoidedPrefill
+failed with: retry->cachedPromptTokens and stats.cachedPromptTokens expected96(prefill) and1040(generation), actual0; expected cached completion-log substrings absent.
+single: 0passed/1failed/0skipped, 3.629s.
+also failed: none, measured by LlamaParallelSlotsTest.*: 11passed/1failed/2skipped of14, 20.344s.
+```
+
+Output equivalence, cold-zero-cache assertions, actual processed prompt
+contributions and cancellation checks still pass with m3. All five
+source/test entries in `m3-restored.sha256` verify byte-for-byte restoration.
+All three tests now have observed assertion-level falsification and measured
+containing-suite collateral. None needs an exemption. In each containing
+suite the two skips are the unchanged
+`ALongPromptTakesTurnsWithAGeneratingSlot` (requires `MTP_MODEL_PATH`, exercised
+in step5) and opt-in `AggregateThroughputOnOneAndFourSlots`. Skips do not
+count as execution evidence.
+
+### Restored step 6 validation
+
+The final locked `./build.sh` passed. `final-binary.sha256` identifies the
+restored executable:
+`a655eebe9e8533ea6b5a78df3947ffdf6f6293e0ddc37fa944896ad9ef9cf0e4`.
+`final-validation.py` checks all five source/test hashes and the executable
+hash after every final test selection. The mutation guards and production
+sources match the pre-mutation copies byte-for-byte.
+
+The focused command selects the three test names in the falsification
+blocks, joined with `:`:
+
+```bash
+source /mm/task/step6/env.sh
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='LlamaParallelSlotsTest.QueuedCancellationPreservesOccupiedAndIdleRecords:LlamaParallelSlotsTest.CancelledSchedulerRetriesMatchColdOutputAndReportAvoidedPrefill:LlamaParallelSlotsTest.CancellationAndContextFullRetainRecordsWhileANeighbourCompletes'
+```
+
+Result: **3 passed/0 failed/0 skipped**, 6.567s. All three execute with real
+GGUFs. `focused-final.log/.xml` confirms:
+
+| Cancellation | Retained record | Prompt | Cached on retry | Actual prompt contributions on retry | Cold prompt contributions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prefill | 96 | 1,041 | 96 | 945 | 1,041 |
+| Generation | 1,045 | 1,041 | 1,040 | 1 | 1,041 |
+
+Both greedy 16-token retries match the complete cold raw output:
+`The lighthouse keeper watches the sea, and the lighthouse keeper watches the sea`.
+Cold synchronous-library parsed text also matches. The generation
+cancellation retains four committed generated tokens and excludes the fifth,
+sampled pending token. Repeating the prompt reuses 1,040 of its 1,041 cells,
+decoding the last cell for fresh logits. Counts come from successful real
+backend calls and independent scheduler/telemetry/log assertions. Cold job
+and telemetry cached counts are zero. No timing threshold or new benchmark
+framework is involved.
+
+Affected command, with the same two-model environment:
+
+```bash
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='SlotKvProgressTest.*:LlamaSlotEngineTest.*:LlamaParallelSlotsTest.*:TokenChannelTest.*:InferenceJobTest.*:InferenceSchedulerTest.*:InferenceSchedulerShutdownTest.*'
+```
+
+Result: **49 passed/0 failed/2 skipped** of51 in7suites, 42.774s. All new
+tests execute again. The only skips are the two unchanged containing-suite
+skips named above. Existing model-independent accounting, token-channel and
+scheduler completion/cancellation/shutdown tests all pass. This step reruns
+the Qwen integration paths; adapter, image, hybrid and auxiliary MTP
+recovery/fallback execution remains the real-fixture evidence recorded in
+step5, rather than being inferred from skips here.
+
+Required full binary, using the standard model-independent configuration:
+
+```bash
+unset THINK_MODEL_PATH NOTHINK_MODEL_PATH DRAFT_TARGET_MODEL_PATH MTP_MODEL_PATH
+unset QWEN35_VL_PATH TINYGEMMA3_PATH MOE_MODEL_PATH MOE_LORA_PATH
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests
+```
+
+Result: **829 passed/0 failed/168 skipped** of997 in128suites, 118.604s.
+Optional-model skips include the three new tests, whose actual execution is
+the focused/affected evidence above. There are no unexpected failures.
+`full-final-source.sha256` and `full-final-binary.sha256` verify source and
+executable bytes after the full run. This run needed only ordinary bounded
+hardware waits (the final full command acquired its lease after44s); the
+previous interruption was not repeated.
+
+All step6 changes are the three integration tests, bounded test helpers and
+this evidence. Unstaged and staged diffs were read, `git diff --check` and
+`git diff --cached --check` pass, and production-source diffs are empty.
+Step6 is complete with the test commit; public developer/server contract
+documentation and the final stage review handoff remain step7.
+
+Portable completion evidence: attachment **4198**, `step6-evidence.tar.gz`,
+SHA-256 `9d6ee4bf95a40ebd8f560a400460e32a6c141756564872e49f2db788cd48f41d`.
+It contains all three compiling mutation patches, individual/containing-suite
+logs and XML, restoration hashes, the exact final test sources and patch,
+fixture/environment details, final build/focused/affected/full results,
+executable hashes and replay scripts. The archived evidence document and
+diff omit only this self-referential archive paragraph.

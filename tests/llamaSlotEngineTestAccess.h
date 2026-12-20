@@ -3,6 +3,7 @@
 
 #include "arbiterAI/slotEngine.h"
 #include "arbiterAI/llamaSpeculative.h"
+#include <algorithm>
 
 namespace arbiterAI
 {
@@ -27,6 +28,13 @@ struct SlotEngineTestAccess {
     static int outputIndex(const SlotEngine &engine) { return engine.m_slots[0].outputIndex; }
     static void checkpointStep(SlotEngine &engine, int cells) { engine.m_checkpointConfig.minStep=cells; }
     static bool exclusive(SlotEngine &engine, const std::function<void()> &task) { return engine.runExclusive(task); }
+
+    static bool queued(SlotEngine &engine, uint64_t jobId)
+    {
+        std::lock_guard<std::mutex> lock(engine.m_mutex);
+        return std::any_of(engine.m_queue.begin(), engine.m_queue.end(),
+            [jobId](const std::shared_ptr<SlotJob> &job) { return job->jobId==jobId; });
+    }
 
     static void addCheckpoint(SlotEngine &engine, int cells)
     {
