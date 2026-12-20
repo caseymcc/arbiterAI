@@ -1279,6 +1279,7 @@ format. String and object `tool_choice` are accepted. Supply identical fields fo
 | `cache_prompt` | Defaults to true; false reports known zero reuse for an otherwise supported loaded request, even when every slot is busy |
 | `stop` | String or array, as for completion |
 | `grammar`, `response_format`, `json_schema` | Shared parsing and loaded prompt/output-constraint validation |
+| `chat_template_kwargs.enable_thinking` | Same typed boolean override and effective reasoning budget as completion for supported local templates |
 | `speculative.n_max`, `speculative.n_min` | Same per-request fields/validation as completion; `speculative.p_min` remains load-time only and is rejected per request |
 | `max_tokens` / `max_completion_tokens`, sampling fields, `priority`, `stream` | Shared request parsing/validation; no output, queue rank or reservation is created |
 

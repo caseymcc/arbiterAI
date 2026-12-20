@@ -367,8 +367,9 @@ if(code==arbiterAI::ErrorCode::Success
 ```
 
 The operation resolves catalog configuration and uses generation's shared prompt preparation: the loaded
-chat template/format (including Harmony), active reasoning budget, control-token stripping, and current
-adapter defaults. Unset `lora` uses current loaded scales; an explicit list gives omitted adapters scale
+chat template/format (including Harmony), active reasoning budget with the request's `enable_thinking`
+override, control-token stripping, and current adapter defaults. Unset `lora` uses current loaded scales;
+an explicit list gives omitted adapters scale
 zero. Only compatible adapter identities and scales can reuse state. Counts refer to the rendered,
 tokenized prompt, including template/tool tokens, rather than message text alone.
 

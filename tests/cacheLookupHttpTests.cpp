@@ -152,6 +152,39 @@ TEST_F(CacheLookupHttpTest, UnsupportedModalitiesRemainObservableInsteadOfTextOn
     }
 }
 
+TEST_F(CacheLookupHttpTest, ThinkingOverridesUseSharedTypedParsingBeforeLoading)
+{
+    for(const nlohmann::json &kwargs:nlohmann::json::array({
+        nullptr, false, "false", {{"enable_thinking", nullptr}}, {{"enable_thinking", 0}}
+    }))
+    {
+        nlohmann::json request=lookupBody("lookup-http:Q8_0");
+        request["chat_template_kwargs"]=kwargs;
+        for(const char *endpoint:{"/v1/cache/lookup", "/v1/chat/completions"})
+        {
+            SCOPED_TRACE(std::string(endpoint)+" "+kwargs.dump());
+            const httplib::Result response=client->Post(endpoint, request.dump(), "application/json");
+            ASSERT_TRUE(response);
+            ASSERT_EQ(response->status, 400)<<response->body;
+            const nlohmann::json body=nlohmann::json::parse(response->body);
+            EXPECT_EQ(body["error"]["param"], kwargs.is_object()
+                ?"chat_template_kwargs.enable_thinking":"chat_template_kwargs");
+        }
+    }
+    for(bool enabled:{false, true})
+    {
+        nlohmann::json body=lookupBody();
+        body["chat_template_kwargs"]={{"enable_thinking", enabled}};
+        CompletionRequest request;
+        RequestError error;
+        ASSERT_TRUE(parseChatRequest(body, request, error, true))<<error.message;
+        EXPECT_EQ(request.enable_thinking, enabled);
+    }
+#ifdef ARBITERAI_ENABLE_LLAMA
+    EXPECT_FALSE(ModelRuntime::instance().getModelState("lookup-http"));
+#endif
+}
+
 TEST_F(CacheLookupHttpTest, MalformedRequestsAndUnknownIdentitiesUseOpenAiErrors)
 {
     for(const nlohmann::json &patch:nlohmann::json::array({

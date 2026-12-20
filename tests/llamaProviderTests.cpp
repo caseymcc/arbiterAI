@@ -2608,6 +2608,71 @@ protected:
     void flush_() override {}
 };
 
+TEST_F(LlamaThinkingHttpIntegrationTest, LookupMatchesRequestThinkingBudgetAndMeasuredCacheReuse)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(120);
+    for(const std::optional<int> configured:{std::optional<int>(0), std::optional<int>()})
+    {
+        ASSERT_EQ(load(THINK_MODEL_NAME, configured), ErrorCode::Success);
+        for(bool scheduled:{false, true})
+        {
+            if(scheduled)
+                InferenceScheduler::instance().initialize({});
+            for(bool enabled:{false, true})
+            {
+                SCOPED_TRACE("configured="+std::to_string(configured.value_or(-1))
+                    +" scheduled="+std::to_string(scheduled)+" enabled="+std::to_string(enabled));
+                CompletionRequest question=request(THINK_MODEL_NAME);
+                question.enable_thinking=enabled;
+                question.cache_prompt=true;
+                question.max_tokens=0;
+                nlohmann::json body=question;
+                const httplib::Result warm=client.Post("/v1/chat/completions", body.dump(), "application/json");
+                ASSERT_TRUE(warm);
+                ASSERT_EQ(warm->status, 200)<<warm->body;
+                if(scheduled)
+                    InferenceScheduler::instance().shutdown();
+                const httplib::Result lookup=client.Post("/v1/cache/lookup", body.dump(), "application/json");
+                ASSERT_TRUE(lookup);
+                ASSERT_EQ(lookup->status, 200)<<lookup->body;
+                const nlohmann::json estimate=nlohmann::json::parse(lookup->body);
+                ASSERT_EQ(estimate["status"], "estimated")<<estimate;
+                EXPECT_EQ(estimate["prompt_tokens"], nlohmann::json::parse(warm->body)["usage"]["prompt_tokens"]);
+                EXPECT_EQ(estimate["remaining_prompt_tokens"], 1);
+                body["max_tokens"]=1;
+                if(scheduled)
+                    InferenceScheduler::instance().initialize({});
+                const httplib::Result completion=client.Post("/v1/chat/completions", body.dump(), "application/json");
+                ASSERT_TRUE(completion);
+                ASSERT_EQ(completion->status, 200)<<completion->body;
+                const nlohmann::json measured=nlohmann::json::parse(completion->body);
+                EXPECT_EQ(estimate["prompt_tokens"], measured["usage"]["prompt_tokens"]);
+                if(scheduled)
+                {
+                    ASSERT_TRUE(measured.contains("timings"))<<measured;
+                    EXPECT_EQ(estimate["estimated_reusable_tokens"], measured["timings"]["cache_n"]);
+                }
+                else
+                {
+                    const std::vector<InferenceStats> history=TelemetryCollector::instance().getHistory(std::chrono::minutes(5));
+                    ASSERT_FALSE(history.empty());
+                    EXPECT_EQ(estimate["estimated_reusable_tokens"], history.back().cachedPromptTokens);
+                }
+                EXPECT_EQ(ModelRuntime::instance().getActiveOptions(THINK_MODEL_NAME).reasoningBudget, configured);
+                if(scheduled)
+                {
+                    InferenceScheduler::instance().shutdown();
+                    InferenceScheduler::instance().initialize({});
+                }
+            }
+            InferenceScheduler::instance().shutdown();
+        }
+    }
+}
+
 TEST_F(LlamaThinkingHttpIntegrationTest, SlowUnknownTemplateReturns400BeforeJsonOrSse)
 {
     if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
