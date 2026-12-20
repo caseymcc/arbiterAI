@@ -856,6 +856,77 @@ TEST_F(ConfigTest, RuntimeOptionRowsComeFromTheCatalog)
     EXPECT_EQ(rowLabel(config().entries()[0].runtimeChoices.at("kv_cache_type_k")), "KV Cache (K)");
 }
 
+TEST_F(ConfigTest, RuntimeRowsContainOnlyExplicitOverrides)
+{
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    saved["startup_models"][0]["runtime_options"]["sampling"]={{"temperature", 0.8}};
+    saved["startup_models"][1]["runtime_options"]=nlohmann::json::object();
+    m_data.setJson("/api/server/config", saved);
+    nlohmann::json catalog=loadFixture("runtimeOptions.json");
+    catalog["runtime_options"].push_back({{"name", "future_option"}, {"label", "Future Option"},
+        {"type", "integer"}, {"default", 2048}, {"minimum", 1}, {"apply", "load"}});
+    m_data.setJson("/api/runtime-options", catalog);
+    nlohmann::json options=loadFixture("startupOptionsVulkan.json");
+    options["options"][0]["runtime_options"]={{"kv_cache_type_v", "f16"}, {"sampling", {{"top_p", 0.9}}}};
+    m_data.setJson("/api/server/startup-options?accelerator=vulkan", options);
+    start("/dashboard/config");
+
+    ASSERT_EQ(config().entries().size(), 2u);
+    const ConfigPanel::Entry &populated=config().entries()[0];
+    EXPECT_EQ(populated.runtimeChoices.size()+populated.runtimeFields.size(), 3u);
+    EXPECT_EQ(populated.runtimeChoices.count("flash_attn"), 1u);
+    EXPECT_EQ(populated.runtimeChoices.count("kv_cache_type_k"), 1u);
+    EXPECT_EQ(populated.runtimeFields.count("temperature"), 1u);
+    EXPECT_EQ(populated.runtimeChoices.count("kv_cache_type_v"), 0u);
+    EXPECT_EQ(populated.runtimeFields.count("top_p"), 0u);
+    EXPECT_EQ(populated.runtimeFields.count("future_option"), 0u);
+    const ConfigPanel::Entry &empty=config().entries()[1];
+    EXPECT_TRUE(empty.runtimeChoices.empty());
+    EXPECT_TRUE(empty.runtimeFields.empty());
+    for(size_t i=0; i<2; ++i)
+        EXPECT_EQ(config().configBody()["startup_models"][i]["runtime_options"],
+            saved["startup_models"][i]["runtime_options"]);
+    EXPECT_TRUE(writes().empty());
+}
+
+TEST_F(ConfigTest, EmptyStringEditKeepsOtherExplicitValues)
+{
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    const nlohmann::json overrides={
+        {"flash_attn", false}, {"n_gpu_layers", 0}, {"reasoning_budget", -1},
+        {"kv_cache_type_k", "f16"}, {"chat_template", ""}, {"tensor_split", nlohmann::json::array()},
+        {"sampling", {{"temperature", 0.8}, {"samplers", nlohmann::json::array()}}}};
+    saved["startup_models"][0]["runtime_options"]=overrides;
+    m_data.setJson("/api/server/config", saved);
+    start("/dashboard/config");
+
+    EXPECT_EQ(config().models()[0].runtimeOptions, overrides);
+    const ConfigPanel::Entry &entry=config().entries()[0];
+    EXPECT_EQ(selected(entry.runtimeChoices.at("flash_attn")), "false");
+    EXPECT_EQ(selected(entry.runtimeChoices.at("reasoning_budget")), "-1");
+    EXPECT_EQ(selected(entry.runtimeChoices.at("kv_cache_type_k")), "f16");
+    EXPECT_EQ(entry.runtimeFields.at("n_gpu_layers")->getText(), "0");
+    EXPECT_EQ(entry.runtimeFields.at("temperature")->getText(), "0.8");
+
+    gweni::controls::TextBox *field=entry.runtimeFields.at("chat_template");
+    const int top=field->localPosToCanvas(gweni::Point(0, 0)).y
+        -config().scroll()->localPosToCanvas(gweni::Point(0, 0)).y;
+    config().scroll()->setVerticalScrollOffset(top-60);
+    frames(2);
+    click(field);
+    m_headless->type("draft");
+    frames(2);
+    ASSERT_EQ(config().models()[0].runtimeOptions.at("chat_template"), "draft");
+    ASSERT_TRUE(m_headless->key("ctrl+a"));
+    ASSERT_TRUE(m_headless->key("backspace"));
+    frames(2);
+
+    EXPECT_EQ(field->getText(), "");
+    EXPECT_EQ(config().models()[0].runtimeOptions, overrides);
+    EXPECT_EQ(config().configBody()["startup_models"][0]["runtime_options"], overrides);
+    EXPECT_TRUE(writes().empty());
+}
+
 TEST_F(ConfigTest, EveryCatalogOptionEditReachesBothSavePaths)
 {
     ok("/api/models/config", "PUT");
