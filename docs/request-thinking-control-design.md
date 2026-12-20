@@ -1,7 +1,8 @@
 # Task 1120: request thinking control implementation decisions
 
-Step 1 records the baseline and the intended boundaries. The public contract
-and implementation are still pending in steps 2–5.
+Step 1 records the baseline and the intended boundaries. Steps 2 and 3 implement
+typed parsing, request-local budgets and the C++ capability boundary. HTTP
+preparation readiness and the public documentation remain in steps 4 and 5.
 
 ## Request state and budget
 
@@ -107,3 +108,44 @@ Future runs must get it again before using its files. It contains
 `Qwen3-0.6B-Q8_0.gguf` for `THINK_MODEL_PATH` and
 `qwen2.5-1.5b-instruct-q4_k_m.gguf` for `NOTHINK_MODEL_PATH`.
 No model inference evidence is claimed by step 1.
+
+## Step 3 implementation and evidence
+
+`completionReasoningBudget` implements the precedence table without changing
+runtime options. Direct completion and both direct streaming overloads pass
+their resolved value through text or multimodal rendering and generation;
+scheduled jobs snapshot it before tokenization and retain it for generation.
+The existing open-generation-prefix rerender and token-based KV comparison
+remain in use.
+
+Explicit overrides require both llama-common's template thinking switch and
+usable reasoning sampler tags. Unknown templates and the known non-reasoning
+Qwen2.5 fixture reject explicit overrides. Cache hits in ArbiterAI (single and
+batch completion) and ChatClient validate the loaded template before returning
+a cached response; otherwise an entry created with a supported template could
+bypass the boundary after an intentional template replacement.
+
+Real Qwen3 regressions cover configured zero, positive 32 and unlimited budgets,
+alternating false/true/omitted overrides, both direct streaming overloads,
+interleaved scheduled completion/streaming, rendered-prefix differences, stable
+runtime options and engine identity. A separate open-prefix fixture verifies
+structural closure without a nested block. The Qwen3.5 multimodal regression
+exercises the same paths with a real projector and checks the budget contract
+without adding a visual-quality benchmark.
+
+Each new regression has an individual assertion failure and a second enclosing
+suite run against missing behavior or a narrow mutation, recorded in task
+comments 49586 and 49589 and the preceding step 3 findings. No behavior mutation
+is retained. Issue #1121 records an existing late closing-tag leak after a
+positive reasoning cap; the matrix retains strict no-tag checks for
+thinking-off and unlimited cases and verifies the positive cap independently.
+
+Final verification used `./build.sh` and the debug test binary directly.
+The focused CPU/real-route suite passed 108 tests; the GPU-locked
+`LlamaReasoningBudgetTest.*:LlamaOpenBlockBudgetTest.*:LlamaChatTemplateTest.*`
+suite passed all 19 tests with both reasoning and non-reasoning model paths
+set. A separate GPU-locked
+`LlamaVisionColourTest.RequestThinkingBudgetIsSharedByMultimodalRenderingAndSampling`
+run passed with the Qwen3.5 model/projector reference. None of these runs
+skipped a test. Logs and exact commands are recorded on task #1120 under
+`/mm/task/step3-final/`. The required full test binary remains for step 5.
