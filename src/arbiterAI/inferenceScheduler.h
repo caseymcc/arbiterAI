@@ -71,6 +71,7 @@ private:
 
 /// A single inference request flowing through the pipeline.
 struct InferenceJob {
+    std::shared_ptr<SchedulingRequest> scheduling;
     /// Unique job ID for tracking.
     uint64_t id=0;
 
@@ -234,6 +235,7 @@ public:
     bool isRunning() const { return m_running.load(); }
 
 private:
+    friend struct SchedulingTestAccess;
     InferenceScheduler()=default;
     ~InferenceScheduler();
 

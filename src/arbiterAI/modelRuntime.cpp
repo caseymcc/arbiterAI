@@ -719,7 +719,7 @@ ErrorCode ModelRuntime::loadModelLocked(
                     it->second.llamaModel, llamaCtx, it->second.draftModel, speculativeError);
                 it->second.engine=std::make_shared<SlotEngine>(it->second.llamaModel, llamaCtx, m_inferenceMutex,
                     std::move(speculative), checkpointConfig(it->second.activeOptions),
-                    it->second.activeOptions.prefillYield.value_or(0), m_sessionCache);
+                    it->second.activeOptions.prefillYield.value_or(0), m_sessionCache, modelDemand(model));
             }
             it->second.state=ModelState::Loaded;
             it->second.lastUsed=std::chrono::steady_clock::now();
@@ -1740,7 +1740,10 @@ std::vector<LoadedModel> ModelRuntime::getModelStates() const
     {
         result.push_back(pair.second);
         if(result.back().engine)
+        {
             result.back().slots=result.back().engine->slotStatus();
+            result.back().scheduling=result.back().engine->schedulingSnapshot();
+        }
         result.back().engine.reset();
     }
     return result;
@@ -1755,7 +1758,10 @@ std::optional<LoadedModel> ModelRuntime::getModelState(const std::string &model)
     {
         LoadedModel state=it->second;
         if(state.engine)
+        {
             state.slots=state.engine->slotStatus();
+            state.scheduling=state.engine->schedulingSnapshot();
+        }
         state.engine.reset();
         return state;
     }
@@ -3144,7 +3150,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
         entry.llamaModel=llamaModel;
         entry.loraAdapters=std::move(loras);
         entry.engine=std::make_shared<SlotEngine>(llamaModel, llamaCtx, m_inferenceMutex, std::move(speculative),
-            checkpointConfig(options), options.prefillYield.value_or(0), m_sessionCache);
+            checkpointConfig(options), options.prefillYield.value_or(0), m_sessionCache, modelDemand(model));
         entry.mtmdCtx=mtmdCtx;
         entry.draftModel=draftModel;
         entry.chatFormat=std::move(chatFormat);

@@ -222,6 +222,8 @@ if(ARBITERAI_ENABLE_LLAMA)
         ./src/arbiterAI/chatFormat.cpp
         ./src/arbiterAI/slotEngine.h
         ./src/arbiterAI/slotEngine.cpp
+        ./src/arbiterAI/modelScheduling.h
+        ./src/arbiterAI/modelScheduling.cpp
         ./src/arbiterAI/inferenceScheduler.h
         ./src/arbiterAI/inferenceScheduler.cpp
         ./src/arbiterAI/providers/llama.h
@@ -451,6 +453,7 @@ endif()
             tests/sessionCacheBenchmarkTests.cpp
             tests/llamaVisionTests.cpp
             tests/inferenceSchedulerTests.cpp
+            tests/modelSchedulingTests.cpp
         )
         target_compile_definitions(arbiterai_tests PRIVATE
             ARBITERAI_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")

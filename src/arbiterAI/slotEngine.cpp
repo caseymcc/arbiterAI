@@ -42,7 +42,7 @@ std::vector<bool> yieldingPrompts(const std::vector<int> &remaining, bool genera
 
 SlotEngine::SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock,
     std::unique_ptr<LlamaSpeculative> speculative, const CheckpointConfig &checkpoints, int prefillYield,
-    std::shared_ptr<SessionCache> sessionCache):
+    std::shared_ptr<SessionCache> sessionCache, std::shared_ptr<ModelDemand> demand):
     m_model(model),
     m_ctx(ctx),
     m_speculative(std::move(speculative)),
@@ -60,11 +60,18 @@ SlotEngine::SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex 
     m_checkpointing=m_limitedRollback&&checkpoints.maxPerSlot>0;
     m_checkpointConfig.minStep=std::max(1, checkpoints.minStep);
     m_slots.resize(std::max<uint32_t>(1, llama_n_seq_max(ctx)));
+    m_demand=std::make_shared<EngineDemand>(std::move(demand), m_slots.size());
     m_slotContext=static_cast<int>(llama_n_ctx(ctx)/m_slots.size());
     for(size_t i=0; i<m_slots.size(); ++i)
         m_slots[i].id=static_cast<int>(i);
     publishStatus();
     m_thread=std::thread(&SlotEngine::workerLoop, this);
+}
+
+SlotEngine::SlotEngine(int capacity, std::timed_mutex &gpuLock, std::shared_ptr<ModelDemand> demand):
+    m_model(nullptr), m_ctx(nullptr), m_batch(nullptr), m_slotContext(0), m_prefillYield(0),
+    m_gpuLock(gpuLock), m_slots(capacity), m_demand(std::make_shared<EngineDemand>(std::move(demand), capacity))
+{
 }
 
 SlotEngine::~SlotEngine()
@@ -97,6 +104,8 @@ ErrorCode SlotEngine::submit(std::shared_ptr<SlotJob> job)
     if(multimodal?job->multimodal->kvRecord().empty():(!job->promptTokens||job->promptTokens->empty()))
     {
         job->errorDetail="the prompt is empty";
+        if(job->scheduling)
+            job->scheduling->finish();
         return ErrorCode::InvalidRequest;
     }
 
@@ -105,7 +114,16 @@ ErrorCode SlotEngine::submit(std::shared_ptr<SlotJob> job)
         if(m_stopping)
         {
             job->errorDetail="the model was unloaded";
+            if(job->scheduling)
+                job->scheduling->finish();
             return ErrorCode::ModelNotLoaded;
+        }
+        if(!job->scheduling||job->scheduling->libraryFinished())
+            job->scheduling=m_demand->accept();
+        else if(!job->scheduling->handOff(m_demand))
+        {
+            job->scheduling->finish();
+            return ErrorCode::Cancelled;
         }
         m_queue.push_back(std::move(job));
     }
@@ -185,6 +203,7 @@ bool SlotEngine::withdraw(const SlotJob *job)
         [job](const std::shared_ptr<SlotJob> &queued) { return queued.get()==job; });
     if(it==m_queue.end())
         return false;
+    (*it)->scheduling->finish();
     m_queue.erase(it);
     return true;
 }
@@ -245,6 +264,8 @@ bool SlotEngine::runExclusive(const std::function<void()> &task)
 
 void SlotEngine::finishQueued(const std::shared_ptr<SlotJob> &job, ErrorCode result)
 {
+    if(job->scheduling)
+        job->scheduling->finish();
     if(result==ErrorCode::ModelNotLoaded)
         job->errorDetail="the model was unloaded while the request waited for a slot";
     std::function<void(ErrorCode)> onFinish=std::move(job->onFinish);
@@ -552,8 +573,21 @@ SlotEngine::Slot &SlotEngine::chooseSlot(const SlotJob &job)
     return empty?*empty:*oldest;
 }
 
+bool SlotEngine::acquire(const std::shared_ptr<SlotJob> &shared)
+{
+    SlotJob &job=*shared;
+    if((job.shouldAbort&&job.shouldAbort())||!job.scheduling->acquire())
+    {
+        finishQueued(shared, ErrorCode::Cancelled);
+        return false;
+    }
+    return true;
+}
+
 bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared, int preparedCells)
 {
+    if(!acquire(shared))
+        return false;
     SlotJob &job=*shared;
     const bool multimodal=job.multimodal&&job.multimodal->valid();
     const std::vector<int32_t> &prompt=multimodal?job.multimodal->kvRecord():*job.promptTokens;
@@ -563,9 +597,7 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared, int p
         job.errorDetail="the prompt's "+std::to_string(prompt.size())+" cells exceed the context of a request ("
             +std::to_string(m_slotContext)+")";
         spdlog::error("[llama] slot {}: {}", slot.id, job.errorDetail);
-        std::function<void(ErrorCode)> onFinish=std::move(job.onFinish);
-        if(onFinish)
-            onFinish(ErrorCode::GenerationError);
+        finishQueued(shared, ErrorCode::GenerationError);
         return false;
     }
 
@@ -1651,6 +1683,7 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
     slot.clearWork();
 
     std::shared_ptr<SlotJob> ended=std::move(slot.job);
+    ended->scheduling->finish();
     std::function<void(ErrorCode)> onFinish=std::move(ended->onFinish);
     if(onFinish)
         onFinish(result);

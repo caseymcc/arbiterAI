@@ -5,6 +5,7 @@
 #include "arbiterAI/requestScheduling.h"
 #include "arbiterAI/slotBatch.h"
 #include "arbiterAI/sessionCache.h"
+#include "arbiterAI/modelScheduling.h"
 
 #include <atomic>
 #include <chrono>
@@ -86,6 +87,8 @@ struct CheckpointConfig {
 /// One generation on a slot of a SlotEngine: what the caller gives it, and
 /// what it reports back once SlotEngine::run returns.
 struct SlotJob {
+    /// Shared with the scheduler before handoff; created at submit for library work.
+    std::shared_ptr<SchedulingRequest> scheduling;
     /// The scheduler's job id, shown in the slot's status; 0 for none.
     uint64_t jobId=0;
     /// Lower ranks go first; absence in CompletionRequest is effective priority 0.
@@ -162,7 +165,7 @@ public:
     /// and host reuse. Entries belong to this engine's unique generation.
     SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock,
         std::unique_ptr<LlamaSpeculative> speculative=nullptr, const CheckpointConfig &checkpoints=CheckpointConfig(),
-        int prefillYield=0, std::shared_ptr<SessionCache> sessionCache=nullptr);
+        int prefillYield=0, std::shared_ptr<SessionCache> sessionCache=nullptr, std::shared_ptr<ModelDemand> demand=nullptr);
     ~SlotEngine();
 
     SlotEngine(const SlotEngine &)=delete;
@@ -202,6 +205,7 @@ public:
 
     /// Each slot's state as of the engine's last step.
     std::vector<SlotStatus> slotStatus() const;
+    SchedulingSnapshot schedulingSnapshot() const { return m_demand->snapshot(); }
 
     /// Whether the engine keeps context checkpoints: its model's memory
     /// cannot drop the end of a sequence and the config asks for some.
@@ -211,6 +215,9 @@ public:
 
 private:
     friend struct SlotEngineTestAccess;
+    friend struct SchedulingTestAccess;
+    // Backend-free constructor for deterministic lifecycle tests; starts no worker.
+    SlotEngine(int capacity, std::timed_mutex &gpuLock, std::shared_ptr<ModelDemand> demand);
 
     enum class BackendCall { Target, Draft, Image };
     // Tests can return an error, optionally after doing partial backend work.
@@ -364,6 +371,7 @@ private:
     /// clears the rest of the slot's sequence.  A prompt larger than a slot's
     /// context ends the job (GenerationError) instead: false.
     bool start(Slot &slot, const std::shared_ptr<SlotJob> &job, int preparedCells=-1);
+    bool acquire(const std::shared_ptr<SlotJob> &job);
 
     /// Drops \p seq's cells from \p p0 to \p p1 (-1: the end), from the
     /// draft context too; false when the context cannot.
@@ -467,6 +475,7 @@ private:
     SessionCache::Scope m_sessionScope;
     std::timed_mutex &m_gpuLock;
     std::vector<Slot> m_slots; // the engine's thread's alone
+    std::shared_ptr<EngineDemand> m_demand;
 
     std::mutex m_mutex; // guards the queue, the tasks and m_stopping
     mutable std::mutex m_recordMutex; // guards the slots' records and m_status against their readers

@@ -245,16 +245,29 @@ std::shared_ptr<InferenceJob> InferenceScheduler::submit(const CompletionRequest
         return job;
     }
 
-    // Track job
-    {
-        std::lock_guard<std::mutex> lock(m_jobsMutex);
-        m_activeJobs[job->id]=job;
-    }
-
-    // Enqueue for tokenization
+    // Queue acceptance and shutdown share this lock. Once stopped, no request
+    // can enter after shutdown's final drain. Order: tokenizer -> jobs -> demand;
+    // accounting never takes scheduler locks.
+    bool stopped=false;
     {
         std::lock_guard<std::mutex> lock(m_tokenizerMutex);
-        m_tokenizerQueue.push_back(job);
+        stopped=!m_running.load();
+        if(!stopped)
+        {
+            if(modelInfo&&modelInfo->provider=="llama")
+                job->scheduling=SchedulingRequest::accept(request.model);
+            {
+                std::lock_guard<std::mutex> jobsLock(m_jobsMutex);
+                m_activeJobs[job->id]=job;
+            }
+            m_tokenizerQueue.push_back(job);
+        }
+    }
+    if(stopped)
+    {
+        job->errorDetail="the inference scheduler is not running";
+        finishJob(job, ErrorCode::Cancelled);
+        return job;
     }
     m_tokenizerCv.notify_one();
 
@@ -276,6 +289,8 @@ void InferenceScheduler::cancel(uint64_t jobId)
         if(!job)
             return;
         job->cancelled.store(true);
+        if(job->scheduling)
+            job->scheduling->cancelWaiting();
         job->stage.store(InferenceStage::Cancelled);
         if(job->channel)
         {
@@ -300,6 +315,8 @@ void InferenceScheduler::cancel(uint64_t jobId)
 
 void InferenceScheduler::finishJob(const std::shared_ptr<InferenceJob> &job, ErrorCode result)
 {
+    if(job->scheduling)
+        job->scheduling->finish();
     job->result=result;
     job->stage.store(result==ErrorCode::Cancelled?
         InferenceStage::Cancelled:InferenceStage::Complete);
@@ -562,7 +579,11 @@ void InferenceScheduler::acceleratorLoop(AcceleratorQueue &queue)
         {
             // the engines end the handed jobs at their next step
             for(HandedJob &handed:queue.handed)
+            {
                 handed.job->cancelled.store(true);
+                if(handed.job->scheduling)
+                    handed.job->scheduling->cancelWaiting();
+            }
             cancelledHanded=true;
         }
         lock.unlock();
@@ -648,6 +669,7 @@ void InferenceScheduler::handOff(AcceleratorQueue &queue, const std::shared_ptr<
     }
 
     generation->jobId=job->id;
+    generation->scheduling=job->scheduling;
     const int gpuIndex=queue.gpuIndex;
     generation->onStart=[raw, gpuIndex]()
     {
