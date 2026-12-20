@@ -393,6 +393,47 @@ TEST_F(SessionCacheTest, ObservationRevisionTracksChangesAndPollingPreservesLru)
     EXPECT_EQ(cache.snapshot().misses, 0u);
 }
 
+TEST_F(SessionCacheTest, ObservationChecksKeyWorkspacePressureWithoutEvictionAndRevalidates)
+{
+    const std::vector<Cache::Adapter> adapters={{17, 0.5f}};
+    const std::vector<int32_t> record=tokens(8);
+    const std::vector<int32_t> prompt=tokens(9);
+    const size_t bytes=Cache::ownedBytes({8, 1, 0, 32});
+    Cache cache(bytes);
+    ASSERT_TRUE(put(cache, record, scope, adapters));
+    const Cache::Snapshot before=cache.snapshot();
+    Cache::Observation observation=cache.observe(scope, adapters.data(), adapters.size(),
+        prompt.data(), prompt.size(), allCells);
+    EXPECT_EQ(observation.cells, 8u);
+    EXPECT_FALSE(observation.workspaceAvailable);
+    EXPECT_TRUE(cache.observationCurrent(scope, observation, adapters.size()));
+    EXPECT_EQ(cache.snapshot().evictions, before.evictions);
+    EXPECT_EQ(cache.snapshot().retainedBytes, before.retainedBytes);
+    EXPECT_EQ(cache.snapshot().revision, before.revision);
+    cache.setCap(bytes+sizeof(Cache::Adapter));
+    EXPECT_FALSE(cache.observationCurrent(scope, observation, adapters.size()));
+    observation=cache.observe(scope, adapters.data(), adapters.size(), prompt.data(), prompt.size(), allCells);
+    EXPECT_TRUE(observation.workspaceAvailable);
+    EXPECT_TRUE(cache.observationCurrent(scope, observation, adapters.size()));
+    {
+        Cache::Workspace scratch=cache.workspace(sizeof(Cache::Adapter));
+        ASSERT_TRUE(scratch);
+        // Workspace accounting alone changes eligibility without a searchable revision.
+        EXPECT_EQ(cache.snapshot().revision, observation.revision);
+        EXPECT_FALSE(cache.observationCurrent(scope, observation, adapters.size()));
+    }
+    EXPECT_TRUE(cache.observationCurrent(scope, observation, adapters.size()));
+    {
+        Cache::Workspace scratch=cache.workspace(sizeof(Cache::Adapter));
+        ASSERT_TRUE(scratch);
+        observation=cache.observe(scope, adapters.data(), adapters.size(), prompt.data(), prompt.size(), allCells);
+        EXPECT_FALSE(observation.workspaceAvailable);
+    }
+    EXPECT_FALSE(cache.observationCurrent(scope, observation, adapters.size()));
+    cache.invalidate(scope);
+    EXPECT_FALSE(cache.observationCurrent(scope, observation, adapters.size()));
+}
+
 TEST_F(SessionCacheTest, ReservationsPinsAndCapReductionStayCharged)
 {
     const Cache::Layout layout{8, 0, 0, 32};

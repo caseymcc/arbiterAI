@@ -223,6 +223,7 @@ public:
     /// resume policy. Callers validate both observation versions before use.
     SessionCache::Observation observeSession(const detail::CacheObservation &observation,
         const std::vector<int32_t> &prompt, const std::vector<SessionCache::Adapter> &adapters) const;
+    bool sessionObservationCurrent(const SessionCache::Observation &observation, size_t adapterCount) const;
 
     /// Whether the engine keeps context checkpoints: its model's memory
     /// cannot drop the end of a sequence and the config asks for some.

@@ -7,6 +7,7 @@
 #include <set>
 #include <optional>
 #include <filesystem>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <nlohmann/json-schema.hpp>
 
@@ -207,6 +208,11 @@ public:
     static void setDefaultRemoteConfigOptions(const RemoteConfigOptions &options) { s_defaultRemoteConfig=options; }
     std::optional<std::string> getProvider(const std::string &model) const;
     std::optional<ModelInfo> getModelInfo(const std::string &model) const;
+    /// Coherent configuration copy plus revision, for bounded observational reads.
+    std::optional<ModelInfo> getModelInfo(const std::string &model, uint64_t &revision) const;
+    uint64_t modelRevision() const;
+    bool tryGetModelInfo(const std::string &model, std::optional<ModelInfo> &info, uint64_t &revision) const;
+    bool modelRevisionCurrent(uint64_t revision) const;
     std::vector<ModelInfo> getModels(const std::string &provider) const;
     std::vector<ModelInfo> getModelsByRanking() const;
     void addModel(const ModelInfo &modelInfo);
@@ -268,6 +274,10 @@ private:
     static std::string sanitizeFilename(const std::string &name);
 
     std::vector<ModelInfo> m_models;
+    // Static so test reset's value assignment remains supported. Registry operations
+    // may call each other, but never call ModelRuntime while holding this mutex.
+    static inline std::recursive_mutex s_modelsMutex;
+    static inline uint64_t s_modelsRevision=0;
     std::map<std::string, std::string> m_modelProviderMap;
     std::set<std::string> m_runtimeModels;
     std::vector<GpuBackendRule> m_gpuBackendRules;

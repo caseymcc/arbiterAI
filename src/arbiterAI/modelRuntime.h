@@ -103,6 +103,8 @@ struct LoadedLora {
 /// must not be committed.
 bool resolveLoraScales(const std::vector<LoadedLora> &loras, const std::vector<LoraRequest> &requested,
     std::vector<float> &scales, std::string &error);
+bool requestLoraScales(const std::vector<LoadedLora> &loras, const CompletionRequest &request,
+    std::vector<float> &scales, std::string &error);
 
 /// The adapters of \p loras whose scale in \p scales is not 0, for a SlotJob.
 LoraSet loraSet(const std::vector<LoadedLora> &loras, const std::vector<float> &scales);
@@ -150,6 +152,24 @@ struct LoadedModel {
 
 class ModelRuntime {
 public:
+    /// Pins model/vocab/template/adapter lifetime without inference accounting.
+    /// Lock order: runtime -> engine publication (release) -> host metadata.
+    /// Never call runtime getters or wait for engine work while holding this view.
+    /// All teardown paths and adapter/live-option updates hold the same runtime mutex.
+    class ResidentRead {
+    public:
+        ResidentRead(ResidentRead &&)=default;
+        bool acquired() const { return m_lock.owns_lock(); }
+        const LoadedModel *get() const { return m_entry; }
+    private:
+        friend class ModelRuntime;
+        explicit ResidentRead(const ModelRuntime &runtime, const std::string &model);
+        std::unique_lock<std::mutex> m_lock;
+        const LoadedModel *m_entry=nullptr;
+    };
+    /// Nonblocking: transitions that own the runtime mutex produce an unacquired view.
+    ResidentRead readResident(const std::string &model) const;
+
     static ModelRuntime &instance();
     static void reset(); // For testing
     /// Stop downloads/engines and release loaded resources and session generations.
@@ -483,6 +503,8 @@ private:
 
     /// Evict LRU non-pinned Ready models to stay within RAM budget.
     void evictReadyModels();
+    /// Allocation-time eviction; caller already holds m_mutex.
+    void evictIfNeededLocked(int requiredVramMb, int gpuIndex);
 
     /// Initialize the llama.cpp backend (called once on first local model load).
     void initLlamaBackend();
@@ -519,6 +541,7 @@ private:
         const DraftModel *draft=nullptr);
 
     /// Free llama.cpp resources for a model.
+    /// Caller holds m_mutex, excluding ResidentRead through teardown and stop/join.
     void freeLlamaModel(LoadedModel &entry);
 
     /// loadModel() body; caller holds m_loadMutex and `lock` (on m_mutex).

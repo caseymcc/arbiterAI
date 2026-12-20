@@ -23,6 +23,7 @@ namespace arbiterAI
 {
 
 class ChatSession;
+class ChatFormat;
 struct ChatDelta;
 struct ChatParseResult;
 
@@ -160,6 +161,13 @@ public:
         std::vector<int32_t> &tokens, std::string &formattedPrompt,
         std::shared_ptr<ChatSession> *session=nullptr);
 
+    /// Same preparation with captured inputs; performs no runtime getter calls.
+    /// Caller protects model/vocab/template lifetime, e.g. with ResidentRead.
+    ErrorCode tokenizePrompt(llama_model *model, const std::shared_ptr<ChatFormat> &format,
+        const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
+        std::vector<int32_t> &tokens, std::string &formattedPrompt,
+        std::shared_ptr<ChatSession> *session=nullptr);
+
     /// Tokenize a prompt with images into \p prompt's chunks, on the
     /// tokenizer thread like tokenizePrompt (mtmd_tokenize is thread-safe on a
     /// shared context).  Each image part becomes the projector's media marker
@@ -213,6 +221,9 @@ private:
     /// Render the request's prompt: the chat template's (starting \p session),
     /// or our harmony prompt.
     ErrorCode renderPrompt(const CompletionRequest &request, const ModelInfo &modelInfo,
+        std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session);
+    ErrorCode renderPrompt(llama_model *model, const std::shared_ptr<ChatFormat> &format,
+        const CompletionRequest &request, const ModelInfo &modelInfo,
         std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session);
 
     /// Format messages into harmony special token format for gpt-oss models.

@@ -91,6 +91,7 @@ public:
         bool valid=false; // the requested engine generation is still valid
         uint64_t entryId=0; // cache-local identity, separate from a destination slot
         size_t cells=0;
+        bool workspaceAvailable=true; // key scratch fits without evicting or depending on pins
     };
     static constexpr size_t ChunkTokens=64;
     using Hash=uint64_t (*)(const int32_t *, size_t);
@@ -240,7 +241,7 @@ public:
     /// counters, LRU changes or payload copies. No Entry escapes the cache mutex.
     Observation observe(const Scope &scope, const Adapter *adapters, size_t adapterCount,
         const int32_t *prompt, size_t promptTokens, const Eligibility &eligible) const;
-
+    bool observationCurrent(const Scope &scope, const Observation &observation, size_t adapterCount) const;
     void invalidate(const Scope &scope);
     /// Evicts unpinned entries immediately. Existing pins/reservations remain
     /// charged until released; admissions cannot increase an excess after shrink.

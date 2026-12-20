@@ -839,9 +839,8 @@ std::vector<std::string> controlTokenStrings(const llama_vocab *vocab)
 }
 
 /// Removes the model's control-token strings from the messages' text.
-void stripControlTokens(const std::string &modelName, std::vector<Message> &messages)
+void stripControlTokens(llama_model *model, std::vector<Message> &messages)
 {
-    llama_model *model=ModelRuntime::instance().getLlamaModel(modelName);
     if(!model)
         return;
 
@@ -887,12 +886,21 @@ ErrorCode Llama::validateThinkingRequest(const CompletionRequest &request, const
 ErrorCode Llama::renderPrompt(const CompletionRequest &originalRequest, const ModelInfo &modelInfo,
     std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session)
 {
+    ModelRuntime &runtime=ModelRuntime::instance();
+    return renderPrompt(runtime.getLlamaModel(originalRequest.model), runtime.getChatFormat(originalRequest.model),
+        originalRequest, modelInfo, reasoningBudget, formattedPrompt, session);
+}
+
+ErrorCode Llama::renderPrompt(llama_model *model, const std::shared_ptr<ChatFormat> &format,
+    const CompletionRequest &originalRequest, const ModelInfo &modelInfo,
+    std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session)
+{
     if(!validateThinkingMode(originalRequest, modelInfo))
         return ErrorCode::InvalidRequest;
     // the prompt is tokenized with special-token parsing: message text must
     // not carry the model's control tokens
     CompletionRequest request=originalRequest;
-    stripControlTokens(request.model, request.messages);
+    stripControlTokens(model, request.messages);
 
     bool harmonyMode=(modelInfo.apiFormat=="harmony");
 
@@ -902,7 +910,6 @@ ErrorCode Llama::renderPrompt(const CompletionRequest &originalRequest, const Mo
     }
     else
     {
-        std::shared_ptr<ChatFormat> format=ModelRuntime::instance().getChatFormat(request.model);
         if(!format)
         {
             setLastErrorDetail("the model has no chat template loaded");
@@ -959,9 +966,17 @@ ErrorCode Llama::tokenizePrompt(llama_model *model,
     std::vector<int32_t> &tokens, std::string &formattedPrompt,
     std::shared_ptr<ChatSession> *session)
 {
+    return tokenizePrompt(model, ModelRuntime::instance().getChatFormat(request.model),
+        request, modelInfo, reasoningBudget, tokens, formattedPrompt, session);
+}
+
+ErrorCode Llama::tokenizePrompt(llama_model *model, const std::shared_ptr<ChatFormat> &format,
+    const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
+    std::vector<int32_t> &tokens, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session)
+{
     const llama_vocab *vocab=llama_model_get_vocab(model);
 
-    ErrorCode rendered=renderPrompt(request, modelInfo, reasoningBudget, formattedPrompt, session);
+    ErrorCode rendered=renderPrompt(model, format, request, modelInfo, reasoningBudget, formattedPrompt, session);
     if(rendered!=ErrorCode::Success)
     {
         return rendered;
@@ -1258,19 +1273,11 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     // the request's adapter scales, else the model's current ones
     std::vector<LoadedLora> loras=ModelRuntime::instance().getLoraAdapters(request.model).value_or(std::vector<LoadedLora>());
     std::vector<float> loraScales;
-    if(request.lora.has_value())
+    std::string detail;
+    if(!requestLoraScales(loras, request, loraScales, detail))
     {
-        std::string detail;
-        if(!resolveLoraScales(loras, request.lora.value(), loraScales, detail))
-        {
-            setLastErrorDetail(detail);
-            return ErrorCode::InvalidRequest;
-        }
-    }
-    else
-    {
-        for(const LoadedLora &lora:loras)
-            loraScales.push_back(lora.scale);
+        setLastErrorDetail(detail);
+        return ErrorCode::InvalidRequest;
     }
 
     std::unique_ptr<LlamaSampler> sampler=std::make_unique<LlamaSampler>(engine.model(), request,

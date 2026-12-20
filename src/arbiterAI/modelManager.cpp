@@ -167,11 +167,15 @@ ModelManager &ModelManager::instance()
 
 void ModelManager::reset()
 {
+    std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
+    ++s_modelsRevision;
     instance()=ModelManager();
 }
 
 bool ModelManager::initialize(const std::vector<std::filesystem::path> &configPaths, const std::filesystem::path &localOverridePath)
 {
+    std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
+    ++s_modelsRevision;
     // Clear existing data
     m_models.clear();
     m_modelProviderMap.clear();
@@ -661,6 +665,7 @@ bool ModelManager::checkCompatibility(const ModelInfo &info, std::string &error)
 
 std::vector<ModelInfo> ModelManager::getModelsByRanking() const
 {
+    std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
     auto models=m_models;
     std::sort(models.begin(), models.end(),
         [](const ModelInfo &a, const ModelInfo &b)
@@ -684,6 +689,8 @@ std::vector<ModelInfo> ModelManager::getModelsByRanking() const
 
 bool ModelManager::loadModelFile(const std::filesystem::path &filePath)
 {
+    std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
+    ++s_modelsRevision;
     try
     {
         std::ifstream file(filePath);
@@ -808,6 +815,7 @@ bool ModelManager::loadModelFile(const std::filesystem::path &filePath)
 
 std::optional<std::string> ModelManager::getProvider(const std::string &model) const
 {
+    std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
     auto it=m_modelProviderMap.find(model);
     if(it!=m_modelProviderMap.end())
     {
@@ -818,6 +826,14 @@ std::optional<std::string> ModelManager::getProvider(const std::string &model) c
 
 std::optional<ModelInfo> ModelManager::getModelInfo(const std::string &model) const
 {
+    uint64_t revision;
+    return getModelInfo(model, revision);
+}
+
+std::optional<ModelInfo> ModelManager::getModelInfo(const std::string &model, uint64_t &revision) const
+{
+    std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
+    revision=s_modelsRevision;
     auto it=std::find_if(m_models.begin(), m_models.end(),
         [&model](const ModelInfo &info) { return info.model==model; });
 
@@ -828,8 +844,30 @@ std::optional<ModelInfo> ModelManager::getModelInfo(const std::string &model) co
     return std::nullopt;
 }
 
+uint64_t ModelManager::modelRevision() const
+{
+    std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
+    return s_modelsRevision;
+}
+
+bool ModelManager::tryGetModelInfo(const std::string &model, std::optional<ModelInfo> &info, uint64_t &revision) const
+{
+    std::unique_lock<std::recursive_mutex> lock(s_modelsMutex, std::try_to_lock);
+    if(!lock.owns_lock())
+        return false;
+    info=getModelInfo(model, revision);
+    return true;
+}
+
+bool ModelManager::modelRevisionCurrent(uint64_t revision) const
+{
+    std::unique_lock<std::recursive_mutex> lock(s_modelsMutex, std::try_to_lock);
+    return lock.owns_lock()&&s_modelsRevision==revision;
+}
+
 std::vector<ModelInfo> ModelManager::getModels(const std::string &provider) const
 {
+    std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
     std::vector<ModelInfo> result;
     for(const auto &model:m_models)
     {
@@ -843,6 +881,8 @@ std::vector<ModelInfo> ModelManager::getModels(const std::string &provider) cons
 
 void ModelManager::addModel(const ModelInfo &modelInfo)
 {
+    std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
+    ++s_modelsRevision;
     auto it=std::find_if(m_models.begin(), m_models.end(),
         [&](const ModelInfo &existing) { return existing.model==modelInfo.model; });
 
@@ -942,6 +982,7 @@ void ModelManager::mergeModelInfo(ModelInfo &existing, const ModelInfo &source, 
 
 bool ModelManager::addModelFromJson(const nlohmann::json &modelJson, std::string &error)
 {
+    std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
     if(!validateModelJson(modelJson, error))
         return false;
 
@@ -987,6 +1028,7 @@ bool ModelManager::addModelFromJson(const nlohmann::json &modelJson, std::string
         return false;
     }
 
+    ++s_modelsRevision;
     m_models.push_back(info);
     m_modelProviderMap[info.model]=info.provider;
     m_runtimeModels.insert(info.model);
@@ -996,6 +1038,7 @@ bool ModelManager::addModelFromJson(const nlohmann::json &modelJson, std::string
 
 bool ModelManager::updateModelFromJson(const nlohmann::json &modelJson, std::string &error)
 {
+    std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
     if(!validateModelJson(modelJson, error))
         return false;
 
@@ -1031,6 +1074,7 @@ bool ModelManager::updateModelFromJson(const nlohmann::json &modelJson, std::str
     if(modelJson.contains("pricing"))
         info.pricing=modelJson["pricing"].get<Pricing>();
 
+    ++s_modelsRevision;
     auto it=std::find_if(m_models.begin(), m_models.end(),
         [&info](const ModelInfo &existing) { return existing.model==info.model; });
 
@@ -1051,12 +1095,14 @@ bool ModelManager::updateModelFromJson(const nlohmann::json &modelJson, std::str
 
 bool ModelManager::removeModel(const std::string &modelName)
 {
+    std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
     auto it=std::find_if(m_models.begin(), m_models.end(),
         [&modelName](const ModelInfo &info) { return info.model==modelName; });
 
     if(it==m_models.end())
         return false;
 
+    ++s_modelsRevision;
     m_models.erase(it);
     m_modelProviderMap.erase(modelName);
 
@@ -1351,6 +1397,7 @@ nlohmann::json ModelManager::modelInfoToJson(const ModelInfo &info)
 
 bool ModelManager::saveOverrides(const std::filesystem::path &overridePath) const
 {
+    std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
     if(m_runtimeModels.empty())
         return true;
 
@@ -1415,6 +1462,7 @@ std::string ModelManager::sanitizeFilename(const std::string &name)
 
 void ModelManager::setInjectedConfigDir(const std::filesystem::path &dir)
 {
+    std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
     m_injectedConfigDir=dir;
 
     if(!dir.empty())
@@ -1435,6 +1483,7 @@ void ModelManager::setInjectedConfigDir(const std::filesystem::path &dir)
 
 int ModelManager::loadInjectedConfigs()
 {
+    std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
     if(m_injectedConfigDir.empty()||!std::filesystem::exists(m_injectedConfigDir))
     {
         return 0;
@@ -1503,6 +1552,7 @@ int ModelManager::loadInjectedConfigs()
 
 bool ModelManager::saveInjectedConfig(const std::string &modelName) const
 {
+    std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
     if(m_injectedConfigDir.empty())
         return true; // no persistence configured — not an error
 

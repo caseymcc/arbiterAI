@@ -12,6 +12,7 @@
 
 namespace arbiterAI
 {
+struct CacheLookupResult;
 namespace detail
 {
 
@@ -50,6 +51,11 @@ struct CacheObservation {
     ResumePolicy resume;
     std::vector<CacheSlotObservation> slots;
 };
+
+/// Applies the shared generation policy to metadata only, including zero/unknown semantics.
+void estimateCacheObservation(const CacheObservation &observation, const std::vector<int32_t> &prompt,
+    const std::vector<SessionCache::Adapter> &adapters, bool cachePrompt,
+    const SessionCache::Observation &host, CacheLookupResult &result);
 
 /// A slot invalidates this only when its record changes, never per decode/poll.
 class PublishedTokenRecord {

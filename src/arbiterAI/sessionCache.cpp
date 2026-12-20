@@ -181,6 +181,14 @@ struct SessionCache::Impl {
     {
         stats.peakOwnedBytes=std::max(stats.peakOwnedBytes, stats.retainedBytes+stats.reservedBytes);
     }
+    bool keyWorkspaceFits(size_t adapterCount) const
+    {
+        if(adapterCount>std::numeric_limits<size_t>::max()/sizeof(Adapter))
+            return false;
+        const size_t bytes=adapterCount*sizeof(Adapter);
+        return bytes<=stats.capBytes&&stats.retainedBytes<=stats.capBytes-bytes
+            &&stats.reservedBytes<=stats.capBytes-bytes-stats.retainedBytes;
+    }
     bool valid(const Entry &entry) const
     {
         if(entry.target.size==0||entry.promptCells>entry.m_layout.tokens
@@ -503,8 +511,15 @@ SessionCache::Observation SessionCache::observe(const Scope &scope, const Adapte
     size_t cells=0;
     const Entry *entry=m_impl->find(scope, adapters, adapterCount, prompt, promptTokens, eligible, cells);
     return {m_impl->stats.revision, m_impl->stats.capBytes, scope&&scope->m_valid,
-        entry?entry->m_identity:0, cells};
+        entry?entry->m_identity:0, cells,
+        m_impl->stats.capBytes==0||m_impl->keyWorkspaceFits(adapterCount)};
+}
 
+bool SessionCache::observationCurrent(const Scope &scope, const Observation &observation, size_t adapterCount) const
+{
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    return scope&&scope->m_valid&&observation.valid&&observation.revision==m_impl->stats.revision
+        &&observation.workspaceAvailable==(m_impl->stats.capBytes==0||m_impl->keyWorkspaceFits(adapterCount));
 }
 
 SessionCache::Pin::Pin(std::shared_ptr<Impl> impl, Entry *entry, size_t cells)

@@ -950,7 +950,7 @@ ErrorCode ModelRuntime::loadModelLocked(
             for(int gpuIdx:fit.gpuIndices)
             {
                 int perGpuVram=fit.minVramMb/static_cast<int>(fit.gpuIndices.size());
-                evictIfNeeded(perGpuVram, gpuIdx);
+                evictIfNeededLocked(perGpuVram, gpuIdx);
             }
 
             // Check if all model files exist (the draft model's too), initiate
@@ -2032,6 +2032,12 @@ std::vector<std::string> ModelRuntime::resolveBackendPriority(const ModelInfo &m
 
 void ModelRuntime::evictIfNeeded(int requiredVramMb, int gpuIndex)
 {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    evictIfNeededLocked(requiredVramMb, gpuIndex);
+}
+
+void ModelRuntime::evictIfNeededLocked(int requiredVramMb, int gpuIndex)
+{
     if(gpuIndex>=0)
     {
         // Per-GPU eviction: only consider models on this specific GPU
@@ -2056,7 +2062,7 @@ void ModelRuntime::evictIfNeeded(int requiredVramMb, int gpuIndex)
         {
             if(pair.second.state==ModelState::Loaded&&
                 !pair.second.pinned&&!pair.second.locked&&
-                !m_activeInference.count(pair.first))
+                !isInferenceActive(pair.first))
             {
                 auto gpuIt=pair.second.perGpuVramMb.find(gpuIndex);
                 if(gpuIt!=pair.second.perGpuVramMb.end()&&gpuIt->second>0)
@@ -2127,7 +2133,7 @@ void ModelRuntime::evictIfNeeded(int requiredVramMb, int gpuIndex)
     {
         if(pair.second.state==ModelState::Loaded&&
             !pair.second.pinned&&!pair.second.locked&&
-            !m_activeInference.count(pair.first))
+            !isInferenceActive(pair.first))
         {
             candidates.push_back({pair.first, pair.second.estimatedVramUsageMb, pair.second.lastUsed});
         }
@@ -2428,6 +2434,9 @@ void ModelRuntime::initLlamaBackend()
 
 void ModelRuntime::reinitLlamaBackend()
 {
+    // loadLlamaModel releases m_mutex while loading. Recovery must exclude
+    // resident readers before it stops other engines and frees their models.
+    std::lock_guard<std::mutex> lock(m_mutex);
     spdlog::warn("Reinitializing llama.cpp backend (Vulkan device recovery)");
 
     // every engine ends its jobs first; the loaded models' buffers were on
@@ -3334,6 +3343,21 @@ llama_model *ModelRuntime::getLlamaModel(const std::string &model) const
     return nullptr;
 }
 
+ModelRuntime::ResidentRead::ResidentRead(const ModelRuntime &runtime, const std::string &model)
+    :m_lock(runtime.m_mutex, std::try_to_lock)
+{
+    if(!m_lock.owns_lock())
+        return;
+    const auto found=runtime.m_models.find(model);
+    if(found!=runtime.m_models.end())
+        m_entry=&found->second;
+}
+
+ModelRuntime::ResidentRead ModelRuntime::readResident(const std::string &model) const
+{
+    return ResidentRead(*this, model);
+}
+
 std::optional<std::vector<LoadedLora>> ModelRuntime::getLoraAdapters(const std::string &model) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -3370,6 +3394,17 @@ ErrorCode ModelRuntime::setLoraScales(const std::string &model, const std::vecto
     }
     spdlog::info("Model '{}' LoRA scales are now: {}", model, list.empty()?"(no adapters)":list);
     return ErrorCode::Success;
+}
+
+bool requestLoraScales(const std::vector<LoadedLora> &loras, const CompletionRequest &request,
+    std::vector<float> &scales, std::string &error)
+{
+    if(request.lora)
+        return resolveLoraScales(loras, *request.lora, scales, error);
+    scales.clear();
+    for(const LoadedLora &lora:loras)
+        scales.push_back(lora.scale);
+    return true;
 }
 
 static bool validLoraScale(double scale)

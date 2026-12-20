@@ -657,6 +657,28 @@ inline ErrorCode parseCompletionEnableThinking(const nlohmann::json &j,
     return ErrorCode::Success;
 }
 
+/// Point-in-time prompt reuse observation; never reserves a slot or exposes cached content.
+struct CacheLookupResult {
+    enum class Status { Estimated, NotLoaded, Unsupported, Indeterminate };
+    enum class Source { None, Resident, Host };
+    std::string model;
+    std::string requestedVariant;
+    std::optional<std::string> residentVariant;
+    Status status=Status::Indeterminate;
+    std::string reason;
+    std::optional<std::string> incarnation;
+    std::optional<uint64_t> snapshotVersion;
+    std::optional<uint64_t> hostRevision;
+    /// Unix milliseconds of the immutable engine observation (absent without an engine).
+    std::optional<int64_t> capturedAtMs;
+    std::optional<size_t> promptTokens;
+    std::optional<size_t> estimatedReusableTokens;
+    std::optional<size_t> remainingPromptTokens;
+    Source source=Source::None;
+    /// Logical destination slot, independent of the candidate's source.
+    std::optional<int> slotId;
+};
+
 /// Check the wire representation before converting: JSON floats and unsigned
 /// integers outside int32 must never be coerced or narrowed into a priority.
 inline ErrorCode parseCompletionPriority(const nlohmann::json &j, std::optional<int32_t> &priority)
@@ -1275,6 +1297,11 @@ public:
      * return InvalidRequest before dispatch.
      */
     ErrorCode completion(const CompletionRequest &request, CompletionResponse &response);
+
+    /// Read-only advisory lookup for already loaded local text/tool conversations.
+    /// No loading, inference, reservation, response-cache access or usage/LRU changes.
+    ErrorCode lookupCache(const CompletionRequest &request, CacheLookupResult &result,
+        const std::string &variant="");
 
     /**
      * @brief Perform streaming completion (stateless convenience method)

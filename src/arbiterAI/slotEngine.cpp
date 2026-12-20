@@ -477,6 +477,11 @@ SessionCache::Observation SlotEngine::observeSession(const detail::CacheObservat
         });
 }
 
+bool SlotEngine::sessionObservationCurrent(const SessionCache::Observation &observation, size_t adapterCount) const
+{
+    return !m_sessionCache||m_sessionCache->observationCurrent(m_sessionScope, observation, adapterCount);
+}
+
 int SlotEngine::reuseLength(const Slot &slot, const SlotJob &job) const
 {
     // the cells hold what the record's adapters made of it

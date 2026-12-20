@@ -153,6 +153,7 @@ find_package(httplib CONFIG REQUIRED)
 set(arbiterai_src
     ./src/arbiterAI/arbiterAI.h
     ./src/arbiterAI/arbiterAI.cpp
+    ./src/arbiterAI/cacheLookup.cpp
     ./src/arbiterAI/imageParts.cpp
     ./src/arbiterAI/base64.h
     ./src/arbiterAI/base64.cpp
@@ -431,6 +432,7 @@ endif()
         tests/sessionCacheTests.cpp
         tests/cacheReusePolicyTests.cpp
         tests/cacheObservationTests.cpp
+        tests/cacheLookupTests.cpp
         tests/serverSessionCacheTests.cpp
         tests/imagePartsTests.cpp
         tests/chatRequestTests.cpp
