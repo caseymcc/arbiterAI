@@ -1,9 +1,12 @@
 # Cold text prefill reference
 
-The [step 1 results](cold-prefill-reference-results.md) support existing fixed 50
-for the declared workload: every generator stayed below 2x baseline in all three
-paired trials, with a longer cold start. The adaptive policy and new option are
-unnecessary for this measured outcome.
+The [step 1 observations](cold-prefill-reference-results.md) recorded every
+generator below 2x baseline at fixed 50, with a longer cold start. Later
+validation recorded misses. A subsequent
+[control audit](cold-prefill-timing-investigation.md) found that all 27 earlier
+performance jobs requested quiet but the host ignored it. These retained
+observations do not establish controlled acceptance or a final recommendation.
+No adaptive policy or new option has been implemented.
 
 The later [step 5 validation](cold-prefill-diagnostics-results.md) contains a
 fixed-50 target miss against fresh baselines collected after the diagnostic
@@ -25,7 +28,12 @@ requested, zero cold cached cells, successful fixed cold completion, and valid
 overlap. It rejects an invalid burst rather than publishing it as success.
 
 Run one process per measurement job, taking quiet and hardware locks for each
-process. In a master-mind project container:
+process. **First verify that quiet is supported and actually granted.**
+If `mm` reports `'quiet' is not managed ... continuing without it`, stop
+performance collection: exit status zero does not prove the lock was held.
+The current localworker-native host has this problem (master-mind issue #1117);
+the loops below are replay instructions after that prerequisite is repaired,
+not authorization to work around missing quiet. In a master-mind project container:
 
 ```bash
 mm ref get qwen35-0.8b-vision-test
@@ -201,7 +209,8 @@ imposed.
 For benchmark-only timing investigation, set `COLD_PREFILL_TRACE_TIMING=1`
 before the same replay loop. This enables a harness observer through existing
 test hooks and wraps each binary invocation in `scripts/monitorColdPrefill.py`
-**inside** that invocation's quiet/GPU locks. Unset it for the original
+**inside** that invocation's requested quiet/GPU locks. Both must be enforced
+for performance evidence; see the prerequisite above. Unset it for the original
 uninstrumented reference. No production telemetry, scheduler option or timing
 threshold is added.
 
@@ -219,7 +228,9 @@ The production timer covers assembly/decode/synchronization and ends before
 sampling/delivery, status publication and the next worker iteration.
 Target-start-to-target-start elapsed time covers those intervening operations;
 its difference from accounted time is an aggregate residual, not a separate
-backend or sampling profiler. Process CPU time sums CPU usage across threads,
+backend or sampling profiler. Assembly precedes the target-start hook, so
+individual residuals can be slightly negative because those boundaries differ.
+Process CPU time sums CPU usage across threads,
 and is not GPU time or a single thread's elapsed time.
 
 Adjacent `*.host.json` files retain sampled monotonic timestamps, available

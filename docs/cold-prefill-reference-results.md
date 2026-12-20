@@ -1,5 +1,14 @@
 # Cold prefill reference results — task #1110, step 1
 
+**Measurement-control correction (step 6):** all nine backend logs report
+`mm: 'quiet' is not managed on this host; continuing without it`.
+GPU exclusion was held, but required quiet exclusion was not enforced.
+The numbers below remain retained observations; they do not establish the
+required controlled acceptance or a final configuration recommendation.
+The implementation/option skip decisions below describe the historical
+step-1 decision, not final acceptance. See the
+[timing investigation](cold-prefill-timing-investigation.md).
+
 Later validation: [step 5](cold-prefill-diagnostics-results.md) retained a fixed-50
 target miss (2.218–2.219x in diagnostic trial 2 against fresh baselines collected
 after the diagnostic block). The original results below remain accurate;
@@ -8,13 +17,13 @@ passes. [Step 6 interleaved replication](cold-prefill-replication-results.md)
 also misses at fixed 50 (2.004x and 5.804x for every generator in trials 2/3).
 Final delivery awaits disposition of that additional evidence.
 
-Measured on 2026-12-20. Existing `prefill_yield=50` met the declared reference
+Recorded on 2026-12-20. Existing `prefill_yield=50` had observed ratios
 of <=2x baseline for every generator in all three paired trials. The nine
 stream/trial ratios ranged from 1.892 to 1.955. Fixed 25 missed the target in
 every comparison, ranging from 3.918 to 3.971.
 
-The delivery decision is configuration-only: recommend the existing load-time
-fixed 50 setting for this declared workload, retain the benchmark/verification,
+The historical step-1 delivery decision was configuration-only: recommend
+the existing load-time fixed 50 setting for this declared workload, retain the benchmark/verification,
 and complete the remaining coverage and documentation steps. An adaptive
 option is unnecessary for this outcome. At a configured share of 25, the
 approved adaptive policy would use the same 50% during full contention as
@@ -24,8 +33,8 @@ and new-option implementation steps are therefore unnecessary and should be
 recorded with explicit skip notes when those steps are reached.
 
 Step 2 disposition: **unnecessary; no adaptive engine policy implemented**.
-The existing fixed setting satisfies all nine declared per-generator comparisons,
-so the conditional implementation gate is not met. No scheduling seam, adaptive
+Those observations satisfied all nine numeric per-generator comparisons,
+which was the basis for skipping implementation at that step. No scheduling seam, adaptive
 eligibility/debt logic or tests for an unimplemented policy are added. Existing
 fixed scheduling remains unchanged.
 
@@ -39,7 +48,7 @@ merge/output, validation, schema, catalog or propagation code changes are needed
 No new option-contract tests are added, so new-test falsification is inapplicable
 to this documentation-only disposition. Verification of the existing fixed
 option through lifecycle paths remains part of step 4, and final registry,
-catalog and schema checks remain part of step 6. Lifecycle coverage and
+catalog and schema checks remain part of step 7. Lifecycle coverage and
 transition/returning-turn diagnostics remain required in later steps.
 
 Protection costs a longer cold start. Across all three trials, mean cold TTFT
@@ -86,8 +95,9 @@ workloads become faster follows from this result.
 - Every measured burst contains 128 token intervals / 129 timestamped deliveries,
   starting after actual cold-slot admission and ending strictly before the cold
   request's first token. All nine reports are valid; none needed rejection/rerun.
-- Three trials, each ordered baseline, fixed 50, fixed 25. Every process takes
-  `mm run --lock quiet --lock gpu` independently. Queue waits are excluded.
+- Three trials, each ordered baseline, fixed 50, fixed 25. Every process requested
+  `mm run --lock quiet --lock gpu` independently. GPU was granted; quiet was
+  unmanaged and ignored, as corrected above. Queue waits are excluded.
 
 Times are harness `SlotJob::onToken` deliveries on the engine thread, not HTTP
 transport measurements. TTFT starts at submission of pretokenized input; input

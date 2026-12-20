@@ -1,5 +1,13 @@
 # Cold prefill interleaved replication — task #1110, step 6
 
+**Measurement-control correction:** all nine replication backend logs report
+`mm: 'quiet' is not managed on this host; continuing without it`.
+GPU exclusion was held; required quiet exclusion was not enforced.
+Every numeric pass and miss remains retained, but these runs do not establish
+controlled acceptance or isolate variability. The same warning occurs in all
+18 earlier performance jobs. Fresh controlled collection is blocked until
+quiet is supported; see the [timing investigation](cold-prefill-timing-investigation.md).
+
 **Fixed 50 misses the unchanged <=2x target in two of three new trials.**
 Trial 2 takes 2.004145–2.004172x baseline; trial 3 takes
 5.804347–5.804408x. Every generator misses in each of those trials.
@@ -19,7 +27,8 @@ percentage during full contention and is not evidence of a fix.
 Measured 2026-12-20. Three groups were submitted in baseline / fixed 50 /
 fixed 25 order, pairing each generator with its corresponding baseline by
 trial number before examining the cold results. No valid observation was
-dropped or rerun. Each job acquired and released its own quiet/GPU locks,
+dropped or rerun. Each job requested its own quiet/GPU locks,
+but only GPU was acquired and released on this host,
 loaded the model, warmed independently and prepared the same inputs/samplers.
 Other tasks ran between some jobs; submission order, lock waits and backend
 logs are retained. Interleaved submission does not mean uninterrupted
@@ -85,10 +94,10 @@ zero skips. No overlap rejection, favorable rerun or discarded observation
 is used. Nearest-rank percentiles use each burst's 128 delivery intervals.
 
 The fixed-25 trial-2/3 outliers and fixed-50 trial-3 outlier are retained.
-Different warmup/phase durations do not establish a cause. Quiet locks exclude
-other orchestrated locked work during a job; they do not establish identical
-host clock, power, driver or runtime conditions between jobs. No such cause
-was isolated in this step.
+Different warmup/phase durations do not establish a cause. Required quiet
+exclusion was not provided on this host, as corrected above. Even enforced
+quiet would not establish identical clock, power, driver or runtime conditions
+between jobs. No such cause was isolated in this step.
 
 ## Entry, returning turn, retirement and cold cost
 
@@ -171,9 +180,8 @@ or threshold relaxation. No scheduler, option, piece size or threshold changed.
 The <=2x per-generator target remains in force. A valid harness run proves
 overlap and functional correctness; it does not prove this numeric target.
 
-Step 6 remains open for a scope decision. The proposed next investigation is
-limited to opt-in benchmark evidence about accounted versus elapsed step time
-and host/runtime variability, retaining all current observations and controls.
-Alternatively, a separately declared higher fixed share can be measured before
-considering scheduling changes. Neither outcome is assumed to meet the target.
-Final server guidance and repository-wide verification remain step 7.
+The user approved benchmark-only accounted/elapsed-time and host/runtime
+investigation. That work found the missing quiet prerequisite above; see the
+[follow-up report](cold-prefill-timing-investigation.md). Step 6 remains open
+until controlled collection and the target disposition are resolved. Final
+server guidance and repository-wide verification remain step 7.

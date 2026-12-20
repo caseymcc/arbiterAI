@@ -16,8 +16,10 @@ static double yieldDebt(const SlotEngine &engine) { return engine.m_yieldedMs; }
 static double yieldDebt(const SlotEngine &engine) { return 0.0; }
 ```
 
-Each build/test job held its own GPU lock; the runner also takes quiet for
-each inference job. Release build succeeded with the mutation. The model was
+Each build/test job held its own GPU lock; the runner also requested quiet for
+each inference job. The host ignored quiet (master-mind issue #1117); these
+are functional/falsification runs, not performance evidence.
+Release build succeeded with the mutation. The model was
 the acquired `qwen35-0.8b-vision-test/Qwen3.5-0.8B-Q8_0.gguf` fixture.
 Shared environment for the commands below:
 

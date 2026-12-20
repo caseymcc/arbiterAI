@@ -1,5 +1,12 @@
 # Cold prefill diagnostics — task #1110, step 5
 
+**Measurement-control correction (step 6):** all nine diagnostic/baseline
+backend logs report that quiet is unmanaged and execution continues without
+it. GPU exclusion was held; required quiet exclusion was not enforced.
+All observations, including misses, remain retained. They do not establish
+controlled performance acceptance. See the
+[timing investigation](cold-prefill-timing-investigation.md).
+
 **Additional validation contains a target miss:** fixed-50 diagnostic trial 2
 took 2.218–2.219x its corresponding fresh baseline for all three generators.
 Do not claim every retained comparison meets <=2x. The miss was reported on the
@@ -29,7 +36,8 @@ native context 262144 and the original placement/settings below.
 Order: diagnostic 50/25 for trial 1, then 50/25 for trial 2, then 50/25 for trial 3;
 **all three no-cold baselines followed the entire diagnostic block**.
 Pairing by trial number was fixed before baseline collection. Every process
-warmed separately and held its own quiet/GPU locks. This is less tightly paired
+warmed separately and requested its own quiet/GPU locks. GPU was granted;
+quiet was ignored, as corrected above. This is less tightly paired
 in time than the original interleaved baseline/50/25 trials. No cross-revision
 pairing, rejected full-size overlap, rerun or dropped observation is used.
 
@@ -106,7 +114,8 @@ starts, excluding the last observed step and the final <2048-cell tail.
 The hardware/settings are the declared reference's four slots, native-context
 Qwen3.5-0.8B Q8_0, Vulkan Radeon 8060S, Release, batch/microbatch 512/512,
 threads 8/8, unified f16 KV, no checkpoints, speculation or adapters, and equal
-effective priority 0. Each process takes its own quiet and GPU locks.
+effective priority 0. Each process requested its own quiet and GPU locks;
+only GPU was enforced on this host.
 
 All six cold requests reported 120000 prompt cells, zero cached cells and
 successful 16-token completion. Every returning request reused its resident
