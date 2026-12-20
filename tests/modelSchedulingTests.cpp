@@ -1396,6 +1396,51 @@ TEST_F(ModelSchedulingEstimatorTest, LiveHostCacheChangesInvalidateExecutionHist
     SchedulingTestAccess::release(*local, ErrorCode::Cancelled);
 }
 
+TEST_F(ModelSchedulingEstimatorTest, QueuedBeforeHostCacheEnableCannotTrainSupportedHistory)
+{
+    ModelRuntime::reset();
+    ModelRuntime &runtime=ModelRuntime::instance();
+    std::timed_mutex gpu;
+    std::shared_ptr<SlotEngine> local=SchedulingTestAccess::engine(1, gpu, "queued-cache-service", [this]()
+    {
+        return EngineDemand::Clock::time_point(std::chrono::milliseconds(timeMs));
+    });
+    SchedulingTestAccess::runtimeSessionCache(*local);
+    SchedulingTestAccess::install("queued-cache-service", local);
+    struct ResetRuntime {
+        ~ResetRuntime() { ModelRuntime::reset(); }
+    } resetRuntime;
+    std::vector<int32_t> prompt{1, 2};
+    std::vector<std::shared_ptr<SlotJob>> accepted;
+    for(int i=0; i<4; ++i)
+    {
+        std::shared_ptr<SlotJob> job=std::make_shared<SlotJob>();
+        job->promptTokens=&prompt;
+        ASSERT_EQ(local->submit(job), ErrorCode::Success);
+        accepted.push_back(job);
+    }
+    runtime.setSessionCacheRamCap(1024);
+    EXPECT_TRUE(SchedulingTestAccess::profile(*local, *accepted.front()).empty());
+    for(int i=0; i<3; ++i)
+    {
+        EXPECT_EQ(SchedulingTestAccess::dequeue(*local), accepted[i]);
+        SchedulingTestAccess::occupy(*local, accepted[i]);
+        EXPECT_EQ(local->schedulingSnapshot().waitingRequests, static_cast<uint64_t>(3-i));
+        EXPECT_EQ(local->schedulingSnapshot().busySlots, 1u);
+        timeMs+=100;
+        SchedulingTestAccess::release(*local, ErrorCode::Success);
+    }
+    EXPECT_EQ(SchedulingTestAccess::dequeue(*local), accepted[3]);
+    SchedulingTestAccess::occupy(*local, accepted[3]);
+    const SchedulingSnapshot snapshot=local->schedulingSnapshot();
+    EXPECT_EQ(snapshot.waitingRequests, 0u);
+    EXPECT_EQ(snapshot.busySlots, 1u);
+    EXPECT_FALSE(snapshot.estimatedWaitMs.has_value())
+        <<"enabled host cache must keep delayed estimates unknown; got "<<snapshot.estimatedWaitMs.value_or(0);
+    SchedulingTestAccess::release(*local, ErrorCode::Cancelled);
+    EXPECT_EQ(local->schedulingSnapshot().busySlots, 0u);
+}
+
 TEST_F(ModelSchedulingEstimatorTest, ProductionSamplerProfilesEnablePositiveServiceEstimate)
 {
     std::unique_ptr<llama_model, decltype(&llama_model_free)> vocabulary=schedulingVocabulary();

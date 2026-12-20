@@ -135,6 +135,10 @@ void EngineDemand::invalidate()
 {
     std::lock_guard<std::mutex> lock(m_model->mutex);
     invalidateLocked();
+    // Waiting profiles were captured under the old execution settings. Do not
+    // let acquisition stamp them with the new epoch and rebuild usable history.
+    for(SchedulingRequest *request:m_execution)
+        request->m_profile.clear();
 }
 
 void EngineDemand::profileLocked(const std::string &profile)

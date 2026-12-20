@@ -1367,7 +1367,11 @@ invalidate history because their priority/fairness batching costs are not modell
 An enabled shared host session cache also has no supported delayed-start profile, even
 with `cache_prompt: false`, because exporting displaced records adds variable preparation
 work. Changing its RAM cap invalidates history and in-flight samples, including an
-enable/disable cycle between polls; setting the same cap preserves them.
+enable/disable cycle between polls; setting the same cap preserves them. Profiles of
+already submitted waiting requests are also invalidated, including requests selected
+for admission but still waiting for compute. These requests keep their demand counts
+and execute normally, but cannot train delayed-start history; rebuilding history requires
+fresh submissions under supported settings.
 Cache-prompt reuse, LoRA, multimodal input, speculative decoding, prefill
 yielding, grammars, reasoning-budget sampling and sampling profiles over 8192 bytes currently have
 no supported delayed-start cost profile. Prompt content and actual output lengths can still vary.
