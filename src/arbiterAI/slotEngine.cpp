@@ -3,6 +3,7 @@
 #include "arbiterAI/llamaSampler.h"
 #include "arbiterAI/llamaSpeculative.h"
 #include "arbiterAI/providers/llama.h"
+#include "arbiterAI/requestScheduling.h"
 
 #include <llama.h>
 #include <mtmd.h>
@@ -286,8 +287,7 @@ void SlotEngine::workerLoop()
                     [](const Slot &slot) { return slot.state==SlotState::Idle; });
                 while(starting.size()<freeSlots&&!m_queue.empty())
                 {
-                    starting.push_back(std::move(m_queue.front()));
-                    m_queue.pop_front();
+                    starting.push_back(detail::takeWaitingRequest(m_queue));
                 }
             }
         }
@@ -833,13 +833,10 @@ void SlotEngine::step()
 
     // This step's adapters: those of the slot that waited longest for a decode.
     // Equality must keep that job eligible against this copy, even with NaNs.
-    const Slot *longest=nullptr;
-    for(const Slot &slot:m_slots)
-    {
-        if(slot.state!=SlotState::Idle&&(!longest||slot.lastDecode<longest->lastDecode))
-            longest=&slot;
-    }
-    if(!longest)
+    std::vector<Slot>::iterator longest=detail::selectActiveRequest(m_slots.begin(), m_slots.end(),
+        [](const Slot &slot) { return slot.state!=SlotState::Idle; },
+        [](const Slot &slot) { return slot.lastDecode; });
+    if(longest==m_slots.end())
         return;
     const LoraSet lora=longest->job->lora;
     applyLora(lora);
@@ -943,8 +940,7 @@ void SlotEngine::step()
             // image streams still get a token when speculative prefill comes first
             if(share>=0&&slot.yielding!=(share>0))
                 continue;
-            int room=budget-(speculating?reservedGenerating:0);
-            int added=addPrefill(slot, share>0?std::min(room, share):room);
+            int added=addPrefill(slot, detail::prefillTokenBudget(budget, speculating?reservedGenerating:0, share));
             if(added>0)
             {
                 budget-=added;
@@ -1086,10 +1082,8 @@ void SlotEngine::draftSlots(int budget)
         // the draft fits the slot's context and the request's max_tokens, past
         // the pending token, and the context can drop it again
         const int cells=static_cast<int>(slot.promptRecord.size()+slot.generatedInKv.size());
-        int nMax=std::min({m_slotContext-cells-2, slot.job->maxTokens-slot.generated-1, budget/generating-1,
-            m_speculative->maxDraft()});
-        if(slot.job->draftMax>=0)
-            nMax=std::min(nMax, slot.job->draftMax);
+        int nMax=detail::draftTokenBudget(m_slotContext-cells, slot.job->maxTokens-slot.generated,
+            budget, generating, m_speculative->maxDraft(), slot.job->draftMax);
         if(nMax<=0)
             continue;
         slot.draft.clear();

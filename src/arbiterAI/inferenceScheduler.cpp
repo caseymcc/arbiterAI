@@ -6,6 +6,7 @@
 #include "arbiterAI/telemetryCollector.h"
 #include "arbiterAI/providers/llama.h"
 #include "arbiterAI/slotEngine.h"
+#include "arbiterAI/requestScheduling.h"
 
 #include <llama.h>
 #include <spdlog/spdlog.h>
@@ -407,8 +408,7 @@ void InferenceScheduler::tokenizerLoop()
             if(!m_running.load()) break;
             if(m_tokenizerQueue.empty()) continue;
 
-            job=m_tokenizerQueue.front();
-            m_tokenizerQueue.pop_front();
+            job=detail::takeWaitingRequest(m_tokenizerQueue);
         }
 
         if(job->cancelled.load())

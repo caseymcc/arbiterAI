@@ -402,6 +402,7 @@ endif()
         tests/mockProviderTests.cpp
         tests/thinkTagsTests.cpp
         tests/runtimeOptionsTests.cpp
+        tests/requestSchedulingTests.cpp
         tests/hardwareDetectorTests.cpp
         tests/telemetryCollectorTests.cpp
         tests/storageManagerTests.cpp
