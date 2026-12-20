@@ -2010,3 +2010,60 @@ test-body inventory, reviewed implementation diff and staged documentation
 snapshot. The archived documentation/diff omit only this self-referential
 archive paragraph. Earlier per-test mutation replay evidence remains in
 attachments 4175, 4178, 4184, 4190 and 4198, indexed in the respective steps.
+
+## Merge return: warming-test compatibility (run 33879, pending)
+
+Review run 33868 approved `53bfbd8` without required changes, independently
+replayed all 28 new/changed tests, and saved portable evidence in attachment
+4202. The subsequent merge returned an include-list conflict in
+`tests/llamaProviderTests.cpp`. Rebased onto `origin/main`
+`df5f025260ba369f6434a3a17f69623b61fdb3ba`, preserving both
+`completionTestProvider.h` and `llamaSlotEngineTestAccess.h`. Rebased feature
+HEAD is `abc738a`; the four production files are byte-identical to the
+approved implementation.
+
+The upstream warming feature introduces
+`LlamaResidentWarmTest.CancelTimeoutContextAndUnloadNeverAcknowledgeWarmSuccess`,
+whose two empty-record assertions conflict with confirmed-prefix retention.
+The rebased `mm run --lock gpu -- ./build.sh` passed. With
+`qwen-gguf-reasoning-test` searched and retrieved again, and the step-7
+fixture environment, the unchanged test ran with:
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter=LlamaResidentWarmTest.CancelTimeoutContextAndUnloadNeverAcknowledgeWarmSuccess
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='LlamaResidentWarmTest.*'
+```
+
+The single test failed (0 passed, 1 failed, 0 skipped; 3.701 s) only at
+lines 6474 and 6482: `engine->kvRecord(0).empty()` expected true, actual
+false. It decoded 2048 of 3229 prompt cells before cancellation. The
+containing suite actually ran: 3 passed, 1 failed, 0 skipped in 57.098 s;
+no other test failed.
+
+Proposed compatibility change: assert the exact `tokens[0:decoded]` prefix
+after cancellation and the same record after pre-dispatch context rejection;
+retain the existing no-reply, error-code, timeout and unload assertions.
+Fatal decoded-count bounds checks precede constructing the expected prefix.
+**This proposed change is not kept yet.** Its required falsification is
+pending: at `src/arbiterAI/slotEngine.cpp:1186`, replace only
+`result==ErrorCode::Cancelled` with `false`, then run the single test and
+`LlamaResidentWarmTest.*` above. Neither mutated selection executed.
+
+The mutation build waited for the GPU from 03:06:12 until after 03:12:19 UTC,
+behind task 1102 review run 33873, lease `975eb5209ab9` (worker version/release
+unavailable: `worker: {}`). I cancelled only my own pending `mm` process 832
+with SIGTERM. Exit 143 is a cancelled lock wait, not a build or test failure.
+The runner restored production bytes exactly, and the proposed test changes
+were saved externally then restored to rebased HEAD. No mutant ran; the
+executable remains the successful rebased baseline build, SHA-256
+`6630b3ef1cd39f3844371fdc284539e7bec70524a524ef55fd8b17e569d0d107`.
+
+Step 8 remains open. `/mm/task/rebase` contains the proposed exact test file,
+patch, mutation/validation runners, reference receipts, baseline build and
+single/suite logs/XML, range-diff and restoration checks. Next run must
+retrieve the references, apply the saved test patch, complete its single
+and containing-suite assertion falsification, restore bytes, then run the
+saved final build/focused/affected/full validation before keeping the test
+and completing the task. This run claims no restored final validation.
