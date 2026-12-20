@@ -1,5 +1,7 @@
 #include "dashboardTest.h"
 
+#include <gweni/platforms/renderers/slotRenderer.h>
+
 #include <filesystem>
 #include <fstream>
 
@@ -26,7 +28,7 @@ nlohmann::json loadFixture(const std::string &name)
 void DashboardTest::SetUp()
 {
     gweni::app::HeadlessOptions options;
-    options.size=gweni::Point(1280, 800);
+    options.size=initialSize();
     options.preloadGlyphFallbacks=false;
     m_headless=std::make_unique<gweni::app::Headless>(options);
     ASSERT_TRUE(m_headless->ok())<<m_headless->error();
@@ -69,9 +71,21 @@ void DashboardTest::click(gweni::controls::Base *control)
     frames(2);
 }
 
+void DashboardTest::resize(const gweni::Point &size)
+{
+    ASSERT_GT(size.x, 0);
+    ASSERT_GT(size.y, 0);
+    ASSERT_TRUE(m_headless->shell().device->resizeTarget(size));
+    m_headless->renderer()->setViewRect(gweni::Rect(0, 0, size.x, size.y));
+    m_headless->canvas()->setSize(size.x, size.y);
+    frames(2);
+}
+
 std::string DashboardTest::shot(const std::string &name)
 {
     std::string path=shotDir()+"/"+name+".png";
-    EXPECT_TRUE(m_headless->savePng(path))<<path;
+    // Headless::savePng uses its cached initial size, even after a target resize.
+    const gweni::Rect &view=m_headless->renderer()->viewRect();
+    EXPECT_TRUE(gweni::app::writeRendererPng(*m_headless->renderer(), view.w, view.h, path))<<path;
     return path;
 }

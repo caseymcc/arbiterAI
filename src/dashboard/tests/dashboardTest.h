@@ -31,8 +31,11 @@ protected:
     void SetUp() override;
     void TearDown() override;
 
+    virtual gweni::Point initialSize() const { return gweni::Point(1280, 800); }
     /// opens the app at \p url and draws its first frames
     void start(const std::string &url="/dashboard");
+    /// Resize the existing render target and canvas between frames.
+    void resize(const gweni::Point &size);
     void frames(int count) { m_headless->frame(count); }
     /// a click on the middle of \p control
     void click(gweni::controls::Base *control);
