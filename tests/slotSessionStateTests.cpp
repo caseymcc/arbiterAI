@@ -173,8 +173,25 @@ protected:
         EXPECT_EQ(empty[0].checkpoints->payloadBytes, 0u);
 
         const auto tokens=prompt();
+        bool publishedWhilePrefilling=false;
+        exclusive([&]()
+        {
+            m_engine->m_serviceObserver=[&](bool, bool, const std::vector<SlotEngine::ServiceObservation> &)
+            {
+                for(const SlotStatus &slot:m_engine->slotStatus())
+                {
+                    if(slot.state=="prefill"&&slot.checkpoints&&slot.checkpoints->count>0)
+                    {
+                        EXPECT_GT(slot.checkpoints->payloadBytes, 0u);
+                        publishedWhilePrefilling=true;
+                    }
+                }
+            };
+        });
         const int source=completePrompt(tokens);
+        exclusive([&]() { m_engine->m_serviceObserver={}; });
         ASSERT_GE(source, 0);
+        EXPECT_TRUE(publishedWhilePrefilling);
         size_t bytes=0;
         size_t draftBytes=0;
         exclusive([&]()
@@ -251,8 +268,11 @@ protected:
         EXPECT_EQ(replaced[source].checkpoints->count, 2u);
         EXPECT_EQ(replaced[source].checkpoints->payloadBytes, bytes);
 
-        auto pin=find(tokens);
+        auto follow=tokens;
+        follow.push_back(tokens.back());
+        auto pin=find(follow);
         ASSERT_TRUE(pin);
+        ASSERT_EQ(pin.cells(), tokens.size());
         const int destination=(source+1)%4;
         exclusive([&]()
         {
@@ -269,6 +289,24 @@ protected:
         EXPECT_EQ(saved[source].checkpoints->count, 3u);
         EXPECT_GT(saved[source].checkpoints->payloadBytes, bytes);
 
+        // A failed request may retain confirmed prompt cells, while finish
+        // removes anchors beyond that confirmed boundary.
+        exclusive([&]()
+        {
+            auto &slot=m_engine->m_slots[destination];
+            slot.job=std::make_shared<SlotJob>();
+            slot.job->cachePrompt=true;
+            slot.job->scheduling=m_engine->m_demand->accept(m_engine->schedulingProfile(*slot.job));
+            slot.state=SlotEngine::SlotState::Prefill;
+            slot.startTime=std::chrono::steady_clock::now();
+            slot.promptRecord.assign(tokens.begin(), tokens.begin()+boundary);
+            slot.confirmed.reset(boundary);
+            m_engine->finish(slot, ErrorCode::GenerationError);
+        });
+        const auto finished=publishedSlots();
+        EXPECT_EQ(finished[destination].checkpoints->count, 1u);
+        EXPECT_EQ(finished[destination].checkpoints->payloadBytes, onePayload);
+
         exclusive([&]() { m_engine->invalidateRecords(); });
         const auto cleared=publishedSlots();
         for(const SlotStatus &slot:cleared)
@@ -278,10 +316,26 @@ protected:
             EXPECT_EQ(slot.checkpoints->payloadBytes, 0u);
             EXPECT_TRUE(slot.checkpoints->enabled);
         }
+        exclusive([&]()
+        {
+            ASSERT_EQ(m_engine->restoreSession(m_engine->m_slots[destination], *pin.entry(), pin.cells(), m_cache),
+                static_cast<int>(pin.cells()));
+        });
+        ASSERT_EQ(publishedSlots()[destination].checkpoints->count, 2u);
         m_engine->stop();
         for(const SlotStatus &slot:m_engine->slotStatus())
         {
             ASSERT_TRUE(slot.checkpoints.has_value());
+            EXPECT_EQ(slot.checkpoints->count, 0u);
+            EXPECT_EQ(slot.checkpoints->payloadBytes, 0u);
+        }
+        m_engine.reset();
+        load("MTP_MODEL_PATH", "mtp", 4, false, true, 2048, 3);
+        ASSERT_NE(m_engine, nullptr);
+        for(const SlotStatus &slot:publishedSlots())
+        {
+            ASSERT_TRUE(slot.checkpoints.has_value());
+            EXPECT_TRUE(slot.checkpoints->enabled);
             EXPECT_EQ(slot.checkpoints->count, 0u);
             EXPECT_EQ(slot.checkpoints->payloadBytes, 0u);
         }

@@ -431,6 +431,14 @@ void SlotEngine::publishStatus()
         status.state=slot.state==SlotState::Prefill?"prefill":slot.state==SlotState::Generating?"generating":"idle";
         status.jobId=slot.job?slot.job->jobId:0;
         status.tokens=slot.state==SlotState::Idle?static_cast<int>(slot.record.size()):slot.nPast;
+        SlotCheckpointStatus checkpoints;
+        checkpoints.applicable=m_limitedRollback;
+        checkpoints.enabled=m_checkpointing;
+        checkpoints.maxPerSlot=m_checkpointConfig.maxPerSlot;
+        checkpoints.count=slot.checkpoints.size();
+        for(const Checkpoint &checkpoint:slot.checkpoints)
+            checkpoints.payloadBytes+=checkpoint.bytes();
+        status.checkpoints=checkpoints;
         detail::CacheSlotObservation observed;
         observed.id=slot.id;
         observed.state=slot.state==SlotState::Prefill?detail::CacheSlotObservation::State::Prefill:
