@@ -2552,6 +2552,122 @@ protected:
         }
     }
 
+    void portableUnsupportedSpeculation(const std::string &speculation)
+    {
+        load("MTP_MODEL_PATH", speculation, 4, true, false);
+        if(!m_engine)
+            return;
+        m_engine->m_checkpointing=false;
+        const auto tokens=prompt();
+        SlotJob warm;
+        warm.promptTokens=&tokens;
+        warm.cachePrompt=true;
+        warm.promptCheckpoints.endpoints={{0, 33, true, false}, {1, 65, false, true}};
+        ASSERT_EQ(m_engine->run(warm), ErrorCode::Success);
+        ASSERT_EQ(m_cache.snapshot().portableSaves, 2u);
+        auto follow=tokens, replacement=tokens;
+        follow[80]++;
+        replacement.front()++;
+        exclusive([&]()
+        {
+            auto pin=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0, follow.data(), follow.size(),
+                [this](const SessionCache::Entry &entry, size_t cells)
+                { return m_engine->sessionReuseLength(entry, cells); });
+            ASSERT_TRUE(pin);
+            EXPECT_EQ(pin.cells(), 65u);
+            EXPECT_EQ(pin.entry()->draft.size, 0u);
+            EXPECT_EQ(pin.entry()->drafter.size, 0u);
+            m_engine->discardSession(m_engine->m_slots[0]);
+        });
+        ASSERT_EQ(runPrompt(replacement, false), 0);
+        int cached=-1, cold=-1;
+        const int token=firstToken(follow, true, cached);
+        EXPECT_EQ(cached, 65)<<"unsupported hybrid proposer uses a complete target-only boundary";
+        EXPECT_EQ(m_cache.snapshot().hits, 1u);
+        EXPECT_EQ(m_engine->kvRecord(1), follow);
+        EXPECT_EQ(firstToken(follow, false, cold), token);
+        EXPECT_EQ(cold, 0);
+    }
+
+    void portableNgramProposals()
+    {
+        const std::string code="def summarize(orders):\n"
+            "    total = 0\n    count = 0\n    for order in orders:\n"
+            "        if order.status == \"paid\":\n"
+            "            total += order.amount\n            count += 1\n"
+            "    average = total / count if count else 0\n"
+            "    return {\"total\": total, \"count\": count, \"average\": average}\n";
+        const std::string prefix="<|im_start|>system\nEdit Python code accurately.<|im_end|>\n";
+        const std::string text=prefix+"<|im_start|>user\nRename the variable `total` to `paid_total` "
+            "in this Python function and reply with the whole function only:\n```python\n"+code
+            +"```<|im_end|>\n<|im_start|>assistant\n";
+        for(const std::string type:{"ngram_simple", "ngram_map_k", "ngram_map_k4v", "ngram_mod", "ngram_cache"})
+        {
+            SCOPED_TRACE(type);
+            m_engine.reset();
+            m_cache.setCap(0);
+            m_cache.setCap(512*1024*1024);
+            load("NOTHINK_MODEL_PATH", type, 4, true);
+            if(!m_engine)
+                return;
+            const size_t hits=m_cache.snapshot().hits;
+            m_engine->m_checkpointing=false;
+            const llama_vocab *vocab=llama_model_get_vocab(m_model.get());
+            auto tokenize=[&](const std::string &input)
+            {
+                std::vector<int32_t> result(input.size()+8);
+                const int count=llama_tokenize(vocab, input.data(), input.size(),
+                    result.data(), result.size(), true, true);
+                EXPECT_GT(count, 0);
+                result.resize(std::max(0, count));
+                return result;
+            };
+            const auto tokens=tokenize(text), prefixTokens=tokenize(prefix);
+            ASSERT_TRUE(std::equal(prefixTokens.begin(), prefixTokens.end(), tokens.begin()));
+            SlotJob warm;
+            warm.promptTokens=&tokens;
+            warm.cachePrompt=true;
+            warm.promptCheckpoints.endpoints={{0, prefixTokens.size(), true, false}};
+            ASSERT_EQ(m_engine->run(warm), ErrorCode::Success);
+            exclusive([&]() { m_engine->discardSession(m_engine->m_slots[0]); });
+            auto replacement=tokens;
+            replacement.front()++;
+            ASSERT_EQ(runPrompt(replacement, false), 0);
+            auto generate=[&](bool reuse, std::vector<int32_t> &output)
+            {
+                auto sampling=sampler(tokens);
+                SlotJob job;
+                job.promptTokens=&tokens;
+                job.cachePrompt=reuse;
+                job.maxTokens=64;
+                job.sampler=sampling.get();
+                job.onToken=[&](int32_t token) { output.push_back(token); return false; };
+                EXPECT_EQ(m_engine->run(job), ErrorCode::Success)<<job.errorDetail;
+                EXPECT_EQ(job.cachedCells, reuse?static_cast<int>(prefixTokens.size()):0);
+                EXPECT_GT(job.draftTokens, 0)<<"restored/reset ngram proposer must execute";
+                EXPECT_GT(job.acceptedTokens, 0)<<"target must verify and accept proposals";
+                RecordProperty(type+(reuse?"_warm_drafted":"_cold_drafted"), job.draftTokens);
+                RecordProperty(type+(reuse?"_warm_accepted":"_cold_accepted"), job.acceptedTokens);
+            };
+            std::vector<int32_t> warmOutput, coldOutput;
+            generate(true, warmOutput);
+            if(HasFailure())
+                return;
+            ASSERT_FALSE(warmOutput.empty());
+            EXPECT_EQ(m_cache.snapshot().hits, hits+1);
+            exclusive([&]()
+            {
+                for(auto &slot:m_engine->m_slots)
+                    m_engine->discardSession(slot);
+            });
+            generate(false, coldOutput);
+            EXPECT_EQ(warmOutput, coldOutput)<<"single-request greedy output after proposer reinitialization";
+            EXPECT_EQ(m_cache.snapshot().restoreFailures, 0u);
+            if(HasFailure())
+                return;
+        }
+    }
+
     void portableDiagnostics(const char *variable)
     {
         load(variable, "none", 4, true);
@@ -2678,6 +2794,23 @@ class SlotSessionSelectionTest : public SlotSessionStateTest {};
 class SlotSessionPortableParallelTest : public SlotSessionStateTest {};
 class SlotSessionBudgetFailureTest : public SlotSessionStateTest {};
 class SlotSessionDiagnosticsTest : public SlotSessionStateTest {};
+class SlotSessionPortableFallbackTest : public SlotSessionStateTest {};
+class SlotSessionNgramTest : public SlotSessionStateTest {};
+
+TEST_F(SlotSessionPortableFallbackTest, HybridSeparateDraftFallbackRestoresPortableTargetBoundary)
+{
+    portableUnsupportedSpeculation("draft");
+}
+
+TEST_F(SlotSessionPortableFallbackTest, HybridNgramFallbackRestoresPortableTargetBoundary)
+{
+    portableUnsupportedSpeculation("ngram_simple");
+}
+
+TEST_F(SlotSessionNgramTest, EveryNgramProposerExecutesAfterPortableRestoreAndMatchesCold)
+{
+    portableNgramProposals();
+}
 
 TEST_F(SlotSessionDiagnosticsTest, AttentionCountsCopiesBoundaryStopsDedupAndCancelledAdmission)
 {

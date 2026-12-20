@@ -7349,6 +7349,152 @@ TEST_F(LlamaRuntimeSessionCacheTest, PortableBoundaryUsageAndDiagnosticsReachLib
     EXPECT_EQ(runtime.getSessionCacheSnapshot().portableSaves, 2u);
 }
 
+class LlamaPortableRegressionTest : public LlamaRuntimeSessionCacheTest {
+protected:
+    void renderedReuseMatrix(const char *variable)
+    {
+        if(!useModel(variable, NOTHINK_MODEL_NAME))
+            GTEST_SKIP()<<variable<<" not set or file missing";
+        ModelRuntime &runtime=ModelRuntime::instance();
+        runtime.setSessionCacheRamCap(CacheCap);
+        RuntimeOptions options;
+        options.nParallel=1;
+        options.nGpuLayers=0;
+        options.nThreads=4;
+        options.nThreadsBatch=4;
+        options.nBatch=256;
+        options.nUbatch=64;
+        options.noKvOffload=true;
+        options.flashAttn=false;
+        options.ctxCheckpoints=0;
+        options.specTypes=std::vector<std::string>{"none"};
+        ASSERT_EQ(ArbiterAI::instance().loadModel(NOTHINK_MODEL_NAME, "test", 1024, &options), ErrorCode::Success);
+        const auto engine=runtime.getSlotEngine(NOTHINK_MODEL_NAME);
+        const auto info=ModelManager::instance().getModelInfo(NOTHINK_MODEL_NAME);
+        ASSERT_NE(engine, nullptr);
+        ASSERT_TRUE(info.has_value());
+        const bool recurrent=llama_model_is_recurrent(engine->model())||llama_model_is_hybrid(engine->model());
+        CompletionRequest input=request(NOTHINK_MODEL_NAME);
+        input.cache_prompt=true;
+        input.messages={{"system", "Follow these stable project instructions."},
+            {"user", "Use four spaces. Preserve public interfaces. Run the existing tests."},
+            {"user", "Describe the first task."}};
+        input.messages[0].cacheCheckpoint=true;
+        input.messages[1].cacheCheckpoint=true;
+        input.messages[2].cacheCheckpoint=true;
+        input.tools=std::vector<ToolDefinition>{cityTool("get_weather", "Get weather")};
+        Llama provider;
+        std::vector<int32_t> original;
+        std::string rendered;
+        PromptCheckpointPlan plan;
+        ASSERT_EQ(provider.tokenizePrompt(engine->model(), input, *info, std::nullopt,
+            original, rendered, nullptr, &plan), ErrorCode::Success);
+        ASSERT_EQ(plan.endpoints.size(), 2u)<<nlohmann::json(plan.skipped).dump();
+        EXPECT_EQ(plan.endpoints[0].messageIndex, 0u);
+        EXPECT_TRUE(plan.endpoints[0].initialSystem&&plan.endpoints[0].explicitHint);
+        EXPECT_EQ(plan.endpoints[1].messageIndex, 1u);
+        EXPECT_NE(rendered.find("<|im_start|>assistant\n"), std::string::npos);
+        SlotJob warm;
+        warm.promptTokens=&original;
+        warm.cachePrompt=true;
+        warm.promptCheckpoints=plan;
+        ASSERT_EQ(engine->run(warm), ErrorCode::Success);
+        EXPECT_EQ(runtime.getSessionCacheSnapshot().portableSaves, 2u);
+        EXPECT_EQ(runtime.getSessionCacheSnapshot().boundaryStops, 2u)
+            <<"coincident system/explicit and terminal mark with generation header add no split";
+        ASSERT_TRUE(SlotEngineTestAccess::forgetResidents(*engine));
+        auto replacement=original;
+        replacement.front()++;
+        SlotJob overwrite;
+        overwrite.promptTokens=&replacement;
+        overwrite.cachePrompt=false;
+        ASSERT_EQ(engine->run(overwrite), ErrorCode::Success);
+        ASSERT_TRUE(SlotEngineTestAccess::forgetResidents(*engine));
+        for(int variation=0; variation<9; ++variation)
+        {
+            SCOPED_TRACE(variation);
+            CompletionRequest follow=input;
+            ModelInfo renderingInfo=*info;
+            std::optional<int> budget;
+            follow.messages.back().content="Summarize a new task.";
+            if(variation==1)
+                follow.messages[1].content="Use tabs. Replace public interfaces.";
+            if(variation==2)
+                follow.tools->front().description="A changed weather tool and schema";
+            if(variation==3)
+                follow.tool_choice="none";
+            if(variation==4)
+                follow.messages[0].content="Entirely different system instructions.";
+            if(variation==5)
+                budget=0;
+            if(variation==6)
+                renderingInfo.apiFormat="harmony";
+            if(variation==7)
+                follow.tools->front().parametersSchema["properties"]["city"]["description"]="Changed schema";
+            if(variation==8)
+                for(Message &message:follow.messages)
+                    message.cacheCheckpoint=false;
+            std::vector<int32_t> tokens;
+            std::string text;
+            PromptCheckpointPlan prepared;
+            ASSERT_EQ(provider.tokenizePrompt(engine->model(), follow, renderingInfo, budget,
+                tokens, text, nullptr, &prepared), ErrorCode::Success);
+            size_t common=0, expected=0;
+            while(common<std::min(original.size(), tokens.size())&&original[common]==tokens[common])
+                ++common;
+            for(const auto &endpoint:plan.endpoints)
+                if(endpoint.offset<=common&&endpoint.offset<tokens.size())
+                    expected=endpoint.offset;
+            if(!recurrent)
+                expected=std::min({common, plan.endpoints.back().offset, tokens.size()-1});
+            if(variation==0||variation==8)
+                EXPECT_EQ(expected, plan.endpoints.back().offset);
+            if(variation==1&&recurrent)
+                EXPECT_EQ(expected, plan.endpoints.front().offset);
+            if(recurrent&&(variation==2||variation==3||variation==4||variation==6||variation==7))
+                EXPECT_EQ(expected, 0u)<<"changed material precedes every saved boundary";
+            auto generate=[&](bool reuse)
+            {
+                EXPECT_TRUE(SlotEngineTestAccess::forgetResidents(*engine));
+                CompletionRequest samplingRequest;
+                samplingRequest.temperature=0.0;
+                LlamaSampler sampling(engine->model(), samplingRequest, RuntimeOptions());
+                EXPECT_TRUE(sampling.valid())<<sampling.error();
+                for(int32_t token:tokens)
+                    sampling.accept(token, false);
+                SlotJob job;
+                job.promptTokens=&tokens;
+                job.cachePrompt=reuse;
+                job.sampler=&sampling;
+                job.maxTokens=1;
+                int token=-1;
+                job.onToken=[&](int32_t value) { token=value; return true; };
+                EXPECT_EQ(engine->run(job), ErrorCode::Success)<<job.errorDetail;
+                EXPECT_EQ(job.cachedCells, reuse?static_cast<int>(expected):0)
+                    <<"only actually usable matching rendered tokens can restore";
+                EXPECT_LE(static_cast<size_t>(job.cachedCells), common);
+                EXPECT_EQ(job.promptCells, static_cast<int>(tokens.size()));
+                return token;
+            };
+            const auto before=runtime.getSessionCacheSnapshot();
+            const int restored=generate(true);
+            EXPECT_EQ(runtime.getSessionCacheSnapshot().hits, before.hits+(expected>0?1:0));
+            EXPECT_EQ(generate(false), restored)<<"greedy first token preserves fresh final-token logits";
+            EXPECT_EQ(runtime.getSessionCacheSnapshot().portableSaves, 2u);
+        }
+    }
+};
+
+TEST_F(LlamaPortableRegressionTest, AttentionRenderedChangesBoundReuseAfterSourceOverwrite)
+{
+    renderedReuseMatrix("NOTHINK_MODEL_PATH");
+}
+
+TEST_F(LlamaPortableRegressionTest, HybridRenderedChangesBoundReuseAfterSourceOverwrite)
+{
+    renderedReuseMatrix("MTP_MODEL_PATH");
+}
+
 TEST_F(LlamaRuntimeSessionCacheTest, LiveCapReachesAnAlreadyLoadedEngine)
 {
     if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))

@@ -73,6 +73,14 @@ struct SlotEngineTestAccess {
     }
     static void checkpointStep(SlotEngine &engine, int cells) { engine.m_checkpointConfig.minStep=cells; }
     static bool exclusive(SlotEngine &engine, const std::function<void()> &task) { return engine.runExclusive(task); }
+    static bool forgetResidents(SlotEngine &engine)
+    {
+        return engine.runExclusive([&]()
+        {
+            for(auto &slot:engine.m_slots)
+                engine.discardSession(slot);
+        });
+    }
 
     static SessionCache::Affinity affinity(const SlotEngine &engine, int slot=0)
     {
