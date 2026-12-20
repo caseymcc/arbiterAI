@@ -1,5 +1,10 @@
 # Cold text prefill reference
 
+The [step 1 results](cold-prefill-reference-results.md) support existing fixed 50
+for the declared workload: every generator stayed below 2x baseline in all three
+paired trials, with a longer cold start. The adaptive policy and new option are
+unnecessary for this measured outcome.
+
 `ColdPrefillBenchmarkTest.ThreeGeneratorsAndOneColdTextPrefill` is an opt-in
 SlotEngine library harness. It does not launch a server or impose a universal
 CI latency assertion. The baseline uses the same four-slot context allocation
