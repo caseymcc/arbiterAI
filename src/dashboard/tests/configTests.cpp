@@ -870,21 +870,30 @@ nlohmann::json editEveryRuntimeOption(ConfigPanel &panel, size_t index)
         }
         else if(type=="array")
         {
+            const auto list=row.list;
+            if(!list)
+            {
+                ADD_FAILURE()<<qualified<<" must use ordered item controls";
+                return expected;
+            }
             const bool strings=arbiterAI::dashboard::text(option, "items")=="string";
             if(strings && option.contains("valid_values"))
-            {
                 value={option["valid_values"].back(), option["valid_values"][1]};
-                row.field->setText(value[0].get<std::string>()+";"+value[1].get<std::string>());
-            }
             else if(strings)
-            {
                 value={"\n", "."};
-                row.field->setText("\\n;.");
-            }
             else
-            {
                 value={3.0, 1.0};
-                row.field->setText("3,1");
+            while(!list->items.empty())
+                list->remove.back()->onPressCaller.call(list->remove.back());
+            for(size_t i=0; i<value.size(); ++i)
+            {
+                list->add->onPressCaller.call(list->add);
+                if(list->items[i].choice)
+                    choose(list->items[i].choice, value[i].get<std::string>());
+                else if(strings)
+                    list->items[i].field->setText(value[i].get<std::string>());
+                else
+                    numberText(list->items[i].number, value[i].dump());
             }
         }
         else
@@ -1435,18 +1444,36 @@ TEST_F(ConfigTest, SamplingOptionsAreSavedInTheSamplingObject)
     addProperty(1, "sampling.top_p");
     const ConfigPanel::Entry &entry=config().entries()[1];
     EXPECT_EQ(entry.runtimeRows.at("sampling.temperature").number->getNumber(), 0.6);
-    EXPECT_EQ(entry.runtimeFields.at("sampling.dry_sequence_breakers")->getText(), "\\n;:");
-    EXPECT_EQ(entry.runtimeFields.at("sampling.samplers")->getPlaceholder(),
-        "Default (penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature)");
+    const auto breakers=entry.runtimeRows.at("sampling.dry_sequence_breakers").list;
+    const auto samplers=entry.runtimeRows.at("sampling.samplers").list;
+    ASSERT_NE(breakers, nullptr);
+    ASSERT_NE(samplers, nullptr);
+    ASSERT_EQ(breakers->items.size(), 2u);
+    EXPECT_EQ(breakers->items[0].field->getText(), "\n");
+    EXPECT_EQ(breakers->items[1].field->getText(), ":");
     auto options=[this]() { return config().configBody()["startup_models"][1]["runtime_options"]; };
-
-    gweni::controls::TextBox *samplers=entry.runtimeFields.at("sampling.samplers");
-    samplers->setText("top_k;temperature");
+    ASSERT_GE(samplers->items.size(), 2u);
+    while(samplers->items.size()>2)
+    {
+        reveal(samplers->remove.back());
+        click(samplers->remove.back());
+        frames(2);
+    }
+    pick(samplers->items[0].choice, "top_k");
+    pick(samplers->items[1].choice, "temperature");
     EXPECT_EQ(options()["sampling"]["samplers"], nlohmann::json({"top_k", "temperature"}));
     EXPECT_FALSE(options().contains("samplers"));
-    samplers->setText("top_k;bogus");
-    EXPECT_EQ(options()["sampling"]["samplers"], nlohmann::json({"top_k", "temperature"}));
-    EXPECT_TRUE(samplers->getTextColor()==palette::bad);
+    reveal(samplers->up[1]);
+    click(samplers->up[1]);
+    frames(2);
+    EXPECT_EQ(options()["sampling"]["samplers"], nlohmann::json({"temperature", "top_k"}));
+    reveal(samplers->items[0].choice);
+    click(samplers->items[0].choice->getField());
+    ASSERT_TRUE(m_headless->key("ctrl+a"));
+    m_headless->type("bogus");
+    ASSERT_TRUE(m_headless->key("return"));
+    ASSERT_TRUE(m_headless->key("escape"));
+    EXPECT_EQ(options()["sampling"]["samplers"], nlohmann::json({"temperature", "top_k"}));
 
     const auto &topP=entry.runtimeRows.at("sampling.top_p");
     const auto previous=options()["sampling"]["top_p"];
@@ -1492,18 +1519,289 @@ TEST_F(ConfigTest, ATensorSplitIsSavedAsAListOfNumbers)
     saved["startup_models"][1]["runtime_options"]["tensor_split"]={0.75, 0.25};
     m_data.setJson("/api/server/config", saved);
     start("/dashboard/config");
-    gweni::controls::TextBox *split=config().entries()[1].runtimeFields.at("tensor_split");
-    EXPECT_EQ(split->getText(), "0.75,0.25");
+    const auto list=config().entries()[1].runtimeRows.at("tensor_split").list;
+    ASSERT_NE(list, nullptr);
+    ASSERT_EQ(list->items.size(), 2u);
+    EXPECT_EQ(list->items[0].number->getNumber(), 0.75);
+    EXPECT_EQ(list->items[1].number->getNumber(), 0.25);
     auto options=[this]() { return config().configBody()["startup_models"][1]["runtime_options"]; };
+    reveal(list->items[0].number);
+    click(list->items[0].number);
+    ASSERT_TRUE(m_headless->key("return"));
+    m_headless->type("3");
+    ASSERT_TRUE(m_headless->key("return"));
+    reveal(list->items[1].number);
+    click(list->items[1].number);
+    ASSERT_TRUE(m_headless->key("return"));
+    m_headless->type("1");
+    ASSERT_TRUE(m_headless->key("return"));
+    EXPECT_EQ(options()["tensor_split"], nlohmann::json({3.0, 1.0}));
+    for(const std::string &invalid:{"x", "-1", "nan", "inf", "1e999"})
+    {
+        reveal(list->items[1].number);
+        click(list->items[1].number);
+        ASSERT_TRUE(m_headless->key("return"));
+        m_headless->type(invalid);
+        ASSERT_TRUE(m_headless->key("return"));
+        EXPECT_EQ(options()["tensor_split"], nlohmann::json({3.0, 1.0}));
+        EXPECT_FALSE(list->items[1].error->getText().empty())<<invalid;
+        ASSERT_TRUE(m_headless->key("escape"));
+    }
+    reveal(list->items[1].number);
+    click(list->items[1].number);
+    ASSERT_TRUE(m_headless->key("return"));
+    m_headless->type("2.5e-1");
+    ASSERT_TRUE(m_headless->key("return"));
+    EXPECT_EQ(options()["tensor_split"], nlohmann::json({3.0, 0.25}));
+    EXPECT_TRUE(writes().empty());
+}
 
-    split->setText("3/1, 2");
-    EXPECT_EQ(options()["tensor_split"], nlohmann::json({3.0, 1.0, 2.0}));
+TEST_F(ConfigTest, MultilineRuntimeStringsKeepExactContent)
+{
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    saved["startup_models"][0]["runtime_options"]["chat_template"]="original\nsecond line";
+    m_data.setJson("/api/server/config", saved);
+    start("/dashboard/config");
+    const auto &row=config().entries()[0].runtimeRows.at("chat_template");
+    ASSERT_NE(gweni::gweni_cast<gweni::controls::TextBoxMultiline>(row.field), nullptr);
+    EXPECT_GE(row.field->getHeight(), 60);
+    EXPECT_EQ(row.field->getText(), "original\nsecond line");
+    reveal(row.field);
+    click(row.field);
+    ASSERT_TRUE(m_headless->key("ctrl+a"));
+    m_headless->type("  {{ message }}; , \\path");
+    ASSERT_TRUE(m_headless->key("return"));
+    m_headless->type("last line  ");
+    frames(2);
+    EXPECT_EQ(config().models()[0].runtimeOptions["chat_template"], "  {{ message }}; , \\path\nlast line  ");
+    shot("runtime-multiline");
+    ASSERT_TRUE(m_headless->key("ctrl+a"));
+    ASSERT_TRUE(m_headless->key("backspace"));
+    EXPECT_EQ(config().models()[0].runtimeOptions["chat_template"], "");
+    EXPECT_TRUE(writes().empty());
+}
 
-    split->setText("3,x");
-    EXPECT_EQ(options()["tensor_split"], nlohmann::json({3.0, 1.0, 2.0}));
-    EXPECT_EQ(config().entries()[1].runtimeRows.at("tensor_split").error->getText(), "Tensor Split must be numbers separated by commas");
-    split->setText("1,-1");
-    EXPECT_EQ(config().entries()[1].runtimeRows.at("tensor_split").error->getText(), "Tensor Split must be item 2 must be at least 0");
+TEST_F(ConfigTest, NumericListBlurRejectsInvalidInput)
+{
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    saved["startup_models"][0]["runtime_options"]["tensor_split"]={0.75, 0.25};
+    m_data.setJson("/api/server/config", saved);
+    start("/dashboard/config");
+    const auto list=config().entries()[0].runtimeRows.at("tensor_split").list;
+    ASSERT_NE(list, nullptr);
+    const nlohmann::json before=config().configBody();
+    reveal(list->items[0].number);
+    click(list->items[0].number);
+    ASSERT_TRUE(m_headless->key("return"));
+    m_headless->type("-2");
+    click(list->items[1].number);
+    frames(2);
+    EXPECT_EQ(config().configBody(), before);
+    EXPECT_EQ(list->items[0].error->getText(), "Item 1 must be at least 0");
+    list->items[0].number->cancelEdit();
+    click(list->items[0].number);
+    ASSERT_TRUE(m_headless->key("return"));
+    m_headless->type("2.25");
+    click(list->items[1].number);
+    frames(2);
+    EXPECT_EQ(config().models()[0].runtimeOptions["tensor_split"], nlohmann::json({2.25, 0.25}));
+    EXPECT_TRUE(writes().empty());
+}
+
+TEST_F(ConfigTest, NumericListWidgetsKeepLengthOrderAndCancelledEdits)
+{
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    saved["startup_models"][0]["runtime_options"]["tensor_split"]={0, 1, 2, 3, 4, 5};
+    m_data.setJson("/api/server/config", saved);
+    start("/dashboard/config");
+    const auto list=config().entries()[0].runtimeRows.at("tensor_split").list;
+    ASSERT_NE(list, nullptr);
+    ASSERT_EQ(list->items.size(), 6u);
+    gweni::controls::Base *box=config().entries()[0].box;
+    const int height=box->getHeight();
+    reveal(list->items[5].number);
+    click(list->items[5].number);
+    ASSERT_TRUE(m_headless->key("return"));
+    ASSERT_TRUE(m_headless->key("ctrl+a"));
+    m_headless->type("6.125");
+    ASSERT_TRUE(m_headless->key("return"));
+    EXPECT_EQ(config().models()[0].runtimeOptions["tensor_split"], nlohmann::json({0, 1, 2, 3, 4, 6.125}));
+    EXPECT_EQ(config().entries()[0].box, box);
+    reveal(list->items[5].number);
+    click(list->items[5].number);
+    ASSERT_TRUE(m_headless->key("return"));
+    ASSERT_TRUE(m_headless->key("ctrl+a"));
+    m_headless->type("99");
+    ASSERT_TRUE(m_headless->key("escape"));
+    EXPECT_EQ(config().models()[0].runtimeOptions["tensor_split"][5], 6.125);
+    const auto beforeDrag=config().models()[0].runtimeOptions;
+    auto *number=list->items[5].number;
+    const gweni::Point at=number->localPosToCanvas(gweni::Point(number->getWidth()/2, number->getHeight()/2));
+    m_headless->press(at.x, at.y);
+    m_headless->move(at.x+40, at.y);
+    frames(2);
+    EXPECT_NE(config().models()[0].runtimeOptions, beforeDrag);
+    EXPECT_EQ(config().entries()[0].box, box);
+    ASSERT_TRUE(m_headless->key("escape"));
+    m_headless->release(at.x+40, at.y);
+    frames(2);
+    EXPECT_EQ(config().models()[0].runtimeOptions, beforeDrag);
+    reveal(list->up[5]);
+    click(list->up[5]);
+    frames(2);
+    EXPECT_EQ(config().models()[0].runtimeOptions["tensor_split"], nlohmann::json({0, 1, 2, 3, 6.125, 4}));
+    reveal(list->down[4]);
+    click(list->down[4]);
+    frames(2);
+    EXPECT_EQ(config().models()[0].runtimeOptions["tensor_split"], nlohmann::json({0, 1, 2, 3, 4, 6.125}));
+    reveal(list->add);
+    click(list->add);
+    frames(2);
+    ASSERT_EQ(list->items.size(), 7u);
+    EXPECT_EQ(config().models()[0].runtimeOptions["tensor_split"][6], 0);
+    EXPECT_GT(box->getHeight(), height);
+    reveal(list->items[0].number);
+    shot("runtime-numeric-list");
+    while(!list->items.empty())
+    {
+        reveal(list->remove.back());
+        click(list->remove.back());
+        frames(2);
+    }
+    EXPECT_EQ(config().models()[0].runtimeOptions["tensor_split"], nlohmann::json::array());
+    EXPECT_LT(box->getHeight(), height);
+    EXPECT_EQ(config().entries()[0].box, box);
+    EXPECT_TRUE(writes().empty());
+}
+
+TEST_F(ConfigTest, StringListWidgetsPreserveEachItemAndOrder)
+{
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    saved["startup_models"][0]["runtime_options"]["sampling"]["dry_sequence_breakers"]={"one", "", "two\r\nlines\t"};
+    m_data.setJson("/api/server/config", saved);
+    start("/dashboard/config");
+    const auto list=config().entries()[0].runtimeRows.at("sampling.dry_sequence_breakers").list;
+    ASSERT_NE(list, nullptr);
+    ASSERT_EQ(list->items.size(), 3u);
+    EXPECT_EQ(list->items[1].field->getText(), "");
+    EXPECT_EQ(list->items[2].field->getText(), "two\r\nlines\t");
+    ASSERT_NE(gweni::gweni_cast<gweni::controls::TextBoxMultiline>(list->items[0].field), nullptr);
+    EXPECT_GE(list->items[0].field->getHeight(), 60);
+    reveal(list->items[2].field);
+    click(list->items[2].field);
+    ASSERT_TRUE(m_headless->key("ctrl+end"));
+    m_headless->type("!");
+    reveal(list->items[0].field);
+    click(list->items[0].field);
+    ASSERT_TRUE(m_headless->key("ctrl+a"));
+    m_headless->type("  ;,\\literal\\n");
+    ASSERT_TRUE(m_headless->key("return"));
+    m_headless->type("last  ");
+    const std::string exact="  ;,\\literal\\n\nlast  ";
+    EXPECT_EQ(config().models()[0].runtimeOptions["sampling"]["dry_sequence_breakers"], nlohmann::json({exact, "", "two\r\nlines\t!"}));
+    reveal(list->down[0]);
+    click(list->down[0]);
+    frames(2);
+    EXPECT_EQ(config().models()[0].runtimeOptions["sampling"]["dry_sequence_breakers"], nlohmann::json({"", exact, "two\r\nlines\t!"}));
+    reveal(list->add);
+    click(list->add);
+    frames(2);
+    EXPECT_EQ(config().models()[0].runtimeOptions["sampling"]["dry_sequence_breakers"], nlohmann::json({"", exact, "two\r\nlines\t!", ""}));
+    reveal(list->items[0].field);
+    shot("runtime-string-list");
+    resize(gweni::Point(960, 800));
+    reveal(list->items[0].field);
+    shot("runtime-string-list-narrow");
+    EXPECT_TRUE(writes().empty());
+}
+
+TEST_F(ConfigTest, ListPropertyComposerConfirmsOrCancelsWholeValues)
+{
+    start("/dashboard/config");
+    const nlohmann::json before=config().models()[0].runtimeOptions;
+    pick(config().entries()[0].addProperty, "(tensor_split)");
+    auto list=config().entries()[0].pendingProperty.list;
+    ASSERT_NE(list, nullptr);
+    ASSERT_TRUE(list->items.empty());
+    reveal(list->add);
+    click(list->add);
+    frames(2);
+    ASSERT_EQ(list->items.size(), 1u);
+    reveal(list->items[0].number);
+    click(list->items[0].number);
+    ASSERT_TRUE(m_headless->key("return"));
+    ASSERT_TRUE(m_headless->key("ctrl+a"));
+    m_headless->type("-1");
+    ASSERT_TRUE(m_headless->key("return"));
+    EXPECT_TRUE(config().entries()[0].confirmProperty->isDisabled());
+    EXPECT_EQ(config().models()[0].runtimeOptions, before);
+    reveal(config().entries()[0].cancelProperty);
+    click(config().entries()[0].cancelProperty);
+    frames(2);
+    EXPECT_EQ(config().models()[0].runtimeOptions, before);
+    pick(config().entries()[0].addProperty, "(tensor_split)");
+    list=config().entries()[0].pendingProperty.list;
+    ASSERT_NE(list, nullptr);
+    EXPECT_TRUE(config().entries()[0].confirmProperty->isDisabled());
+    reveal(list->add);
+    click(list->add);
+    frames(2);
+    reveal(list->remove[0]);
+    click(list->remove[0]);
+    frames(2);
+    EXPECT_FALSE(config().entries()[0].confirmProperty->isDisabled());
+    reveal(config().entries()[0].confirmProperty);
+    click(config().entries()[0].confirmProperty);
+    frames(2);
+    EXPECT_EQ(config().models()[0].runtimeOptions["tensor_split"], nlohmann::json::array());
+    EXPECT_TRUE(writes().empty());
+}
+
+TEST_F(ConfigTest, RegisteredIntegerListsUseItemBoundsAndNullDefaults)
+{
+    nlohmann::json catalog=loadFixture("runtimeOptions.json");
+    catalog["runtime_options"].push_back({{"name", "future_counts"}, {"group", "sampling"},
+        {"label", "Future counts"}, {"type", "array"}, {"items", "integer"},
+        {"minimum", 2}, {"maximum", 9}, {"default", nullptr}});
+    m_data.setJson("/api/runtime-options", catalog);
+    start("/dashboard/config");
+    const auto before=config().models()[0].runtimeOptions;
+    pick(config().entries()[0].addProperty, "(sampling.future_counts)");
+    const auto list=config().entries()[0].pendingProperty.list;
+    ASSERT_NE(list, nullptr);
+    EXPECT_TRUE(config().entries()[0].confirmProperty->isDisabled());
+    reveal(list->add);
+    click(list->add);
+    frames(2);
+    ASSERT_EQ(list->items.size(), 1u);
+    EXPECT_TRUE(list->items[0].number->isInteger());
+    EXPECT_EQ(list->items[0].number->getMin(), 2);
+    EXPECT_EQ(list->items[0].number->getMax(), 9);
+    EXPECT_EQ(list->items[0].number->getNumber(), 2);
+    for(const std::string &invalid:{"1", "10", "2.5", "nan"})
+    {
+        reveal(list->items[0].number);
+        click(list->items[0].number);
+        ASSERT_TRUE(m_headless->key("return"));
+        ASSERT_TRUE(m_headless->key("ctrl+a"));
+        m_headless->type(invalid);
+        ASSERT_TRUE(m_headless->key("return"));
+        EXPECT_TRUE(config().entries()[0].confirmProperty->isDisabled())<<invalid;
+        EXPECT_FALSE(list->items[0].error->getText().empty())<<invalid;
+        EXPECT_EQ(config().models()[0].runtimeOptions, before);
+        ASSERT_TRUE(m_headless->key("escape"));
+    }
+    reveal(list->items[0].number);
+    click(list->items[0].number);
+    ASSERT_TRUE(m_headless->key("return"));
+    m_headless->type("7");
+    ASSERT_TRUE(m_headless->key("return"));
+    EXPECT_FALSE(config().entries()[0].confirmProperty->isDisabled());
+    reveal(config().entries()[0].confirmProperty);
+    click(config().entries()[0].confirmProperty);
+    frames(2);
+    EXPECT_EQ(config().models()[0].runtimeOptions["sampling"]["future_counts"], nlohmann::json({7}));
+    EXPECT_TRUE(writes().empty());
 }
 
 TEST_F(ConfigTest, AMissingCatalogSaysSoAndIsAskedAgain)
@@ -1650,7 +1948,9 @@ TEST_F(ConfigTest, RuntimeOptionsAfterSamplingShot)
     start("/dashboard/config");
     frames(2);
     addProperty(0, "sampling.samplers");
-    gweni::controls::Base *anchor=config().entries()[0].runtimeFields.at("sampling.samplers")->getParent();
+    config().scroll()->setVerticalScrollOffset(0);
+    frames(2);
+    gweni::controls::Base *anchor=config().entries()[0].runtimeRows.at("sampling.samplers").editor->getParent();
     const int top=anchor->localPosToCanvas(gweni::Point(0, 0)).y-config().scroll()->localPosToCanvas(gweni::Point(0, 0)).y;
     config().scroll()->setVerticalScrollOffset(top-60);
     frames(4);

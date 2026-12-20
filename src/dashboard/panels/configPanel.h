@@ -148,6 +148,7 @@ public:
         gweni::controls::Label *noDevices=nullptr;
         gweni::controls::CheckBoxWithLabel *locked=nullptr;
         gweni::controls::ComboBox *apiFormat=nullptr;
+        struct RuntimeList;
         struct RuntimeRow {
             gweni::controls::Base *editor=nullptr;
             gweni::controls::CheckBox *check=nullptr;
@@ -157,10 +158,19 @@ public:
             gweni::controls::Label *error=nullptr;
             gweni::controls::Button *remove=nullptr;
             bool supported=false;
+            std::shared_ptr<RuntimeList> list;
+        };
+        /// Current ordered item controls; structural edits replace these handles.
+        struct RuntimeList {
+            std::vector<RuntimeRow> items;
+            std::vector<gweni::controls::Button *> remove;
+            std::vector<gweni::controls::Button *> up;
+            std::vector<gweni::controls::Button *> down;
+            gweni::controls::Button *add=nullptr;
         };
         /// Only explicit overrides, indexed by qualified group.key identity.
         std::map<std::string, RuntimeRow> runtimeRows;
-        /// Transitional field lookup for strings/lists, using qualified keys.
+        /// String field lookup, using qualified keys.
         std::map<std::string, gweni::controls::TextBox *> runtimeFields;
         std::map<std::string, gweni::controls::SearchComboBox *> runtimeChoices;
         gweni::controls::SearchComboBox *addProperty=nullptr;
@@ -203,7 +213,8 @@ private:
     int addRuntimeProperties(Entry &view, size_t index);
     int addRuntimeEditor(gweni::controls::Base *parent, Entry::RuntimeRow &row, const nlohmann::json &option,
         const nlohmann::json &value, std::function<std::string(const nlohmann::json &)> submit,
-        std::function<void(bool)> validity={});
+        std::function<void(bool)> validity={}, std::function<void(int)> resized={});
+    void resizeRuntimeEntry(uint64_t id, int delta);
     struct PendingProperty {
         std::string group;
         std::string key;

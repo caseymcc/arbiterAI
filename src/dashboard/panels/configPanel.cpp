@@ -357,9 +357,33 @@ std::string runtimeValueError(const nlohmann::json &spec, const nlohmann::json &
     return std::string();
 }
 
+class RuntimeMultiline: public gweni::controls::TextBoxMultiline {
+    GWENI_CONTROL_INLINE(RuntimeMultiline, gweni::controls::TextBoxMultiline) {}
+protected:
+    // Saved JSON strings keep their original line endings and whitespace.
+    bool normalizeText(const gweni::String &, gweni::String &) const override { return false; }
+};
+
+class RuntimeNumberInput: public gweni::controls::internal::DragNumberTextBox {
+    GWENI_CONTROL_INLINE(RuntimeNumberInput, gweni::controls::internal::DragNumberTextBox) {}
+protected:
+    // Validate the complete input, including exponents and invalid text.
+    bool isTextAllowed(const gweni::String &, int) override { return true; }
+};
+
 /// Keep invalid keyboard input visible rather than DragNumber's normal clamp.
 class RuntimeNumber: public gweni::controls::DragNumber {
-    GWENI_CONTROL_INLINE(RuntimeNumber, gweni::controls::DragNumber) {}
+    GWENI_CONTROL_INLINE(RuntimeNumber, gweni::controls::DragNumber)
+    {
+        m_editBox=newChild<RuntimeNumberInput>();
+        m_editBox->setOwner(this);
+        m_editBox->setPlacement(gweni::controls::Placement::Owner);
+        m_editBox->setHidden(true);
+        m_editBox->onLostFocusCaller.addCallback(this, [this](gweni::event::Handler &, gweni::event::Info)
+        {
+            commitEdit(false);
+        });
+    }
 public:
     nlohmann::json spec;
     std::function<void(const std::string &)> feedback;
@@ -1506,13 +1530,15 @@ int ConfigPanel::addLoraRows(Entry &view, size_t index)
 
 int ConfigPanel::addRuntimeEditor(gweni::controls::Base *parent, Entry::RuntimeRow &row,
     const nlohmann::json &option, const nlohmann::json &value,
-    std::function<std::string(const nlohmann::json &)> submit, std::function<void(bool)> validity)
+    std::function<std::string(const nlohmann::json &)> submit, std::function<void(bool)> validity,
+    std::function<void(int)> resized)
 {
     const std::string type=text(option, "type");
     const std::string name=text(option, "name");
     const std::string label=text(option, "label").empty()?name:text(option, "label");
     const std::string tip=text(option, "description")+
         (text(option, "apply")=="live"?" Applies to a loaded model on Save & Load.":" Applies on Save & Load.");
+    int editorHeight=RowHeight;
     gweni::controls::Base *line=parent->newChild<gweni::controls::Base>();
     line->setDock(gweni::DockPosition::Top);
     line->setHeight(RowHeight);
@@ -1520,7 +1546,7 @@ int ConfigPanel::addRuntimeEditor(gweni::controls::Base *parent, Entry::RuntimeR
     title->setText(label);
     title->setToolTipText(text(option, "group").empty()?name:text(option, "group")+"."+name);
     title->setDock(gweni::DockPosition::Left);
-    fixWidth(title, 220);
+    fixWidth(title, option.value("list_item", false)?60:220);
     // Reserve one error line: validation never moves the focused control.
     row.error=addLine(parent, "", LabelHeight, palette::bad);
     const auto feedback=[error=row.error, label, validity](const std::string &message)
@@ -1539,6 +1565,149 @@ int ConfigPanel::addRuntimeEditor(gweni::controls::Base *parent, Entry::RuntimeR
             *current=next;
         return error;
     };
+    if(type=="array")
+    {
+        row.list=std::make_shared<Entry::RuntimeList>();
+        const auto list=row.list;
+        list->add=line->newChild<gweni::controls::Button>();
+        list->add->setText("+ Add item");
+        list->add->setDock(gweni::DockPosition::Right);
+        fixWidth(list->add, 100);
+        gweni::controls::Base *items=parent->newChild<gweni::controls::Base>();
+        items->setDock(gweni::DockPosition::Top);
+        items->setHeight(0);
+        nlohmann::json itemSpec=option;
+        itemSpec["type"]=text(option, "items");
+        itemSpec["multiline"]=true;
+        itemSpec["list_item"]=true;
+        itemSpec.erase("default");
+        nlohmann::json initial;
+        if(itemSpec.contains("valid_values") && !itemSpec["valid_values"].empty())
+            initial=itemSpec["valid_values"].front();
+        else if(text(itemSpec, "type")=="string")
+            initial="";
+        else if(text(itemSpec, "type")=="boolean")
+            initial=false;
+        else
+            initial=itemSpec.value("minimum", nlohmann::json(0));
+        const auto initialized=std::make_shared<bool>(false);
+        const auto version=std::make_shared<uint64_t>(0);
+        const auto valid=std::make_shared<std::vector<bool>>();
+        const auto build=std::make_shared<std::function<void()>>();
+        const std::weak_ptr<std::function<void()>> weakBuild=build;
+        *build=[this, list, items, current, update, itemSpec, version, valid, validity, resized, initialized, weakBuild]()
+        {
+            const auto rebuild=weakBuild.lock();
+            if(!rebuild)
+                return;
+            const uint64_t revision=++*version;
+            const gweni::controls::Base::List previous=items->getChildren();
+            for(gweni::controls::Base *child:previous)
+            {
+                child->setHidden(true);
+                child->delayedDelete();
+            }
+            list->items.clear();
+            list->remove.clear();
+            list->up.clear();
+            list->down.clear();
+            valid->assign(current->size(), true);
+            int height=0;
+            for(size_t i=0; i<current->size(); ++i)
+            {
+                gweni::controls::Base *holder=items->newChild<gweni::controls::Base>();
+                holder->setDock(gweni::DockPosition::Top);
+                gweni::controls::Base *actions=holder->newChild<gweni::controls::Base>();
+                actions->setDock(gweni::DockPosition::Right);
+                fixWidth(actions, 104);
+                gweni::controls::Base *toolbar=actions->newChild<gweni::controls::Base>();
+                toolbar->setDock(gweni::DockPosition::Top);
+                toolbar->setHeight(RowHeight);
+                const auto action=[toolbar](const std::string &label, int width)
+                {
+                    gweni::controls::Button *button=toolbar->newChild<gweni::controls::Button>();
+                    button->setText(label);
+                    button->setDock(gweni::DockPosition::Left);
+                    fixWidth(button, width);
+                    return button;
+                };
+                auto *up=action("Up", 28);
+                auto *down=action("Down", 40);
+                auto *remove=action("-", 28);
+                up->setToolTipText("Move item "+std::to_string(i+1)+" up");
+                down->setToolTipText("Move item "+std::to_string(i+1)+" down");
+                remove->setToolTipText("Remove item "+std::to_string(i+1));
+                up->setDisabled(i==0);
+                down->setDisabled(i+1==current->size());
+                const auto change=[current, update, rebuild, version, revision, i](int direction)
+                {
+                    if(*version!=revision)
+                        return;
+                    nlohmann::json next=*current;
+                    if(direction==0)
+                        next.erase(next.begin()+static_cast<nlohmann::json::difference_type>(i));
+                    else
+                        std::swap(next[i], next[static_cast<size_t>(static_cast<int>(i)+direction)]);
+                    if(update(next).empty())
+                        (*rebuild)();
+                };
+                up->onPressCaller.addCallback(up, [change](gweni::event::Handler &, gweni::event::Info) { change(-1); });
+                down->onPressCaller.addCallback(down, [change](gweni::event::Handler &, gweni::event::Info) { change(1); });
+                remove->onPressCaller.addCallback(remove, [change](gweni::event::Handler &, gweni::event::Info) { change(0); });
+                gweni::controls::Base *content=holder->newChild<gweni::controls::Base>();
+                content->setDock(gweni::DockPosition::Center);
+                nlohmann::json spec=itemSpec;
+                spec["label"]="Item "+std::to_string(i+1);
+                Entry::RuntimeRow item;
+                const int itemHeight=addRuntimeEditor(content, item, spec, (*current)[i],
+                    [current, update, version, revision, i](const nlohmann::json &value)
+                {
+                    if(*version!=revision)
+                        return std::string("an active item editor");
+                    nlohmann::json next=*current;
+                    next[i]=value;
+                    return update(next);
+                }, [valid, validity, version, revision, i](bool ok)
+                {
+                    if(*version!=revision)
+                        return;
+                    (*valid)[i]=ok;
+                    if(validity)
+                        validity(std::all_of(valid->begin(), valid->end(), [](bool value) { return value; }));
+                });
+                holder->setHeight(itemHeight);
+                height+=itemHeight;
+                list->items.push_back(item);
+                list->remove.push_back(remove);
+                list->up.push_back(up);
+                list->down.push_back(down);
+            }
+            if(current->empty())
+            {
+                addLine(items, "Empty list (0 items)", LabelHeight);
+                height=LabelHeight;
+            }
+            const int delta=height-items->getHeight();
+            items->setHeight(height);
+            if(*initialized && resized && delta!=0)
+                resized(delta);
+        };
+        // Initial height is returned to the caller; only later structural edits
+        // propagate height deltas through the existing page's layout.
+        (*build)();
+        *initialized=true;
+        list->add->onPressCaller.addCallback(list->add, [current, update, build, initial](gweni::event::Handler &, gweni::event::Info)
+        {
+            nlohmann::json next=current->is_array()?*current:nlohmann::json::array();
+            next.push_back(initial);
+            if(update(next).empty())
+                (*build)();
+        });
+        row.editor=line;
+        row.editor->setToolTipText(tip);
+        row.supported=true;
+        return RowHeight+LabelHeight+items->getHeight();
+    }
     if(type=="boolean")
     {
         row.check=line->newChild<gweni::controls::CheckBox>();
@@ -1628,37 +1797,21 @@ int ConfigPanel::addRuntimeEditor(gweni::controls::Base *parent, Entry::RuntimeR
     }
     else
     {
-        row.field=line->newChild<gweni::controls::TextBox>();
-        const nlohmann::json holder={{name, value}};
-        row.field->setText(value.is_null()?"":optionText(holder, name));
-        row.field->setPlaceholder(defaultLabel(option));
-        const gweni::Color normal=row.field->getTextColor();
-        row.field->onTextChangedCaller.addCallback(row.field, [field=row.field, type, option, update, feedback, normal](gweni::event::Handler &, gweni::event::Info)
+        const bool multiline=name=="chat_template" || option.value("multiline", false);
+        row.field=multiline?line->newChild<RuntimeMultiline>():line->newChild<gweni::controls::TextBox>();
+        if(multiline)
         {
-            nlohmann::json parsed=field->getText();
-            std::string error;
-            if(type=="array")
-            {
-                // Replaced by ordered item controls in the following step.
-                if(text(option, "items")=="string")
-                {
-                    std::vector<std::string> items;
-                    if(!field->getText().empty() && !stringList(field->getText(), items))
-                        error="strings separated by ;";
-                    parsed=items;
-                }
-                else
-                {
-                    std::vector<double> items;
-                    if(!field->getText().empty() && !numberList(field->getText(), items))
-                        error="numbers separated by commas";
-                    parsed=items;
-                }
-            }
-            if(error.empty())
-                error=update(parsed);
-            else
-                feedback(error);
+            editorHeight=72;
+            line->setHeight(editorHeight);
+            row.field->setSizeFlags({gweni::SizeFlag::Expand, gweni::SizeFlag::Expand});
+            row.field->setHeight(editorHeight);
+        }
+        row.field->setText(value.is_string()?value.get<std::string>():std::string());
+        row.field->setPlaceholder(value.is_string()?"Empty string":defaultLabel(option));
+        const gweni::Color normal=row.field->getTextColor();
+        row.field->onTextChangedCaller.addCallback(row.field, [field=row.field, update, normal](gweni::event::Handler &, gweni::event::Info)
+        {
+            const std::string error=update(field->getText());
             field->setTextColor(error.empty()?normal:palette::bad);
         });
         row.editor=row.field;
@@ -1668,7 +1821,7 @@ int ConfigPanel::addRuntimeEditor(gweni::controls::Base *parent, Entry::RuntimeR
         fixWidth(row.check, RowHeight);
     row.editor->setToolTipText(tip);
     row.supported=true;
-    return RowHeight+LabelHeight;
+    return editorHeight+LabelHeight;
 }
 
 int ConfigPanel::addRuntimeRow(Entry &view, size_t index, const std::string &group, const std::string &key,
@@ -1680,11 +1833,14 @@ int ConfigPanel::addRuntimeRow(Entry &view, size_t index, const std::string &gro
     Entry::RuntimeRow row;
     gweni::controls::Base *holder=view.box->newChild<gweni::controls::Base>();
     holder->setDock(gweni::DockPosition::Top);
-    row.remove=holder->newChild<gweni::controls::Button>();
+    gweni::controls::Base *actions=holder->newChild<gweni::controls::Base>();
+    actions->setDock(gweni::DockPosition::Right);
+    fixWidth(actions, 120);
+    row.remove=actions->newChild<gweni::controls::Button>();
     row.remove->setText("Remove override");
     row.remove->setToolTipText("Remove "+qualified+" and resume inheritance on Save & Load.");
-    row.remove->setDock(gweni::DockPosition::Right);
-    fixWidth(row.remove, 120);
+    row.remove->setDock(gweni::DockPosition::Top);
+    row.remove->setHeight(RowHeight);
     row.remove->onPressCaller.addCallback(row.remove, [this, id, generation, group, key](gweni::event::Handler &, gweni::event::Info)
     {
         if(generation!=m_runtimeGeneration || indexOf(id)>=m_models.size())
@@ -1702,6 +1858,12 @@ int ConfigPanel::addRuntimeRow(Entry &view, size_t index, const std::string &gro
             if(generation!=m_runtimeGeneration)
                 return std::string("an active editor");
             return setRuntimeValue(indexOf(id), group, key, next);
+        }, {}, [this, id, generation, holder](int delta)
+        {
+            if(generation!=m_runtimeGeneration || indexOf(id)>=m_entries.size())
+                return;
+            holder->setHeight(holder->getHeight()+delta);
+            resizeRuntimeEntry(id, delta);
         });
     }
     else
@@ -1809,6 +1971,10 @@ int ConfigPanel::addRuntimeProperties(Entry &view, size_t index)
             {
                 pending->hasValue=valid;
                 confirm->setDisabled(!valid);
+            }, [this, id, generation](int delta)
+            {
+                if(generation==m_runtimeGeneration)
+                    resizeRuntimeEntry(id, delta);
             });
             if(!pending->hasValue)
                 view.pendingProperty.error->setText("Enter a value before adding this property.");
@@ -1868,6 +2034,18 @@ int ConfigPanel::addRuntimeProperties(Entry &view, size_t index)
             height+=addRuntimeRow(view, index, "", property.key(), property.value(), findCatalogOption("", property.key()));
     }
     return height;
+}
+
+void ConfigPanel::resizeRuntimeEntry(uint64_t id, int delta)
+{
+    const size_t index=indexOf(id);
+    if(index>=m_entries.size())
+        return;
+    Entry &view=m_entries[index];
+    view.box->setHeight(view.box->getHeight()+delta);
+    m_listHeight+=delta;
+    m_list->setHeight(m_listHeight);
+    layoutContent();
 }
 
 void ConfigPanel::layoutContent()

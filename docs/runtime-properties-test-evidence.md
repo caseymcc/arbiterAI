@@ -1317,3 +1317,426 @@ shared_key
 **also failed:** none. These names come from the containing-suite run.
 
 Restoration: snapshot `$MM_TASK_DIR/step3-pre-break-picker_identity.cpp` compared equal byte-for-byte after restoring; working/staged diff summaries and `git diff --check` passed. Single-test and suite JSON/logs: `$MM_TASK_DIR/logs/step3-picker_identity-*`.
+
+## Step 4: lossless multiline and ordered lists
+
+The editor uses `TextBoxMultiline` for `chat_template` and unconstrained string
+list items. Lists are variable-length ordered item editors, using the same
+validated scalar controls, integer mode, exact numeric entry, bounds and
+searchable enum pickers as scalar properties. Up/Down changes order without
+parsing text; Add/Remove changes length, including an explicit empty list.
+Unedited items retain their JSON values and string contents. No fixed-size
+vector or delimiter representation participates in UI edits.
+
+List structural changes rebuild only that list's item controls. A local
+revision rejects events from retired items. Height deltas update the property
+holder, startup section and existing page scroll; numeric changes and cancelled
+gestures retain the current form. Null-default lists remain unconfirmed until
+an explicit item operation; adding then removing the last item selects `[]`.
+All property operations remain draft-only.
+
+### Step 4 test-first falsification
+
+Before changing the editor implementation, added typed list-control handles to
+the header, wrote five widget tests, and migrated three existing behavior tests.
+The native build completed against the unchanged `18ccac6` editor implementation
+(`configPanel.cpp` snapshot `/mm/task/step4-baseline-configPanel.cpp`). All eight
+selectors ran individually and failed at assertions. The containing suite ran
+with exactly that same binary: **63 ran, 55 passed, 8 failed, 17.008s**. Those
+eight are exactly the tests below; no unrelated tests failed. There was no
+intentional production break to restore in this baseline experiment.
+
+Build command:
+
+```sh
+mm run --lock gpu -- cmake --build build/linux_x64_debug/dashboard/native --target dashboard_tests -j 4
+```
+
+The per-test commands below and the containing-suite command were executed by
+`bash /mm/task/run-step4-baseline.sh`; logs and Google Test JSON are retained
+under `/mm/task/logs/step4-baseline-*.{log,json}`. The suite command was:
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.* --gtest_output=json:/mm/task/logs/step4-baseline-suite.json --shots /mm/task/shots/step4
+```
+
+#### ConfigTest.EveryCatalogOptionEditReachesBothSavePaths
+
+Test: `src/dashboard/tests/configTests.cpp:1417`.
+
+Baseline break: unchanged `configPanel.cpp:1631` creates an ordinary `TextBox` for arrays; lines 1640–1664 parse delimiters instead of hosting ordered item controls.
+
+Command (selector ran alone, exited 1):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.EveryCatalogOptionEditReachesBothSavePaths --gtest_output=json:/mm/task/logs/step4-baseline-EveryCatalogOptionEditReachesBothSavePaths.json --shots /mm/task/shots/step4
+```
+
+Failed with (actual baseline assertion location):
+
+```text
+/app/src/dashboard/tests/configTests.cpp:876
+Failed
+tensor_split must use ordered item controls
+
+```
+
+Also failed in the measured containing-suite run: `ConfigTest.SamplingOptionsAreSavedInTheSamplingObject`, `ConfigTest.ATensorSplitIsSavedAsAListOfNumbers`, `ConfigTest.MultilineRuntimeStringsKeepExactContent`, `ConfigTest.NumericListWidgetsKeepLengthOrderAndCancelledEdits`, `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`, `ConfigTest.ListPropertyComposerConfirmsOrCancelsWholeValues`, `ConfigTest.RegisteredIntegerListsUseItemBoundsAndNullDefaults`.
+
+#### ConfigTest.SamplingOptionsAreSavedInTheSamplingObject
+
+Test: `src/dashboard/tests/configTests.cpp:1437`.
+
+Baseline break: unchanged `configPanel.cpp:1631` creates an ordinary `TextBox` for arrays; lines 1640–1664 parse delimiters instead of hosting ordered item controls.
+
+Command (selector ran alone, exited 1):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.SamplingOptionsAreSavedInTheSamplingObject --gtest_output=json:/mm/task/logs/step4-baseline-SamplingOptionsAreSavedInTheSamplingObject.json --shots /mm/task/shots/step4
+```
+
+Failed with (actual baseline assertion location):
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1449
+Expected: (breakers) != (nullptr), actual: (nullptr) vs (nullptr)
+
+```
+
+Also failed in the measured containing-suite run: `ConfigTest.EveryCatalogOptionEditReachesBothSavePaths`, `ConfigTest.ATensorSplitIsSavedAsAListOfNumbers`, `ConfigTest.MultilineRuntimeStringsKeepExactContent`, `ConfigTest.NumericListWidgetsKeepLengthOrderAndCancelledEdits`, `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`, `ConfigTest.ListPropertyComposerConfirmsOrCancelsWholeValues`, `ConfigTest.RegisteredIntegerListsUseItemBoundsAndNullDefaults`.
+
+#### ConfigTest.ATensorSplitIsSavedAsAListOfNumbers
+
+Test: `src/dashboard/tests/configTests.cpp:1516`.
+
+Baseline break: unchanged `configPanel.cpp:1631` creates an ordinary `TextBox` for arrays; lines 1640–1664 parse delimiters instead of hosting ordered item controls.
+
+Command (selector ran alone, exited 1):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.ATensorSplitIsSavedAsAListOfNumbers --gtest_output=json:/mm/task/logs/step4-baseline-ATensorSplitIsSavedAsAListOfNumbers.json --shots /mm/task/shots/step4
+```
+
+Failed with (actual baseline assertion location):
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1523
+Expected: (list) != (nullptr), actual: (nullptr) vs (nullptr)
+
+```
+
+Also failed in the measured containing-suite run: `ConfigTest.EveryCatalogOptionEditReachesBothSavePaths`, `ConfigTest.SamplingOptionsAreSavedInTheSamplingObject`, `ConfigTest.MultilineRuntimeStringsKeepExactContent`, `ConfigTest.NumericListWidgetsKeepLengthOrderAndCancelledEdits`, `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`, `ConfigTest.ListPropertyComposerConfirmsOrCancelsWholeValues`, `ConfigTest.RegisteredIntegerListsUseItemBoundsAndNullDefaults`.
+
+#### ConfigTest.MultilineRuntimeStringsKeepExactContent
+
+Test: `src/dashboard/tests/configTests.cpp:1559`.
+
+Baseline break: unchanged `configPanel.cpp:1631` creates an ordinary single-line `TextBox` for `chat_template`.
+
+Command (selector ran alone, exited 1):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.MultilineRuntimeStringsKeepExactContent --gtest_output=json:/mm/task/logs/step4-baseline-MultilineRuntimeStringsKeepExactContent.json --shots /mm/task/shots/step4
+```
+
+Failed with (actual baseline assertion location):
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1560
+Expected: (gweni::gweni_cast<gweni::controls::TextBoxMultiline>(row.field)) != (nullptr), actual: NULL vs (nullptr)
+
+```
+
+Also failed in the measured containing-suite run: `ConfigTest.EveryCatalogOptionEditReachesBothSavePaths`, `ConfigTest.SamplingOptionsAreSavedInTheSamplingObject`, `ConfigTest.ATensorSplitIsSavedAsAListOfNumbers`, `ConfigTest.NumericListWidgetsKeepLengthOrderAndCancelledEdits`, `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`, `ConfigTest.ListPropertyComposerConfirmsOrCancelsWholeValues`, `ConfigTest.RegisteredIntegerListsUseItemBoundsAndNullDefaults`.
+
+#### ConfigTest.NumericListWidgetsKeepLengthOrderAndCancelledEdits
+
+Test: `src/dashboard/tests/configTests.cpp:1611`.
+
+Baseline break: unchanged `configPanel.cpp:1631` creates an ordinary `TextBox` for arrays; lines 1640–1664 parse delimiters instead of hosting ordered item controls.
+
+Command (selector ran alone, exited 1):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.NumericListWidgetsKeepLengthOrderAndCancelledEdits --gtest_output=json:/mm/task/logs/step4-baseline-NumericListWidgetsKeepLengthOrderAndCancelledEdits.json --shots /mm/task/shots/step4
+```
+
+Failed with (actual baseline assertion location):
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1584
+Expected: (list) != (nullptr), actual: (nullptr) vs (nullptr)
+
+```
+
+Also failed in the measured containing-suite run: `ConfigTest.EveryCatalogOptionEditReachesBothSavePaths`, `ConfigTest.SamplingOptionsAreSavedInTheSamplingObject`, `ConfigTest.ATensorSplitIsSavedAsAListOfNumbers`, `ConfigTest.MultilineRuntimeStringsKeepExactContent`, `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`, `ConfigTest.ListPropertyComposerConfirmsOrCancelsWholeValues`, `ConfigTest.RegisteredIntegerListsUseItemBoundsAndNullDefaults`.
+
+#### ConfigTest.StringListWidgetsPreserveEachItemAndOrder
+
+Test: `src/dashboard/tests/configTests.cpp:1677`.
+
+Baseline break: unchanged `configPanel.cpp:1631` creates an ordinary `TextBox` for arrays; lines 1640–1664 parse delimiters instead of hosting ordered item controls.
+
+Command (selector ran alone, exited 1):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.StringListWidgetsPreserveEachItemAndOrder --gtest_output=json:/mm/task/logs/step4-baseline-StringListWidgetsPreserveEachItemAndOrder.json --shots /mm/task/shots/step4
+```
+
+Failed with (actual baseline assertion location):
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1648
+Expected: (list) != (nullptr), actual: (nullptr) vs (nullptr)
+
+```
+
+Also failed in the measured containing-suite run: `ConfigTest.EveryCatalogOptionEditReachesBothSavePaths`, `ConfigTest.SamplingOptionsAreSavedInTheSamplingObject`, `ConfigTest.ATensorSplitIsSavedAsAListOfNumbers`, `ConfigTest.MultilineRuntimeStringsKeepExactContent`, `ConfigTest.NumericListWidgetsKeepLengthOrderAndCancelledEdits`, `ConfigTest.ListPropertyComposerConfirmsOrCancelsWholeValues`, `ConfigTest.RegisteredIntegerListsUseItemBoundsAndNullDefaults`.
+
+#### ConfigTest.ListPropertyComposerConfirmsOrCancelsWholeValues
+
+Test: `src/dashboard/tests/configTests.cpp:1718`.
+
+Baseline break: unchanged `configPanel.cpp:1631` creates an ordinary `TextBox` for arrays; lines 1640–1664 parse delimiters instead of hosting ordered item controls.
+
+Command (selector ran alone, exited 1):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.ListPropertyComposerConfirmsOrCancelsWholeValues --gtest_output=json:/mm/task/logs/step4-baseline-ListPropertyComposerConfirmsOrCancelsWholeValues.json --shots /mm/task/shots/step4
+```
+
+Failed with (actual baseline assertion location):
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1680
+Expected: (list) != (nullptr), actual: (nullptr) vs (nullptr)
+
+```
+
+Also failed in the measured containing-suite run: `ConfigTest.EveryCatalogOptionEditReachesBothSavePaths`, `ConfigTest.SamplingOptionsAreSavedInTheSamplingObject`, `ConfigTest.ATensorSplitIsSavedAsAListOfNumbers`, `ConfigTest.MultilineRuntimeStringsKeepExactContent`, `ConfigTest.NumericListWidgetsKeepLengthOrderAndCancelledEdits`, `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`, `ConfigTest.RegisteredIntegerListsUseItemBoundsAndNullDefaults`.
+
+#### ConfigTest.RegisteredIntegerListsUseItemBoundsAndNullDefaults
+
+Test: `src/dashboard/tests/configTests.cpp:1760`.
+
+Baseline break: unchanged `configPanel.cpp:1631` creates an ordinary `TextBox` for arrays; lines 1640–1664 parse delimiters instead of hosting ordered item controls.
+
+Command (selector ran alone, exited 1):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.RegisteredIntegerListsUseItemBoundsAndNullDefaults --gtest_output=json:/mm/task/logs/step4-baseline-RegisteredIntegerListsUseItemBoundsAndNullDefaults.json --shots /mm/task/shots/step4
+```
+
+Failed with (actual baseline assertion location):
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1718
+Expected: (list) != (nullptr), actual: (nullptr) vs (nullptr)
+
+```
+
+Also failed in the measured containing-suite run: `ConfigTest.EveryCatalogOptionEditReachesBothSavePaths`, `ConfigTest.SamplingOptionsAreSavedInTheSamplingObject`, `ConfigTest.ATensorSplitIsSavedAsAListOfNumbers`, `ConfigTest.MultilineRuntimeStringsKeepExactContent`, `ConfigTest.NumericListWidgetsKeepLengthOrderAndCancelledEdits`, `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`, `ConfigTest.ListPropertyComposerConfirmsOrCancelsWholeValues`.
+
+### Step 4 screenshot-only test exemption
+
+`ConfigTest.RuntimeOptionsAfterSamplingShot` changes its lookup to the property
+editor and resets the page scroll before anchoring the sampler section. It
+only captures pixels and has no behavior assertion to falsify. The sampling,
+ordered-list and save-path tests above cover its underlying interactions.
+The original task baseline images and all 24 original fixture JSON files remain
+unchanged; report-only images are not committed.
+
+### Step 4 input and layout regressions found during implementation
+
+The first implementation run selected all eight tests above: seven passed;
+`ATensorSplitIsSavedAsAListOfNumbers` failed because the toolkit numeric box
+filtered `1e999` into `1999`. Screenshot inspection then showed multiline
+fields occupying only one visible line. Added height assertions before fixing
+them, and wrote `NumericListBlurRejectsInvalidInput` before changing focus-loss
+validation. Native C++17 builds succeeded before the following runs.
+
+All four selectors below ran alone against the pre-fix implementation, and
+failed at values/assertions. The containing `ConfigTest.*` suite ran with that
+same binary: **64 ran, 60 passed, exactly these four failed, 17.880s**. Snapshot:
+`/mm/task/step4-input-layout-baseline-configPanel.cpp`. No deliberate break was
+applied; the failures were observed before implementing their fixes.
+
+Build commands:
+
+```sh
+mm run --lock gpu -- cmake --build build/linux_x64_debug/dashboard/native --target dashboard_tests -j 4
+```
+
+The individual runs and suite were executed through
+`bash /mm/task/run-step4-input-layout-baseline.sh`, plus the tensor selector as a
+separate command. Logs/Google Test JSON use the
+`/mm/task/logs/step4-input-layout-baseline-` prefix. Containing suite command:
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.* --gtest_output=json:/mm/task/logs/step4-input-layout-baseline-suite.json --shots /mm/task/shots/step4-input-layout-baseline
+```
+
+#### ConfigTest.NumericListBlurRejectsInvalidInput: pre-fix value regression
+
+Test: `src/dashboard/tests/configTests.cpp:1584`.
+
+Baseline: `RuntimeNumber` had no validation handler for its edit box losing focus; the pinned `DragNumber::onEditLostFocus` calls `endEdit(true, EditFocus::Leave)` and clamps before the application validator. Typing `-2` and clicking the next weight changed the first weight to zero.
+
+Command (selector ran alone, exited 1):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.NumericListBlurRejectsInvalidInput --gtest_output=json:/mm/task/logs/step4-input-layout-baseline-NumericListBlurRejectsInvalidInput.json --shots /mm/task/shots/step4-input-layout-baseline
+```
+
+Failed with:
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1593
+Expected equality of these values:
+  config().configBody()
+    Which is: {"startup_models":[{"api_format":"harmony","context_size":32768,"devices":[0],"model":"gpt-oss-120b","runtime_options":{"flash_attn":true,"kv_cache_type_k":"q8_0","tensor_split":[0.0,0.25]},"variant":"Q4_K_M"},{"api_format":"","context_size":0,"devices":[],"model":"qwen3-8b","runtime_options":{"reasoning_budget":4096},"variant":"Q8_0"}]}
+  before
+    Which is: {"startup_models":[{"api_format":"harmony","context_size":32768,"devices":[0],"model":"gpt-oss-120b","runtime_options":{"flash_attn":true,"kv_cache_type_k":"q8_0","tensor_split":[0.75,0.25]},"variant":"Q4_K_M"},{"api_format":"","context_size":0,"devices":[],"model":"qwen3-8b","runtime_options":{"reasoning_budget":4096},"variant":"Q8_0"}]}
+
+/app/src/dashboard/tests/configTests.cpp:1594
+Expected equality of these values:
+  list->items[0].error->getText()
+    Which is: ""
+  "Item 1 must be at least 0"
+
+```
+
+Also failed in the measured containing-suite run: `ConfigTest.MultilineRuntimeStringsKeepExactContent`, `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`, `ConfigTest.ATensorSplitIsSavedAsAListOfNumbers`.
+
+#### ConfigTest.MultilineRuntimeStringsKeepExactContent: pre-fix value regression
+
+Test: `src/dashboard/tests/configTests.cpp:1559`.
+
+Baseline: `addRuntimeEditor` set its multiline parent height to 72 but left the `TextBoxMultiline` at its default fixed 20px height; it did not call `setSizeFlags({Expand, Expand})` and `setHeight(72)` on the field.
+
+Command (selector ran alone, exited 1):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.MultilineRuntimeStringsKeepExactContent --gtest_output=json:/mm/task/logs/step4-input-layout-baseline-MultilineRuntimeStringsKeepExactContent.json --shots /mm/task/shots/step4-input-layout-baseline
+```
+
+Failed with:
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1561
+Expected: (row.field->getHeight()) >= (60), actual: 20 vs 60
+
+```
+
+Also failed in the measured containing-suite run: `ConfigTest.NumericListBlurRejectsInvalidInput`, `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`, `ConfigTest.ATensorSplitIsSavedAsAListOfNumbers`.
+
+#### ConfigTest.StringListWidgetsPreserveEachItemAndOrder: pre-fix value regression
+
+Test: `src/dashboard/tests/configTests.cpp:1677`.
+
+Baseline: `addRuntimeEditor` set its multiline parent height to 72 but left the `TextBoxMultiline` at its default fixed 20px height; it did not call `setSizeFlags({Expand, Expand})` and `setHeight(72)` on the field.
+
+Command (selector ran alone, exited 1):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.StringListWidgetsPreserveEachItemAndOrder --gtest_output=json:/mm/task/logs/step4-input-layout-baseline-StringListWidgetsPreserveEachItemAndOrder.json --shots /mm/task/shots/step4-input-layout-baseline
+```
+
+Failed with:
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1677
+Expected: (list->items[0].field->getHeight()) >= (60), actual: 20 vs 60
+
+```
+
+Also failed in the measured containing-suite run: `ConfigTest.NumericListBlurRejectsInvalidInput`, `ConfigTest.MultilineRuntimeStringsKeepExactContent`, `ConfigTest.ATensorSplitIsSavedAsAListOfNumbers`.
+
+#### ConfigTest.ATensorSplitIsSavedAsAListOfNumbers: pre-fix value regression
+
+Test: `src/dashboard/tests/configTests.cpp:1516`.
+
+Baseline: the default `DragNumberTextBox` inherits numeric character filtering; typing `1e999` drops `e`. The validator receives the finite number `1999`, rather than the full invalid input.
+
+Command (selector ran alone, exited 1):
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.ATensorSplitIsSavedAsAListOfNumbers --gtest_output=json:/mm/task/logs/step4-input-layout-baseline-ATensorSplitIsSavedAsAListOfNumbers.json --shots /mm/task/shots/step4-input-layout-baseline
+```
+
+Failed with:
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1546
+Expected equality of these values:
+  options()["tensor_split"]
+    Which is: [3.0,1999.0]
+  nlohmann::json({3.0, 1.0})
+    Which is: [3.0,1.0]
+
+/app/src/dashboard/tests/configTests.cpp:1547
+Value of: list->items[1].error->getText().empty()
+  Actual: true
+Expected: false
+1e999
+
+```
+
+Also failed in the measured containing-suite run: `ConfigTest.NumericListBlurRejectsInvalidInput`, `ConfigTest.MultilineRuntimeStringsKeepExactContent`, `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`.
+
+The local numeric text-box adapter accepts the complete text, then applies the
+same typed validator on Enter and focus loss before committing. Multiline
+fields explicitly fill a 72px row. A local multiline adapter keeps saved CR/LF
+line endings and tabs verbatim; the string-list test edits such an item through
+keyboard input and then reorders/expands the list. All original fixture files
+remain untouched.
+
+### Step 4 unfinished checkpoint: shared GPU wait
+
+This is an **unfinished implementation checkpoint**, not a completed step or a
+final visual result. The latest source adds the numeric input/focus-loss fixes,
+72px multiline sizing, raw CR/LF/tab preservation, fixed-height removal actions
+and local list resizing. These latest contents still need native and WASM
+verification. Earlier intermediate native builds succeeded, as did both
+intermediate WASM builds (`step4-wasm-build.log` and
+`step4-final-wasm-build.log`); the latter predates `RuntimeMultiline` and the
+final height/child-list changes and therefore is not final validation.
+
+The current native binary is the **pre-fix input/layout baseline**: its measured
+Config suite has the four real failures recorded above. No deliberate break is
+active in source or binary. The pending native rebuild never started: after
+5½ minutes waiting, its `mm run --lock gpu` request was cancelled with our own
+`kill -TERM 10895`. The lock holder was task 1133's affinity-model test job
+(lease `9e28a5c88289`, since 2026-12-20T20:35:04Z); task 1106's build was ahead
+in the queue. `mm lock status` returned `worker: {}`, without a version/release.
+No lock was bypassed.
+
+Retained continuation scripts under `$MM_TASK_DIR` (`/mm/task`):
+
+- `resume-step4.sh`: rebuild; run the affected Config/initialization/retry/app
+  suites; run the four narrow experiments below; restore/rebuild and run the
+  affected suites again; capture matched original-fixture views; build WASM;
+  append the narrow-break records. Stop if the first rebuilt suite fails and
+  fix those failures before running mutations. Each job takes its own lock.
+- `run-step4-break.sh`: planned **not yet executed** modes `reorder` (skip item
+  swap), `item_update` (skip one item's JSON assignment), `item_error` (skip
+  numeric-item validation feedback) and `line_normalization` (use the standard
+  multiline widget). Each experiment saves/restores exact source and runs its
+  selected tests individually followed by `ConfigTest.*`. No results for these
+  planned experiments are claimed here.
+- `append-step4-break-evidence.py`: generate the per-test recipes, exact source
+  lines, failures and measured other failures only after the experiments exist.
+- `write-step4-evidence.py` / `append-step4-supplement.py`: baseline record
+  generators; they rewrite the Step 4 section, so do not rerun after appending
+  later verification without preserving those later sections.
+
+Still required before ticking step 4: fix/run the restored affected suites,
+execute/inspect the planned narrow falsifications (including the new real
+CR/LF-item edit), inspect all restored working/staged diffs, compile native C++17
+and WASM at the final source, inspect the matched original Before/After plus
+multiline/numeric-list/string-list/narrow captures, obtain image-review and
+attach the pictures with truthful captions, then make the finishing commit.
+The original Before images remain `/mm/task/shots/before`; the exploratory
+`before-step4` sampler shot uses the old relative-scroll helper and is not the
+matched pair. All 24 original fixture JSON files are unchanged. No report-only
+screenshots are committed. Steps 5 and 6 remain later work.
