@@ -3,6 +3,7 @@
 
 #include <gweni/controls/textBox.h>
 #include <gweni/controls/toast.h>
+#include <gweni/platforms/renderers/slotRenderer.h>
 
 using arbiterAI::dashboard::OverviewPanel;
 namespace palette=arbiterAI::dashboard::palette;
@@ -19,6 +20,21 @@ gweni::controls::Base *findNamed(gweni::controls::Base *parent, const std::strin
             return child;
         if(gweni::controls::Base *found=findNamed(child, name))
             return found;
+    }
+    return nullptr;
+}
+
+gweni::controls::Base *cardWithHeading(gweni::controls::Base *parent, const std::string &heading)
+{
+    if(auto *label=gweni::gweni_cast<gweni::controls::Label>(parent))
+    {
+        if(label->getText()==heading)
+            return label->getParent();
+    }
+    for(gweni::controls::Base *child:parent->getChildren())
+    {
+        if(gweni::controls::Base *card=cardWithHeading(child, heading))
+            return card;
     }
     return nullptr;
 }
@@ -62,6 +78,144 @@ protected:
         return texts;
     }
 };
+
+class OverviewViewportTest: public OverviewTest, public ::testing::WithParamInterface<int>
+{
+protected:
+    gweni::Point initialSize() const override { return gweni::Point(GetParam(), 800); }
+
+    void populateChart()
+    {
+        nlohmann::json stats=loadFixture("stats.json");
+        for(int poll=0; poll<12; ++poll)
+        {
+            stats["avg_prompt_tokens_per_second"]=600.0+40.0*(poll%5);
+            stats["avg_generation_tokens_per_second"]=30.0+3.0*(poll%4);
+            m_data.setJson("/api/stats", stats);
+            frames(120);
+        }
+    }
+};
+
+TEST_P(OverviewViewportTest, InitialSizeAndPopulatedEvidence)
+{
+    start();
+    EXPECT_EQ(m_headless->canvas()->getWidth(), GetParam());
+    EXPECT_EQ(m_headless->canvas()->getHeight(), 800);
+    EXPECT_EQ(m_headless->renderer()->viewRect().w, GetParam());
+    RecordProperty("overviewViewportWidth", overview().scroll()->getViewport().w);
+    RecordProperty("verticalScrollRange", overview().scroll()->getMaxVerticalScrollOffset());
+    populateChart();
+    ASSERT_EQ(overview().chart()->getSeriesPoints(0).size(), 13u);
+    ASSERT_EQ(overview().chart()->getSeriesPoints(1).size(), 13u);
+    const std::string name="overview-"+std::to_string(GetParam());
+    shot(name+"-top");
+    overview().scroll()->setVerticalScrollOffset(660);
+    frames(2);
+    EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), 660);
+    shot(name+"-middle");
+    overview().scroll()->scrollToBottom();
+    frames(2);
+    EXPECT_GT(overview().scroll()->getVerticalScrollOffset(), 660);
+    EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), overview().scroll()->getMaxVerticalScrollOffset());
+    shot(name+"-bottom");
+}
+
+TEST_P(OverviewViewportTest, ResizeKeepsTheExistingSceneAndUpdates)
+{
+    start();
+    populateChart();
+    gweni::controls::Chart *chart=overview().chart();
+    const double first=chart->getSeriesPoints(0).front().y;
+    const int initialViewport=overview().scroll()->getViewport().w;
+    overview().scroll()->setVerticalScrollOffset(200);
+    frames(2);
+    const gweni::Point sizes[]={{1920, 800}, {640, 800}, {900, 800}, {1280, 800},
+        {640, 800}, {GetParam(), 600}, {GetParam(), 800}};
+    for(const gweni::Point &size:sizes)
+    {
+        SCOPED_TRACE(std::to_string(size.x)+"x"+std::to_string(size.y));
+        resize(size);
+        EXPECT_EQ(m_headless->canvas()->getWidth(), size.x);
+        EXPECT_EQ(m_headless->canvas()->getHeight(), size.y);
+        EXPECT_EQ(m_headless->renderer()->viewRect().w, size.x);
+        EXPECT_EQ(m_headless->renderer()->viewRect().h, size.y);
+        EXPECT_EQ(overview().scroll()->getViewport().w-initialViewport, size.x-GetParam());
+        EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), 200);
+        EXPECT_EQ(overview().chart(), chart);
+        EXPECT_EQ(chart->getSeriesPoints(0).size(), 13u);
+        EXPECT_EQ(chart->getSeriesPoints(1).size(), 13u);
+        EXPECT_DOUBLE_EQ(chart->getSeriesPoints(0).front().y, first);
+    }
+    nlohmann::json stats=loadFixture("stats.json");
+    stats["avg_prompt_tokens_per_second"]=901.0;
+    stats["avg_generation_tokens_per_second"]=56.0;
+    m_data.setJson("/api/stats", stats);
+    frames(120);
+    EXPECT_EQ(overview().chart(), chart);
+    ASSERT_EQ(chart->getSeriesPoints(0).size(), 14u);
+    ASSERT_EQ(chart->getSeriesPoints(1).size(), 14u);
+    EXPECT_DOUBLE_EQ(chart->getSeriesPoints(0).back().y, 901.0);
+    EXPECT_DOUBLE_EQ(chart->getSeriesPoints(1).back().y, 56.0);
+    shot("overview-"+std::to_string(GetParam())+"-resized");
+}
+
+// Enabled with --gtest_also_run_disabled_tests to record the missing layout
+// against the baseline; enable normally when Overview gains reflow.
+TEST_P(OverviewViewportTest, DISABLED_CardsReflowWithinTheOverviewViewport)
+{
+    start();
+    gweni::controls::Base *performance=cardWithHeading(m_headless->canvas(), "PERFORMANCE");
+    gweni::controls::Base *memory=cardWithHeading(m_headless->canvas(), "SYSTEM MEMORY");
+    gweni::controls::Base *speed=cardWithHeading(m_headless->canvas(), "PROCESSING SPEED OVER TIME");
+    gweni::controls::Base *gpus=cardWithHeading(m_headless->canvas(), "GPUS");
+    ASSERT_NE(performance, nullptr);
+    ASSERT_NE(memory, nullptr);
+    ASSERT_NE(speed, nullptr);
+    ASSERT_NE(gpus, nullptr);
+    const int available=overview().scroll()->getViewport().w;
+    const gweni::Point perfPos=performance->localPosToCanvas(gweni::Point());
+    const gweni::Point memoryPos=memory->localPosToCanvas(gweni::Point());
+    const gweni::Point speedPos=speed->localPosToCanvas(gweni::Point());
+    RecordProperty("overviewViewportWidth", available);
+    RecordProperty("performanceWidth", performance->getWidth());
+    RecordProperty("memoryWidth", memory->getWidth());
+    RecordProperty("chartCardWidth", speed->getWidth());
+    RecordProperty("performanceY", perfPos.y);
+    RecordProperty("memoryY", memoryPos.y);
+    RecordProperty("chartCardY", speedPos.y);
+    EXPECT_GT(speed->getWidth(), 0);
+    if(GetParam()==640)
+    {
+        EXPECT_GT(memoryPos.y, perfPos.y);
+        EXPECT_GT(speedPos.y, memoryPos.y);
+        EXPECT_EQ(performance->getWidth()+performance->getMargin().right, available);
+        EXPECT_EQ(memory->getWidth()+memory->getMargin().right, available);
+    }
+    else
+    {
+        EXPECT_EQ(performance->getWidth(), 360);
+        EXPECT_EQ(memory->getWidth(), 360);
+        EXPECT_EQ(perfPos.y, memoryPos.y);
+        EXPECT_GE(memoryPos.x, perfPos.x+performance->getWidth()+performance->getMargin().right);
+        if(GetParam()==900)
+            EXPECT_GT(speedPos.y, memoryPos.y);
+        else
+        {
+            EXPECT_EQ(speedPos.y, perfPos.y);
+            EXPECT_GE(speed->getWidth(), 360);
+        }
+    }
+    if(GetParam()<=900)
+    {
+        EXPECT_EQ(speedPos.x, perfPos.x);
+        EXPECT_EQ(speed->getWidth()+speed->getMargin().right, available);
+    }
+    EXPECT_GE(gpus->localPosToCanvas(gweni::Point()).y, speedPos.y+speed->getHeight()+speed->getMargin().bottom);
+}
+
+INSTANTIATE_TEST_SUITE_P(Viewports, OverviewViewportTest, ::testing::Values(640, 900, 1280, 1920),
+    ([](const ::testing::TestParamInfo<int> &info) { return "Width"+std::to_string(info.param); }));
 
 TEST_F(OverviewTest, PerformanceAndMemoryCardsFromStatsHistoryAndSwaps)
 {
