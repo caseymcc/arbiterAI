@@ -1165,3 +1165,128 @@ Verbatim result (`/mm/task/step4-image-review.log`):
 These are step 4 previews, attached as Before/After task comments. Step 5 still
 owns the final complete core/server run, final dashboard run/captures in
 `shots/after`, final evidence audit and completion attachments.
+
+## Step 5 — final validation and evidence audit (2026-12-20)
+
+Final validation starts from clean implementation commit `0e99842`. This step
+adds evidence only; it changes no production code, fixtures or tests.
+
+### Acceptance and falsification audit
+
+| Requirement | Production boundary and executable evidence |
+| --- | --- |
+| Authoritative output for both response modes | Provider count increments publish to the request-owned record. Both `LiveInferenceProgressTest` and `JobsProgressHttpTest` are parameterized over streaming/non-streaming; buffered UTF-8, split reasoning/content, Harmony controls, stop strings and final flush agree with successful final accounting. |
+| Measured prompt rate and excluded cache work | Engine `beginGeneration` publishes actual prompt/cache counts and the measured duration together. Cold, partial and equal-cache inputs, warming and zero-duration cases exercise the shared phase boundary. Equal-cache lifecycle inputs do not alter the existing fresh-logit cache policy. |
+| Live generation rate and frozen finished rate | Each scheduler snapshot computes from the same count/start tuple, then uses the finished duration after engine finish. Held-completion HTTP polls prove the rate stays fixed before row removal. |
+| Retained slot latency and independent total elapsed | Scheduler `onStart` publishes acquisition before the running stage. HTTP polls compare retained latency with final telemetry while submission elapsed continues to advance. |
+| Unknown versus zero and invalid measurements | Jobs JSON tests cover queued/tokenizing/waiting, interrupted prefill, null, numeric zero, invalid cache counts, nonpositive/nonfinite durations and overflow. Both renderer suites cover missing/null compatibility and numeric zero. |
+| Existing dashboard polling and layout | Native app tests drive actual two-second timer polls, including held/failed replies; classic tests execute the production script in an owned browser/server. Responsive Overview tests remain in the complete dashboard suite. |
+| Concurrent and terminal lifecycle safety | Barrier-driven provider publication/snapshots, independent simultaneous jobs, success/failure/cancellation, shutdown, held/duplicate callbacks and reused slots retain request ownership and terminal filtering. Cancelled-history rates stay zero. |
+
+Audited the complete change against `aca5e82`, the committed recipes above and
+the saved executable logs. All **21 added/changed test instances** have observed
+assertion failures: ten provider/engine parameter instances, six jobs HTTP
+parameter instances, three native UI tests (including the changed populated-row
+test) and two classic browser tests. There are no outstanding recipes and no
+unfalsifiable-test exceptions. Step 5 adds no tests.
+
+Re-read all sixteen isolated core JSON failure records and their seven
+containing-suite records: step 2 measured 39 tests under each mutation, with
+2/4/2/2 failures for buffered/phase/freeze/Harmony respectively; step 3 measured
+45 tests with 4/2/2 failures for frozen-duration/zero-latency/independence.
+Re-read the five UI isolated assertion-failure logs and the 23-, 55- and
+two-test containing logs; their actual failure lists match the recipes above.
+No compile, collection, fixture or model-skip failure is counted as evidence.
+The saved pre-mutation SHA-256 values still match the provider, engine, progress
+record and classic renderer. The scheduler/routes mutations were restored in
+step 3; the final validation begins with a clean tree at their committed bytes.
+
+### Final matched images
+
+The complete native dashboard run writes
+`/mm/task/shots/after/overview-bottom.png` using the unchanged
+`OverviewTest.WritesTheWholeOverview` capture: the same numeric/null jobs
+fixture, 1280x800 viewport, fixed `FixtureNow`, six-frame sequence, settings and
+bottom scroll as the unchanged-production Before. The software renderer
+remains llvmpipe. Final classic capture:
+
+```sh
+PLAYWRIGHT_MODULE=/opt/playwright/node_modules/playwright \
+PLAYWRIGHT_BROWSERS_PATH=/opt/playwright/browsers \
+mm run --lock renderer -- node scripts/captureActiveRequests.cjs /mm/task/shots/after
+```
+
+Compared `shots/before/classic-capture.json` with `shots/after/classic-capture.json`:
+viewport, fixed clock, browser version, complete supplied jobs and scroll
+`(0,788)` match exactly. Both final images were opened and inspected.
+Each shows numeric affected cells on #113 (Output 412, prompt 1000.0, generation
+60.0, latency 300ms) and unavailable metric cells on queued #114 (Output 0).
+Only the new metric cells change from the Before images.
+
+Independent review command (exit 0, `/mm/task/step5-image-review.log`):
+
+```sh
+mm codex-ask "Review these matched Before/After UI pairs. Images 1 and 2 are Overview Before then After; images 3 and 4 are classic Before then After. Active Requests job #113 must retain Output=412 and now show Prompt t/s=1000.0, Gen t/s=60.0, Latency=300ms; queued #114 must retain Output=0 and timing dashes. Check all affected headers and cells are legible without clipping, and surrounding responsive layout unchanged. Answer PASS or FAIL with any concrete issue." \
+  -i /mm/task/shots/before/overview-bottom.png \
+  -i /mm/task/shots/after/overview-bottom.png \
+  -i /mm/task/shots/before/classic-active-requests.png \
+  -i /mm/task/shots/after/classic-active-requests.png
+```
+
+Verbatim review:
+
+> PASS. Both After views show #113 with Output=412, Prompt t/s=1000.0, Gen t/s=60.0, and Latency=300ms. Job #114 retains Output=0 and timing dashes.
+>
+> Affected headers and cells are legible without clipping. Surrounding layout, spacing, and scrollbars remain unchanged in both pairs.
+
+Classic's final pair is attached Before then After in a task comment.
+Overview's final pair accompanies completion in that order. All images and
+capture metadata stay under `/mm/task/shots`, outside commits.
+
+### Final build and test results
+
+All commands ran inside the project container, without `runDocker.sh`.
+`BUILD_TESTING:BOOL=ON` and `ARBITERAI_WEB_DASHBOARD:BOOL=ON` were verified in
+`build/linux_x64_debug/CMakeCache.txt`. Re-inspected
+`cmake/webDashboard.cmake` and `src/dashboard/CMakeLists.txt`: both native tests
+and WebAssembly build the same `dashboard_core`; the enabled WebAssembly assets
+are embedded in the server.
+
+| Exact command | Observed result | Artifact under `/mm/task` |
+| --- | --- | --- |
+| `mm run --lock builder -- ./build.sh` | Exit 0; core, server, tests and dashboard sub-builds pass | `step5-build.log` |
+| `mm run --lock builder -- cmake --build build/linux_x64_debug --target dashboard_native dashboard_web` | Exit 0; both targets explicitly pass | `step5-dashboard-builds.log` |
+| `mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_output=json:/mm/task/step5-core-all.json` | Exit 0; 1,276 tests across 178 suites: **1,000 passed, 276 skipped, zero failures**, 143712ms | `step5-core-all.log`, `step5-core-all.json` |
+| `mm run --lock renderer -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --shots /mm/task/shots/after --gtest_output=json:/mm/task/step5-dashboard-all.json` | Exit 0; **184/184 passed** across 16 suites, no skips, 152126ms | `step5-dashboard-all.log`, `step5-dashboard-all.json` |
+| `PLAYWRIGHT_MODULE=/opt/playwright/node_modules/playwright PLAYWRIGHT_BROWSERS_PATH=/opt/playwright/browsers mm run --lock renderer -- node --test scripts/testActiveRequests.cjs` | Exit 0; **2/2 passed**, no skips | `step5-classic-tests.log` |
+
+The complete core run includes all sixteen new provider/engine/jobs HTTP
+parameter instances; all completed and passed without skips. It also includes
+the existing scheduler, containing model-scheduling file, local final HTTP
+usage and telemetry tests. The complete dashboard run includes all three
+new/changed native metric tests, actual timer-driven jobs polling and all
+responsive viewport/resize cases. Focused and containing falsification runs
+were already completed in steps 2–4; the final audit found none remaining.
+
+The 276 optional core skips are existing live-server/network opt-ins, missing
+model/projector/adapter fixtures and disabled benchmarks. Their exact selectors
+are saved in `/mm/task/step5-core-skips.txt`; GTest JSON includes each reason.
+Six live-server tests require `ARBITERAI_TEST_SERVER_URL`, two Hugging Face
+tests require `ARBITERAI_NETWORK_TESTS=1`, and the remaining cases require model
+paths or explicit benchmark opt-ins. No user-run server, downloaded model,
+hardware-throughput assertion or additional inference experiment was needed
+for this repair's key regressions.
+
+The GPU lock was held around the complete core binary in case optional tests
+used GPU resources, and was released when it exited. Builder/renderer wrappers
+reported those locks unmanaged on this host; the active skill permits CPU builds
+and tests, and native rendering forces software llvmpipe. No performance
+measurement was made. Existing linker `.note.GNU-stack` and gweni diagnostic
+warnings remain unchanged.
+
+Final images reproduce the independently reviewed step-4 previews byte-for-byte
+(SHA-256 Overview `eb2bc79b7ba483524cfb7c2d5556c218fcc341a350fdc13a40e0e99c940f68ef`,
+classic `c3e3ba6b1ed12ddafa66582f30ecd865022fa10771d4038062851a49f14974a6`).
+`git diff --check` passes; no temporary mutation or screenshot is staged.
+All five steps are complete. No implementation item remains open; optional
+model/network/benchmark integration coverage is explicitly recorded above.
