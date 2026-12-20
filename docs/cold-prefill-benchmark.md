@@ -12,8 +12,8 @@ The user subsequently waived performance testing for acceptance on this
 shared host. The [step 6 disposition](cold-prefill-disposition.md) closes that
 decision without a new replay or a claim that the <=2x target is met.
 The [server guidance](server.md) documents the fixed setting and its limits.
-The [final verification record](cold-prefill-final-verification.md) tracks
-functional acceptance, including checks still pending a GPU lock.
+The [final verification record](cold-prefill-final-verification.md) records
+the completed build, full binary, model-backed checks and named skips.
 
 The later [step 5 validation](cold-prefill-diagnostics-results.md) contains a
 fixed-50 target miss against fresh baselines collected after the diagnostic

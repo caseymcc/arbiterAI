@@ -1682,8 +1682,8 @@ See the [reference observations](cold-prefill-reference-results.md),
 Model-backed [lifecycle coverage](cold-prefill-lifecycle-test-evidence.md) exercises completion,
 cancellation, unload and Ready-to-Loaded recreation with speculation off/on; it establishes functional
 behavior rather than a performance threshold. Long-context timing remains opt-in.
-The [final verification record](cold-prefill-final-verification.md) tracks the build, functional gates
-and any pending checks.
+The [final verification record](cold-prefill-final-verification.md) records the completed build,
+functional checks and named skips.
 
 **Speculative decoding.** `runtime_options.speculative` lets a proposer guess the next tokens of a reply, and
 the model checks the guesses in one batch, as llama-server's `--spec-*` (llama.cpp's `common_speculative`). The
