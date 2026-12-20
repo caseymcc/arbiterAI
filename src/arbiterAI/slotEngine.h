@@ -3,6 +3,7 @@
 
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/requestScheduling.h"
+#include "arbiterAI/slotBatch.h"
 
 #include <atomic>
 #include <chrono>
@@ -246,6 +247,7 @@ private:
                 invalidate();
         }
     };
+    friend class SchedulingSlotEngineTestAccess;
 
     enum class SlotState {
         Idle,
@@ -268,6 +270,8 @@ private:
     };
 
     struct Slot {
+        void clearWork();
+
         int id=0;
         SlotState state=SlotState::Idle;
         std::shared_ptr<SlotJob> job;
@@ -289,7 +293,7 @@ private:
         int generated=0;
         std::vector<int32_t> generatedInKv;
         uint64_t lastDecode=0;              // the step that last decoded the slot
-        uint64_t lastUsefulService=0;
+        detail::ActiveService service;
 
         // speculative decoding, for a text prompt
         bool speculating=false;

@@ -526,7 +526,7 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared)
     slot.generated=0;
     slot.generatedInKv.clear();
     slot.lastDecode=0;
-    slot.lastUsefulService=m_activeCycle.admitted();
+    slot.service.admit(m_activeCycle);
     slot.speculating=speculating;
     slot.draftInSync=speculating;
     slot.draftAttempted=false;
@@ -850,7 +850,7 @@ void SlotEngine::step()
         [](const Slot &slot) { return slot.lastDecode; });
     if(mixed)
         longest=detail::selectActiveAnchor(m_slots.begin(), m_slots.end(), m_activeCycle, runnableText, priority,
-            [](const Slot &slot) { return slot.lastUsefulService; },
+            [](const Slot &slot) { return slot.service.last(); },
             [](const Slot &slot) { return slot.jobSerial; });
     if(longest==m_slots.end())
         return;
@@ -892,34 +892,28 @@ void SlotEngine::step()
     llama_batch_ext_clear(m_batch);
     if(m_speculative)
         m_speculative->clearBatch();
-    int budget=nBatch;
-    detail::ActiveBatchBudget activeBudget(nBatch, YieldingPieceTokens, anchorPriority,
-        m_activeCycle.priorityTurn());
-    std::vector<Slot *> ordered;
-    if(mixed)
-        ordered.push_back(anchor);
-    for(Slot &slot:m_slots)
+    std::vector<Slot *> ordered=detail::compatibleSlotOrder(m_slots, anchor, mixed,
+        [](const Slot &slot) { return slot.state!=SlotState::Idle; },
+        [&lora](const Slot &slot) { return slot.job->lora==lora; });
+    std::vector<detail::SlotBatchRequest> requests;
+    for(Slot *slot:ordered)
     {
-        if(!mixed||&slot!=anchor)
-            ordered.push_back(&slot);
+        detail::SlotBatchRequest request;
+        request.anchor=slot==anchor;
+        request.speculating=slot->speculating;
+        request.generating=slot->state==SlotState::Generating&&slot->hasPending;
+        request.prefilling=slot->state==SlotState::Prefill&&!prefillDone(*slot);
+        request.yielding=slot->yielding;
+        request.priority=slot->job->priority;
+        request.draftTokens=static_cast<int>(slot->draft.size());
+        requests.push_back(std::move(request));
     }
-    const int reservedGenerating=static_cast<int>(std::count_if(m_slots.begin(), m_slots.end(),
-        [&lora](const Slot &slot)
-        {
-            return !slot.speculating&&slot.state==SlotState::Generating&&slot.hasPending&&slot.job->lora==lora;
-        }));
     std::vector<Slot *> decoded;
-    // the speculating slots' tokens come first, at the indices they have in
-    // the draft context's batch
-    for(bool speculating:{true, false})
-    {
-        for(Slot *entry:ordered)
+    detail::assembleSlotBatch(requests, nBatch, YieldingPieceTokens, mixed,
+        m_activeCycle.priorityTurn(), anchorPriority, share,
+        [&](size_t i)
         {
-            Slot &slot=*entry;
-            if(!generate||slot.speculating!=speculating||slot.state!=SlotState::Generating||!slot.hasPending||budget<=0||slot.job->lora!=lora)
-                continue;
-            if(mixed&&activeBudget.available(&slot==anchor)==0)
-                continue;
+            Slot &slot=*ordered[i];
             if(static_cast<int>(slot.promptRecord.size()+slot.generatedInKv.size())>=m_slotContext)
             {
                 // it ends alone, before a decode that would fail its neighbours too
@@ -929,64 +923,51 @@ void SlotEngine::step()
                     +" cells) after "+std::to_string(slot.generated)+" generated tokens";
                 spdlog::error("[llama] slot {}: {}", slot.id, slot.job->errorDetail);
                 finish(slot, ErrorCode::GenerationError);
-                continue;
+                return -1;
             }
-            int32_t index=llama_batch_ext_add_token(m_batch, slot.id, slot.pending);
-            if(index<0)
-                break;
-            llama_pos pos=slot.nPast;
-            llama_batch_ext_set_pos(m_batch, index, &pos);
-            llama_batch_ext_set_output_logits(m_batch, index, true);
-            slot.outputIndex=index;
-            --budget;
-            if(mixed)
-                activeBudget.consume(1, false, &slot==anchor);
-            if(slot.speculating)
-                m_speculative->add(slot.pending, pos, slot.id);
-            if(!slot.draft.empty())
+            const int32_t index=llama_batch_ext_add_token(m_batch, slot.id, slot.pending);
+            if(index>=0)
             {
-                slot.draftIndices.assign(1, index);
-                for(size_t i=0; i<slot.draft.size(); ++i)
-                {
-                    const int room=mixed?activeBudget.available(false):budget;
-                    int32_t draftIndex=room>0?llama_batch_ext_add_token(m_batch, slot.id, slot.draft[i]):-1;
-                    if(draftIndex<0)
-                    {
-                        slot.draft.resize(i);
-                        break;
-                    }
-                    llama_pos draftPos=slot.nPast+1+static_cast<int>(i);
-                    llama_batch_ext_set_pos(m_batch, draftIndex, &draftPos);
-                    llama_batch_ext_set_output_logits(m_batch, draftIndex, true);
-                    m_speculative->add(slot.draft[i], draftPos, slot.id);
-                    slot.draftIndices.push_back(draftIndex);
-                    --budget;
-                    if(mixed)
-                        activeBudget.consume(1, false, false);
-                }
-            }
-            ++slot.nPast;
-            decoded.push_back(&slot);
-        }
-        for(Slot *entry:ordered)
-        {
-            Slot &slot=*entry;
-            if(slot.speculating!=speculating||slot.state!=SlotState::Prefill||budget<=0||prefillDone(slot)||slot.job->lora!=lora)
-                continue;
-            slot.outputIndex=-1;
-            // image streams still get a token when speculative prefill comes first
-            if(share>=0&&slot.yielding!=(share>0))
-                continue;
-            const int room=mixed?activeBudget.prefill(&slot==anchor, slot.job->priority)
-                :detail::prefillTokenBudget(budget, speculating?reservedGenerating:0, share);
-            int added=addPrefill(slot, room);
-            if(added>0)
-            {
-                budget-=added;
-                if(mixed)
-                    activeBudget.consume(added, true, &slot==anchor);
+                llama_pos pos=slot.nPast;
+                llama_batch_ext_set_pos(m_batch, index, &pos);
+                llama_batch_ext_set_output_logits(m_batch, index, true);
+                if(slot.speculating)
+                    m_speculative->add(slot.pending, pos, slot.id);
                 decoded.push_back(&slot);
             }
+            return index;
+        },
+        [&](size_t i, int j)
+        {
+            Slot &slot=*ordered[i];
+            const int32_t index=llama_batch_ext_add_token(m_batch, slot.id, slot.draft[j]);
+            if(index>=0)
+            {
+                llama_pos pos=slot.nPast+1+j;
+                llama_batch_ext_set_pos(m_batch, index, &pos);
+                llama_batch_ext_set_output_logits(m_batch, index, true);
+                m_speculative->add(slot.draft[j], pos, slot.id);
+            }
+            return index;
+        },
+        [&](size_t i, int room)
+        {
+            Slot &slot=*ordered[i];
+            slot.outputIndex=-1;
+            const int added=addPrefill(slot, room);
+            if(added>0)
+                decoded.push_back(&slot);
+            return added;
+        });
+    for(size_t i=0; i<requests.size(); ++i)
+    {
+        Slot &slot=*ordered[i];
+        const detail::SlotBatchRequest &request=requests[i];
+        detail::retainBatchDraft(slot.draft, slot.draftIndices, request.indices);
+        if(!request.indices.empty())
+        {
+            slot.outputIndex=request.indices.front();
+            ++slot.nPast;
         }
     }
     if(decoded.empty())
@@ -1035,17 +1016,9 @@ void SlotEngine::step()
         }
     }
 
-    const bool productive=std::any_of(decoded.begin(), decoded.end(),
-        [](const Slot *slot) { return slot->state!=SlotState::Idle; });
-    if(productive)
-    {
-        const uint64_t service=m_activeCycle.complete(mixed);
-        for(Slot *slot:decoded)
-        {
-            if(slot->state!=SlotState::Idle)
-                slot->lastUsefulService=service;
-        }
-    }
+    detail::recordUsefulBatch(m_activeCycle, mixed, decoded.begin(), decoded.end(),
+        [](const Slot *slot) { return slot->state!=SlotState::Idle; },
+        [](Slot *slot, uint64_t service) { slot->service.served(service); });
 
     if(share>=0)
     {
@@ -1137,9 +1110,10 @@ void SlotEngine::draftSlots(int budget)
         const int cells=static_cast<int>(slot.promptRecord.size()+slot.generatedInKv.size());
         int nMax=detail::draftTokenBudget(m_slotContext-cells, slot.job->maxTokens-slot.generated,
             budget, generating, m_speculative->maxDraft(), slot.job->draftMax);
+        slot.draft.clear();
+        slot.draftIndices.clear();
         if(nMax<=0)
             continue;
-        slot.draft.clear();
         slot.draftAttempted=true;
         m_speculative->request(slot.id, &slot.history, slot.pending, slot.nPast, nMax, &slot.draft);
         drafting=true;
@@ -1251,25 +1225,32 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
     }
     if(!retain)
         slot.draftInSync=false;
-    slot.promptRecord.clear();
-    slot.confirmed.reset(0);
-    slot.confirmed.invalidate();
-    slot.generatedInKv.clear();
-    slot.history.clear();
-    slot.draft.clear();
-    slot.draftAttempted=false;
-    slot.draftIndices.clear();
-    slot.checkpointAt.clear();
-    slot.hasPending=false;
-    slot.pending=-1;
-    slot.outputIndex=-1;
-    slot.state=SlotState::Idle;
-    slot.lastUsefulService=0;
+    slot.clearWork();
 
     std::shared_ptr<SlotJob> ended=std::move(slot.job);
     std::function<void(ErrorCode)> onFinish=std::move(ended->onFinish);
     if(onFinish)
         onFinish(result);
+}
+
+void SlotEngine::Slot::clearWork()
+{
+    confirmed.reset(0);
+    confirmed.invalidate();
+    promptRecord.clear();
+    generatedInKv.clear();
+    history.clear();
+    draft.clear();
+    draftIndices.clear();
+    draftAttempted=false;
+    checkpointAt.clear();
+    hasPending=false;
+    pending=-1;
+    outputIndex=-1;
+    yielding=false;
+    speculating=false;
+    state=SlotState::Idle;
+    service.clear();
 }
 
 ErrorCode SlotEngine::embed(const std::vector<int32_t> &tokens, std::vector<float> &embedding, std::string &errorDetail)

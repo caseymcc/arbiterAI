@@ -1,4 +1,6 @@
 #include "arbiterAI/requestScheduling.h"
+#include "arbiterAI/slotBatch.h"
+#include "arbiterAI/slotEngine.h"
 
 #include <gtest/gtest.h>
 
@@ -10,6 +12,49 @@
 
 namespace arbiterAI
 {
+
+class SchedulingSlotEngineTestAccess {
+public:
+    static void expectRetiredSlotIsClean()
+    {
+        detail::ActiveRequestCycle cycle;
+        SlotEngine::Slot slot;
+        slot.state=SlotEngine::SlotState::Generating;
+        slot.service.admit(cycle);
+        slot.promptRecord={1, 2};
+        slot.generatedInKv={3};
+        slot.history={1, 2, 3};
+        slot.draft={4, 5};
+        slot.draftIndices={6, 7, 8};
+        slot.hasPending=true;
+        slot.speculating=true;
+        slot.yielding=true;
+        slot.outputIndex=6;
+        slot.record={9, 10};
+        slot.recordLora.scales={0.5f};
+        slot.checkpoints.emplace_back();
+        slot.checkpoints.back().cells=2;
+        slot.clearWork();
+        EXPECT_EQ(slot.state, SlotEngine::SlotState::Idle);
+        EXPECT_EQ(slot.service.last(), 0u);
+        EXPECT_TRUE(slot.promptRecord.empty());
+        EXPECT_TRUE(slot.generatedInKv.empty());
+        EXPECT_TRUE(slot.history.empty());
+        EXPECT_TRUE(slot.draft.empty());
+        EXPECT_TRUE(slot.draftIndices.empty());
+        EXPECT_FALSE(slot.hasPending);
+        EXPECT_FALSE(slot.speculating);
+        EXPECT_FALSE(slot.yielding);
+        EXPECT_EQ(slot.outputIndex, -1);
+        EXPECT_EQ(slot.record, (std::vector<int32_t>{9, 10}));
+        EXPECT_EQ(slot.recordLora.scales, (std::vector<float>{0.5f}));
+        ASSERT_EQ(slot.checkpoints.size(), 1u);
+        EXPECT_EQ(slot.checkpoints[0].cells, 2);
+        slot.service.admit(cycle);
+        EXPECT_EQ(slot.service.last(), 2u);
+    }
+};
+
 namespace
 {
 
@@ -46,6 +91,57 @@ std::vector<Request>::iterator activeAnchor(std::vector<Request> &requests, cons
         [](const Request &request) { return request.priority.value_or(0); },
         [](const Request &request) { return request.lastDecode; },
         [](const Request &request) { return request.arrival; });
+}
+
+struct BatchHarness {
+    std::vector<detail::SlotBatchRequest> requests;
+    std::vector<std::pair<size_t, int>> target;
+    std::vector<std::pair<size_t, int>> draft;
+    std::vector<int> work;
+    int failedPending=-1;
+    int failedDraft=-1;
+
+    int append(size_t slot, int token)
+    {
+        const int index=static_cast<int>(target.size());
+        target.emplace_back(slot, token);
+        if(requests[slot].speculating)
+        {
+            EXPECT_EQ(draft.size(), static_cast<size_t>(index));
+            draft.emplace_back(slot, token);
+        }
+        return index;
+    }
+
+    void build(int capacity, bool mixed=true, bool priorityTurn=true, int share=-1)
+    {
+        detail::assembleSlotBatch(requests, capacity, YieldingPieceTokens, mixed, priorityTurn, 0, share,
+            [&](size_t i) { return static_cast<int>(i)==failedPending?-1:append(i, -1); },
+            [&](size_t i, int j) { return j==failedDraft?-1:append(i, j); },
+            [&](size_t i, int room)
+            {
+                const int count=std::min(work[i], room);
+                for(int j=0; j<count; ++j)
+                    append(i, j);
+                work[i]-=count;
+                return count;
+            });
+        EXPECT_LE(target.size(), static_cast<size_t>(capacity));
+        EXPECT_TRUE(std::equal(draft.begin(), draft.end(), target.begin()));
+    }
+};
+
+detail::SlotBatchRequest batchRequest(bool anchor, bool speculating, bool generating,
+    int32_t priority=0, int drafts=0)
+{
+    detail::SlotBatchRequest request;
+    request.anchor=anchor;
+    request.speculating=speculating;
+    request.generating=generating;
+    request.prefilling=!generating;
+    request.priority=priority;
+    request.draftTokens=drafts;
+    return request;
 }
 
 }
@@ -388,6 +484,211 @@ TEST(RequestSchedulingTest, MixedPriorityDetectionEntersExitsAndReenters)
         requests[0].priority=std::numeric_limits<int32_t>::min();
         check(true);
     }
+}
+
+TEST(RequestSchedulingTest, BatchPreservesSpeculativeIndicesAndAnchorCapacity)
+{
+    for(int capacity:{1, 2, 9, 17, 511, 512, 513, 1024})
+    {
+        SCOPED_TRACE(capacity);
+        for(bool generating:{false, true})
+        {
+            BatchHarness batch;
+            batch.requests={batchRequest(true, false, generating),
+                batchRequest(false, true, true, 0, 20), batchRequest(false, true, true, 0, 20)};
+            batch.work={1000, 0, 0};
+            batch.build(capacity);
+            if(generating)
+                ASSERT_EQ(batch.requests[0].indices.size(), 1u);
+            else
+                EXPECT_GT(batch.requests[0].prefillTokens, 0);
+            EXPECT_LE(batch.requests[0].prefillTokens, 512);
+            for(size_t i=1; i<batch.requests.size(); ++i)
+            {
+                const std::vector<int> &indices=batch.requests[i].indices;
+                for(size_t j=0; j<indices.size(); ++j)
+                {
+                    ASSERT_LT(static_cast<size_t>(indices[j]), batch.target.size());
+                    EXPECT_EQ(batch.target[indices[j]], (std::pair<size_t, int>{i, static_cast<int>(j)-1}));
+                }
+            }
+        }
+    }
+    BatchHarness rejected;
+    rejected.requests={batchRequest(true, true, true, 0, 8), batchRequest(false, false, true)};
+    rejected.work={0, 0};
+    rejected.failedDraft=2;
+    rejected.build(8);
+    EXPECT_EQ(rejected.requests[0].indices, (std::vector<int>{0, 1, 2}));
+    EXPECT_EQ(rejected.requests[1].indices, (std::vector<int>{3}));
+}
+
+TEST(RequestSchedulingTest, BatchClearsSkippedAndTruncatedDrafts)
+{
+    BatchHarness batch;
+    batch.requests={batchRequest(true, true, true, 0, 5),
+        batchRequest(false, true, true, 0, 5), batchRequest(false, true, true, 0, 5)};
+    batch.work={0, 0, 0};
+    batch.failedPending=1;
+    batch.build(4);
+    EXPECT_EQ(batch.requests[0].indices, (std::vector<int>{0, 1, 2, 3}));
+    EXPECT_TRUE(batch.requests[1].indices.empty());
+    EXPECT_TRUE(batch.requests[2].indices.empty());
+    for(size_t i=0; i<batch.requests.size(); ++i)
+    {
+        std::vector<int32_t> draft{10, 11, 12, 13, 14};
+        std::vector<int> indices{99, 100};
+        detail::retainBatchDraft(draft, indices, batch.requests[i].indices);
+        EXPECT_EQ(draft, i==0?(std::vector<int32_t>{10, 11, 12}):std::vector<int32_t>{});
+        EXPECT_EQ(indices, batch.requests[i].indices);
+        // No draft budget on the next turn: no stale proposal or indices.
+        detail::retainBatchDraft(draft, indices, {});
+        EXPECT_TRUE(draft.empty());
+        EXPECT_TRUE(indices.empty());
+    }
+    BatchHarness failed;
+    failed.requests={batchRequest(true, true, true), batchRequest(false, true, true)};
+    failed.work={0, 0};
+    failed.failedPending=0;
+    failed.build(1);
+    EXPECT_TRUE(failed.requests[0].indices.empty());
+    EXPECT_EQ(failed.requests[1].indices, (std::vector<int>{0}));
+    BatchHarness failedPrefill;
+    failedPrefill.requests={batchRequest(true, true, false), batchRequest(false, true, false)};
+    failedPrefill.work={0, 1};
+    failedPrefill.build(1);
+    EXPECT_EQ(failedPrefill.requests[0].prefillTokens, 0);
+    EXPECT_EQ(failedPrefill.requests[1].prefillTokens, 1);
+}
+
+TEST(RequestSchedulingTest, BatchCapsPrefillAcrossPeersAndPreservesEqualPriorityShare)
+{
+    for(int capacity:{1, 17, 511, 512, 513, 1024})
+    {
+        SCOPED_TRACE(capacity);
+        BatchHarness batch;
+        batch.requests={batchRequest(true, true, false),
+            batchRequest(false, true, false), batchRequest(false, false, false, 10)};
+        batch.work={7, 2000, 2000};
+        batch.build(capacity);
+        const int first=std::min(7, capacity);
+        EXPECT_EQ(batch.requests[0].prefillTokens, first);
+        EXPECT_EQ(batch.requests[1].prefillTokens, std::min(512, capacity)-first);
+        EXPECT_EQ(batch.requests[2].prefillTokens, 0);
+        EXPECT_EQ(batch.target.size(), static_cast<size_t>(std::min(512, capacity)));
+    }
+    BatchHarness fairness;
+    fairness.requests={batchRequest(true, true, false), batchRequest(false, true, false, 10)};
+    fairness.work={7, 2000};
+    fairness.build(1024, true, false);
+    EXPECT_EQ(fairness.requests[0].prefillTokens, 7);
+    EXPECT_EQ(fairness.requests[1].prefillTokens, 505);
+    for(int share:{-1, 0, 50})
+    {
+        SCOPED_TRACE(share);
+        BatchHarness equal;
+        equal.requests={batchRequest(false, true, false), batchRequest(false, false, true)};
+        equal.requests[0].yielding=share>=0;
+        equal.work={2000, 0};
+        equal.build(1024, false, true, share);
+        EXPECT_EQ(equal.requests[0].prefillTokens, share<0?1023:share);
+        EXPECT_EQ(equal.requests[1].indices.size(), share>0?0u:1u);
+    }
+}
+
+TEST(RequestSchedulingTest, UsefulBatchChargesPeersAndClearsLifecycle)
+{
+    SchedulingSlotEngineTestAccess::expectRetiredSlotIsClean();
+    detail::ActiveRequestCycle cycle;
+    std::vector<detail::ActiveService> services(3);
+    for(detail::ActiveService &service:services)
+        service.admit(cycle);
+    std::vector<int> decoded{0, 1, 2};
+    std::vector<bool> useful{false, false, false};
+    const auto record=[&](bool mixed=true)
+    {
+        return detail::recordUsefulBatch(cycle, mixed, decoded.begin(), decoded.end(),
+            [&](int i) { return useful[i]; },
+            [&](int i, uint64_t service) { services[i].served(service); });
+    };
+    // Failed target work, or a failed draft with no surviving peer.
+    EXPECT_FALSE(record());
+    EXPECT_EQ(services[0].last(), 1u);
+    EXPECT_TRUE(cycle.priorityTurn());
+    useful={false, true, true}; // anchor failed; compatible peers succeeded
+    EXPECT_TRUE(record());
+    EXPECT_EQ(services[0].last(), 1u);
+    EXPECT_EQ(services[1].last(), 4u);
+    EXPECT_EQ(services[2].last(), 4u);
+    services[0].clear(); // cancel, completion or unload finishes the slot
+    EXPECT_EQ(services[0].last(), 0u);
+    services[0].admit(cycle); // reused slot starts behind existing fairness waiters
+    EXPECT_GT(services[0].last(), services[1].last());
+    EXPECT_TRUE(record());
+    EXPECT_TRUE(record(false)); // equal-priority work stamps peers without a mixed choice
+    EXPECT_TRUE(cycle.priorityTurn());
+    EXPECT_TRUE(record());
+    EXPECT_FALSE(cycle.priorityTurn());
+    useful={false, false, false};
+    EXPECT_FALSE(record());
+    EXPECT_FALSE(cycle.priorityTurn());
+    for(detail::ActiveService &service:services)
+    {
+        service.clear();
+        EXPECT_EQ(service.last(), 0u);
+    }
+    detail::ActiveRequestCycle reloaded;
+    EXPECT_TRUE(reloaded.priorityTurn());
+    services[0].admit(reloaded);
+    EXPECT_EQ(services[0].last(), 1u);
+}
+
+TEST(RequestSchedulingTest, AdapterAnchorsKeepCompatibleTurnsAndFairness)
+{
+    struct AdapterRequest {
+        int id;
+        int32_t priority;
+        uint64_t arrival;
+        detail::ActiveService service;
+        LoraSet lora;
+        bool active=true;
+    };
+    detail::ActiveRequestCycle cycle;
+    const LoraSet first{{nullptr}, {0.5f}};
+    const LoraSet second{{nullptr}, {1.0f}};
+    std::vector<AdapterRequest> requests{{0, 10, 1, {}, first}, {1, 0, 2, {}, second},
+        {2, 0, 3, {}, second}, {3, -1, 4, {}, first, false}};
+    for(AdapterRequest &request:requests)
+        request.service.admit(cycle);
+    std::vector<int> selected;
+    for(int turn=0; turn<8; ++turn)
+    {
+        const auto anchor=detail::selectActiveAnchor(requests.begin(), requests.end(), cycle,
+            [](const AdapterRequest &request) { return request.active; },
+            [](const AdapterRequest &request) { return request.priority; },
+            [](const AdapterRequest &request) { return request.service.last(); },
+            [](const AdapterRequest &request) { return request.arrival; });
+        ASSERT_NE(anchor, requests.end());
+        selected.push_back(anchor->id);
+        std::vector<AdapterRequest *> ordered=detail::compatibleSlotOrder(requests, &*anchor, true,
+            [](const AdapterRequest &request) { return request.active; },
+            [&](const AdapterRequest &request) { return request.lora==anchor->lora; });
+        ASSERT_FALSE(ordered.empty());
+        EXPECT_EQ(ordered.front(), &*anchor);
+        EXPECT_EQ(ordered.size(), anchor->id==0?1u:2u);
+        for(AdapterRequest *request:ordered)
+            EXPECT_EQ(request->lora, anchor->lora);
+        EXPECT_TRUE(detail::recordUsefulBatch(cycle, true, ordered.begin(), ordered.end(),
+            [](const AdapterRequest *) { return true; },
+            [](AdapterRequest *request, uint64_t service) { request->service.served(service); }));
+    }
+    EXPECT_EQ(selected, (std::vector<int>{1, 1, 1, 0, 1, 1, 1, 0}));
+    std::vector<AdapterRequest *> equal=detail::compatibleSlotOrder(requests, &requests[2], false,
+        [](const AdapterRequest &request) { return request.active; },
+        [&](const AdapterRequest &request) { return request.lora==second; });
+    ASSERT_EQ(equal.size(), 2u);
+    EXPECT_EQ(equal[0]->id, 1);
+    EXPECT_EQ(equal[1]->id, 2);
 }
 
 } // namespace arbiterAI

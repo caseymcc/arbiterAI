@@ -158,6 +158,7 @@ public:
         if(anchor&&count>0)
             m_anchorPending=false;
     }
+    void abandonAnchor() { m_anchorPending=false; }
 
 private:
     int m_remaining;
