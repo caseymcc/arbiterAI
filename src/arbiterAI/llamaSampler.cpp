@@ -272,7 +272,8 @@ LlamaSampler::LlamaSampler(const llama_model *model, const CompletionRequest &re
         return;
     }
 
-    common_params_sampling params=samplingParams(model, withSamplingDefaults(request, config, ggufSamplingDefaults(model)));
+    const CompletionRequest resolved=withSamplingDefaults(request, config, ggufSamplingDefaults(model));
+    common_params_sampling params=samplingParams(model, resolved);
     // llama-common throws for a grammar that does not parse, a banned EOG
     // token with a grammar, or a grammar the generation prompt does not fit
     try
@@ -306,6 +307,18 @@ LlamaSampler::LlamaSampler(const llama_model *model, const CompletionRequest &re
                     }
                 }
             }
+        }
+        if(params.grammar.empty()&&params.reasoning_budget_start.empty())
+        {
+            nlohmann::json profile=nlohmann::json::object();
+            samplingFieldsToJson(profile, resolved);
+            if(resolved.temperature) profile["temperature"]=*resolved.temperature;
+            if(resolved.top_p) profile["top_p"]=*resolved.top_p;
+            if(resolved.presence_penalty) profile["presence_penalty"]=*resolved.presence_penalty;
+            if(resolved.frequency_penalty) profile["frequency_penalty"]=*resolved.frequency_penalty;
+            m_schedulingProfile=profile.dump();
+            if(m_schedulingProfile.size()>8192)
+                m_schedulingProfile.clear();
         }
         m_sampler=common_sampler_init(model, params);
     }

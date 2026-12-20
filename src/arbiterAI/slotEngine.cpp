@@ -118,9 +118,10 @@ ErrorCode SlotEngine::submit(std::shared_ptr<SlotJob> job)
                 job->scheduling->finish();
             return ErrorCode::ModelNotLoaded;
         }
+        const std::string profile=schedulingProfile(*job);
         if(!job->scheduling||job->scheduling->libraryFinished())
-            job->scheduling=m_demand->accept();
-        else if(!job->scheduling->handOff(m_demand))
+            job->scheduling=m_demand->accept(profile);
+        else if(!job->scheduling->handOff(m_demand, profile))
         {
             job->scheduling->finish();
             return ErrorCode::Cancelled;
@@ -215,6 +216,7 @@ void SlotEngine::stop()
         if(m_stopping&&!m_thread.joinable())
             return;
         m_stopping=true;
+        m_demand->stop();
     }
     m_cv.notify_all();
     if(!m_thread.joinable()||m_thread.get_id()==std::this_thread::get_id())
@@ -247,9 +249,11 @@ bool SlotEngine::runExclusive(const std::function<void()> &task)
         std::lock_guard<std::mutex> lock(m_mutex);
         if(m_stopping)
             return false;
+        m_demand->beginExclusive();
         m_tasks.push_back([&]()
         {
             task();
+            m_demand->endExclusive();
             std::lock_guard<std::mutex> doneLock(mutex);
             done=true;
             cv.notify_all();
@@ -324,7 +328,13 @@ void SlotEngine::workerLoop()
             continue;
         }
 
-        std::lock_guard<std::timed_mutex> gpu(m_gpuLock);
+        std::unique_lock<std::timed_mutex> gpu(m_gpuLock, std::defer_lock);
+        if(!gpu.try_lock())
+        {
+            m_demand->computeBlocked(true);
+            gpu.lock();
+            m_demand->computeBlocked(false);
+        }
         if(task)
         {
             task();
@@ -357,6 +367,7 @@ void SlotEngine::workerLoop()
         publishStatus();
     }
 
+    m_demand->stop();
     // No completion may expose records detached from the stopping context.
     invalidateRecords();
     // stopping: every job ends, those on a slot after the step they were in
@@ -582,6 +593,20 @@ bool SlotEngine::acquire(const std::shared_ptr<SlotJob> &shared)
         return false;
     }
     return true;
+}
+
+std::string SlotEngine::schedulingProfile(const SlotJob &job) const
+{
+    // Reuse, adapters, images and speculative work have costs this small
+    // duration model cannot describe. Engine settings are immutable within
+    // a generation; reload constructs a new EngineDemand with cold history.
+    if(job.cachePrompt||job.multimodal||!job.lora.adapters.empty()||m_speculative||m_prefillYield
+        ||!job.promptTokens||job.maxTokens<0)
+        return "";
+    const std::string sampler=job.sampler?job.sampler->schedulingProfile():"no-sampler";
+    if(sampler.empty())
+        return "";
+    return std::to_string(job.promptTokens->size())+":"+std::to_string(job.maxTokens)+":"+sampler;
 }
 
 bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared, int preparedCells)
@@ -1683,7 +1708,7 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
     slot.clearWork();
 
     std::shared_ptr<SlotJob> ended=std::move(slot.job);
-    ended->scheduling->finish();
+    ended->scheduling->finish(result==ErrorCode::Success);
     std::function<void(ErrorCode)> onFinish=std::move(ended->onFinish);
     if(onFinish)
         onFinish(result);

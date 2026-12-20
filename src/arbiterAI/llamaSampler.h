@@ -69,6 +69,8 @@ public:
     /// common_sampler_init refused the parameters; error() says which
     bool valid() const { return m_sampler!=nullptr; }
     const std::string &error() const { return m_error; }
+    /// Empty for grammars/reasoning or an excessively large sampling profile.
+    const std::string &schedulingProfile() const { return m_schedulingProfile; }
 
     /// Samples the next token from the logits at \p idx of the last decode.
     llama_token sample(llama_context *ctx, int idx=-1);
@@ -92,6 +94,7 @@ public:
 private:
     common_sampler *m_sampler;
     std::string m_error;
+    std::string m_schedulingProfile;
 };
 
 } // namespace arbiterAI

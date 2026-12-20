@@ -6,6 +6,8 @@
 #include <condition_variable>
 #include <functional>
 #include <chrono>
+#include <cstdint>
+#include <utility>
 
 namespace arbiterAI
 {
@@ -24,6 +26,9 @@ public:
     void open();
 
     bool isClosed() const;
+    /// Every open->closed transition changes the epoch, including pauses
+    /// entirely between two engine steps or telemetry polls.
+    std::pair<bool, uint64_t> observation() const;
 
     /// Why the gate is closed (empty when open).
     std::string reason() const;
@@ -47,6 +52,7 @@ private:
     mutable std::mutex m_mutex;
     std::condition_variable m_cv;
     bool m_closed=false;
+    uint64_t m_epoch=0;
     std::string m_reason;
     std::chrono::system_clock::time_point m_closedSince;
 };

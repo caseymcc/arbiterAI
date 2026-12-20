@@ -22,6 +22,7 @@ void ComputeGate::close(const std::string &reason)
     }
 
     m_closed=true;
+    ++m_epoch;
     m_reason=reason;
     m_closedSince=std::chrono::system_clock::now();
     spdlog::info("[compute-gate] compute paused: {}", reason);
@@ -47,6 +48,12 @@ bool ComputeGate::isClosed() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     return m_closed;
+}
+
+std::pair<bool, uint64_t> ComputeGate::observation() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return {m_closed, m_epoch};
 }
 
 std::string ComputeGate::reason() const

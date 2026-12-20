@@ -372,6 +372,7 @@ private:
     /// context ends the job (GenerationError) instead: false.
     bool start(Slot &slot, const std::shared_ptr<SlotJob> &job, int preparedCells=-1);
     bool acquire(const std::shared_ptr<SlotJob> &job);
+    std::string schedulingProfile(const SlotJob &job) const;
 
     /// Drops \p seq's cells from \p p0 to \p p1 (-1: the end), from the
     /// draft context too; false when the context cannot.
