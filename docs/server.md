@@ -3283,8 +3283,12 @@ Installing it (see [`POST /api/update/apply`](#post-apiupdateapply)):
   off), active requests with the downloads in progress, and the last ten inferences and swaps.
   An inference that speculated shows its acceptance rate in the **Accepted** column (`draft_accepted_tokens`
   of `draft_tokens`), the others `-`.
-  **Checkpoints & Caches**, after Parallel Slots and before LoRA Adapters, is read-only
-  and uses the existing two-second stats refresh. Its single shared host section shows all ten
+  **Checkpoints & Caches** is read-only and uses the existing two-second stats refresh.
+  It sits beside Parallel Slots only when the actual Overview viewport fits both measured
+  content minima and margins; otherwise it sits immediately below it, before LoRA Adapters.
+  Slot columns and their scrollbar gutter establish one minimum; complete byte/event fields
+  measured in the active font establish the other. Longer summaries wrap, and resizing preserves
+  valid scroll offsets. Its single shared host section shows all ten
   `session_cache` fields, with bytes labelled explicitly and counters labelled as runtime history.
   It shows at most eight current Loaded-engine slot summaries, their checkpoint counts, per-slot
   limits, serialized payload bytes, and separate resident-prefix, host-restore and checkpoint-restore

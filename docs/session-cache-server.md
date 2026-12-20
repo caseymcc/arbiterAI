@@ -130,8 +130,16 @@ Reads preserve runtime locking/ownership and copy bounded published scalars only
 
 ### Overview diagnostics
 
-The read-only **Checkpoints & Caches** card follows Parallel Slots and precedes
-LoRA Adapters. It consumes the existing two-second `/api/stats` poll. The host
+The read-only **Checkpoints & Caches** card sits beside Parallel Slots when the
+actual Overview viewport can fit both usable content widths and their margins;
+otherwise it sits immediately below Parallel Slots. LoRA Adapters follows the
+pair. The minimum for Parallel Slots includes its column widths and scrollbar
+gutter. The cache minimum is measured in the active font from complete numeric
+byte/event fields sized for unsigned 64-bit values and the disabled-host label;
+longer summaries and policy text wrap. This keeps the breakpoint independent of
+the current counter values. Resizing preserves logical scroll offsets while
+clamping to the final valid range, with a stable Overview scrollbar gutter.
+The card consumes the existing two-second `/api/stats` poll. The host
 section is explicitly shared across all models, displays every field of
 `session_cache`, and labels byte values in bytes without rounded conversions.
 It describes the runtime-lifetime counters and peak separately from the current

@@ -1,6 +1,8 @@
 #include "overviewPanel.h"
 #include "widgets.h"
 
+#include <gweni/skin.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -227,6 +229,114 @@ private:
     }
 };
 
+class OverviewDiagnostics: public gweni::controls::Base
+{
+    GWENI_CONTROL_INLINE(OverviewDiagnostics, gweni::controls::Base) {}
+
+public:
+    GWENI_DRAWS_NOTHING
+
+    void setContent(gweni::controls::DataTable *slots, gweni::controls::Label *cacheHeading)
+    {
+        m_slots=slots;
+        m_cacheHeading=cacheHeading;
+    }
+
+protected:
+    void onChildAdded(Base *child) override
+    {
+        child->setPlacement(gweni::controls::Placement::Owner);
+        Base::onChildAdded(child);
+    }
+
+    void calculateSize(gweni::skin::Base *skin, gweni::Dim dim) override
+    {
+        Base::calculateSize(skin, dim);
+        if(dim==gweni::Dim::X)
+        {
+            measureMinimumWidths(skin);
+            m_preferredSize.width=0;
+            return;
+        }
+        int height=0;
+        for(Base *card:m_children)
+        {
+            const gweni::Margin &margin=card->getMargin();
+            const int outer=card->getPreferredSize().height+margin.top+margin.bottom;
+            height=beside()?std::max(height, outer):height+outer;
+        }
+        m_preferredSize.height=height;
+    }
+
+    void arrange(gweni::skin::Base *skin, gweni::Dim dim) override
+    {
+        int x=0;
+        int y=0;
+        size_t index=0;
+        const int extra=std::max(0, getWidth()-minimumWidth());
+        for(Base *card:m_children)
+        {
+            const gweni::Margin &margin=card->getMargin();
+            const int width=beside()?(index==0?m_slotsWidth+extra/2:m_cachesWidth+extra-extra/2):
+                std::max(0, getWidth()-margin.left-margin.right);
+            const int height=card->getPreferredSize().height;
+            if(dim==gweni::Dim::X)
+                placeChild(card, x+margin.left, card->getY(), width, card->getHeight());
+            else
+                placeChild(card, card->getX(), y+margin.top, card->getWidth(), height);
+            if(beside())
+                x+=width+margin.left+margin.right;
+            else
+                y+=height+margin.top+margin.bottom;
+            ++index;
+        }
+        Base::arrange(skin, dim);
+    }
+
+private:
+    void measureMinimumWidths(gweni::skin::Base *skin)
+    {
+        if(!m_slots || !m_cacheHeading)
+            return;
+        Base *body=m_slots->getBody();
+        m_slotsWidth=m_slots->getPadding().left+m_slots->getPadding().right
+            +body->getPadding().left+body->getPadding().right
+            +body->getMargin().left+body->getMargin().right;
+        for(int column=0; column<m_slots->getColumnCount(); ++column)
+            m_slotsWidth+=m_slots->getColumnWidth(column);
+        m_slotsWidth+=skin->Metrics.ScrollBarThickness;
+        Base *slots=m_slots->getParent();
+        m_slotsWidth+=slots->getPadding().left+slots->getPadding().right;
+
+        // Keep a complete numeric field or event count readable; longer
+        // summaries and policy paragraphs wrap. Max uint64 makes this stable
+        // across polls rather than dependent on the current counter values.
+        m_cachesWidth=0;
+        for(const char *sample:{"peak_owned_bytes: 18446744073709551615 bytes",
+            "Checkpoint restore: 18446744073709551615 events",
+            "Shared host snapshots: Disabled (cap = 0 bytes)"})
+            m_cachesWidth=std::max(m_cachesWidth, measureText(m_cacheHeading->getFont(), sample).x);
+        Base *caches=m_cacheHeading->getParent();
+        m_cachesWidth+=m_cacheHeading->getTextPadding().left+m_cacheHeading->getTextPadding().right
+            +caches->getPadding().left+caches->getPadding().right;
+    }
+
+    int minimumWidth() const
+    {
+        int width=m_slotsWidth+m_cachesWidth;
+        for(Base *card:m_children)
+            width+=card->getMargin().left+card->getMargin().right;
+        return width;
+    }
+
+    bool beside() const { return getWidth()>=minimumWidth(); }
+
+    gweni::controls::DataTable *m_slots=nullptr;
+    gweni::controls::Label *m_cacheHeading=nullptr;
+    int m_slotsWidth=0;
+    int m_cachesWidth=0;
+};
+
 std::string heapToolTip(const nlohmann::json &gpu)
 {
     if(!gpu.is_object())
@@ -378,11 +488,14 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
         {"GPU(s)", 70}, {"VRAM (MB)", 160}, {"RAM (MB)", 80}, {"Pinned / Locked", 110}, {"Actions", 190}});
     setRows(m_models, {}, "No models loaded");
 
-    gweni::controls::Base *slots=addCard(content, "PARALLEL SLOTS", gweni::DockPosition::Top, 0, TableHeight+40);
+    OverviewDiagnostics *diagnostics=content->newChild<OverviewDiagnostics>();
+    diagnostics->setDock(gweni::DockPosition::Top);
+    gweni::controls::Base *slots=addCard(diagnostics, "PARALLEL SLOTS", gweni::DockPosition::None, 0, TableHeight+40);
     m_slots=addTable(slots, TableHeight, {{"Model", 200}, {"Slot", 60}, {"State", 100}, {"Job", 80}, {"Tokens", 100}});
     setRows(m_slots, {}, "No slots");
 
-    m_caches=addCard(content, "CHECKPOINTS & CACHES", gweni::DockPosition::Top, 0, 0);
+    m_caches=addCard(diagnostics, "CHECKPOINTS & CACHES", gweni::DockPosition::None, 0, 0);
+    diagnostics->setContent(m_slots, gweni::gweni_cast<gweni::controls::Label>(m_caches->getChildren().front()));
 
     gweni::controls::Base *lora=addCard(content, "LORA ADAPTERS", gweni::DockPosition::Top, 0, LoraTableHeight+40);
     m_lora=addTable(lora, LoraTableHeight, {{"Model", 200}, {"Id", 60}, {"Adapter", 300}, {"Scale", 100}});

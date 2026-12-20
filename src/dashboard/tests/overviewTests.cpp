@@ -4,6 +4,7 @@
 #include <gweni/controls/textBox.h>
 #include <gweni/controls/toast.h>
 #include <gweni/platforms/renderers/slotRenderer.h>
+#include <gweni/skin.h>
 
 using arbiterAI::dashboard::OverviewPanel;
 namespace palette=arbiterAI::dashboard::palette;
@@ -69,6 +70,68 @@ class OverviewTest: public DashboardTest
 protected:
     OverviewPanel &overview() { return m_app->overview(); }
 
+    std::pair<int, int> diagnosticsMinimumWidths()
+    {
+        auto *table=overview().slotsTable();
+        auto *body=table->getBody();
+        int slots=table->getPadding().left+table->getPadding().right
+            +body->getPadding().left+body->getPadding().right
+            +body->getMargin().left+body->getMargin().right;
+        for(int column=0; column<table->getColumnCount(); ++column)
+            slots+=table->getColumnWidth(column);
+        slots+=body->getSkin()->Metrics.ScrollBarThickness;
+        auto *card=table->getParent();
+        slots+=card->getPadding().left+card->getPadding().right;
+        auto *heading=gweni::gweni_cast<gweni::controls::Label>(
+            cardWithHeading(m_headless->canvas(), "CHECKPOINTS & CACHES")->getChildren().front());
+        int caches=0;
+        for(const char *sample:{"peak_owned_bytes: 18446744073709551615 bytes",
+            "Checkpoint restore: 18446744073709551615 events",
+            "Shared host snapshots: Disabled (cap = 0 bytes)"})
+            caches=std::max(caches, m_headless->renderer()->measureText(heading->getFont(), sample).x);
+        caches+=heading->getTextPadding().left+heading->getTextPadding().right
+            +heading->getParent()->getPadding().left+heading->getParent()->getPadding().right;
+        return {slots, caches};
+    }
+
+    void expectDiagnosticsGeometry()
+    {
+        auto *slots=overview().slotsTable()->getParent();
+        auto *caches=cardWithHeading(m_headless->canvas(), "CHECKPOINTS & CACHES");
+        auto *lora=overview().loraTable()->getParent();
+        ASSERT_NE(caches, nullptr);
+        auto *row=slots->getParent();
+        ASSERT_EQ(caches->getParent(), row);
+        ASSERT_EQ(row->getParent(), lora->getParent());
+        const auto minimum=diagnosticsMinimumWidths();
+        const int margins=slots->getMargin().left+slots->getMargin().right
+            +caches->getMargin().left+caches->getMargin().right;
+        const int available=overview().scroll()->getViewport().w;
+        const bool beside=available>=minimum.first+minimum.second+margins;
+        EXPECT_EQ(row->getWidth(), available);
+        EXPECT_EQ(slots->getY(), slots->getMargin().top);
+        EXPECT_EQ(slots->getX(), slots->getMargin().left);
+        if(beside)
+        {
+            EXPECT_EQ(caches->getY(), caches->getMargin().top);
+            EXPECT_EQ(caches->getX(), slots->right()+caches->getMargin().left);
+            EXPECT_GE(slots->getWidth(), minimum.first);
+            EXPECT_GE(caches->getWidth(), minimum.second);
+            EXPECT_EQ(overview().slotsTable()->getBody()->getMaxHorizontalScrollOffset(), 0);
+            EXPECT_EQ(row->getHeight(), std::max(slots->getHeight()+slots->getMargin().top+slots->getMargin().bottom,
+                caches->getHeight()+caches->getMargin().top+caches->getMargin().bottom));
+        }
+        else
+        {
+            EXPECT_EQ(caches->getX(), caches->getMargin().left);
+            EXPECT_EQ(caches->getY(), slots->bottom()+caches->getMargin().top);
+            EXPECT_EQ(slots->getWidth(), available-slots->getMargin().left-slots->getMargin().right);
+            EXPECT_EQ(row->getHeight(), caches->bottom());
+        }
+        EXPECT_EQ(caches->right(), available);
+        EXPECT_EQ(lora->getY(), row->bottom());
+    }
+
     void expectCardGeometry()
     {
         gweni::controls::Base *performance=cardWithHeading(m_headless->canvas(), "PERFORMANCE");
@@ -99,11 +162,18 @@ protected:
         EXPECT_GE(overview().chart()->getHeight(), 100);
 
         int bottom=top->getY()+top->getHeight();
-        for(const char *heading:{"GPUS", "LOADED MODELS", "PARALLEL SLOTS", "CHECKPOINTS & CACHES", "LORA ADAPTERS", "ACTIVE REQUESTS"})
+        for(const char *heading:{"GPUS", "LOADED MODELS", "LORA ADAPTERS", "ACTIVE REQUESTS"})
         {
             SCOPED_TRACE(heading);
             gweni::controls::Base *card=cardWithHeading(m_headless->canvas(), heading);
             ASSERT_NE(card, nullptr);
+            if(std::string(heading)=="LORA ADAPTERS")
+            {
+                auto *row=overview().slotsTable()->getParent()->getParent();
+                EXPECT_EQ(row->getParent(), top->getParent());
+                EXPECT_EQ(row->getY(), bottom);
+                bottom=row->bottom()+row->getMargin().bottom;
+            }
             EXPECT_EQ(card->getParent(), top->getParent());
             EXPECT_EQ(card->getY(), bottom);
             bottom=card->getY()+card->getHeight()+card->getMargin().bottom;
@@ -111,13 +181,15 @@ protected:
         gweni::controls::Base *recent=overview().inferencesTable()->getParent()->getParent();
         EXPECT_EQ(recent->getY(), bottom);
         EXPECT_EQ(top->getParent()->getHeight(), bottom+recent->getHeight()+recent->getMargin().bottom);
+        expectDiagnosticsGeometry();
     }
 
     std::vector<int> layoutSnapshot()
     {
         std::vector<int> result={overview().scroll()->getViewport().w,
             overview().scroll()->getVerticalScrollOffset(), overview().scroll()->getMaxVerticalScrollOffset()};
-        for(const char *heading:{"PERFORMANCE", "SYSTEM MEMORY", "PROCESSING SPEED OVER TIME", "GPUS", "RECENT INFERENCES"})
+        for(const char *heading:{"PERFORMANCE", "SYSTEM MEMORY", "PROCESSING SPEED OVER TIME", "GPUS",
+            "PARALLEL SLOTS", "CHECKPOINTS & CACHES", "LORA ADAPTERS", "RECENT INFERENCES"})
         {
             gweni::controls::Base *card=cardWithHeading(m_headless->canvas(), heading);
             const gweni::Rect &bounds=card->getBounds();
@@ -331,6 +403,82 @@ TEST_P(OverviewBreakpointTest, InitialAndResizedEdgesHaveStableGeometry)
 
 INSTANTIATE_TEST_SUITE_P(Edges, OverviewBreakpointTest, ::testing::Values(817, 818, 819, 1189, 1190, 1191),
     ([](const ::testing::TestParamInfo<int> &info) { return "Width"+std::to_string(info.param); }));
+
+TEST_F(OverviewTest, MeasuredDiagnosticsBreakpointRetainsRowsAndOffsetsAcrossResizes)
+{
+    start();
+    nlohmann::json stats=loadFixture("stats.json");
+    nlohmann::json model=stats["models"][0];
+    const nlohmann::json slot=model["slots"][0];
+    model["slots"]=nlohmann::json::array();
+    for(int id=0; id<8; ++id)
+    {
+        model["slots"].push_back(slot);
+        model["slots"].back()["id"]=id;
+    }
+    stats["models"]=nlohmann::json::array({model});
+    m_data.setJson("/api/stats", stats);
+    overview().updateStats(stats);
+    frames(2);
+    auto *slots=overview().slotsTable();
+    auto *firstRow=slots->getRow(0);
+    firstRow->setName("preserved-across-layout");
+    const auto minimum=diagnosticsMinimumWidths();
+    auto *slotCard=slots->getParent();
+    auto *caches=cardWithHeading(m_headless->canvas(), "CHECKPOINTS & CACHES");
+    const int breakpoint=minimum.first+minimum.second+slotCard->getMargin().left+slotCard->getMargin().right
+        +caches->getMargin().left+caches->getMargin().right;
+    const int chrome=m_headless->canvas()->getWidth()-overview().scroll()->getViewport().w;
+    RecordProperty("slotsMinimumContentWidth", minimum.first);
+    RecordProperty("cachesMinimumContentWidth", minimum.second);
+    RecordProperty("diagnosticsViewportBreakpoint", breakpoint);
+    RecordProperty("diagnosticsWindowBreakpoint", breakpoint+chrome);
+    int offset=0;
+    for(const gweni::Point &size:{gweni::Point(1920, 800), gweni::Point(640, 600),
+        gweni::Point(breakpoint+chrome-1, 800), gweni::Point(breakpoint+chrome, 800),
+        gweni::Point(breakpoint+chrome+1, 800), gweni::Point(breakpoint+chrome, 5000),
+        gweni::Point(breakpoint+chrome-1, 5000), gweni::Point(breakpoint+chrome, 600),
+        gweni::Point(640, 800), gweni::Point(1920, 800)})
+    {
+        SCOPED_TRACE(std::to_string(size.x)+"x"+std::to_string(size.y));
+        resize(size);
+        EXPECT_EQ(overview().scroll()->getViewport().w, size.x-chrome);
+        EXPECT_EQ(caches->localPosToCanvas(gweni::Point()).y==slotCard->localPosToCanvas(gweni::Point()).y,
+            overview().scroll()->getViewport().w>=breakpoint);
+        offset=std::min(offset, overview().scroll()->getMaxVerticalScrollOffset());
+        EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), offset);
+        expectCardGeometry();
+        ASSERT_EQ(slots->getRow(0), firstRow);
+        EXPECT_EQ(firstRow->getName(), "preserved-across-layout");
+        ASSERT_NE(findNamed(caches, "cache-slot-7"), nullptr);
+        for(auto *line:caches->getChildren())
+        {
+            if(!line->hidden())
+            {
+                EXPECT_GE(line->getY(), 0);
+                EXPECT_LE(line->bottom(), caches->getHeight());
+                EXPECT_LE(line->right(), caches->getWidth());
+            }
+        }
+        const auto settled=layoutSnapshot();
+        frames(8);
+        EXPECT_EQ(layoutSnapshot(), settled);
+        expectBottomReachable();
+        offset=std::max(0, overview().scroll()->getMaxVerticalScrollOffset()-10);
+        overview().scroll()->setVerticalScrollOffset(offset);
+        frames(2);
+    }
+    stats["models"]=nlohmann::json::array();
+    m_data.setJson("/api/stats", stats);
+    const int previous=overview().scroll()->getVerticalScrollOffset();
+    overview().updateStats(stats);
+    frames(2);
+    EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(),
+        std::min(previous, overview().scroll()->getMaxVerticalScrollOffset()));
+    EXPECT_EQ(findNamed(caches, "cache-slot-0"), nullptr);
+    expectCardGeometry();
+    expectBottomReachable();
+}
 
 TEST_F(OverviewTest, ResizingPreservesValidOffsetsAndClampsOnlyToTheNewRange)
 {
