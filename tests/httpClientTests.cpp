@@ -107,5 +107,32 @@ TEST_F(HttpClientTest, OpenAIPromptCacheKeyUsesBodyInBothModesIncludingExplicitE
     }
 }
 
+TEST_F(HttpClientTest, OpenAIForwardsExplicitCheckpointHintsInBothModes)
+{
+    OpenAI provider;
+    provider.setApiUrl(m_server.url()+"/v1");
+    provider.initialize({});
+    CompletionRequest request;
+    request.model=tests::HttpTestServer::model;
+    request.api_key="owned-loopback";
+    request.messages={{"system", "instructions"}, {"user", "guidelines"}, {"user", "task"}};
+    request.messages[1].cacheCheckpoint=true;
+    ModelInfo model;
+    model.model=request.model;
+    model.provider="openai";
+    CompletionResponse response;
+    ASSERT_EQ(provider.completion(request, model, response), ErrorCode::Success);
+    ASSERT_EQ(provider.streamingCompletion(request, [](const std::string &) {}), ErrorCode::Success);
+    const std::vector<tests::HttpTestRequest> sent=m_server.requests();
+    ASSERT_EQ(sent.size(), 2u);
+    for(const tests::HttpTestRequest &wire:sent)
+    {
+        EXPECT_EQ(wire.body["messages"][1].value("cache_checkpoint", false), true);
+        EXPECT_FALSE(wire.body["messages"][0].contains("cache_checkpoint"));
+        EXPECT_FALSE(wire.body["messages"][2].contains("cache_checkpoint"));
+        EXPECT_EQ(wire.body["messages"][1]["content"], "guidelines");
+    }
+}
+
 } // namespace
 } // namespace arbiterAI

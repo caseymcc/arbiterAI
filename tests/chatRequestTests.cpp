@@ -237,6 +237,89 @@ TEST_F(ChatAffinityHttpTest, InvalidPromptCacheKeyRefusesBeforeVariantLoadQueueO
 }
 #endif
 
+TEST_F(ChatRequestTest, CheckpointHintsReachProviderInBothModes)
+{
+    ArbiterAI &ai=ArbiterAI::instance();
+    struct Restore {
+        ArbiterAI &ai;
+        bool initialized;
+        std::map<std::string, std::unique_ptr<BaseProvider>> providers;
+        ~Restore()
+        {
+            ai.providers=std::move(providers);
+            ai.initialized=initialized;
+        }
+    } restore{ai, ai.initialized, std::move(ai.providers)};
+    ai.providers.clear();
+    ai.initialized=true;
+    std::unique_ptr<test::CompletionTestProvider> owned=std::make_unique<test::CompletionTestProvider>();
+    test::CompletionTestProvider *provider=owned.get();
+    ai.providers["mock"]=std::move(owned);
+    for(bool streaming:{false, true})
+    {
+        httplib::Request http;
+        http.body=nlohmann::json{{"model", "text-model"}, {"stream", streaming}, {"messages", {
+            {{"role", "system"}, {"content", "instructions"}, {"cache_checkpoint", false}},
+            {{"role", "user"}, {"content", "guidelines"}, {"cache_checkpoint", true}},
+            {{"role", "user"}, {"content", "task"}, {"cache_checkpoint", true}}
+        }}}.dump();
+        httplib::Response response;
+        response.status=200;
+        handleChatCompletions(http, response);
+        ASSERT_EQ(response.status, 200)<<response.body;
+        if(streaming)
+        {
+            ASSERT_TRUE(response.content_provider_);
+            httplib::DataSink sink;
+            sink.write=[](const char *, size_t) { return true; };
+            sink.done=[]() {};
+            ASSERT_TRUE(response.content_provider_(0, 0, sink));
+        }
+        ASSERT_EQ(provider->lastRequest.messages.size(), 3u);
+        EXPECT_FALSE(provider->lastRequest.messages[0].cacheCheckpoint);
+        EXPECT_TRUE(provider->lastRequest.messages[1].cacheCheckpoint);
+        EXPECT_TRUE(provider->lastRequest.messages[2].cacheCheckpoint);
+        EXPECT_EQ(provider->lastRequest.messages[1].content, "guidelines");
+    }
+    EXPECT_EQ(provider->completionCalls, 1);
+    EXPECT_EQ(provider->streamCalls, 1);
+}
+
+TEST_F(ChatRequestTest, InvalidCheckpointMetadataRefusesBeforeVariantLoadingOrSse)
+{
+    std::vector<nlohmann::json> cases;
+    for(const nlohmann::json &invalid:{nlohmann::json(nullptr), nlohmann::json(1),
+        nlohmann::json("true"), nlohmann::json::array(), nlohmann::json::object()})
+    {
+        cases.push_back(nlohmann::json::array({
+            {{"role", "user"}, {"content", "task"}, {"cache_checkpoint", invalid}}}));
+    }
+    nlohmann::json excess=nlohmann::json::array();
+    for(size_t i=0; i<kMaxMessageCheckpoints+1; ++i)
+        excess.push_back({{"role", "user"}, {"content", "guidelines"}, {"cache_checkpoint", true}});
+    cases.push_back(excess);
+    for(bool streaming:{false, true})
+    {
+        for(const nlohmann::json &messages:cases)
+        {
+            SCOPED_TRACE(messages.dump());
+            httplib::Request http;
+            http.body=nlohmann::json{{"model", "text-model:unavailable"},
+                {"stream", streaming}, {"messages", messages}}.dump();
+            httplib::Response response;
+            response.status=200;
+            handleChatCompletions(http, response);
+            ASSERT_EQ(response.status, 400)<<response.body;
+            ASSERT_FALSE(response.content_provider_);
+            const nlohmann::json error=nlohmann::json::parse(response.body)["error"];
+            const std::string field=messages.size()>1?"messages[16].cache_checkpoint":"messages[0].cache_checkpoint";
+            EXPECT_EQ(error["param"], field);
+            EXPECT_EQ(error["code"], "invalid_cache_checkpoint");
+            EXPECT_NE(error["message"].get<std::string>().find(field), std::string::npos);
+        }
+    }
+}
+
 TEST_F(ChatRequestTest, ValidPriorityReachesProviderInBothModes)
 {
     ArbiterAI &ai=ArbiterAI::instance();

@@ -6,23 +6,18 @@ it does not implement token-boundary mapping or portable capture/reuse.
 See [the boundary audit](portable-prefix-boundary-contract.md) for step 1,
 [the C++ contract](developer.md#message) and [the HTTP contract](server.md).
 
-This run made partial progress on step 2. The implementation was built with
-`mm run --lock gpu -- ./build.sh` inside the project container. Initial focused
-coverage passed ten tests; the affected metadata suites passed all 57 tests,
-without skips. Those counts include three drafts preserved only in the task
-evidence archive. The seven tests with completed falsification records below
-are kept in the repository. No real-model or timing result is claimed for this
-API-only step.
+The step 2 implementation and all ten new metadata tests have completed
+validation. Each new test has an observed assertion-level failure under a narrow
+mutation, run alone and with its owning suite, followed by exact source
+restoration. The initial focused coverage passed ten tests; the affected
+metadata suites passed all 57 tests without skips.
 
-Every new test below has an assertion-level failure under a narrow mutation.
-Each mutation is applied to the completed implementation, built successfully,
-run in isolation and in the owning suite, and restored from an exact saved
-copy. These CPU metadata tests use owned providers, loopback HTTP or requests
-refused before model loading; they require no model fixtures or GPU inference.
-All build jobs hold the required GPU lease. Raw commands, logs, XML, patches,
-the three pending test drafts and restoration checks are retained in the step 2
-task evidence archive. Step 2 remains open: finish those three falsifications,
-rebuild the restored source and run the ordinary gate before marking it done.
+These CPU metadata tests use owned providers, loopback HTTP or requests refused
+before model loading; they require no model fixtures or GPU inference. Build jobs
+hold the required GPU lease and run `./build.sh` inside the project container.
+Raw commands, logs, XML, patches and SHA-256 restoration checks are retained in
+the step 2 task evidence archive. No real-model or timing result is claimed for
+this API-only step.
 
 ## Falsification records
 
@@ -147,32 +142,74 @@ suite result: 18 tests, 2 failed, 0 skipped
 also failed: ChatClientCheckpointTest.RejectsExcessHintsIncludingHistoryBeforeDispatch
 ```
 
-## Restored source and pending checks
+```text
+test: ChatRequestTest.CheckpointHintsReachProviderInBothModes
+break: src/server/chatRequest.cpp:29 `m.cacheCheckpoint=msg.at("cache_checkpoint").get<bool>();` -> `m.cacheCheckpoint=false;`
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ChatRequestTest.CheckpointHintsReachProviderInBothModes --gtest_output=xml:/mm/task/step2/server-forwarding-isolated.xml
+failed with (expected/actual, observed assertion):
+/app/tests/chatRequestTests.cpp:109
+Value of: provider->lastRequest.messages[1].cacheCheckpoint
+  Actual: false
+Expected: true
+suite command: ./build/linux_x64_debug/arbiterai_tests '--gtest_filter=ChatRequestTest.*' --gtest_output=xml:/mm/task/step2/server-forwarding-suite.xml
+suite result: 14 tests, 2 failed, 0 skipped
+also failed: ChatRequestTest.InvalidCheckpointMetadataRefusesBeforeVariantLoadingOrSse
+```
 
-All four potentially mutated production files match their exact pre-mutation
-backups; the archive contains final SHA-256 restoration records. The last
-server-forwarding mutation never built or ran: its GPU-locked build remained
-queued for ten minutes behind task #1108. This run intentionally cancelled
-its own waiting `mm run` with SIGTERM and restored the source. The worker
-version/release was unavailable (`worker: {}` in lock status). No mutation is
-committed. Staged and unstaged diffs were inspected after exact restoration.
+```text
+test: ChatRequestTest.InvalidCheckpointMetadataRefusesBeforeVariantLoadingOrSse
+break: src/server/chatRequest.cpp:30 `++checkpointCount>kMaxMessageCheckpoints` -> `++checkpointCount>kMaxMessageCheckpoints+1`
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ChatRequestTest.InvalidCheckpointMetadataRefusesBeforeVariantLoadingOrSse --gtest_output=xml:/mm/task/step2/server-limit-isolated.xml
+failed with (expected/actual, observed assertion):
+/app/tests/chatRequestTests.cpp:141
+Expected equality of these values:
+  response.status
+    Which is: 404
+  400
+{"error":{"code":"model_not_found","message":"Model 'text-model:unavailable' not found","param":"model","type":"invalid_request_error"}}
+Google Test trace:
+/app/tests/chatRequestTests.cpp:134: [{"cache_checkpoint":true,"content":"guidelines","role":"user"},{"cache_checkpoint":true,"content":"guidelines","role":"user"},{"cache_checkpoint":true,"content":"guidelines","role":"user"},{"cache_checkpoint":true,"content":"guidelines","role":"user"},{"cache_checkpoint":true,"content":"guidelines","role":"user"},{"cache_checkpoint":true,"content":"guidelines","role":"user"},{"cache_checkpoint":true,"content":"guidelines","role":"user"},{"cache_checkpoint":true,"content":"guidelines","role":"user"},{"cache_checkpoint":true,"content":"guidelines","role":"user"},{"cache_checkpoint":true,"content":"guidelines","role":"user"},{"cache_checkpoint":true,"content":"guidelines","role":"user"},{"cache_checkpoint":true,"content":"guidelines","role":"user"},{"cache_checkpoint":true,"content":"guidelines","role":"user"},{"cache_checkpoint":true,"content":"guidelines","role":"user"},{"cache_checkpoint":true,"content":"guidelines","role":"user"},{"cache_checkpoint":true,"content":"guidelines","role":"user"},{"cache_checkpoint":true,"content":"guidelines","role":"user"}]
+suite command: ./build/linux_x64_debug/arbiterai_tests '--gtest_filter=ChatRequestTest.*' --gtest_output=xml:/mm/task/step2/server-limit-suite.xml
+suite result: 14 tests, 1 failed, 0 skipped
+also failed: none
+```
 
-The three pending drafts passed in the initial focused/owning runs but have
-no assertion-level falsification yet, so they are **not kept** in the repository:
+```text
+test: HttpClientTest.OpenAIForwardsExplicitCheckpointHintsInBothModes
+break: src/arbiterAI/providers/openai.cpp:250 `msgJson["cache_checkpoint"]=true;` -> `msgJson["cache_checkpoint"]=false;`
+command: ./build/linux_x64_debug/arbiterai_tests --gtest_filter=HttpClientTest.OpenAIForwardsExplicitCheckpointHintsInBothModes --gtest_output=xml:/mm/task/step2/openai-forwarding-isolated.xml
+failed with (expected/actual, observed assertion):
+/app/tests/httpClientTests.cpp:87
+Expected equality of these values:
+  wire.body["messages"][1].value("cache_checkpoint", false)
+    Which is: false
+  true
+suite command: ./build/linux_x64_debug/arbiterai_tests '--gtest_filter=HttpClientTest.*' --gtest_output=xml:/mm/task/step2/openai-forwarding-suite.xml
+suite result: 3 tests, 1 failed, 0 skipped
+also failed: none
+```
 
-- `ChatRequestTest.CheckpointHintsReachProviderInBothModes`
-- `ChatRequestTest.InvalidCheckpointMetadataRefusesBeforeVariantLoadingOrSse`
-- `HttpClientTest.OpenAIForwardsExplicitCheckpointHintsInBothModes`
+## Restoration and final gate
 
-Resume by applying `pending-three-tests.patch` from the archive, rebuilding
-with the GPU lock, and running the remaining server-forwarding, server-limit
-and OpenAI-forwarding mutations in `remaining-mutations.py` (skip the first
-JSON/history phases, whose evidence is already complete). Restore exactly,
-rebuild, rerun the affected suites and run the ordinary test binary. The
-current build tree still contains the last successfully built history mutant;
-it must be rebuilt before any restored-run result is claimed. No final
-ordinary-gate result is claimed for this run, and step 2 is not ticked done.
+Each mutated source was restored byte-for-byte from its pre-mutation copy;
+the archive contains SHA-256 restoration records and the exact mutation
+patches. No mutation is part of the committed source. The final restored
+`mm run --lock gpu -- ./build.sh` passed. Staged and unstaged diffs were
+inspected after restoration.
+
+The affected metadata suites passed 57 tests, with zero failures/skips:
+
+```sh
+./build/linux_x64_debug/arbiterai_tests '--gtest_filter=MessageCheckpointTest.*:ArbiterAITest.*:ChatClient*:InferenceSchedulerTest.*:LlamaCheckpointMetadataTest.*:ChatRequestTest.*:HttpClientTest.*' --gtest_output=xml:/mm/task/step2/restored-owners.xml
+```
+
+The ordinary gate passed 946 tests with 242 model/optional-fixture skips and zero failures:
+
+```sh
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests '--gtest_filter=*' --gtest_output=xml:/mm/task/step2/restored-full.xml
+```
 
 The pre-existing disabled step 1 provider acceptance test remains disabled
 until the subsequent mapping/capture/restore steps implement its behavior.
-Step 1 retains its separate real-model evidence.
+Skipped model tests do not count as integration evidence. This step claims
+metadata correctness only; step 1 retains its separate real-model evidence.
