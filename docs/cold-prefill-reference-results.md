@@ -15,6 +15,14 @@ results establish no need for that additional policy. Conditional engine-policy
 and new-option implementation steps are therefore unnecessary and should be
 recorded with explicit skip notes when those steps are reached.
 
+Step 2 disposition: **unnecessary; no adaptive engine policy implemented**.
+The existing fixed setting satisfies all nine declared per-generator comparisons,
+so the conditional implementation gate is not met. No scheduling seam, adaptive
+eligibility/debt logic or tests for an unimplemented policy are added. Existing
+fixed scheduling remains unchanged. Step 3's conditional option wiring is left
+for its own step disposition; lifecycle coverage and transition/returning-turn
+diagnostics remain required in later steps.
+
 Protection costs a longer cold start. Across all three trials, mean cold TTFT
 increased from 84.09 s at fixed 25 to 129.01 s at fixed 50 (+53.4%). Mean total
 completion increased from 84.74 s to 129.67 s (+53.0%). Mean uncached wall-prefill
@@ -157,7 +165,7 @@ The full Debug binary passed 936 tests with
 round-trip, load-time separation, catalog, dashboard fixture and schema checks
 passed. Fixture-dependent skips are not model-backed performance evidence.
 
-Remaining task work includes the conditional-step skip records, multi-generator
+Remaining task work includes the step 3 conditional-option disposition, multi-generator
 speculation OFF/ON lifecycle coverage on embedded and scheduler/HTTP paths,
 returning short-turn and lone-prefill diagnostics, further entry/exit/tail
 analysis, final server guidance and final verification. No adaptive-policy result,
