@@ -9349,4 +9349,372 @@ TEST_F(LlamaPriorityOccupiedSlotTest, PriorityWaitsForAnOccupiedSlotAndCancellat
     EXPECT_TRUE(served);
 }
 
+class LlamaCacheLookupConcurrencyTest : public LlamaParallelSlotsTest {
+protected:
+    CacheLookupResult lookup(const CompletionRequest &request, StepGate *first=nullptr, StepGate *second=nullptr)
+    {
+        std::future<CacheLookupResult> probe=std::async(std::launch::async, [request]()
+        {
+            CacheLookupResult result;
+            EXPECT_EQ(ArbiterAI::instance().lookupCache(request, result, "test"), ErrorCode::Success);
+            return result;
+        });
+        const std::future_status status=probe.wait_for(std::chrono::seconds(2));
+        EXPECT_EQ(status, std::future_status::ready)<<"lookup waited for engine work";
+        if(status!=std::future_status::ready)
+        {
+            if(first) first->release();
+            if(second) second->release();
+        }
+        return probe.get();
+    }
+
+    CompletionRequest cachedRequest(const std::string &text) const
+    {
+        CompletionRequest result=repeatRequest(text);
+        result.cache_prompt=true;
+        result.max_tokens=8;
+        return result;
+    }
+};
+
+TEST_F(LlamaCacheLookupConcurrencyTest, BusyAndQueuedWorkRemainObservableWithoutWaitingOrReservation)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(loadParallel(2), ErrorCode::Success);
+    const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(NOTHINK_MODEL_NAME);
+    const CompletionRequest request=cachedRequest("4817");
+    const std::vector<int32_t> prompt(16, 100);
+    CompletionRequest sampling=request;
+    sampling.ignore_eos=true;
+    LlamaSampler sampler(engine->model(), sampling, RuntimeOptions(), nullptr, std::nullopt);
+    ASSERT_TRUE(sampler.valid());
+    StepGate decoding, assigned;
+    std::promise<ErrorCode> finishedA, finishedB, finishedC;
+    std::future<ErrorCode> a=finishedA.get_future(), b=finishedB.get_future(), c=finishedC.get_future();
+    struct Join {
+        SlotEngine &engine;
+        StepGate &decoding;
+        StepGate &assigned;
+        ~Join() { decoding.release(); assigned.release(); engine.stop(); }
+    } join{*engine, decoding, assigned};
+    std::shared_ptr<SlotJob> first=std::make_shared<SlotJob>();
+    first->promptTokens=&prompt;
+    first->sampler=&sampler;
+    first->maxTokens=2;
+    first->onToken=[&](int32_t) { decoding.pause(); return false; };
+    first->onFinish=[&](ErrorCode code) { finishedA.set_value(code); };
+    ASSERT_EQ(engine->submit(first), ErrorCode::Success);
+    ASSERT_TRUE(decoding.wait());
+    CacheLookupResult oneBusy=lookup(request, &decoding, &assigned);
+    EXPECT_EQ(oneBusy.status, CacheLookupResult::Status::Estimated)<<oneBusy.reason;
+    EXPECT_EQ(oneBusy.slotId, 1);
+    EXPECT_EQ(oneBusy.estimatedReusableTokens, 0u);
+    std::shared_ptr<SlotJob> second=std::make_shared<SlotJob>();
+    second->promptTokens=&prompt;
+    second->onStart=[&]() { assigned.pause(); };
+    second->onFinish=[&](ErrorCode code) { finishedB.set_value(code); };
+    ASSERT_EQ(engine->submit(second), ErrorCode::Success);
+    decoding.release();
+    ASSERT_TRUE(assigned.wait());
+    const std::shared_ptr<const detail::CacheObservation> busy=engine->cacheObservation();
+    ASSERT_EQ(busy->slots.size(), 2u);
+    for(const detail::CacheSlotObservation &slot:busy->slots)
+    {
+        EXPECT_NE(slot.state, detail::CacheSlotObservation::State::Idle);
+        EXPECT_FALSE(slot.record);
+        EXPECT_TRUE(slot.checkpoints.empty());
+    }
+    std::shared_ptr<SlotJob> third=std::make_shared<SlotJob>();
+    third->jobId=876543;
+    third->promptTokens=&prompt;
+    third->onFinish=[&](ErrorCode code) { finishedC.set_value(code); };
+    ASSERT_EQ(engine->submit(third), ErrorCode::Success);
+    ASSERT_TRUE(SlotEngineTestAccess::queued(*engine, third->jobId));
+    for(int poll=0; poll<8; ++poll)
+    {
+        CacheLookupResult result=lookup(request, &decoding, &assigned);
+        EXPECT_EQ(result.status, CacheLookupResult::Status::Indeterminate);
+        EXPECT_EQ(result.reason, "all_slots_busy");
+        EXPECT_FALSE(result.estimatedReusableTokens);
+        EXPECT_FALSE(result.remainingPromptTokens);
+        EXPECT_FALSE(result.slotId);
+        EXPECT_EQ(engine->cacheObservation(), busy);
+        EXPECT_TRUE(SlotEngineTestAccess::queued(*engine, third->jobId));
+    }
+    CompletionRequest disabled=request;
+    disabled.cache_prompt=false;
+    CacheLookupResult zero=lookup(disabled, &decoding, &assigned);
+    EXPECT_EQ(zero.status, CacheLookupResult::Status::Estimated);
+    EXPECT_EQ(zero.estimatedReusableTokens, 0u);
+    EXPECT_EQ(zero.remainingPromptTokens, zero.promptTokens);
+    EXPECT_FALSE(zero.slotId);
+    assigned.release();
+    for(std::future<ErrorCode> *done:{&a, &b, &c})
+    {
+        ASSERT_EQ(done->wait_for(std::chrono::seconds(30)), std::future_status::ready);
+        EXPECT_EQ(done->get(), ErrorCode::Success);
+    }
+}
+
+TEST_F(LlamaCacheLookupConcurrencyTest, PollingPreservesRecordsRecencyAccountingAndNextLruSelection)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ModelRuntime &runtime=ModelRuntime::instance();
+    ASSERT_EQ(loadParallel(2), ErrorCode::Success);
+    CompletionRequest a=cachedRequest("4817"), b=cachedRequest("9206"), miss=cachedRequest("7315");
+    CompletionResponse response;
+    ASSERT_EQ(ArbiterAI::instance().completion(a, response), ErrorCode::Success);
+    ASSERT_EQ(ArbiterAI::instance().completion(b, response), ErrorCode::Success);
+    const std::shared_ptr<SlotEngine> engine=runtime.getSlotEngine(NOTHINK_MODEL_NAME);
+    ASSERT_TRUE(SlotEngineTestAccess::settle(*engine));
+    const std::shared_ptr<const detail::CacheObservation> before=engine->cacheObservation();
+    ASSERT_FALSE(before->transitioning);
+    ASSERT_EQ(before->slots.size(), 2u);
+    ASSERT_LT(before->slots[0].lastUsed, before->slots[1].lastUsed);
+    const auto lastUsed=runtime.getModelState(NOTHINK_MODEL_NAME)->lastUsed;
+    const SessionCache::Snapshot accounting=runtime.getSessionCacheSnapshot();
+    CacheLookupResult expected=lookup(miss);
+    ASSERT_EQ(expected.slotId, 0);
+    for(int poll=0; poll<32; ++poll)
+    {
+        CacheLookupResult hit=lookup(a);
+        EXPECT_GT(hit.estimatedReusableTokens.value_or(0), 0u);
+        EXPECT_EQ(hit.slotId, 0);
+        CacheLookupResult result=lookup(miss);
+        EXPECT_EQ(result.slotId, expected.slotId);
+        EXPECT_EQ(result.estimatedReusableTokens, expected.estimatedReusableTokens);
+        EXPECT_EQ(result.incarnation, expected.incarnation);
+        EXPECT_EQ(result.snapshotVersion, expected.snapshotVersion);
+        EXPECT_EQ(result.capturedAtMs, expected.capturedAtMs);
+        EXPECT_EQ(engine->cacheObservation(), before);
+        EXPECT_EQ(runtime.getModelState(NOTHINK_MODEL_NAME)->lastUsed, lastUsed);
+        EXPECT_FALSE(runtime.isInferenceActive(NOTHINK_MODEL_NAME));
+    }
+    const SessionCache::Snapshot after=runtime.getSessionCacheSnapshot();
+    EXPECT_EQ(after.entries, accounting.entries);
+    EXPECT_EQ(after.hits, accounting.hits);
+    EXPECT_EQ(after.misses, accounting.misses);
+    EXPECT_EQ(after.evictions, accounting.evictions);
+    EXPECT_EQ(after.saveFailures, accounting.saveFailures);
+    EXPECT_EQ(after.restoreFailures, accounting.restoreFailures);
+    EXPECT_EQ(after.retainedBytes, accounting.retainedBytes);
+    EXPECT_EQ(after.reservedBytes, accounting.reservedBytes);
+    EXPECT_EQ(after.peakOwnedBytes, accounting.peakOwnedBytes);
+    EXPECT_EQ(after.revision, accounting.revision);
+    ASSERT_EQ(ArbiterAI::instance().completion(miss, response), ErrorCode::Success);
+    ASSERT_TRUE(SlotEngineTestAccess::settle(*engine));
+    const std::shared_ptr<const detail::CacheObservation> completed=engine->cacheObservation();
+    EXPECT_NE(completed->slots[0].record, before->slots[0].record);
+    EXPECT_EQ(completed->slots[1].record, before->slots[1].record);
+    EXPECT_EQ(completed->slots[1].lastUsed, before->slots[1].lastUsed);
+    EXPECT_EQ(TelemetryCollector::instance().getHistory(std::chrono::minutes(5)).back().cachedPromptTokens,
+        expected.estimatedReusableTokens);
+}
+
+TEST_F(LlamaCacheLookupConcurrencyTest, HybridExclusiveAndEmbeddingPublishWholeInvalidatedObservations)
+{
+    if(!useModel("MTP_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing";
+    RuntimeOptions options;
+    options.ctxCheckpoints=8;
+    options.specTypes=std::vector<std::string>{"mtp"};
+    ASSERT_EQ(ArbiterAI::instance().loadModel(NOTHINK_MODEL_NAME, "test", 512, &options), ErrorCode::Success);
+    const CompletionRequest request=cachedRequest("4817");
+    CompletionResponse response;
+    ASSERT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+    const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(NOTHINK_MODEL_NAME);
+    ASSERT_TRUE(SlotEngineTestAccess::settle(*engine));
+    const std::shared_ptr<const detail::CacheObservation> warm=engine->cacheObservation();
+    ASSERT_FALSE(warm->slots[0].checkpoints.empty());
+    ASSERT_GT(lookup(request).estimatedReusableTokens.value_or(0), 0u);
+    StepGate exclusive;
+    std::future<bool> task=std::async(std::launch::async, [&]()
+    {
+        return SlotEngineTestAccess::exclusive(*engine, [&]() { exclusive.pause(); });
+    });
+    struct Join {
+        StepGate &gate;
+        std::future<bool> &task;
+        ~Join() { gate.release(); if(task.valid()) task.wait(); }
+    } join{exclusive, task};
+    ASSERT_TRUE(exclusive.wait());
+    const std::shared_ptr<const detail::CacheObservation> transition=engine->cacheObservation();
+    EXPECT_TRUE(transition->transitioning);
+    EXPECT_EQ(transition->incarnation, warm->incarnation);
+    EXPECT_GT(transition->version, warm->version);
+    CacheLookupResult unknown=lookup(request, &exclusive);
+    EXPECT_EQ(unknown.status, CacheLookupResult::Status::Indeterminate);
+    EXPECT_EQ(unknown.reason, "engine_transition");
+    EXPECT_FALSE(unknown.estimatedReusableTokens);
+    EXPECT_FALSE(unknown.remainingPromptTokens);
+    exclusive.release();
+    ASSERT_EQ(task.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    EXPECT_TRUE(task.get());
+    std::vector<float> embedding;
+    std::string error;
+    // Generation contexts may not emit embeddings; invalidation also applies on failure.
+    const ErrorCode embedded=engine->embed({100, 101}, embedding, error);
+    EXPECT_TRUE(embedded==ErrorCode::Success||embedded==ErrorCode::GenerationError)<<error;
+    ASSERT_TRUE(SlotEngineTestAccess::settle(*engine));
+    const std::shared_ptr<const detail::CacheObservation> invalidated=engine->cacheObservation();
+    EXPECT_EQ(invalidated->incarnation, warm->incarnation);
+    EXPECT_GT(invalidated->version, transition->version);
+    ASSERT_EQ(invalidated->slots.size(), 1u);
+    EXPECT_TRUE(invalidated->slots[0].record->empty());
+    EXPECT_EQ(invalidated->slots[0].promptCells, 0);
+    EXPECT_TRUE(invalidated->slots[0].checkpoints.empty());
+    EXPECT_FALSE(invalidated->slots[0].draftInSync);
+    EXPECT_FALSE(warm->slots[0].record->empty());
+    EXPECT_FALSE(warm->slots[0].checkpoints.empty());
+    CacheLookupResult cold=lookup(request);
+    EXPECT_EQ(cold.status, CacheLookupResult::Status::Estimated)<<cold.reason;
+    EXPECT_EQ(cold.estimatedReusableTokens, 0u);
+    EXPECT_EQ(cold.remainingPromptTokens, cold.promptTokens);
+}
+
+TEST_F(LlamaCacheLookupConcurrencyTest, ResidentGuardSerializesUpdatesReadyEvictionUnloadAndVariantReload)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ModelRuntime &runtime=ModelRuntime::instance();
+    ASSERT_EQ(loadParallel(1), ErrorCode::Success);
+    const CompletionRequest request=cachedRequest("4817");
+    ModelInfo info=*ModelManager::instance().getModelInfo(NOTHINK_MODEL_NAME);
+    ModelVariant alternate=info.variants[0];
+    alternate.quantization="alternate";
+    info.variants.push_back(alternate);
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson(ModelManager::modelInfoToJson(info), error))<<error;
+    std::string previous;
+    for(const std::string phase:{"options", "adapters", "ready", "eviction", "unload", "variant"})
+    {
+        SCOPED_TRACE(phase);
+        CompletionResponse response;
+        ASSERT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+        const std::shared_ptr<SlotEngine> engine=runtime.getSlotEngine(NOTHINK_MODEL_NAME);
+        ASSERT_TRUE(SlotEngineTestAccess::settle(*engine));
+        CacheLookupResult warm=lookup(request);
+        ASSERT_EQ(warm.status, CacheLookupResult::Status::Estimated);
+        ASSERT_TRUE(warm.incarnation);
+        if(!previous.empty()) EXPECT_NE(*warm.incarnation, previous);
+        const auto before=engine->cacheObservation();
+        if(phase=="ready") ASSERT_EQ(runtime.pinModel(NOTHINK_MODEL_NAME), ErrorCode::Success);
+        std::promise<void> started;
+        std::future<ErrorCode> writer;
+        {
+            ModelRuntime::ResidentRead read=runtime.readResident(NOTHINK_MODEL_NAME);
+            ASSERT_TRUE(read.acquired());
+            ASSERT_NE(read.get(), nullptr);
+            EXPECT_EQ(read.get()->engine, engine);
+            writer=std::async(std::launch::async, [&]()
+            {
+                started.set_value();
+                if(phase=="options")
+                {
+                    RuntimeOptions options;
+                    options.nParallel=1;
+                    options.reasoningBudget=0;
+                    return runtime.loadModel(NOTHINK_MODEL_NAME, "test", 4096, options, {}, true);
+                }
+                if(phase=="adapters")
+                {
+                    std::string error;
+                    return runtime.setLoraScales(NOTHINK_MODEL_NAME, {}, error);
+                }
+                if(phase=="eviction")
+                {
+                    runtime.evictIfNeeded(std::numeric_limits<int>::max()/2);
+                    return ErrorCode::Success;
+                }
+                if(phase=="variant")
+                    return runtime.loadModel(NOTHINK_MODEL_NAME, "alternate");
+                return runtime.unloadModel(NOTHINK_MODEL_NAME);
+            });
+            ASSERT_EQ(started.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+            EXPECT_EQ(writer.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout)
+                <<"writer bypassed resident lifetime mutex";
+            EXPECT_EQ(engine->cacheObservation(), before);
+            EXPECT_FALSE(before->stopped);
+        }
+        ASSERT_EQ(writer.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+        ASSERT_EQ(writer.get(), ErrorCode::Success);
+        CacheLookupResult observed=lookup(request);
+        if(phase=="options"||phase=="adapters")
+        {
+            EXPECT_EQ(observed.status, CacheLookupResult::Status::Estimated);
+            EXPECT_EQ(observed.incarnation, warm.incarnation);
+            EXPECT_FALSE(engine->cacheObservation()->stopped);
+            if(phase=="options")
+                EXPECT_EQ(runtime.getModelState(NOTHINK_MODEL_NAME)->activeOptions.reasoningBudget, 0);
+            previous.clear();
+        }
+        else
+        {
+            EXPECT_EQ(observed.status, CacheLookupResult::Status::NotLoaded);
+            EXPECT_EQ(observed.estimatedReusableTokens, 0u);
+            EXPECT_FALSE(observed.promptTokens);
+            EXPECT_TRUE(engine->cacheObservation()->stopped);
+            EXPECT_FALSE(before->stopped);
+            if(phase=="ready")
+            {
+                EXPECT_EQ(runtime.getModelState(NOTHINK_MODEL_NAME)->state, ModelState::Ready);
+                ASSERT_EQ(runtime.unpinModel(NOTHINK_MODEL_NAME), ErrorCode::Success);
+            }
+            if(phase=="variant")
+            {
+                EXPECT_EQ(observed.reason, "variant_not_loaded");
+                EXPECT_EQ(observed.residentVariant, "alternate");
+                CacheLookupResult alternateResult;
+                ASSERT_EQ(ArbiterAI::instance().lookupCache(request, alternateResult, "alternate"), ErrorCode::Success);
+                EXPECT_EQ(alternateResult.status, CacheLookupResult::Status::Estimated);
+                EXPECT_EQ(alternateResult.estimatedReusableTokens, 0u);
+                EXPECT_NE(alternateResult.incarnation, warm.incarnation);
+            }
+            previous=*warm.incarnation;
+            ASSERT_EQ(loadParallel(1), ErrorCode::Success);
+            CacheLookupResult reloaded=lookup(request);
+            EXPECT_EQ(reloaded.status, CacheLookupResult::Status::Estimated);
+            EXPECT_NE(reloaded.incarnation, warm.incarnation);
+            EXPECT_EQ(reloaded.estimatedReusableTokens, 0u);
+        }
+    }
+    const std::shared_ptr<SlotEngine> engine=runtime.getSlotEngine(NOTHINK_MODEL_NAME);
+    const auto live=engine->cacheObservation();
+    StepGate teardown;
+    std::future<bool> task=std::async(std::launch::async, [&]()
+    {
+        return SlotEngineTestAccess::exclusive(*engine, [&]() { teardown.pause(); });
+    });
+    std::future<ErrorCode> unloading;
+    struct Join {
+        StepGate &gate;
+        std::future<bool> &task;
+        std::future<ErrorCode> &unloading;
+        ~Join()
+        {
+            gate.release();
+            if(task.valid()) task.wait();
+            if(unloading.valid()) unloading.wait();
+        }
+    } join{teardown, task, unloading};
+    ASSERT_TRUE(teardown.wait());
+    unloading=std::async(std::launch::async, [&]() { return runtime.unloadModel(NOTHINK_MODEL_NAME); });
+    // stop publishes while unload holds the runtime mutex, before joining this gate.
+    ASSERT_TRUE(eventually([&]() { return engine->cacheObservation()->stopped; }));
+    CacheLookupResult stopping=lookup(request, &teardown);
+    EXPECT_EQ(stopping.status, CacheLookupResult::Status::Indeterminate);
+    EXPECT_EQ(stopping.reason, "runtime_transition");
+    EXPECT_FALSE(stopping.estimatedReusableTokens);
+    EXPECT_FALSE(live->stopped);
+    teardown.release();
+    ASSERT_EQ(unloading.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    EXPECT_EQ(unloading.get(), ErrorCode::Success);
+    ASSERT_EQ(task.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    EXPECT_TRUE(task.get());
+    EXPECT_EQ(lookup(request).status, CacheLookupResult::Status::NotLoaded);
+}
+
 } // namespace arbiterAI

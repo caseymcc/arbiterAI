@@ -189,6 +189,14 @@ struct SlotEngineTestAccess {
         });
     }
 
+    // A completion/exclusive callback precedes the final publication in its
+    // engine turn. With no queued work, joining that turn makes polling stable.
+    static bool settle(SlotEngine &engine)
+    {
+        std::unique_lock<std::timed_mutex> lock(engine.m_gpuLock, std::defer_lock);
+        return lock.try_lock_for(std::chrono::seconds(30));
+    }
+
     static bool queued(SlotEngine &engine, uint64_t jobId)
     {
         std::lock_guard<std::mutex> lock(engine.m_mutex);
