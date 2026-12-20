@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -38,6 +39,18 @@ namespace detail
 class ReuseSelection;
 }
 
+/// Serialized resident rollback payloads, excluding live KV and host snapshots.
+struct SlotCheckpointStatus {
+    /// Applicable to memory with limited rollback, independently of the count limit.
+    bool applicable=false;
+    bool enabled=false;
+    /// Configured count limit for this slot, not a shared byte capacity.
+    int maxPerSlot=0;
+    size_t count=0;
+    /// Target + draft context + drafter vector sizes; not allocator usage.
+    size_t payloadBytes=0;
+};
+
 /// One slot of a loaded model, as GET /api/models/loaded shows it.
 struct SlotStatus {
     int id=0;
@@ -47,6 +60,8 @@ struct SlotStatus {
     uint64_t jobId=0;
     /// The KV cells the slot holds; an idle slot keeps its last request's for cache_prompt.
     int tokens=0;
+    /// Absent when telemetry was not published; present even if disabled or empty.
+    std::optional<SlotCheckpointStatus> checkpoints;
 };
 
 /// The LoRA adapters a decode applies, at their scales; empty: none.

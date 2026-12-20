@@ -26,7 +26,7 @@ protected:
     SessionCache::Scope m_scope=SessionCache::newGeneration();
 
     void load(const char *variable, const std::string &speculation="none", int slots=4, bool automatic=false,
-        bool requireSpeculation=true, int contextCells=2048)
+        bool requireSpeculation=true, int contextCells=2048, int checkpointLimit=32)
     {
         const char *path=std::getenv(variable);
         if(!path||!std::filesystem::is_regular_file(path))
@@ -73,6 +73,7 @@ protected:
             ASSERT_EQ(speculative, nullptr);
         CheckpointConfig checkpoints;
         checkpoints.minStep=16;
+        checkpoints.maxPerSlot=checkpointLimit;
         m_engine=std::make_unique<SlotEngine>(m_model.get(), context, m_inference,
             std::move(speculative), checkpoints, 0,
             automatic?std::shared_ptr<SessionCache>(&m_cache, [](SessionCache *) {}):nullptr);
@@ -113,6 +114,177 @@ protected:
     void exclusive(const std::function<void()> &action)
     {
         ASSERT_TRUE(m_engine->runExclusive(action));
+    }
+
+    std::vector<SlotStatus> publishedSlots()
+    {
+        std::vector<SlotStatus> result;
+        // A following task reads after the previous task's worker publication.
+        exclusive([&]() { result=m_engine->slotStatus(); });
+        return result;
+    }
+
+    void checkpointAvailability()
+    {
+        EXPECT_FALSE(SlotStatus().checkpoints.has_value());
+        load("NOTHINK_MODEL_PATH");
+        if(!m_engine)
+            return;
+        const auto attention=publishedSlots();
+        ASSERT_EQ(attention.size(), 4u);
+        for(const SlotStatus &slot:attention)
+        {
+            ASSERT_TRUE(slot.checkpoints.has_value());
+            EXPECT_FALSE(slot.checkpoints->applicable);
+            EXPECT_FALSE(slot.checkpoints->enabled);
+            EXPECT_EQ(slot.checkpoints->maxPerSlot, 32);
+            EXPECT_EQ(slot.checkpoints->count, 0u);
+            EXPECT_EQ(slot.checkpoints->payloadBytes, 0u);
+        }
+        m_engine.reset();
+        load("MTP_MODEL_PATH", "none", 4, false, true, 2048, 0);
+        if(!m_engine)
+            return;
+        const auto disabled=publishedSlots();
+        ASSERT_EQ(disabled.size(), 4u);
+        for(const SlotStatus &slot:disabled)
+        {
+            ASSERT_TRUE(slot.checkpoints.has_value());
+            EXPECT_TRUE(slot.checkpoints->applicable);
+            EXPECT_FALSE(slot.checkpoints->enabled);
+            EXPECT_EQ(slot.checkpoints->maxPerSlot, 0);
+            EXPECT_EQ(slot.checkpoints->count, 0u);
+            EXPECT_EQ(slot.checkpoints->payloadBytes, 0u);
+        }
+    }
+
+    void checkpointPayloadLifecycle()
+    {
+        load("MTP_MODEL_PATH", "mtp", 4, false, true, 2048, 3);
+        if(!m_engine)
+            return;
+        const auto empty=publishedSlots();
+        ASSERT_EQ(empty.size(), 4u);
+        ASSERT_TRUE(empty[0].checkpoints.has_value());
+        EXPECT_TRUE(empty[0].checkpoints->applicable);
+        EXPECT_TRUE(empty[0].checkpoints->enabled);
+        EXPECT_EQ(empty[0].checkpoints->maxPerSlot, 3);
+        EXPECT_EQ(empty[0].checkpoints->count, 0u);
+        EXPECT_EQ(empty[0].checkpoints->payloadBytes, 0u);
+
+        const auto tokens=prompt();
+        const int source=completePrompt(tokens);
+        ASSERT_GE(source, 0);
+        size_t bytes=0;
+        size_t draftBytes=0;
+        exclusive([&]()
+        {
+            const auto &checkpoints=m_engine->m_slots[source].checkpoints;
+            ASSERT_EQ(checkpoints.size(), 3u);
+            for(const auto &checkpoint:checkpoints)
+            {
+                EXPECT_GT(checkpoint.context.size(), 0u);
+                EXPECT_GT(checkpoint.draftContext.size(), 0u);
+                EXPECT_GT(checkpoint.drafter.size(), 0u);
+                bytes+=checkpoint.context.size()+checkpoint.draftContext.size()+checkpoint.drafter.size();
+                draftBytes+=checkpoint.draftContext.size()+checkpoint.drafter.size();
+            }
+        });
+        ASSERT_GT(bytes, draftBytes);
+        ASSERT_GT(draftBytes, 0u);
+        auto saved=publishedSlots();
+        ASSERT_TRUE(saved[source].checkpoints.has_value());
+        EXPECT_EQ(saved[source].checkpoints->count, 3u);
+        EXPECT_EQ(saved[source].checkpoints->payloadBytes, bytes);
+
+        // Repeated readers copy scalars and neither touch backend state nor
+        // republish routing observations, host recency, or cache accounting.
+        exclusive([&]()
+        {
+            const auto observation=m_engine->cacheObservation();
+            const auto hostBefore=m_cache.snapshot();
+            for(int i=0; i<64; ++i)
+            {
+                auto copy=m_engine->slotStatus();
+                ASSERT_TRUE(copy[source].checkpoints.has_value());
+                EXPECT_EQ(copy[source].checkpoints->count, 3u);
+                EXPECT_EQ(copy[source].checkpoints->payloadBytes, bytes);
+                copy[source].checkpoints->payloadBytes=1;
+            }
+            EXPECT_EQ(m_engine->cacheObservation(), observation);
+            const auto hostAfter=m_cache.snapshot();
+            EXPECT_EQ(hostAfter.retainedBytes, hostBefore.retainedBytes);
+            EXPECT_EQ(hostAfter.reservedBytes, hostBefore.reservedBytes);
+            EXPECT_EQ(hostAfter.hits, hostBefore.hits);
+            EXPECT_EQ(hostAfter.misses, hostBefore.misses);
+        });
+
+        // Replace an equal boundary, prune to one, then save the same
+        // boundary again. No duplicate payloads should survive replacement.
+        int boundary=0;
+        size_t onePayload=0;
+        exclusive([&]()
+        {
+            auto &slot=m_engine->m_slots[source];
+            boundary=slot.checkpoints.front().cells;
+            onePayload=slot.checkpoints.front().bytes();
+            m_engine->dropCheckpoints(slot, boundary);
+        });
+        auto pruned=publishedSlots();
+        EXPECT_EQ(pruned[source].checkpoints->count, 1u);
+        EXPECT_EQ(pruned[source].checkpoints->payloadBytes, onePayload);
+        exclusive([&]()
+        {
+            auto &slot=m_engine->m_slots[source];
+            slot.confirmed.promptCells=static_cast<int>(tokens.size());
+            slot.speculating=true;
+            m_engine->saveCheckpoint(slot);
+            m_engine->saveCheckpoint(slot);
+            slot.speculating=false;
+            ASSERT_EQ(slot.checkpoints.size(), 2u);
+            bytes=0;
+            for(const auto &checkpoint:slot.checkpoints)
+                bytes+=checkpoint.bytes();
+            ASSERT_TRUE(m_engine->saveSession(slot, m_cache, m_scope));
+        });
+        auto replaced=publishedSlots();
+        EXPECT_EQ(replaced[source].checkpoints->count, 2u);
+        EXPECT_EQ(replaced[source].checkpoints->payloadBytes, bytes);
+
+        auto pin=find(tokens);
+        ASSERT_TRUE(pin);
+        const int destination=(source+1)%4;
+        exclusive([&]()
+        {
+            m_engine->discardSession(m_engine->m_slots[source]);
+            ASSERT_EQ(m_engine->restoreSession(m_engine->m_slots[destination], *pin.entry(), pin.cells(), m_cache),
+                static_cast<int>(pin.cells()));
+        });
+        const auto transferred=publishedSlots();
+        EXPECT_EQ(transferred[source].checkpoints->count, 0u);
+        EXPECT_EQ(transferred[source].checkpoints->payloadBytes, 0u);
+        EXPECT_EQ(transferred[destination].checkpoints->count, 2u);
+        EXPECT_EQ(transferred[destination].checkpoints->payloadBytes, bytes);
+        // Previously returned status remains a value copy after clear/transfer.
+        EXPECT_EQ(saved[source].checkpoints->count, 3u);
+        EXPECT_GT(saved[source].checkpoints->payloadBytes, bytes);
+
+        exclusive([&]() { m_engine->invalidateRecords(); });
+        const auto cleared=publishedSlots();
+        for(const SlotStatus &slot:cleared)
+        {
+            ASSERT_TRUE(slot.checkpoints.has_value());
+            EXPECT_EQ(slot.checkpoints->count, 0u);
+            EXPECT_EQ(slot.checkpoints->payloadBytes, 0u);
+            EXPECT_TRUE(slot.checkpoints->enabled);
+        }
+        m_engine->stop();
+        for(const SlotStatus &slot:m_engine->slotStatus())
+        {
+            ASSERT_TRUE(slot.checkpoints.has_value());
+            EXPECT_EQ(slot.checkpoints->count, 0u);
+            EXPECT_EQ(slot.checkpoints->payloadBytes, 0u);
+        }
     }
 
     SessionCache::Pin find(const std::vector<int32_t> &tokens)
@@ -1306,6 +1478,18 @@ protected:
         EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
     }
 };
+
+class SlotCheckpointStatusTest : public SlotSessionStateTest {};
+
+TEST_F(SlotCheckpointStatusTest, DistinguishesUnavailableInapplicableAndDisabled)
+{
+    checkpointAvailability();
+}
+
+TEST_F(SlotCheckpointStatusTest, PublishesPayloadAcrossSaveReplacePruneTransferAndClear)
+{
+    checkpointPayloadLifecycle();
+}
 
 TEST_F(SlotSessionStateTest, AttentionRestoresCompletedStateToAnotherSequence)
 {
