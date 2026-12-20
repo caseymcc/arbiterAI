@@ -1320,6 +1320,7 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     generation->priority=request.priority.value_or(0);
     generation->multimodal=multimodal&&multimodal->valid()?multimodal:nullptr;
     generation->cachePrompt=request.cache_prompt.value_or(true);
+    generation->promptCacheKey=request.prompt_cache_key;
     generation->lora=loraSet(loras, loraScales);
     generation->draftMax=request.speculative_n_max.value_or(-1);
     generation->draftMin=request.speculative_n_min.value_or(0);

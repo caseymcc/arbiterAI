@@ -42,6 +42,7 @@ struct RuntimeOptions {
     std::optional<int> imageMaxTokens;
     std::optional<int> nParallel;
     std::optional<int> prefillYield;
+    std::optional<int> promptCacheAffinityProtectionSeconds;
     std::optional<int> ctxCheckpoints;
     std::optional<int> checkpointMinStep;
     std::optional<bool> kvUnified;

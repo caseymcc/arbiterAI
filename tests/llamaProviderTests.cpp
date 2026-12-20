@@ -5660,6 +5660,852 @@ TEST_F(LlamaParallelSlotsTest, AReloadedModelStartsFromEmptySlots)
     EXPECT_NE(again.text.find("4817"), std::string::npos)<<again.text;
 }
 
+// AFFINITY_MODEL_PATH can be any small text GGUF, e.g. mm ref stories15m-moe-restored.
+class LlamaSessionAffinityTest : public LlamaReasoningBudgetTest {
+protected:
+    static constexpr const char *Name="session-affinity-publication";
+
+    void SetUp() override
+    {
+        LlamaReasoningBudgetTest::SetUp();
+        if(!useModel("AFFINITY_MODEL_PATH", Name))
+            GTEST_SKIP()<<"AFFINITY_MODEL_PATH not set or file missing";
+    }
+
+    ErrorCode loadAffinity(std::optional<int> seconds=std::nullopt, int parallel=1)
+    {
+        RuntimeOptions options;
+        options.nParallel=parallel;
+        options.nGpuLayers=0;
+        options.nThreads=4;
+        options.nThreadsBatch=4;
+        options.nBatch=128;
+        options.nUbatch=64;
+        options.noKvOffload=true;
+        options.flashAttn=false;
+        options.specTypes=std::vector<std::string>{"none"};
+        options.promptCacheAffinityProtectionSeconds=seconds;
+        return ArbiterAI::instance().loadModel(Name, "test", 512, &options);
+    }
+
+    int prefill(const std::shared_ptr<SlotEngine> &engine, const std::vector<int32_t> &tokens,
+        std::optional<std::string> key=std::nullopt, bool cachePrompt=true)
+    {
+        SlotJob job;
+        job.promptTokens=&tokens;
+        job.promptCacheKey=std::move(key);
+        job.cachePrompt=cachePrompt;
+        EXPECT_EQ(engine->run(job), ErrorCode::Success)<<job.errorDetail;
+        EXPECT_EQ(job.promptCells, static_cast<int>(tokens.size()));
+        return job.cachedCells;
+    }
+
+    int selected(const std::shared_ptr<SlotEngine> &engine, const std::vector<int32_t> &tokens,
+        std::optional<std::string> key=std::nullopt, bool cachePrompt=true)
+    {
+        SlotJob job;
+        job.promptTokens=&tokens;
+        job.promptCacheKey=std::move(key);
+        job.cachePrompt=cachePrompt;
+        return SlotEngineTestAccess::selectedSlot(*engine, job);
+    }
+};
+
+TEST_F(LlamaSessionAffinityTest, DisabledPinnedHostCannotHideResidentAffinity)
+{
+    auto &runtime=ModelRuntime::instance();
+    runtime.setSessionCacheRamCap(128*1024*1024);
+    ASSERT_EQ(loadAffinity(300, 2), ErrorCode::Success);
+    auto engine=runtime.getSlotEngine(Name);
+    const auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+    SlotEngineTestAccess::affinityClock(*engine, [now]() { return now; });
+    const std::vector<int32_t> a{1, 10, 11, 12, 20, 21}, b{1, 10, 11, 12, 30, 31, 32};
+    const std::vector<int32_t> newer{2, 20, 21, 22};
+    auto follow=b;
+    follow.push_back(33);
+    ASSERT_EQ(prefill(engine, a, "A"), 0);
+    // Protection sends the newer same-key entry to the other slot.
+    ASSERT_EQ(prefill(engine, newer, "A"), 0);
+    ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 1));
+    auto hostFollow=newer;
+    hostFollow.push_back(23);
+    auto pin=SlotEngineTestAccess::pinBest(*engine, hostFollow);
+    ASSERT_TRUE(pin);
+    SlotEngineTestAccess::discardResident(*engine, 1);
+    runtime.setSessionCacheRamCap(0);
+    ASSERT_GT(runtime.getSessionCacheSnapshot().retainedBytes, 0u)<<"the in-use snapshot remains charged";
+    ASSERT_EQ(prefill(engine, b, std::nullopt, false), 0);
+    EXPECT_EQ(SlotEngineTestAccess::newestSharedOrder(*engine, "A"), 0u)<<"disabled host state is unavailable";
+    EXPECT_TRUE(SlotEngineTestAccess::residentProtected(*engine, 0));
+    EXPECT_EQ(selected(engine, follow, "A"), 0);
+    EXPECT_EQ(prefill(engine, follow, "A"), 4);
+    pin={};
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().retainedBytes, 0u);
+}
+
+TEST_F(LlamaSessionAffinityTest, SameKeyRequestOrderSurvivesReverseCompletionAndFailedNewerWork)
+{
+    auto &runtime=ModelRuntime::instance();
+    for(const size_t cap:{size_t(0), size_t(1), size_t(128*1024*1024)})
+    for(const bool cancelNewer:{false, true})
+    {
+        SCOPED_TRACE(cap);
+        SCOPED_TRACE(cancelNewer);
+        runtime.setSessionCacheRamCap(cap);
+        ASSERT_EQ(loadAffinity(300, 2), ErrorCode::Success);
+        auto engine=runtime.getSlotEngine(Name);
+        auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+        SlotEngineTestAccess::affinityClock(*engine, [&]() { return now; });
+        const std::vector<int32_t> a{1, 10, 11, 12, 20, 21}, b{1, 10, 11, 12, 30, 31, 32};
+        CompletionRequest settings;
+        settings.temperature=0;
+        RuntimeOptions options;
+        LlamaSampler sampler(engine->model(), settings, options, nullptr, std::nullopt);
+        ASSERT_TRUE(sampler.valid());
+        for(const int32_t token:a)
+            sampler.accept(token, false);
+        auto older=std::make_shared<SlotJob>(), newer=std::make_shared<SlotJob>();
+        older->promptTokens=&a;
+        older->promptCacheKey="A";
+        older->cachePrompt=true;
+        older->maxTokens=3;
+        older->sampler=&sampler;
+        older->onToken=[](int32_t) { return false; };
+        newer->promptTokens=&b;
+        newer->promptCacheKey="A";
+        newer->cachePrompt=true;
+        bool newerStarted=false, newerFinished=false;
+        uint64_t newerOrder=0;
+        newer->onStart=[&]() { newerStarted=true; };
+        newer->shouldAbort=[&]() { return cancelNewer&&newerStarted; };
+        newer->onFinish=[&](ErrorCode result)
+        {
+            EXPECT_EQ(result, cancelNewer?ErrorCode::Cancelled:ErrorCode::Success);
+            newerFinished=true;
+            newerOrder=SlotEngineTestAccess::affinity(*engine, 1).order;
+            now+=std::chrono::seconds(20);
+        };
+        older->onStart=[&]()
+        {
+            // Submit while the preferred execution location really is busy.
+            EXPECT_EQ(engine->submit(newer), ErrorCode::Success);
+        };
+        std::promise<ErrorCode> done;
+        auto result=done.get_future();
+        older->onFinish=[&](ErrorCode code)
+        {
+            EXPECT_TRUE(newerFinished)<<"the older inference must finish last";
+            done.set_value(code);
+        };
+        ASSERT_EQ(engine->submit(older), ErrorCode::Success);
+        if(result.wait_for(std::chrono::seconds(30))!=std::future_status::ready)
+            engine->stop();
+        ASSERT_EQ(result.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+        ASSERT_EQ(result.get(), ErrorCode::Success);
+        ASSERT_TRUE(newerStarted);
+        EXPECT_EQ(older->cachedCells, 0);
+        EXPECT_EQ(newer->cachedCells, 0)<<"busy mutable state is never copied";
+        const auto old=SlotEngineTestAccess::affinity(*engine, 0);
+        const auto recent=SlotEngineTestAccess::affinity(*engine, 1);
+        EXPECT_EQ(old.successfulUse, now);
+        EXPECT_EQ(recent.order, newerOrder);
+        auto follow=b;
+        follow.push_back(33);
+        SlotJob lookup;
+        lookup.promptTokens=&follow;
+        lookup.promptCacheKey="A";
+        lookup.cachePrompt=true;
+        EXPECT_EQ(SlotEngineTestAccess::preferredResident(*engine, lookup), cancelNewer?0:1);
+        EXPECT_EQ(SlotEngineTestAccess::residentProtected(*engine, 0), cancelNewer);
+        EXPECT_EQ(SlotEngineTestAccess::residentProtected(*engine, 1), !cancelNewer);
+        if(cancelNewer)
+        {
+            EXPECT_FALSE(recent);
+            // A subsequent failed newer request has a separate valid survivor.
+            const std::vector<int32_t> unrelated{2, 20, 21, 22};
+            auto failed=std::make_shared<SlotJob>();
+            failed->promptTokens=&unrelated;
+            failed->promptCacheKey="A";
+            failed->cachePrompt=true;
+            bool started=false;
+            failed->onStart=[&]() { started=true; };
+            failed->shouldAbort=[&]() { return started; };
+            std::promise<ErrorCode> failedDone;
+            auto failedResult=failedDone.get_future();
+            failed->onFinish=[&](ErrorCode code) { failedDone.set_value(code); };
+            ASSERT_EQ(engine->submit(failed), ErrorCode::Success);
+            if(failedResult.wait_for(std::chrono::seconds(30))!=std::future_status::ready)
+                engine->stop();
+            ASSERT_EQ(failedResult.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+            EXPECT_EQ(failedResult.get(), ErrorCode::Cancelled);
+            EXPECT_EQ(SlotEngineTestAccess::affinity(*engine, 0).order, old.order);
+            EXPECT_EQ(SlotEngineTestAccess::affinity(*engine, 0).successfulUse, old.successfulUse);
+            EXPECT_EQ(SlotEngineTestAccess::preferredResident(*engine, lookup), 0);
+        }
+        else
+        {
+            EXPECT_GT(recent.order, old.order);
+            EXPECT_EQ(recent.successfulUse, now-std::chrono::seconds(20));
+        }
+        ASSERT_EQ(runtime.unloadModel(Name), ErrorCode::Success);
+    }
+}
+
+TEST_F(LlamaSessionAffinityTest, CancelledConfirmedStateAndEmbeddingFollowExistingRetention)
+{
+    auto &runtime=ModelRuntime::instance();
+    for(const size_t cap:{size_t(0), size_t(128*1024*1024)})
+    {
+        SCOPED_TRACE(cap);
+        runtime.setSessionCacheRamCap(cap);
+        ASSERT_EQ(loadAffinity(300), ErrorCode::Success);
+        auto engine=runtime.getSlotEngine(Name);
+        const auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+        SlotEngineTestAccess::affinityClock(*engine, [now]() { return now; });
+        const std::vector<int32_t> prefix(16, 100), prompt(200, 100);
+        ASSERT_EQ(prefill(engine, prefix, "A"), 0);
+        SlotJob cancelled;
+        cancelled.promptTokens=&prompt;
+        cancelled.promptCacheKey="A";
+        cancelled.cachePrompt=true;
+        cancelled.shouldAbort=[&]() { return SlotEngineTestAccess::progress(*engine).prompt>=128; };
+        ASSERT_EQ(engine->run(cancelled), ErrorCode::Cancelled);
+        EXPECT_EQ(cancelled.cachedCells, 16);
+        EXPECT_EQ(engine->kvRecord(0).size(), 144u);
+        EXPECT_FALSE(SlotEngineTestAccess::affinity(*engine))<<"retained cancelled cells grant no affinity";
+        const auto before=runtime.getSessionCacheSnapshot();
+        EXPECT_EQ(prefill(engine, prompt, "A", false), 0);
+        EXPECT_EQ(runtime.getSessionCacheSnapshot().hits, before.hits)<<"cache_prompt:false bypasses host lookup";
+        EXPECT_FALSE(SlotEngineTestAccess::affinity(*engine));
+        ASSERT_EQ(prefill(engine, prefix, "A"), 15);
+        const auto owner=SlotEngineTestAccess::affinity(*engine);
+        std::vector<float> embedding;
+        std::string error;
+        engine->embed({101, 102}, embedding, error);
+        EXPECT_FALSE(SlotEngineTestAccess::affinity(*engine));
+        EXPECT_TRUE(engine->kvRecord(0).empty());
+        EXPECT_EQ(SlotEngineTestAccess::newestSharedOrder(*engine, "A"), cap?owner.order:0u);
+        auto follow=prefix;
+        follow.push_back(101);
+        EXPECT_EQ(prefill(engine, follow, "A"), cap?16:0);
+        ASSERT_EQ(runtime.unloadModel(Name), ErrorCode::Success);
+        EXPECT_EQ(runtime.getSessionCacheSnapshot().retainedBytes, 0u);
+        ASSERT_EQ(loadAffinity(300), ErrorCode::Success);
+        engine=runtime.getSlotEngine(Name);
+        EXPECT_EQ(prefill(engine, follow, "A"), 0)<<"no binding survives engine replacement";
+        ASSERT_EQ(runtime.unloadModel(Name), ErrorCode::Success);
+    }
+}
+
+TEST_F(LlamaSessionAffinityTest, ResponseCacheHitsDoNotCreateOrRefreshKvAffinity)
+{
+    ASSERT_EQ(loadAffinity(300), ErrorCode::Success);
+    auto engine=ModelRuntime::instance().getSlotEngine(Name);
+    auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+    SlotEngineTestAccess::affinityClock(*engine, [&]() { return now; });
+    const std::filesystem::path dir=test::configTestRoot()/"affinity-response-cache";
+    ArbiterAI ai(true, dir, std::chrono::hours(1));
+    ai.initialized=true;
+    CompletionRequest request;
+    request.model=Name;
+    request.messages={{"user", "Once upon a time"}};
+    request.max_tokens=1;
+    request.temperature=0;
+    request.prompt_cache_key="A";
+    CompletionResponse response;
+    ASSERT_EQ(ai.completion(request, response), ErrorCode::Success);
+    const auto owner=SlotEngineTestAccess::affinity(*engine);
+    ASSERT_EQ(owner.key, "A");
+    now+=std::chrono::seconds(299);
+    for(const std::optional<std::string> key:{std::optional<std::string>(), std::optional<std::string>(""),
+        std::optional<std::string>("B"), std::optional<std::string>("A")})
+    {
+        request.prompt_cache_key=key;
+        ASSERT_EQ(ai.completion(request, response), ErrorCode::Success);
+        const auto after=SlotEngineTestAccess::affinity(*engine);
+        EXPECT_EQ(after.key, owner.key);
+        EXPECT_EQ(after.order, owner.order)<<"a response-cache hit cannot run local inference";
+        EXPECT_EQ(after.successfulUse, owner.successfulUse);
+    }
+    now+=std::chrono::seconds(1);
+    EXPECT_FALSE(SlotEngineTestAccess::residentProtected(*engine, 0));
+    SlotEngineTestAccess::discardResident(*engine, 0);
+    ASSERT_EQ(ai.completion(request, response), ErrorCode::Success);
+    EXPECT_FALSE(SlotEngineTestAccess::affinity(*engine))<<"a response hit cannot create a binding";
+    EXPECT_TRUE(engine->kvRecord(0).empty());
+}
+
+TEST_F(LlamaSessionAffinityTest, ScheduledNamedSelectionUsesActualPrefixAndMatchesDirectColdControl)
+{
+    auto &runtime=ModelRuntime::instance();
+    for(const size_t cap:{size_t(0), size_t(128*1024*1024)})
+    {
+        SCOPED_TRACE(cap);
+        runtime.setSessionCacheRamCap(cap);
+        ASSERT_EQ(loadAffinity(0, 2), ErrorCode::Success);
+        auto engine=runtime.getSlotEngine(Name);
+        CompletionRequest request;
+        request.model=Name;
+        request.messages={{"user", "Once upon a time there was a little bird."}};
+        request.max_tokens=1;
+        request.temperature=0;
+        request.prompt_cache_key="A";
+        std::vector<int32_t> prompt;
+        std::string formatted;
+        Llama provider;
+        const auto model=ModelManager::instance().getModelInfo(Name).value();
+        ASSERT_EQ(provider.tokenizePrompt(engine->model(), request, model, std::nullopt, prompt, formatted),
+            ErrorCode::Success);
+        ASSERT_GT(prompt.size(), 8u);
+        auto a=prompt;
+        const size_t shared=prompt.size()/2;
+        a[shared]=(a[shared]+1)%llama_vocab_n_tokens(llama_model_get_vocab(engine->model()));
+        ASSERT_EQ(prefill(engine, a, "A"), 0);
+        ASSERT_EQ(prefill(engine, prompt, std::nullopt, false), 0);
+        EXPECT_EQ(selected(engine, prompt), 1)<<"ordinary selection prefers the complete prompt";
+        auto warm=schedule(request);
+        ASSERT_EQ(warm->result, ErrorCode::Success)<<warm->errorDetail;
+        EXPECT_EQ(warm->cachedPromptTokens, static_cast<int>(shared));
+        EXPECT_EQ(SlotEngineTestAccess::affinity(*engine, 0).key, "A");
+        EXPECT_EQ(engine->kvRecord(1), prompt)<<"named selection leaves the better ordinary candidate intact";
+        request.cache_prompt=false;
+        int decoded=0;
+        SlotEngineTestAccess::exclusive(*engine, [&]()
+        {
+            SlotEngineTestAccess::inject(*engine, [&](SlotEngineTestAccess::BackendCall call)
+            {
+                if(call==SlotEngineTestAccess::BackendCall::Target)
+                    for(int id=0; id<engine->slotCount(); ++id)
+                        decoded+=SlotEngineTestAccess::progress(*engine, id).attempted;
+                return 0;
+            });
+        });
+        CompletionResponse cold;
+        ASSERT_EQ(ArbiterAI::instance().completion(request, cold), ErrorCode::Success);
+        EXPECT_EQ(cold.usage.prompt_tokens, warm->promptTokens);
+        EXPECT_EQ(decoded, warm->promptTokens)<<"the direct cold control decodes every prompt cell";
+        EXPECT_EQ(cold.usage.completion_tokens, warm->completionTokens.load());
+        EXPECT_EQ(cold.text, warm->reply.content);
+        SlotEngineTestAccess::exclusive(*engine, [&]() { SlotEngineTestAccess::inject(*engine, {}); });
+        ASSERT_EQ(runtime.unloadModel(Name), ErrorCode::Success);
+    }
+}
+
+TEST_F(LlamaSessionAffinityTest, KeyedTokenAndAdapterMismatchesMatchColdPrefill)
+{
+    const auto adapterPath=modelFileFromEnv("AFFINITY_LORA_PATH");
+    if(adapterPath.empty())
+        GTEST_SKIP()<<"AFFINITY_LORA_PATH not set or file missing";
+    auto &runtime=ModelRuntime::instance();
+    for(const size_t cap:{size_t(0), size_t(1), size_t(128*1024*1024)})
+    {
+        SCOPED_TRACE(cap);
+        runtime.setSessionCacheRamCap(cap);
+        ASSERT_EQ(loadAffinity(300), ErrorCode::Success);
+        auto engine=runtime.getSlotEngine(Name);
+        std::unique_ptr<llama_adapter_lora, decltype(&llama_adapter_lora_free)> adapter(
+            llama_adapter_lora_init(engine->model(), adapterPath.string().c_str()), llama_adapter_lora_free);
+        ASSERT_NE(adapter, nullptr);
+        const std::vector<int32_t> a{1, 10, 11, 12, 20, 21};
+        for(const bool changeAdapter:{false, true})
+        {
+            SCOPED_TRACE(changeAdapter);
+            ASSERT_EQ(prefill(engine, a, "A", false), 0);
+            ASSERT_EQ(prefill(engine, a, "A"), 5);
+            auto changed=a;
+            if(!changeAdapter)
+                changed[0]=2;
+            int processed=0;
+            SlotEngineTestAccess::exclusive(*engine, [&]()
+            {
+                SlotEngineTestAccess::inject(*engine, [&](SlotEngineTestAccess::BackendCall call)
+                {
+                    if(call==SlotEngineTestAccess::BackendCall::Target)
+                        processed+=SlotEngineTestAccess::progress(*engine).attempted;
+                    return 0;
+                });
+            });
+            std::vector<int32_t> output;
+            for(const bool cachePrompt:{true, false})
+            {
+                processed=0;
+                CompletionRequest settings;
+                settings.temperature=0;
+                RuntimeOptions options;
+                LlamaSampler sampler(engine->model(), settings, options, nullptr, std::nullopt);
+                ASSERT_TRUE(sampler.valid());
+                for(const int32_t token:changed)
+                    sampler.accept(token, false);
+                SlotJob job;
+                job.promptTokens=&changed;
+                job.promptCacheKey="A";
+                job.cachePrompt=cachePrompt;
+                if(changeAdapter)
+                {
+                    job.lora.adapters={adapter.get()};
+                    job.lora.scales={1.0f};
+                }
+                job.sampler=&sampler;
+                job.maxTokens=1;
+                job.onToken=[&](int32_t token) { output.push_back(token); return true; };
+                ASSERT_EQ(engine->run(job), ErrorCode::Success)<<job.errorDetail;
+                EXPECT_EQ(job.cachedCells, 0)<<"a key cannot make changed tokens/adapters reusable";
+                EXPECT_EQ(processed, static_cast<int>(changed.size()))<<"every incompatible cell is decoded";
+                EXPECT_EQ(engine->kvRecord(0), changed);
+            }
+            ASSERT_EQ(output.size(), 2u);
+            EXPECT_GE(output.front(), 0);
+            EXPECT_EQ(output.front(), output.back())<<"this full-prefill CPU control has the same first greedy token";
+            SlotEngineTestAccess::exclusive(*engine, [&]() { SlotEngineTestAccess::inject(*engine, {}); });
+        }
+        engine->stop();
+        adapter.reset();
+        ASSERT_EQ(runtime.unloadModel(Name), ErrorCode::Success);
+    }
+}
+
+TEST_F(LlamaSessionAffinityTest, NamedHostBeatsLongerResidentAndHostPrefixesAfterRelocation)
+{
+    auto &runtime=ModelRuntime::instance();
+    for(const int seconds:{0, 300})
+    {
+        SCOPED_TRACE(seconds);
+        runtime.setSessionCacheRamCap(128*1024*1024);
+        ASSERT_EQ(loadAffinity(seconds, 2), ErrorCode::Success);
+        auto engine=runtime.getSlotEngine(Name);
+        auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+        SlotEngineTestAccess::affinityClock(*engine, [&]() { return now; });
+        const std::vector<int32_t> a{1, 10, 11, 12, 20, 21}, b{1, 10, 11, 12, 30, 31, 32}, c{2, 20, 21};
+        auto follow=b;
+        follow.push_back(33);
+        ASSERT_EQ(prefill(engine, a, "A"), 0);
+        const auto original=SlotEngineTestAccess::affinity(*engine, 0);
+        ASSERT_EQ(prefill(engine, b, std::nullopt, false), 0);
+        ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 0));
+        SlotEngineTestAccess::discardResident(*engine, 0);
+        ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 1));
+        ASSERT_EQ(prefill(engine, c), 0);
+        now+=std::chrono::seconds(300); // expiry leaves lookup intact
+        const size_t hits=runtime.getSessionCacheSnapshot().hits;
+        EXPECT_EQ(prefill(engine, follow, "A"), 4)<<"named host A beats both seven-cell B copies";
+        EXPECT_EQ(runtime.getSessionCacheSnapshot().hits, hits+1);
+        EXPECT_EQ(SlotEngineTestAccess::affinity(*engine, 1).key, "A");
+        EXPECT_GT(SlotEngineTestAccess::affinity(*engine, 1).order, original.order);
+        ASSERT_EQ(runtime.unloadModel(Name), ErrorCode::Success);
+        EXPECT_EQ(runtime.getSessionCacheSnapshot().retainedBytes, 0u);
+    }
+}
+
+TEST_F(LlamaSessionAffinityTest, FailedPreferredHostFallsBackWithoutFalseHits)
+{
+    auto &runtime=ModelRuntime::instance();
+    runtime.setSessionCacheRamCap(128*1024*1024);
+    ASSERT_EQ(loadAffinity(0, 2), ErrorCode::Success);
+    auto engine=runtime.getSlotEngine(Name);
+    const std::vector<int32_t> a{1, 10, 11, 12, 20, 21}, b{1, 10, 11, 12, 30, 31, 32}, c{2, 20, 21};
+    auto followA=a, followB=b;
+    followA.push_back(22);
+    followB.push_back(33);
+    ASSERT_EQ(prefill(engine, a, "A"), 0);
+    ASSERT_EQ(prefill(engine, b, std::nullopt, false), 0);
+    ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 0));
+    SlotEngineTestAccess::discardResident(*engine, 0);
+    ASSERT_EQ(prefill(engine, c), 0);
+    ASSERT_TRUE(SlotEngineTestAccess::refuseSharedTarget(*engine, followA));
+    const auto before=runtime.getSessionCacheSnapshot();
+    EXPECT_EQ(prefill(engine, followB, "A"), 7)<<"failed named restore must fall back to outgoing B saved before destruction";
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().restoreFailures, before.restoreFailures+1);
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().hits, before.hits+1);
+    EXPECT_EQ(engine->kvRecord(1), followB);
+    // A new key with no shared prefix cannot trigger an unnecessary restore.
+    ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 1));
+    SlotEngineTestAccess::discardResident(*engine, 1);
+    auto followC=c;
+    followC.push_back(22);
+    const auto unusable=runtime.getSessionCacheSnapshot();
+    EXPECT_EQ(prefill(engine, followC, "A"), 3);
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().hits, unusable.hits);
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().restoreFailures, unusable.restoreFailures);
+    ASSERT_EQ(runtime.unloadModel(Name), ErrorCode::Success);
+}
+
+TEST_F(LlamaSessionAffinityTest, NewerResidentReleasesOldAndDuplicateHostProtection)
+{
+    auto &runtime=ModelRuntime::instance();
+    for(const int owner:{0, 1, 2}) // host only, newer resident, duplicate resident
+    {
+        SCOPED_TRACE(owner);
+        runtime.setSessionCacheRamCap(128*1024*1024);
+        ASSERT_EQ(loadAffinity(300, 2), ErrorCode::Success);
+        auto engine=runtime.getSlotEngine(Name);
+        const auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+        SlotEngineTestAccess::affinityClock(*engine, [now]() { return now; });
+        const std::vector<int32_t> a{1, 10, 11, 12}, b{2, 20, 21, 22}, newer{3, 30, 31, 32};
+        ASSERT_EQ(prefill(engine, a, "A"), 0);
+        ASSERT_EQ(prefill(engine, b), 0);
+        const auto old=SlotEngineTestAccess::affinity(*engine, 0);
+        ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 0));
+        ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 1));
+        if(owner!=2)
+        {
+            SlotEngineTestAccess::discardResident(*engine, 0);
+            if(owner==1)
+            {
+                ASSERT_EQ(prefill(engine, newer, "A"), 0);
+                ASSERT_GT(SlotEngineTestAccess::affinity(*engine, 0).order, old.order);
+            }
+        }
+        ASSERT_EQ(SlotEngineTestAccess::newestSharedOrder(*engine, "A"), old.order);
+        const auto before=runtime.getSessionCacheSnapshot();
+        runtime.setSessionCacheRamCap(before.retainedBytes);
+        ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 1));
+        EXPECT_EQ(SlotEngineTestAccess::newestSharedOrder(*engine, "A"), owner==0?old.order:0u)
+            <<"a resident owner suppresses protection of both older and equal host copies";
+        EXPECT_EQ(runtime.getSessionCacheSnapshot().evictions, before.evictions+1);
+        EXPECT_EQ(SlotEngineTestAccess::residentProtected(*engine, 0), owner!=0);
+        if(owner!=0)
+            EXPECT_EQ(SlotEngineTestAccess::affinity(*engine, 0).successfulUse, now);
+        ASSERT_EQ(runtime.unloadModel(Name), ErrorCode::Success);
+    }
+}
+
+TEST_F(LlamaSessionAffinityTest, SharedAdmissionAndRelocationPreserveSuccessfulPublication)
+{
+    auto &runtime=ModelRuntime::instance();
+    runtime.setSessionCacheRamCap(128*1024*1024);
+    ASSERT_EQ(loadAffinity(0, 2), ErrorCode::Success);
+    auto engine=runtime.getSlotEngine(Name);
+    auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+    SlotEngineTestAccess::affinityClock(*engine, [&]() { return now; });
+    const std::vector<int32_t> a{1, 10, 11, 12, 20, 21}, b{2, 20, 21}, c{3, 30, 31};
+    ASSERT_EQ(prefill(engine, a, "A"), 0);
+    const auto original=SlotEngineTestAccess::affinity(*engine, 0);
+    ASSERT_TRUE(original);
+    ASSERT_EQ(prefill(engine, b), 0);
+    now+=std::chrono::seconds(299);
+    ASSERT_EQ(prefill(engine, c), 0); // A is displaced into the existing shared store.
+    EXPECT_FALSE(SlotEngineTestAccess::affinity(*engine, 0));
+    auto follow=a;
+    follow.push_back(22);
+    const size_t hits=runtime.getSessionCacheSnapshot().hits;
+    ASSERT_EQ(SlotEngineTestAccess::restoreBest(*engine, 1, follow), 6);
+    const auto relocated=SlotEngineTestAccess::affinity(*engine, 1);
+    EXPECT_EQ(relocated.key, original.key);
+    EXPECT_EQ(relocated.order, original.order);
+    EXPECT_EQ(relocated.successfulUse, original.successfulUse);
+    EXPECT_TRUE(relocated.protectedAt(now, 300));
+    now+=std::chrono::seconds(1);
+    EXPECT_FALSE(relocated.protectedAt(now, 300));
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().hits, hits+1);
+    ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 1));
+    SlotEngineTestAccess::discardResident(*engine, 1);
+    ASSERT_EQ(SlotEngineTestAccess::restoreBest(*engine, 0, follow), 6);
+    const auto copied=SlotEngineTestAccess::affinity(*engine, 0);
+    EXPECT_EQ(copied.key, original.key);
+    EXPECT_EQ(copied.order, original.order);
+    EXPECT_EQ(copied.successfulUse, original.successfulUse);
+    runtime.setSessionCacheRamCap(0);
+    EXPECT_EQ(selected(engine, follow, "A"), 0)<<"resident copy survives last host eviction";
+    SlotEngineTestAccess::discardResident(*engine, 0);
+    EXPECT_FALSE(SlotEngineTestAccess::affinity(*engine, 0));
+    EXPECT_EQ(SlotEngineTestAccess::restoreBest(*engine, 1, follow), 0);
+    ASSERT_EQ(ModelRuntime::instance().unloadModel(Name), ErrorCode::Success);
+}
+
+TEST_F(LlamaSessionAffinityTest, RestoreReservesAffinityStringTerminatorAtExactCap)
+{
+    auto &runtime=ModelRuntime::instance();
+    for(const bool includeTerminator:{false, true})
+    {
+        SCOPED_TRACE(includeTerminator);
+        runtime.setSessionCacheRamCap(128*1024*1024);
+        ASSERT_EQ(loadAffinity(0), ErrorCode::Success);
+        auto engine=runtime.getSlotEngine(Name);
+        const auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+        SlotEngineTestAccess::affinityClock(*engine, [now]() { return now; });
+        const std::string key(256, 'A');
+        const std::vector<int32_t> a{1, 10, 11, 12, 20, 21};
+        ASSERT_EQ(prefill(engine, a, key), 0);
+        const auto original=SlotEngineTestAccess::affinity(*engine);
+        ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 0));
+        SlotEngineTestAccess::discardResident(*engine, 0);
+        const auto saved=runtime.getSessionCacheSnapshot();
+        ASSERT_EQ(saved.entries, 1u);
+        // The pinned host entry and new resident buffers must fit together,
+        // including the long string's terminating byte.
+        runtime.setSessionCacheRamCap(saved.retainedBytes+key.size()+a.size()*sizeof(int32_t)
+            +(includeTerminator?1:0));
+        auto follow=a;
+        follow.push_back(22);
+        EXPECT_EQ(SlotEngineTestAccess::restoreBest(*engine, 0, follow), includeTerminator?6:0);
+        const auto restored=runtime.getSessionCacheSnapshot();
+        EXPECT_EQ(restored.hits, saved.hits+(includeTerminator?1:0));
+        EXPECT_EQ(restored.restoreFailures, saved.restoreFailures+(includeTerminator?0:1));
+        EXPECT_EQ(restored.reservedBytes, 0u);
+        EXPECT_LE(restored.peakOwnedBytes, restored.capBytes);
+        if(includeTerminator)
+        {
+            EXPECT_EQ(engine->kvRecord(0), a);
+            const auto relocated=SlotEngineTestAccess::affinity(*engine);
+            EXPECT_EQ(relocated.key, key);
+            EXPECT_EQ(relocated.order, original.order);
+            EXPECT_EQ(relocated.successfulUse, original.successfulUse);
+        }
+        else
+        {
+            EXPECT_TRUE(engine->kvRecord(0).empty());
+            EXPECT_FALSE(SlotEngineTestAccess::affinity(*engine));
+        }
+        ASSERT_EQ(runtime.unloadModel(Name), ErrorCode::Success);
+        EXPECT_EQ(runtime.getSessionCacheSnapshot().retainedBytes, 0u);
+    }
+}
+
+TEST_F(LlamaSessionAffinityTest, NewestSharedOwnerAndDuplicateResidentLocationsStaySingular)
+{
+    auto &runtime=ModelRuntime::instance();
+    constexpr size_t cap=128*1024*1024;
+    runtime.setSessionCacheRamCap(cap);
+    ASSERT_EQ(loadAffinity(300, 2), ErrorCode::Success);
+    auto engine=runtime.getSlotEngine(Name);
+    const auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+    SlotEngineTestAccess::affinityClock(*engine, [now]() { return now; });
+    const std::vector<int32_t> a{1, 10, 11, 12}, b{2, 20, 21, 22};
+    auto followA=a, followB=b;
+    followA.push_back(13);
+    followB.push_back(23);
+    SlotJob lookup;
+    lookup.promptTokens=&followA;
+    lookup.promptCacheKey="A";
+    lookup.cachePrompt=true;
+    ASSERT_EQ(prefill(engine, a, "A"), 0);
+    const auto older=SlotEngineTestAccess::affinity(*engine, 0);
+    ASSERT_EQ(prefill(engine, b, "A"), 0);
+    ASSERT_GT(SlotEngineTestAccess::affinity(*engine, 1).order, older.order);
+    ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 1));
+    SlotEngineTestAccess::discardResident(*engine, 1);
+    EXPECT_EQ(SlotEngineTestAccess::preferredResident(*engine, lookup), -1);
+    EXPECT_FALSE(SlotEngineTestAccess::residentProtected(*engine, 0));
+    runtime.setSessionCacheRamCap(0);
+    EXPECT_EQ(SlotEngineTestAccess::preferredResident(*engine, lookup), 0)<<"last-copy eviction reveals the older survivor";
+    EXPECT_TRUE(SlotEngineTestAccess::residentProtected(*engine, 0));
+    runtime.setSessionCacheRamCap(cap);
+    ASSERT_EQ(prefill(engine, b, "A"), 0);
+    const auto newest=SlotEngineTestAccess::affinity(*engine, 1);
+    ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 1));
+    SlotEngineTestAccess::discardResident(*engine, 1);
+    ASSERT_EQ(SlotEngineTestAccess::restoreBest(*engine, 0, followB), 4);
+    ASSERT_EQ(SlotEngineTestAccess::restoreBest(*engine, 1, followB), 4);
+    lookup.promptTokens=&followB;
+    EXPECT_EQ(SlotEngineTestAccess::preferredResident(*engine, lookup), 0);
+    EXPECT_TRUE(SlotEngineTestAccess::residentProtected(*engine, 0));
+    EXPECT_FALSE(SlotEngineTestAccess::residentProtected(*engine, 1));
+    for(const int id:{0, 1})
+    {
+        EXPECT_EQ(SlotEngineTestAccess::affinity(*engine, id).order, newest.order);
+        EXPECT_EQ(SlotEngineTestAccess::affinity(*engine, id).successfulUse, now);
+    }
+    runtime.setSessionCacheRamCap(0);
+    SlotEngineTestAccess::discardResident(*engine, 0);
+    EXPECT_EQ(SlotEngineTestAccess::preferredResident(*engine, lookup), 1);
+    EXPECT_TRUE(SlotEngineTestAccess::residentProtected(*engine, 1));
+    SlotEngineTestAccess::discardResident(*engine, 1);
+    EXPECT_EQ(SlotEngineTestAccess::preferredResident(*engine, lookup), -1);
+    ASSERT_EQ(runtime.unloadModel(Name), ErrorCode::Success);
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().retainedBytes, 0u);
+}
+
+TEST_F(LlamaSessionAffinityTest, NamedResidentBeatsLongerPrefixWithZeroOrExpiredProtection)
+{
+    const std::vector<int32_t> a{1, 10, 11, 12, 20, 21}, b{1, 10, 11, 12, 30, 31, 32};
+    const std::vector<int32_t> unrelated{2, 20, 21};
+    auto continuation=b;
+    continuation.push_back(33);
+    for(const size_t cap:{size_t(0), size_t(128*1024*1024)})
+    for(const int seconds:{0, 300})
+    {
+        SCOPED_TRACE(cap);
+        SCOPED_TRACE(seconds);
+        // Seed distinct residents using the ordinary resident continuation policy.
+        ModelRuntime::instance().setSessionCacheRamCap(0);
+        ASSERT_EQ(loadAffinity(seconds, 2), ErrorCode::Success);
+        auto engine=ModelRuntime::instance().getSlotEngine(Name);
+        auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+        SlotEngineTestAccess::affinityClock(*engine, [&]() { return now; });
+        ASSERT_EQ(prefill(engine, a, "A"), 0);
+        ASSERT_EQ(prefill(engine, b), 0);
+        ModelRuntime::instance().setSessionCacheRamCap(cap);
+        EXPECT_EQ(selected(engine, unrelated), seconds==0?0:1);
+        now+=std::chrono::seconds(300);
+        EXPECT_EQ(selected(engine, unrelated), 0)<<"zero or expiry removes destination protection";
+        EXPECT_EQ(selected(engine, continuation), 1);
+        EXPECT_EQ(selected(engine, continuation, "a"), 1)<<"keys are case sensitive";
+        EXPECT_EQ(selected(engine, continuation, "A"), 0);
+        EXPECT_EQ(prefill(engine, continuation, "A"), 4);
+        EXPECT_EQ(SlotEngineTestAccess::affinity(*engine, 0).key, "A");
+        ASSERT_EQ(ModelRuntime::instance().unloadModel(Name), ErrorCode::Success);
+    }
+}
+
+TEST_F(LlamaSessionAffinityTest, ProtectedResidentSurvivesPressureUntilExpiry)
+{
+    const std::vector<int32_t> a{1, 10, 11, 12}, b{2, 20, 21, 22}, c{3, 30, 31, 32};
+    for(const size_t cap:{size_t(0), size_t(128*1024*1024)})
+    {
+        SCOPED_TRACE(cap);
+        ModelRuntime::instance().setSessionCacheRamCap(cap);
+        ASSERT_EQ(loadAffinity(300, 2), ErrorCode::Success);
+        auto engine=ModelRuntime::instance().getSlotEngine(Name);
+        auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+        SlotEngineTestAccess::affinityClock(*engine, [&]() { return now; });
+        ASSERT_EQ(prefill(engine, a, "A"), 0);
+        ASSERT_EQ(prefill(engine, b), 0);
+        EXPECT_EQ(selected(engine, c), 1);
+        EXPECT_EQ(prefill(engine, c), 0);
+        EXPECT_EQ(engine->kvRecord(0), a);
+        EXPECT_EQ(engine->kvRecord(1), c);
+        now+=std::chrono::seconds(300);
+        EXPECT_EQ(selected(engine, a, "A"), 0)<<"expiry retains named lookup";
+        EXPECT_EQ(selected(engine, b), 0)<<"expired A is the LRU destination";
+        EXPECT_EQ(prefill(engine, b), cap==0?0:3)<<"the host copy of B remains generally reusable";
+        EXPECT_EQ(engine->kvRecord(0), b);
+        EXPECT_EQ(engine->kvRecord(1), c);
+        ASSERT_EQ(ModelRuntime::instance().unloadModel(Name), ErrorCode::Success);
+    }
+}
+
+TEST_F(LlamaSessionAffinityTest, CommonPrefixCannotDisplaceProtectionAndAllProtectedUsesLru)
+{
+    const std::vector<int32_t> a{1, 10, 11, 12}, b{2, 20, 21, 22};
+    auto continuation=a;
+    continuation.push_back(13);
+    for(const size_t cap:{size_t(0), size_t(128*1024*1024)})
+    {
+        SCOPED_TRACE(cap);
+        ModelRuntime::instance().setSessionCacheRamCap(cap);
+        ASSERT_EQ(loadAffinity(300, 2), ErrorCode::Success);
+        auto engine=ModelRuntime::instance().getSlotEngine(Name);
+        const auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+        SlotEngineTestAccess::affinityClock(*engine, [now]() { return now; });
+        ASSERT_EQ(prefill(engine, a, "A"), 0);
+        ASSERT_EQ(prefill(engine, b), 0);
+        EXPECT_EQ(selected(engine, continuation, "C"), 1);
+        EXPECT_EQ(prefill(engine, continuation, "C"), 0);
+        EXPECT_EQ(engine->kvRecord(0), a);
+        EXPECT_EQ(engine->kvRecord(1), continuation);
+        auto longer=continuation;
+        longer.push_back(14);
+        EXPECT_EQ(selected(engine, longer, "D"), 0)<<"all protected: LRU, despite slot 1's longer prefix";
+        EXPECT_EQ(prefill(engine, longer, "D"), 4)<<"LRU A contributes its actually reusable cells";
+        EXPECT_EQ(SlotEngineTestAccess::affinity(*engine, 0).key, "D");
+        ASSERT_EQ(ModelRuntime::instance().unloadModel(Name), ErrorCode::Success);
+    }
+}
+
+TEST_F(LlamaSessionAffinityTest, BusyIncompatibleAndCacheDisabledKeysUseOrdinaryFallback)
+{
+    ASSERT_EQ(loadAffinity(0, 2), ErrorCode::Success);
+    auto engine=ModelRuntime::instance().getSlotEngine(Name);
+    const std::vector<int32_t> a{1, 10, 11, 12}, b{2, 20, 21, 22};
+    ASSERT_EQ(prefill(engine, a, "A"), 0);
+    ASSERT_EQ(prefill(engine, b), 0);
+    SlotJob job;
+    job.promptTokens=&a;
+    job.promptCacheKey="A";
+    job.cachePrompt=true;
+    SlotEngineTestAccess::withBusySlot(*engine, 0, [&]()
+    {
+        EXPECT_EQ(SlotEngineTestAccess::selectedSlotNow(*engine, job), 1);
+    });
+    EXPECT_EQ(selected(engine, b, "A"), 1)<<"no reusable named prefix";
+    EXPECT_EQ(prefill(engine, a, "A"), 3);
+    EXPECT_EQ(selected(engine, a, "A", false), 1)<<"cache_prompt:false uses LRU";
+    job.lora.scales={1.0f};
+    SlotEngineTestAccess::exclusive(*engine, [&]()
+    {
+        EXPECT_EQ(SlotEngineTestAccess::selectedSlotNow(*engine, job), 1)<<"incompatible named entry falls back to LRU";
+    });
+    // A successful keyed inference is required to name the newer physical entry.
+    EXPECT_EQ(prefill(engine, b, "A"), 3);
+    EXPECT_EQ(selected(engine, a, "A"), 0)<<"newer A is unusable, so ordinary continuation may still reuse older A";
+    EXPECT_EQ(prefill(engine, a, "A", false), 0);
+    EXPECT_FALSE(SlotEngineTestAccess::affinity(*engine, 0));
+}
+
+TEST_F(LlamaSessionAffinityTest, SuccessfulPublicationUsesControlledClockInLibraryAndScheduler)
+{
+    ASSERT_EQ(loadAffinity(), ErrorCode::Success);
+    std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(Name);
+    ASSERT_NE(engine, nullptr);
+    const auto first=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+    auto now=first;
+    SlotEngineTestAccess::affinityClock(*engine, [&]() { return now; });
+    CompletionRequest keyed;
+    keyed.model=Name;
+    keyed.messages={{"user", "Once upon a time"}};
+    keyed.max_tokens=1;
+    keyed.temperature=0;
+    keyed.prompt_cache_key="Task/A aB";
+    CompletionResponse response;
+    ASSERT_EQ(ArbiterAI::instance().completion(keyed, response), ErrorCode::Success);
+    const SessionCache::Affinity direct=SlotEngineTestAccess::affinity(*engine);
+    EXPECT_EQ(direct.key, "Task/A aB");
+    EXPECT_GT(direct.order, 0u);
+    EXPECT_EQ(direct.successfulUse, first);
+    EXPECT_TRUE(direct.protectedAt(first+std::chrono::seconds(299),
+        SlotEngineTestAccess::affinityProtectionSeconds(*engine)));
+
+    now+=std::chrono::seconds(20);
+    keyed.prompt_cache_key="task/a AB";
+    ASSERT_EQ(schedule(keyed)->result, ErrorCode::Success);
+    const SessionCache::Affinity scheduled=SlotEngineTestAccess::affinity(*engine);
+    EXPECT_EQ(scheduled.key, "task/a AB");
+    EXPECT_GT(scheduled.order, direct.order);
+    EXPECT_EQ(scheduled.successfulUse, now);
+
+    keyed.cache_prompt=false;
+    ASSERT_EQ(ArbiterAI::instance().completion(keyed, response), ErrorCode::Success);
+    EXPECT_FALSE(SlotEngineTestAccess::affinity(*engine));
+    keyed.cache_prompt=true;
+    keyed.prompt_cache_key="";
+    ASSERT_EQ(schedule(keyed)->result, ErrorCode::Success);
+    EXPECT_FALSE(SlotEngineTestAccess::affinity(*engine));
+
+    keyed.prompt_cache_key="again";
+    ASSERT_EQ(ArbiterAI::instance().completion(keyed, response), ErrorCode::Success);
+    EXPECT_TRUE(SlotEngineTestAccess::affinity(*engine));
+    ASSERT_EQ(ModelRuntime::instance().unloadModel(Name), ErrorCode::Success);
+    EXPECT_FALSE(SlotEngineTestAccess::affinity(*engine));
+    ASSERT_EQ(loadAffinity(), ErrorCode::Success);
+    engine=ModelRuntime::instance().getSlotEngine(Name);
+    EXPECT_FALSE(SlotEngineTestAccess::affinity(*engine));
+}
+
+TEST_F(LlamaSessionAffinityTest, ProtectionOptionReachesFreshAndReadyEngines)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+    for(const std::optional<int> seconds:{std::optional<int>(), std::optional<int>(0), std::optional<int>(17)})
+    {
+        SCOPED_TRACE(seconds.value_or(300));
+        ASSERT_EQ(loadAffinity(seconds), ErrorCode::Success);
+        const std::shared_ptr<SlotEngine> fresh=rt.getSlotEngine(Name);
+        EXPECT_EQ(SlotEngineTestAccess::affinityProtectionSeconds(*fresh), seconds.value_or(300));
+        ASSERT_EQ(loadAffinity(seconds), ErrorCode::Success);
+        EXPECT_EQ(rt.getSlotEngine(Name), fresh);
+        EXPECT_EQ(SlotEngineTestAccess::affinityProtectionSeconds(*fresh), seconds.value_or(300));
+        ASSERT_EQ(rt.pinModel(Name), ErrorCode::Success);
+        ASSERT_EQ(rt.unloadModel(Name), ErrorCode::Success);
+        ASSERT_EQ(rt.getModelState(Name)->state, ModelState::Ready);
+        ASSERT_EQ(loadAffinity(seconds), ErrorCode::Success);
+        const std::shared_ptr<SlotEngine> promoted=rt.getSlotEngine(Name);
+        EXPECT_NE(promoted, fresh);
+        EXPECT_EQ(SlotEngineTestAccess::affinityProtectionSeconds(*promoted), seconds.value_or(300));
+        EXPECT_FALSE(SlotEngineTestAccess::affinity(*promoted));
+        ASSERT_EQ(rt.unpinModel(Name), ErrorCode::Success);
+        ASSERT_EQ(rt.unloadModel(Name), ErrorCode::Success);
+    }
+}
+
 class LlamaRuntimeSessionCacheTest : public LlamaReasoningBudgetTest {
 protected:
     static constexpr size_t CacheCap=128*1024*1024;

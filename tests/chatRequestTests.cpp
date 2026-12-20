@@ -66,6 +66,177 @@ protected:
 
 } // namespace
 
+class ChatAffinityHttpTest : public ChatRequestTest {
+protected:
+    void SetUp() override
+    {
+        ChatRequestTest::SetUp();
+        ArbiterAI &ai=ArbiterAI::instance();
+        m_initialized=ai.initialized;
+        m_providers=std::move(ai.providers);
+        ai.providers.clear();
+        ai.initialized=true;
+        std::unique_ptr<test::CompletionTestProvider> owned=std::make_unique<test::CompletionTestProvider>();
+        m_provider=owned.get();
+        ai.providers["mock"]=std::move(owned);
+#ifdef ARBITERAI_ENABLE_LLAMA
+        ModelRuntime::reset();
+        InferenceScheduler::instance().initialize({});
+        ModelInfo local;
+        local.model="affinity-local";
+        local.provider="llama";
+        ModelManager::instance().addModel(local);
+#endif
+        m_server.new_task_queue=[]() { return new httplib::ThreadPool(2); };
+        registerRoutes(m_server);
+        m_port=m_server.bind_to_any_port("127.0.0.1");
+        ASSERT_GT(m_port, 0);
+        m_listener=std::thread([this]() { m_server.listen_after_bind(); });
+        m_server.wait_until_ready();
+    }
+
+    void TearDown() override
+    {
+        m_server.stop();
+        if(m_listener.joinable())
+            m_listener.join();
+#ifdef ARBITERAI_ENABLE_LLAMA
+        InferenceScheduler::instance().shutdown();
+        ModelRuntime::reset();
+#endif
+        ArbiterAI &ai=ArbiterAI::instance();
+        ai.providers=std::move(m_providers);
+        ai.initialized=m_initialized;
+        ChatRequestTest::TearDown();
+    }
+
+    RequestLimitsServer m_server;
+    std::thread m_listener;
+    int m_port=0;
+    bool m_initialized=false;
+    std::map<std::string, std::unique_ptr<BaseProvider>> m_providers;
+    test::CompletionTestProvider *m_provider=nullptr;
+};
+
+TEST_F(ChatAffinityHttpTest, PromptCacheKeyPrecedenceReachesProviderInBothModes)
+{
+    struct Case {
+        std::optional<std::string> body;
+        std::optional<std::string> header;
+        std::optional<std::string> expected;
+    };
+    const std::string limit(256, 'x');
+    std::string utf8Limit;
+    for(int i=0; i<128; ++i)
+        utf8Limit+="é";
+    const std::vector<Case> cases={
+        {{}, {}, {}}, {{}, "", ""}, {{}, "Task/A aB", "Task/A aB"},
+        {{}, "task/a ab", "task/a ab"}, {{}, limit, limit},
+        {"", "ignored", ""}, {"", std::string(257, 'x'), ""},
+        {"Body/A aB", "fallback", "Body/A aB"},
+        {"Body/A aB", std::string(257, 'x'), "Body/A aB"},
+        {limit, {}, limit}, {utf8Limit, {}, utf8Limit},
+        {std::string("A\0b", 3), {}, std::string("A\0b", 3)},
+        {" aB/ \t", {}, " aB/ \t"}
+    };
+    httplib::Client client("127.0.0.1", m_port);
+    client.set_read_timeout(3);
+    for(bool streaming:{false, true})
+    {
+        for(size_t i=0; i<cases.size(); ++i)
+        {
+            SCOPED_TRACE(std::to_string(i)+"/stream="+std::to_string(streaming));
+            const Case &item=cases[i];
+            nlohmann::json body={{"model", "text-model"}, {"messages", {{{"role", "user"},
+                {"content", "Hello"}}}}, {"stream", streaming}};
+            if(item.body)
+                body["prompt_cache_key"]=*item.body;
+            httplib::Headers headers;
+            if(item.header)
+                headers.emplace(i%2?"X-Session-Affinity":"x-SeSsIoN-aFfInItY", *item.header);
+            httplib::Result response=client.Post("/v1/chat/completions", headers, body.dump(), "application/json");
+            ASSERT_TRUE(response);
+            ASSERT_EQ(response->status, 200)<<response->body;
+            EXPECT_EQ(m_provider->lastRequest.prompt_cache_key, item.expected);
+            if(streaming)
+                EXPECT_NE(response->body.find("data: [DONE]"), std::string::npos);
+            else
+                EXPECT_EQ(nlohmann::json::parse(response->body)["choices"][0]["message"]["content"], "reply");
+        }
+    }
+    EXPECT_EQ(m_provider->completionCalls, cases.size());
+    EXPECT_EQ(m_provider->streamCalls, cases.size());
+}
+
+#ifdef ARBITERAI_ENABLE_LLAMA
+TEST_F(ChatAffinityHttpTest, InvalidPromptCacheKeyRefusesBeforeVariantLoadQueueOrSse)
+{
+    InferenceScheduler &scheduler=InferenceScheduler::instance();
+    CompletionRequest sentinel;
+    sentinel.model="unregistered-affinity-sentinel";
+    std::shared_ptr<InferenceJob> before=scheduler.submit(sentinel, false);
+    struct Case {
+        nlohmann::json field;
+        bool hasBody;
+        std::optional<std::string> header;
+    };
+    std::string utf8Over;
+    for(int i=0; i<129; ++i)
+        utf8Over+="é";
+    const std::vector<Case> cases={
+        {nullptr, true, "valid-header"}, {true, true, {}}, {42, true, {}},
+        {1.5, true, {}}, {nlohmann::json::array(), true, {}},
+        {nlohmann::json::object(), true, {}}, {std::string(257, 'x'), true, "short"},
+        {utf8Over, true, {}}, {nullptr, false, std::string(257, 'x')}
+    };
+    httplib::Client client("127.0.0.1", m_port);
+    client.set_read_timeout(3);
+    for(bool streaming:{false, true})
+    {
+        for(const std::string &model:{"text-model:Q8_0", "affinity-local"})
+        {
+            for(size_t i=0; i<cases.size(); ++i)
+            {
+                SCOPED_TRACE(model+"/case="+std::to_string(i)+"/stream="+std::to_string(streaming));
+                const Case &item=cases[i];
+                nlohmann::json body={{"model", model}, {"messages", {{{"role", "user"},
+                    {"content", "Hello"}}}}, {"stream", streaming}};
+                if(item.hasBody)
+                    body["prompt_cache_key"]=item.field;
+                httplib::Headers headers;
+                if(item.header)
+                    headers.emplace("X-sEsSiOn-AfFiNiTy", *item.header);
+                httplib::Result response=client.Post("/v1/chat/completions", headers, body.dump(), "application/json");
+                ASSERT_TRUE(response);
+                EXPECT_EQ(response->status, 400)<<response->body;
+                EXPECT_EQ(response->get_header_value("Content-Type"), "application/json");
+                EXPECT_FALSE(response->has_header("Transfer-Encoding"));
+                const nlohmann::json error=nlohmann::json::parse(response->body, nullptr, false);
+                ASSERT_TRUE(error.is_object())<<response->body;
+                EXPECT_TRUE(error.contains("error"))<<response->body;
+                if(error.contains("error"))
+                {
+                    EXPECT_EQ(error["error"]["type"], "invalid_request_error");
+                    EXPECT_EQ(error["error"]["code"], "invalid_request");
+                    EXPECT_EQ(error["error"]["param"], "prompt_cache_key");
+                    EXPECT_NE(error["error"]["message"].get<std::string>().find(
+                        i>=6?"256 bytes":"string"), std::string::npos);
+                }
+                EXPECT_FALSE(ModelRuntime::instance().getModelState("text-model").has_value());
+                EXPECT_FALSE(ModelRuntime::instance().getModelState("affinity-local").has_value());
+            }
+        }
+    }
+    std::shared_ptr<InferenceJob> after=scheduler.submit(sentinel, false);
+    EXPECT_EQ(after->id, before->id+1);
+    EXPECT_EQ(m_provider->completionCalls, 0);
+    EXPECT_EQ(m_provider->streamCalls, 0);
+    httplib::Result health=client.Get("/health");
+    ASSERT_TRUE(health);
+    EXPECT_EQ(health->status, 200);
+}
+#endif
+
 TEST_F(ChatRequestTest, ValidPriorityReachesProviderInBothModes)
 {
     ArbiterAI &ai=ArbiterAI::instance();

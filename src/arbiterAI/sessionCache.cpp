@@ -46,6 +46,29 @@ bool SessionCache::Adapter::operator==(const Adapter &other) const
     return identity==other.identity&&(scale==other.scale||(std::isnan(scale)&&std::isnan(other.scale)));
 }
 
+SessionCache::Affinity SessionCache::Affinity::completed(const std::optional<std::string> &key,
+    uint64_t order, bool cachePrompt, bool success, bool valid, std::chrono::steady_clock::time_point now)
+{
+    if(!key||key->empty()||!order||!cachePrompt||!success||!valid)
+        return {};
+    return {*key, order, now};
+}
+
+bool SessionCache::Affinity::preferredTo(const Affinity &other) const
+{
+    return *this&&(!other||(key==other.key&&order>other.order));
+}
+
+bool SessionCache::Affinity::protectedAt(std::chrono::steady_clock::time_point now, int seconds) const
+{
+    return *this&&seconds>0&&now-successfulUse<std::chrono::seconds(seconds);
+}
+
+SessionCache::Affinity SessionCache::Entry::affinity() const
+{
+    return m_affinityOrder?Affinity{std::string(affinityKey()), m_affinityOrder, m_successfulUse}:Affinity();
+}
+
 struct SessionCache::Impl {
     mutable std::mutex mutex;
     Snapshot stats;
@@ -103,6 +126,29 @@ struct SessionCache::Impl {
         if(entry->m_pins==0)
             destroy(entry);
     }
+    bool protectedEntry(const Entry &entry) const
+    {
+        const Generation &scope=*entry.m_scope;
+        if(!entry.m_searchable||!scope.m_valid||!entry.m_affinityOrder
+            ||entry.m_residentOrder>=entry.m_affinityOrder||scope.m_protectionSeconds<=0
+            ||scope.m_now()-entry.m_successfulUse>=std::chrono::seconds(scope.m_protectionSeconds))
+            return false;
+        // Protect one surviving copy of the newest publication, using the
+        // existing LRU order to choose among equal-order copies.
+        for(const Entry *other=first; other; other=other->m_next)
+        {
+            if(other->m_searchable&&other->m_scope==entry.m_scope&&other->affinityKey()==entry.affinityKey()
+                &&other->m_affinityOrder>entry.m_affinityOrder)
+                return false;
+        }
+        for(const Entry *other=entry.m_next; other; other=other->m_next)
+        {
+            if(other->m_searchable&&other->m_scope==entry.m_scope&&other->affinityKey()==entry.affinityKey()
+                &&other->m_affinityOrder==entry.m_affinityOrder)
+                return false;
+        }
+        return true;
+    }
     bool makeRoom(size_t bytes)
     {
         // Subtraction avoids overflow even for a size_t-max budget.
@@ -113,15 +159,18 @@ struct SessionCache::Impl {
         };
         if(bytes>stats.capBytes)
             return false;
-        for(Entry *entry=first; !fits()&&entry;)
+        for(int pass=0; pass<2&&!fits(); ++pass)
         {
-            Entry *next=entry->m_next;
-            if(entry->m_pins==0)
+            for(Entry *entry=first; !fits()&&entry;)
             {
-                ++stats.evictions;
-                retire(entry);
+                Entry *next=entry->m_next;
+                if(entry->m_pins==0&&(pass==1||!protectedEntry(*entry)))
+                {
+                    ++stats.evictions;
+                    retire(entry);
+                }
+                entry=next;
             }
-            entry=next;
         }
         return fits();
     }
@@ -177,6 +226,16 @@ SessionCache::Scope SessionCache::newGeneration()
     return std::make_shared<Generation>();
 }
 
+void SessionCache::setProtection(const Scope &scope, int seconds, Clock now)
+{
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    if(scope&&now)
+    {
+        scope->m_protectionSeconds=std::max(0, seconds);
+        scope->m_now=std::move(now);
+    }
+}
+
 size_t SessionCache::ownedBytes(const Layout &layout)
 {
     size_t bytes=sizeof(Entry);
@@ -186,6 +245,7 @@ size_t SessionCache::ownedBytes(const Layout &layout)
         ||!addArray(bytes, layout.anchors, sizeof(Anchor))
         ||!addArray(bytes, chunkCount(layout.tokens), sizeof(uint64_t))
         ||!addArray(bytes, layout.stateBytes, sizeof(uint8_t))
+        ||!addArray(bytes, layout.affinityBytes, sizeof(char))
         ||bytes>static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()))
         return 0;
     return bytes;
@@ -193,6 +253,14 @@ size_t SessionCache::ownedBytes(const Layout &layout)
 
 SessionCache::Reservation SessionCache::reserve(const Scope &scope, const Layout &layout)
 {
+    return reserve(scope, layout, {});
+}
+
+SessionCache::Reservation SessionCache::reserve(const Scope &scope, const Layout &requested,
+    const Affinity &affinity, uint64_t residentOrder)
+{
+    Layout layout=requested;
+    layout.affinityBytes=affinity?affinity.key.size():0;
     const size_t bytes=ownedBytes(layout);
     if(!scope||!scope->m_valid||bytes==0)
         return {};
@@ -217,9 +285,21 @@ SessionCache::Reservation SessionCache::reserve(const Scope &scope, const Layout
             entry->m_anchors.reset(new(std::nothrow) Anchor[layout.anchors]());
         entry->m_hashes.reset(new(std::nothrow) uint64_t[chunkCount(layout.tokens)]());
         entry->m_state.reset(new(std::nothrow) uint8_t[layout.stateBytes]);
+        if(layout.affinityBytes)
+        {
+            entry->m_affinityKey.reset(new(std::nothrow) char[layout.affinityBytes]);
+            if(entry->m_affinityKey)
+            {
+                std::copy(affinity.key.begin(), affinity.key.end(), entry->m_affinityKey.get());
+                entry->m_affinityOrder=affinity.order;
+                entry->m_residentOrder=residentOrder;
+                entry->m_successfulUse=affinity.successfulUse;
+            }
+        }
     }
     if(!entry||!entry->m_tokens||!entry->m_hashes||!entry->m_state
-        ||(layout.adapters&&!entry->m_adapters)||(layout.anchors&&!entry->m_anchors))
+        ||(layout.adapters&&!entry->m_adapters)||(layout.anchors&&!entry->m_anchors)
+        ||(layout.affinityBytes&&!entry->m_affinityKey))
     {
         // Free partially allocated arrays before releasing their charge.
         entry.reset();
@@ -324,28 +404,45 @@ bool SessionCache::Reservation::commit()
 }
 
 SessionCache::Pin SessionCache::findBest(const Scope &scope, const Adapter *adapters, size_t adapterCount,
-    const int32_t *prompt, size_t promptTokens, const Eligibility &eligible)
+    const int32_t *prompt, size_t promptTokens, const Eligibility &eligible,
+    std::string_view preferredKey, uint64_t minimumOrder)
 {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
     Entry *best=nullptr;
     size_t bestCells=0;
     if(m_impl->stats.capBytes>0&&scope&&scope->m_valid&&prompt&&promptTokens>1&&eligible)
     {
+        uint64_t preferredOrder=minimumOrder;
+        if(!preferredKey.empty())
+        {
+            for(Entry *entry=m_impl->first; entry; entry=entry->m_next)
+            {
+                if(entry->m_searchable&&entry->m_scope==scope&&entry->affinityKey()==preferredKey)
+                    preferredOrder=std::max(preferredOrder, entry->affinityOrder());
+            }
+        }
+        bool bestNamed=false;
         for(Entry *entry=m_impl->last; entry; entry=entry->m_previous)
         {
             if(!entry->m_searchable||entry->m_scope!=scope||entry->m_layout.adapters!=adapterCount)
                 continue;
             if(adapterCount&&(!adapters||!std::equal(adapters, adapters+adapterCount, entry->adapters())))
                 continue;
+            const bool named=!preferredKey.empty()&&entry->affinityKey()==preferredKey
+                &&entry->affinityOrder()!=0&&entry->affinityOrder()==preferredOrder;
+            if(bestNamed&&!named)
+                continue;
+            const size_t threshold=named&&!bestNamed?0:bestCells;
             const size_t common=m_impl->commonPrefix(*entry, prompt,
-                std::min(promptTokens-1, entry->m_layout.tokens), bestCells);
-            if(common<=bestCells)
+                std::min(promptTokens-1, entry->m_layout.tokens), threshold);
+            if(common<=threshold)
                 continue;
             const size_t cells=eligible(*entry, common);
-            if(cells>bestCells&&cells<=common)
+            if(cells>threshold&&cells<=common)
             {
                 best=entry;
                 bestCells=cells;
+                bestNamed=named;
             }
         }
     }
@@ -356,6 +453,33 @@ SessionCache::Pin SessionCache::findBest(const Scope &scope, const Adapter *adap
     }
     ++best->m_pins;
     return Pin(m_impl, best, bestCells);
+}
+
+void SessionCache::residentChanged(const Scope &scope, std::string_view key, uint64_t newestOrder)
+{
+    if(key.empty())
+        return;
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    for(Entry *entry=m_impl->first; entry; entry=entry->m_next)
+    {
+        if(entry->m_searchable&&entry->m_scope==scope&&entry->affinityKey()==key)
+            entry->m_residentOrder=newestOrder;
+    }
+}
+
+uint64_t SessionCache::newestAffinityOrder(const Scope &scope, std::string_view key) const
+{
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    uint64_t order=0;
+    if(m_impl->stats.capBytes>0&&scope&&scope->m_valid&&!key.empty())
+    {
+        for(Entry *entry=m_impl->first; entry; entry=entry->m_next)
+        {
+            if(entry->m_searchable&&entry->m_scope==scope&&entry->affinityKey()==key)
+                order=std::max(order, entry->affinityOrder());
+        }
+    }
+    return order;
 }
 
 SessionCache::Pin::Pin(std::shared_ptr<Impl> impl, Entry *entry, size_t cells)

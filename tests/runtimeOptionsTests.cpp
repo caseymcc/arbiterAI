@@ -63,6 +63,23 @@ TEST_F(RuntimeOptionsHttpTest, InvalidMoeLoadReturns400AndTheServerStillAnswers)
     EXPECT_EQ(nlohmann::json::parse(catalog->body)["runtime_options"], runtimeOptionCatalog());
 }
 
+TEST_F(RuntimeOptionsHttpTest, InvalidAffinityProtectionIsRejectedBeforeModelLoad)
+{
+    httplib::Client client("127.0.0.1", m_port);
+    for(const nlohmann::json &value:std::vector<nlohmann::json>{-1, nullptr, true, "300", 1.5, uint64_t(4294967296)})
+    {
+        SCOPED_TRACE(value.dump());
+        const std::string body=nlohmann::json({{"runtime_options",
+            {{"prompt_cache_affinity_protection_seconds", value}}}}).dump();
+        const httplib::Result result=client.Post("/api/models/no-model-needed/load", body, "application/json");
+        ASSERT_TRUE(result);
+        EXPECT_EQ(result->status, 400);
+        EXPECT_EQ(nlohmann::json::parse(result->body)["error"]["code"], "invalid_runtime_option");
+        EXPECT_NE(nlohmann::json::parse(result->body)["error"]["message"].get<std::string>().find(
+            "prompt_cache_affinity_protection_seconds"), std::string::npos);
+    }
+}
+
 namespace
 {
 
@@ -148,6 +165,38 @@ TEST_F(RuntimeOptionsRegistryTest, EveryRegisteredOptionRoundTrips)
     EXPECT_EQ(runtimeOptionsToJson(merged), sample);
 
     EXPECT_EQ(configRoundTrip(sample), sample);
+}
+
+TEST_F(RuntimeOptionsRegistryTest, AffinityProtectionIsLoadTimeWithZeroAndDefault300)
+{
+    const std::string name="prompt_cache_affinity_protection_seconds";
+    const RuntimeOptionSpec *spec=findRuntimeOption(name);
+    ASSERT_NE(spec, nullptr);
+    EXPECT_EQ(spec->typeName(), "integer");
+    EXPECT_EQ(spec->apply, RuntimeOptionApply::LoadTime);
+    EXPECT_EQ(spec->minimum, std::optional<double>(0));
+    EXPECT_EQ(spec->defaultValue, 300);
+    for(int seconds:{0, 300, std::numeric_limits<int>::max()})
+    {
+        const nlohmann::json input={{name, seconds}};
+        RuntimeOptions parsed;
+        std::vector<std::string> errors;
+        ASSERT_TRUE(parseRuntimeOptions(input, parsed, errors));
+        EXPECT_EQ(runtimeOptionsToJson(parsed), input);
+        EXPECT_EQ(configRoundTrip(input), input);
+        RuntimeOptions active;
+        active.mergeFrom(parsed);
+        active.takeLiveOptions(RuntimeOptions());
+        EXPECT_EQ(runtimeOptionsToJson(active), input);
+    }
+    for(const nlohmann::json &value:std::vector<nlohmann::json>{-1, nullptr, true, "300", 1.5, uint64_t(4294967296)})
+    {
+        RuntimeOptions parsed;
+        std::vector<std::string> errors;
+        EXPECT_FALSE(parseRuntimeOptions({{name, value}}, parsed, errors));
+        EXPECT_FALSE(errors.empty());
+        EXPECT_EQ(runtimeOptionsToJson(parsed), nlohmann::json::object());
+    }
 }
 
 TEST_F(RuntimeOptionsRegistryTest, ParsersRejectOptionsNotInRegistry)

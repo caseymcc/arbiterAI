@@ -237,6 +237,7 @@ and image-capable model metadata passes that check without a header probe.
 | `apiKey` | `std::optional<std::string>` | API key override |
 | `enableCache` | `bool` | Enable session-level caching (default: `false`) |
 | `cacheTTL` | `std::chrono::seconds` | Cache time-to-live (default: 3600) |
+| `promptCacheKey` | `std::optional<std::string>` | Default named prompt-cache affinity; JSON `prompt_cache_key`. A supplied request key overrides it, including `""` to disable affinity |
 | `topP` | `std::optional<double>` | Top-p sampling parameter |
 | `presencePenalty` | `std::optional<double>` | Presence penalty |
 | `frequencyPenalty` | `std::optional<double>` | Frequency penalty |
@@ -262,6 +263,7 @@ and image-capable model metadata passes that check without a header probe.
 | `tool_choice` | `std::optional<std::string>` | Tool selection mode |
 | `logit_bias` | `std::optional<std::map<std::string, double>>` | Token id (as a string) → bias (local models) |
 | `cache_prompt` | `std::optional<bool>` | Reuse the KV cache for the common prompt prefix. Local models do unless it is `false` |
+| `prompt_cache_key` | `std::optional<std::string>` | Optional named prompt-cache affinity; absent, empty and nonempty strings round-trip distinctly. See [named affinity](#named-prompt-cache-affinity) |
 | `speculative_n_max`, `speculative_n_min` | `std::optional<int>` | llama-server's `speculative.n_max` / `speculative.n_min`: bound this request's drafts on a local model that speculates (`n_max` at most the load-time value). JSON through `speculativeFieldsToJson` / `speculativeFieldsFromJson`; checked against the speculative group with `checkSamplingFields(fields, errors, SpeculativeGroup)` |
 
 llama-server's sampling fields, all `std::optional`, honoured by local (llama) models and ignored by cloud
@@ -766,7 +768,7 @@ with the context (`LoadedModel::engine`; `getSlotEngine(model)`), and it owns th
 `llama_n_seq_max` sequences (`n_parallel`, `buildContextParams` makes `n_ctx` the per-request context times
 that) are its slots.
 
-- **Jobs.** A `SlotJob` carries the prompt (tokens, or a `MultimodalPrompt`), effective `priority`, `cache_prompt`, its `LoraSet`, `max_tokens`, the
+- **Jobs.** A `SlotJob` carries the prompt (tokens, or a `MultimodalPrompt`), effective `priority`, `cache_prompt`, optional `promptCacheKey`, its `LoraSet`, `max_tokens`, the
   sampler, `onToken` (each sampled token, before it is decoded; true ends the reply), `shouldAbort`, `onStart`
   and `onFinish`. `Llama::prepareGeneration` builds a `LlamaGeneration`, the `SlotJob` that owns one request's
   `LlamaSampler`, reply writer (the template's `ChatSession`, harmony or raw text) and token handling;
@@ -881,6 +883,118 @@ model using the GPU. Three-to-one describes selections, not GPU time, token thro
 gaps, a 75/25 latency guarantee or a wall-clock SLA. There is no cross-model priority arbitration or
 embedding/audio/image priority guarantee.
 
+#### Named prompt cache affinity
+
+`CompletionRequest::prompt_cache_key` names a local cached conversation entry.
+`ChatConfig::promptCacheKey` supplies an optional default; both serialize as
+`prompt_cache_key` and preserve absence, `""` and nonempty strings. In both
+blocking and streaming `ChatClient` calls, a present request value overrides the
+configured default, including an empty override. The client's generated
+`m_sessionId` stays internal; no affinity key is generated or exported automatically.
+
+```cpp
+arbiterAI::ChatConfig config;
+config.model="my-local-model";
+config.promptCacheKey="task-1095";
+std::shared_ptr<arbiterAI::ChatClient> chat=
+    arbiterAI::ArbiterAI::instance().createChatClient(config);
+
+arbiterAI::CompletionRequest request;
+request.messages={{"user", "Continue our investigation."}};
+// Absent request key: use config.promptCacheKey.
+arbiterAI::CompletionResponse response;
+chat->completion(request, response);
+
+request.prompt_cache_key=std::string("another-conversation"); // override
+request.prompt_cache_key=std::string(); // explicit empty disables affinity
+request.prompt_cache_key.reset(); // use the configured default again
+```
+
+The HTTP equivalent is a string body field, for example
+`{"prompt_cache_key":"task-1095",...}`. Only when that field is absent does
+`x-session-affinity: task-1095` supply the fallback. Header names are
+case-insensitive; values are opaque and case-sensitive. An empty body string
+disables affinity and ignores the header, even if that ignored header is
+oversized. An empty fallback also disables it. The HTTP ingress enforces a
+**256-byte local bound** on the effective decoded key and rejects wrong body
+types, including null, or oversize effective values with an OpenAI-shaped 400
+before variant loading or scheduling. This is an HTTP validation bound, not a
+cloud-provider key-length promise. See [body/header examples](server.md#31-openai-compatible-endpoints).
+
+`Llama::prepareGeneration` copies the request key into `SlotJob::promptCacheKey`
+for direct-library and scheduled inference. The OpenAI provider includes a
+supplied key in its JSON request body for both completion modes, including an
+explicit empty value, and omits an absent key. It never forwards the ingress
+affinity header as a header. Other cloud providers gain no field, and local
+protection does not promise any cloud cache duration.
+
+Within one engine/model/context generation, the name prefers its valid idle
+resident entry or a usable host entry restored into an eligible idle destination.
+A slot number is only an execution location: ownership follows retained state
+through admission and restoration. Token/image, LoRA identity/scale, context,
+target/draft synchronization and rollback/checkpoint checks still govern reuse.
+An unusable preferred host prefix causes no restore. Absent, incompatible or
+failed preferred candidates fall back to ordinary valid-prefix selection or cold
+prefill, including failed-restore cleanup. The final prompt cell is still decoded
+for fresh logits; diagnostics count only actually reused cells.
+
+Successful keyed inference starts or refreshes soft protection at completion,
+using a monotonic clock. `RuntimeOptions::promptCacheAffinityProtectionSeconds`
+maps to the load-time model option
+`prompt_cache_affinity_protection_seconds`: integer ≥ 0, default **300 seconds**.
+Set it in model `runtime_options` or the load override; it reaches both fresh
+engine construction and Ready promotion. Reload to change a running engine.
+**Zero disables extra protection while retaining named lookup.** Expiry removes
+eviction preference, not valid state or its name. Save, admission, restore,
+relocation and copies preserve the successful-use timestamp. A failure or
+cancellation grants no new protection, even when the existing confirmed-state
+rules retain reusable resident tokens. `cache_prompt:false` bypasses affinity
+lookup and both reuse paths, grants no protection and invalidates any old state
+it destroys unless an eligible shared copy survives.
+
+A busy preferred location uses another eligible idle slot immediately; work
+queues only when all execution slots are busy. After named preference, the
+underlying continuation/empty/LRU or best-actually-restorable-prefix policy runs
+within unprotected idle destinations first. Another name's common-prefix
+advantage cannot displace protected state while unprotected capacity exists.
+If all idle destinations are protected, reclaim the least recently used
+protected slot. Shared byte-pressure eviction similarly chooses eligible
+unprotected entries before protected LRU entries, respecting pins, reservations
+and the cap. Protection cannot reject work or reserve a busy slot.
+
+Publication uses generation-local, engine-assigned request-start order, not
+completion order or caller IDs. Among successful requests with valid surviving
+entries, the newer request wins future preference even if an older one finishes
+later. A failed newer request cannot remove a separate valid same-key entry.
+`SessionCache::Affinity` carries the key, order and successful-use timestamp;
+resident/shared scans derive the newest owner without a key-to-slot registry or
+tombstones. Duplicate copies provide one preferred binding and one protection
+preference. Shared entries charge exact key storage and fixed ownership metadata
+to the existing host budget; metadata stays bounded by retained entries and
+ordinary in-flight requests.
+
+Destructive resident clear/overwrite removes that location's ownership; a valid
+shared copy can preserve it. Evicting the last copy removes the binding.
+Embedding clears follow ordinary admission rules. Stop, unload, Ready transition,
+reload, variant/context changes, engine replacement and runtime reset invalidate
+old-generation ownership; Ready promotion starts empty. With shared caching off,
+affinity remains resident-only. With it on, more text conversations can stay warm
+than there are execution slots, subject to the existing shared allowance.
+
+Callers must still send conversation history. Keys cannot recreate evicted or
+incompatible tokens, allocate capacity, bypass the budget, pin a model or
+guarantee retention, hits or fair residency. Prefix sharing remains general:
+unkeyed requests and other names can reuse compatible common prefixes. Affinity
+provides no tenant isolation; keys stay out of ordinary logs. This introduces no
+portable checkpoint marker API or new message-boundary capture policy.
+
+`CacheManager` caches completed responses separately and excludes
+`prompt_cache_key` from its response identity. Otherwise-identical requests with
+absent, empty or different keys can share a response-cache hit; that hit runs no
+local inference and neither creates nor refreshes KV affinity. Tests and replayable
+assertion-level falsification receipts are in
+[the feature evidence](prompt-cache-affinity-evidence.md).
+
 #### Shared host session cache
 
 [`SessionCache`](../src/arbiterAI/sessionCache.h) retains displaced, successfully completed
@@ -903,10 +1017,12 @@ whose zero means automatic); no RAM allowance is selected automatically. Server
 callers configure [`session_cache_ram_mb`](server.md#shared-host-session-cache).
 This cache is separate from `CacheManager`'s TTL completion-response cache.
 
-With `cache_prompt` unset or true, both embedded and HTTP requests automatically
-compare compatible idle resident sequences and host entries by the longest
-**actually restorable** prefix. A resident wins a tie. With caching off, resident
-continuation/empty/oldest selection still operates. Host lookup verifies token
+With `cache_prompt` unset or true, both embedded and HTTP requests prefer a usable
+[named entry](#named-prompt-cache-affinity) when supplied. Otherwise they compare
+compatible idle resident sequences and host entries by the longest
+**actually restorable** prefix within the soft-protection destination policy.
+A resident wins a tie. With caching off, resident continuation/empty/oldest
+selection still operates within that policy. Host lookup verifies token
 identity, including incomplete 64-token chunks; chunk hashes only accelerate lookup.
 Every reuse leaves at least one prompt token to decode for fresh logits. No extra
 execution slots or client session IDs are needed: callers send the conversation's
@@ -942,7 +1058,8 @@ actual reused cells.
 
 **Byte and temporary-allocation contract.** LRU recency advances on admission and
 successful host use. The cap charges exact owned C++ allocation sizes: entry
-metadata, full target/draft/drafter payloads, rollback descriptors/blobs, tokens,
+metadata (including affinity order, successful-use time, resident-order summary
+and exact key bytes), full target/draft/drafter payloads, rollback descriptors/blobs, tokens,
 adapter arrays and chunk index. Arrays have no spare capacity and the intrusive
 LRU needs no separately allocated node/index. Oversized entries are skipped.
 Reservation precedes full payload allocation; serialization writes directly into
@@ -1264,8 +1381,9 @@ leave tokens to process even after a successful warm. HTTP `timings.cache_n` mea
 Submission timing is caller controlled. Warming consumes the normal queue and inference capacity and
 uses the normal scheduling policy. Set `priority=10` explicitly for background warming; absence remains
 effective 0, and warming is never classified as background automatically. Priority does not reserve admission.
-A completed warm releases its slot; it does not pin or reserve it. Retention is best effort in current
-resident slots: displacement, unload and restart can discard state, after which generation correctly
+A completed warm releases its slot; it does not pin or reserve it. Retention is best effort in resident
+slots and the opt-in shared host cache; a [supplied key](#named-prompt-cache-affinity) adds soft preference.
+Displacement, budget pressure, unload and restart can discard state, after which generation correctly
 falls back to cold prefill. There is no durable checkpoint or disk-persistence guarantee. The initial
 contract covers text requests; it does not promise image/multimodal retention.
 

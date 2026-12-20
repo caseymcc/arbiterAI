@@ -27,6 +27,29 @@ protected:
     ErrorCode parseResponse(OpenRouter_LLM& p, const cpr::Response& r, CompletionResponse& resp) { return p.parseResponse(r, resp); }
 };
 
+TEST_F(ProviderTest, UnsupportedCloudProvidersOmitPromptCacheKey)
+{
+    Anthropic anthropic;
+    Deepseek deepseek;
+    OpenRouter_LLM openrouter;
+    CompletionRequest request;
+    request.model="owned-cloud";
+    request.messages={{"user", "hello"}};
+    for(const std::optional<std::string> &key:
+        std::vector<std::optional<std::string>>{std::nullopt, "", "Task/A aB"})
+    {
+        SCOPED_TRACE(key.value_or("<absent>"));
+        request.prompt_cache_key=key;
+        for(bool streaming:{false, true})
+        {
+            SCOPED_TRACE(streaming);
+            EXPECT_FALSE(createRequestBody(anthropic, request, streaming).contains("prompt_cache_key"));
+            EXPECT_FALSE(createRequestBody(deepseek, request, streaming).contains("prompt_cache_key"));
+            EXPECT_FALSE(createRequestBody(openrouter, request, streaming).contains("prompt_cache_key"));
+        }
+    }
+}
+
 // --- ANTHROPIC TESTS ---
 
 TEST_F(ProviderTest, Anthropic_CreateRequestBody)

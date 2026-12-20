@@ -121,6 +121,8 @@ double CacheManager::getHitRate() const
 std::string CacheManager::generateKey(const CompletionRequest &request) const
 {
     nlohmann::json j = request;
+    // Affinity changes KV routing, not the completed response identity.
+    j.erase("prompt_cache_key");
     
     // Include session ID in key if present (for session-scoped caching)
     if (!m_sessionId.empty())

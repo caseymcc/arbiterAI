@@ -42,17 +42,20 @@ std::vector<bool> yieldingPrompts(const std::vector<int> &remaining, bool genera
 
 SlotEngine::SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock,
     std::unique_ptr<LlamaSpeculative> speculative, const CheckpointConfig &checkpoints, int prefillYield,
-    std::shared_ptr<SessionCache> sessionCache, std::shared_ptr<ModelDemand> demand):
+    std::shared_ptr<SessionCache> sessionCache, int affinityProtectionSeconds, std::shared_ptr<ModelDemand> demand):
     m_model(model),
     m_ctx(ctx),
     m_speculative(std::move(speculative)),
     m_batch(llama_batch_ext_init(ctx)),
     m_prefillYield(std::clamp(prefillYield, 0, 90)),
+    m_affinityProtectionSeconds(std::max(0, affinityProtectionSeconds)),
     m_checkpointConfig(checkpoints),
     m_sessionCache(std::move(sessionCache)),
-    m_sessionScope(m_sessionCache?SessionCache::newGeneration():nullptr),
+    m_sessionScope(SessionCache::newGeneration()),
     m_gpuLock(gpuLock)
 {
+    if(m_sessionCache)
+        m_sessionCache->setProtection(m_sessionScope, m_affinityProtectionSeconds, m_affinityNow);
     const bool recurrent=llama_model_is_recurrent(model)||llama_model_is_hybrid(model);
     const int nSwa=checkpoints.swaFull?0:std::max(0, llama_model_n_swa(model));
     m_swaReuse=recurrent?0:nSwa;
@@ -473,23 +476,107 @@ int SlotEngine::keepResident(Slot &slot, const SlotJob &job, int cells)
     return cells;
 }
 
-SlotEngine::Slot &SlotEngine::replacementSlot()
+uint64_t SlotEngine::newestResidentOrder(std::string_view key) const
+{
+    uint64_t order=0;
+    if(!key.empty())
+    {
+        for(const Slot &slot:m_slots)
+        {
+            if(!slot.record.empty()&&slot.affinity.key==key)
+                order=std::max(order, slot.affinity.order);
+        }
+    }
+    return order;
+}
+
+void SlotEngine::setAffinity(Slot &slot, SessionCache::Affinity affinity)
+{
+    SessionCache::Affinity previous=std::move(slot.affinity);
+    slot.affinity=std::move(affinity);
+    if(!m_sessionCache)
+        return;
+    if(previous)
+        m_sessionCache->residentChanged(m_sessionScope, previous.key, newestResidentOrder(previous.key));
+    if(slot.affinity&&slot.affinity.key!=previous.key)
+        m_sessionCache->residentChanged(m_sessionScope, slot.affinity.key, newestResidentOrder(slot.affinity.key));
+}
+
+SlotEngine::Slot *SlotEngine::preferredResident(const SlotJob &job)
+{
+    if(!job.cachePrompt||!job.promptCacheKey||job.promptCacheKey->empty())
+        return nullptr;
+    const size_t promptCells=job.multimodal&&job.multimodal->valid()
+        ?job.multimodal->kvRecord().size():job.promptTokens->size();
+    if(promptCells>static_cast<size_t>(m_slotContext))
+        return nullptr;
+    Slot *preferred=nullptr;
+    for(Slot &slot:m_slots)
+    {
+        if(slot.record.empty()||slot.affinity.key!=*job.promptCacheKey||!slot.affinity)
+            continue;
+        if(!preferred||slot.affinity.preferredTo(preferred->affinity))
+            preferred=&slot;
+    }
+    if(preferred&&m_sessionCache
+        &&m_sessionCache->newestAffinityOrder(m_sessionScope, *job.promptCacheKey)>preferred->affinity.order)
+        return nullptr;
+    return preferred&&preferred->state==SlotState::Idle&&residentReuseLength(*preferred, job)>0
+        ?preferred:nullptr;
+}
+
+bool SlotEngine::residentProtected(const Slot &slot, std::chrono::steady_clock::time_point now) const
+{
+    if(slot.record.empty()||!slot.affinity.protectedAt(now, m_affinityProtectionSeconds))
+        return false;
+    if(m_sessionCache&&m_sessionCache->newestAffinityOrder(m_sessionScope, slot.affinity.key)>slot.affinity.order)
+        return false;
+    for(const Slot &other:m_slots)
+    {
+        if(!other.record.empty()&&(other.affinity.preferredTo(slot.affinity)
+            ||(other.id<slot.id&&other.affinity.key==slot.affinity.key&&other.affinity.order==slot.affinity.order)))
+            return false;
+    }
+    return true;
+}
+
+bool SlotEngine::eligibleDestination(const Slot &slot, const Slot &replacement,
+    std::chrono::steady_clock::time_point now) const
+{
+    return slot.state==SlotState::Idle&&(&slot==&replacement
+        ||(!residentProtected(replacement, now)&&!residentProtected(slot, now)));
+}
+
+SlotEngine::Slot &SlotEngine::replacementSlot(std::chrono::steady_clock::time_point now)
 {
     Slot *oldest=nullptr;
+    Slot *unprotected=nullptr;
     for(Slot &slot:m_slots)
     {
         if(slot.state!=SlotState::Idle)
             continue;
-        if(slot.record.empty())
-            return slot;
         if(!oldest||slot.lastUsed<oldest->lastUsed)
             oldest=&slot;
+        if(residentProtected(slot, now))
+            continue;
+        if(slot.record.empty())
+            return slot;
+        if(!unprotected||slot.lastUsed<unprotected->lastUsed)
+            unprotected=&slot;
     }
-    return *oldest;
+    return unprotected?*unprotected:*oldest;
 }
 
 bool SlotEngine::assign(const std::shared_ptr<SlotJob> &job)
 {
+    if(Slot *preferred=preferredResident(*job))
+    {
+        if(m_sessionCache&&m_sessionCache->snapshot().capBytes>0)
+            saveSession(*preferred, *m_sessionCache, m_sessionScope);
+        const int kept=keepResident(*preferred, *job, residentReuseLength(*preferred, *job));
+        if(kept>0)
+            return start(*preferred, job, kept);
+    }
     const bool multimodal=job->multimodal&&job->multimodal->valid();
     if(!m_sessionCache||m_sessionCache->snapshot().capBytes==0||!job->cachePrompt||multimodal
         ||job->promptTokens->size()>static_cast<size_t>(m_slotContext))
@@ -513,13 +600,17 @@ bool SlotEngine::assign(const std::shared_ptr<SlotJob> &job)
     }
     for(size_t i=0; i<job->lora.adapters.size(); ++i)
         adapters[i]={reinterpret_cast<uintptr_t>(job->lora.adapters[i]), job->lora.scales[i]};
+    const std::string_view preferredKey=job->promptCacheKey?std::string_view(*job->promptCacheKey):std::string_view();
+    const uint64_t residentOrder=newestResidentOrder(preferredKey);
     for(;;)
     {
+        const auto now=m_affinityNow();
+        Slot &destination=replacementSlot(now);
         Slot *resident=nullptr;
         int residentCells=0;
         for(Slot &slot:m_slots)
         {
-            if(slot.state!=SlotState::Idle)
+            if(!eligibleDestination(slot, destination, now))
                 continue;
             const int cells=residentReuseLength(slot, *job);
             if(cells>residentCells)
@@ -531,8 +622,12 @@ bool SlotEngine::assign(const std::shared_ptr<SlotJob> &job)
         // The pin survives outgoing admission, which can evict any other entry.
         SessionCache::Pin incoming=m_sessionCache->findBest(m_sessionScope, adapters.data(), adapters.size(),
             job->promptTokens->data(), job->promptTokens->size(),
-            [this](const SessionCache::Entry &entry, size_t cells) { return sessionReuseLength(entry, cells); });
-        if(resident&&static_cast<size_t>(residentCells)>=incoming.cells())
+            [this](const SessionCache::Entry &entry, size_t cells) { return sessionReuseLength(entry, cells); },
+            preferredKey, residentOrder);
+        const bool named=incoming&&!preferredKey.empty()&&incoming.entry()->affinityKey()==preferredKey
+            &&incoming.entry()->affinityOrder()>=residentOrder
+            &&incoming.entry()->affinityOrder()==m_sessionCache->newestAffinityOrder(m_sessionScope, preferredKey);
+        if(resident&&!named&&static_cast<size_t>(residentCells)>=incoming.cells())
         {
             saveSession(*resident, *m_sessionCache, m_sessionScope);
             const int kept=keepResident(*resident, *job, residentCells);
@@ -540,7 +635,6 @@ bool SlotEngine::assign(const std::shared_ptr<SlotJob> &job)
                 return start(*resident, job, kept);
             continue;
         }
-        Slot &destination=replacementSlot();
         if(!incoming)
             return start(destination, job);
         saveSession(destination, *m_sessionCache, m_sessionScope);
@@ -557,6 +651,10 @@ bool SlotEngine::assign(const std::shared_ptr<SlotJob> &job)
 
 SlotEngine::Slot &SlotEngine::chooseSlot(const SlotJob &job)
 {
+    if(Slot *preferred=preferredResident(job))
+        return *preferred;
+    const auto now=m_affinityNow();
+    Slot &replacement=replacementSlot(now);
     const int promptCells=static_cast<int>(job.multimodal&&job.multimodal->valid()
         ?job.multimodal->kvRecord().size():job.promptTokens->size());
     Slot *continued=nullptr;
@@ -565,7 +663,7 @@ SlotEngine::Slot &SlotEngine::chooseSlot(const SlotJob &job)
     Slot *oldest=nullptr;
     for(Slot &slot:m_slots)
     {
-        if(slot.state!=SlotState::Idle)
+        if(!eligibleDestination(slot, replacement, now))
             continue;
         // a reuse always leaves the prompt's last cell to decode
         int reused=residentReuseLength(slot, job);
@@ -677,6 +775,7 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared, int p
         slot.record.clear();
         slot.recordPromptCells=0;
         slot.recordLora=LoraSet();
+        setAffinity(slot, {});
     }
     slot.recordText=false;
     slot.promptRecord=prompt;
@@ -998,7 +1097,8 @@ bool SlotEngine::saveSession(Slot &slot, SessionCache &cache, const SessionCache
     SessionCache::Workspace scratch=cache.workspace(m_speculative?m_speculative->sessionScratchBytes():0);
     if(!scratch)
         return false;
-    SessionCache::Reservation reservation=cache.reserve(scope, layout);
+    SessionCache::Reservation reservation=cache.reserve(scope, layout, slot.affinity,
+        newestResidentOrder(slot.affinity.key));
     if(!reservation)
         return false;
     SessionCache::Entry &entry=*reservation.entry();
@@ -1095,6 +1195,7 @@ void SlotEngine::discardSession(Slot &slot)
     std::lock_guard<std::mutex> lock(m_recordMutex);
     const int id=slot.id;
     const auto lastUsed=slot.lastUsed;
+    setAffinity(slot, {});
     slot=Slot();
     slot.id=id;
     slot.lastUsed=lastUsed;
@@ -1124,7 +1225,9 @@ int SlotEngine::restoreSession(Slot &slot, const SessionCache::Entry &entry, siz
         return true;
     };
     // Charge new resident buffers until publication. Final KV is never copied.
-    if(!charge(keep, sizeof(int32_t))
+    if(!charge(entry.layout().affinityBytes, sizeof(char))
+        ||(entry.layout().affinityBytes>0&&!charge(1, sizeof(char))) // resident string terminator
+        ||!charge(keep, sizeof(int32_t))
         ||!charge(entry.layout().adapters, sizeof(llama_adapter_lora *)+sizeof(float)))
         return 0;
     size_t keptAnchors=0;
@@ -1222,6 +1325,7 @@ int SlotEngine::restoreSession(Slot &slot, const SessionCache::Entry &entry, siz
         slot.recordText=true;
         slot.draftInSync=true;
         slot.nPast=keep;
+        setAffinity(slot, entry.affinity());
     }
     catch(const std::bad_alloc &)
     {
@@ -1703,6 +1807,8 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
         slot.checkpoints.erase(std::remove_if(slot.checkpoints.begin(), slot.checkpoints.end(),
             [retain, cells](const Checkpoint &checkpoint) { return !retain||checkpoint.cells>cells; }), slot.checkpoints.end());
         slot.recordText=retain&&result==ErrorCode::Success&&!(job.multimodal&&job.multimodal->valid());
+        setAffinity(slot, SessionCache::Affinity::completed(job.promptCacheKey, slot.jobSerial,
+            job.cachePrompt, result==ErrorCode::Success, retain&&!slot.record.empty(), m_affinityNow()));
     }
     if(!retain)
         slot.draftInSync=false;
@@ -1758,6 +1864,7 @@ void SlotEngine::invalidateRecords()
         slot.recordPromptCells=0;
         slot.recordLora=LoraSet();
         slot.recordText=false;
+        setAffinity(slot, {});
         slot.confirmed.invalidate();
         slot.draftInSync=false;
         slot.checkpoints.clear();

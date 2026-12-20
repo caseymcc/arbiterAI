@@ -22,6 +22,11 @@ struct RequestError {
     std::string code;
 };
 
+/// Resolve the optional body key before the HTTP fallback. Explicit empty
+/// disables affinity; the effective key must be a string of at most 256 bytes.
+bool parsePromptCacheKey(const nlohmann::json &body, const std::optional<std::string> &header,
+    std::optional<std::string> &key, RequestError &error);
+
 /// Parse an OpenAI `messages` array. Image parts are decoded into
 /// Message::parts; a remote, malformed or oversized image refuses the request.
 bool parseChatMessages(const nlohmann::json &messagesJson, std::vector<Message> &messages, RequestError &error);

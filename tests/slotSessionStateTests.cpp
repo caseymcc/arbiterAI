@@ -1090,6 +1090,81 @@ protected:
         EXPECT_EQ(m_cache.snapshot().retainedBytes, 0u);
     }
 
+    void keyedValidity(bool draft)
+    {
+        load(draft?"MOE_MODEL_PATH":"TINYGEMMA3_PATH", draft?"draft":"none", 1, true, true, draft?2048:8192);
+        if(!m_engine)
+            return;
+        auto a=prompt();
+        if(!draft)
+        {
+            ASSERT_GT(m_engine->m_swaReuse, 100);
+            const auto part=a;
+            while(a.size()<static_cast<size_t>(m_engine->m_swaReuse+256))
+                a.insert(a.end(), part.begin(), part.end());
+            ASSERT_LT(a.size(), 8192u);
+            exclusive([&]() { m_engine->m_checkpointing=false; });
+        }
+        SlotJob warm;
+        warm.promptTokens=&a;
+        warm.promptCacheKey="A";
+        warm.cachePrompt=true;
+        ASSERT_EQ(m_engine->run(warm), ErrorCode::Success);
+        auto follow=a;
+        if(draft)
+        {
+            follow.push_back(a.back());
+            exclusive([&]()
+            {
+                m_engine->m_slots[0].draftInSync=false;
+                EXPECT_FALSE(m_engine->saveSession(m_engine->m_slots[0], m_cache, m_engine->m_sessionScope));
+            });
+        }
+        else
+        {
+            follow.resize(32);
+            follow[16]++;
+            auto displaced=a;
+            displaced.resize(32);
+            displaced.front()=a.back();
+            SlotJob other;
+            other.promptTokens=&displaced;
+            other.cachePrompt=true;
+            ASSERT_EQ(m_engine->run(other), ErrorCode::Success);
+            ASSERT_GT(m_cache.snapshot().entries, 0u);
+            EXPECT_TRUE(m_engine->checkpointCells(0).empty());
+        }
+        const auto before=m_cache.snapshot();
+        if(draft)
+        {
+            SlotJob lookup;
+            lookup.promptTokens=&follow;
+            lookup.promptCacheKey="A";
+            lookup.cachePrompt=true;
+            exclusive([&]() { EXPECT_EQ(m_engine->preferredResident(lookup), nullptr); });
+        }
+        std::vector<int32_t> output;
+        for(const bool reuse:{true, false})
+        {
+            auto sampling=sampler(follow);
+            SlotJob job;
+            job.promptTokens=&follow;
+            job.promptCacheKey="A";
+            job.cachePrompt=reuse;
+            job.sampler=sampling.get();
+            job.maxTokens=1;
+            job.onToken=[&](int32_t token) { output.push_back(token); return true; };
+            ASSERT_EQ(m_engine->run(job), ErrorCode::Success)<<job.errorDetail;
+            EXPECT_EQ(job.cachedCells, 0)<<"a name cannot repair draft synchronization or a missing rollback window";
+            EXPECT_EQ(job.promptCells, static_cast<int>(follow.size()));
+        }
+        ASSERT_EQ(output.size(), 2u);
+        EXPECT_EQ(output.front(), output.back())<<"both paths fully prefill this CPU control";
+        EXPECT_EQ(m_cache.snapshot().hits, before.hits);
+        EXPECT_EQ(m_cache.snapshot().restoreFailures, before.restoreFailures)<<"unusable hosts are not attempted";
+        EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
+    }
+
     void shortSlidingWindow(bool checkpoints)
     {
         load("TINYGEMMA3_PATH", "none", 1, true, true, 8192);
@@ -1239,6 +1314,16 @@ TEST_F(SlotSessionStateTest, SeparateDraftRestoresItsFullSequence)
     load("NOTHINK_MODEL_PATH", "draft");
     if(m_engine)
         proveTransfer("draft");
+}
+
+TEST_F(SlotSessionStateTest, NamedAffinityRejectsUnsynchronizedDraftAndMatchesCold)
+{
+    keyedValidity(true);
+}
+
+TEST_F(SlotSessionStateTest, NamedAffinityRejectsUnreachableRollbackWindowAndMatchesCold)
+{
+    keyedValidity(false);
 }
 
 TEST_F(SlotSessionStateTest, NgramOnlyRestoresWithoutDraftContext)

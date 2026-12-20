@@ -311,6 +311,8 @@ nlohmann::json OpenAI::createRequestBody(const CompletionRequest &request, bool 
     }
     if(request.priority.has_value())
         body["priority"]=request.priority.value();
+    if(request.prompt_cache_key.has_value())
+        body["prompt_cache_key"]=request.prompt_cache_key.value();
 
     // Serialize tools in OpenAI function-calling format
     if(request.tools.has_value() && !request.tools->empty())

@@ -11,6 +11,56 @@ namespace
 {
 using Cache=arbiterAI::SessionCache;
 
+TEST(SessionAffinityTest, OnlySuccessfulKeyedReusableStatePublishes)
+{
+    const auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+    const Cache::Affinity published=Cache::Affinity::completed("Task/A aB", 7, true, true, true, now);
+    ASSERT_TRUE(published);
+    EXPECT_EQ(published.key, "Task/A aB");
+    EXPECT_EQ(published.order, 7u);
+    EXPECT_EQ(published.successfulUse, now);
+    EXPECT_FALSE(Cache::Affinity::completed(std::nullopt, 7, true, true, true, now));
+    EXPECT_FALSE(Cache::Affinity::completed("", 7, true, true, true, now));
+    EXPECT_FALSE(Cache::Affinity::completed("A", 0, true, true, true, now));
+    EXPECT_FALSE(Cache::Affinity::completed("A", 7, false, true, true, now));
+    EXPECT_FALSE(Cache::Affinity::completed("A", 7, true, false, true, now));
+    EXPECT_FALSE(Cache::Affinity::completed("A", 7, true, true, false, now));
+}
+
+TEST(SessionAffinityTest, SuccessfulUseExpiresWithoutErasingIdentityOrRefreshingCopies)
+{
+    const auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+    const Cache::Affinity original=Cache::Affinity::completed("A", 7, true, true, true, now);
+    const Cache::Affinity moved=original;
+    EXPECT_TRUE(moved.protectedAt(now, 300));
+    EXPECT_TRUE(moved.protectedAt(now+std::chrono::seconds(299), 300));
+    EXPECT_FALSE(moved.protectedAt(now+std::chrono::seconds(300), 300));
+    EXPECT_FALSE(moved.protectedAt(now, 0));
+    EXPECT_FALSE(Cache::Affinity().protectedAt(now, 300));
+    EXPECT_EQ(moved.successfulUse, now);
+    EXPECT_EQ(moved.order, original.order);
+    EXPECT_EQ(moved.key, "A");
+    EXPECT_TRUE(moved);
+}
+
+TEST(SessionAffinityTest, RequestOrderWinsRegardlessOfCompletionOrderWithoutTombstones)
+{
+    const auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+    const Cache::Affinity newer=Cache::Affinity::completed("A", 8, true, true, true, now);
+    const Cache::Affinity older=Cache::Affinity::completed("A", 7, true, true, true, now+std::chrono::seconds(9));
+    EXPECT_TRUE(newer.preferredTo(older));
+    EXPECT_FALSE(older.preferredTo(newer));
+    EXPECT_FALSE(newer.preferredTo(newer));
+    EXPECT_FALSE(Cache::Affinity().preferredTo(newer));
+    const Cache::Affinity failed=Cache::Affinity::completed("A", 9, true, false, true, now);
+    EXPECT_TRUE(newer.preferredTo(failed));
+    EXPECT_FALSE(failed.preferredTo(newer));
+    // Once the newer entry has no surviving copies, the older valid entry can win.
+    EXPECT_TRUE(older.preferredTo(Cache::Affinity()));
+    const Cache::Affinity other=Cache::Affinity::completed("a", 10, true, true, true, now);
+    EXPECT_FALSE(other.preferredTo(newer));
+}
+
 size_t allCells(const Cache::Entry &, size_t common) { return common; }
 uint64_t collisionHash(const int32_t *, size_t) { return 1; }
 
@@ -26,10 +76,10 @@ protected:
     }
     Cache::Reservation prepare(Cache &cache, const Cache::Scope &generation,
         const std::vector<int32_t> &record, size_t stateBytes=32,
-        const std::vector<Cache::Adapter> &adapters={}, size_t anchors=0)
+        const std::vector<Cache::Adapter> &adapters={}, size_t anchors=0, const Cache::Affinity &affinity={})
     {
         Cache::Reservation reservation=cache.reserve(generation,
-            {record.size(), adapters.size(), anchors, stateBytes});
+            {record.size(), adapters.size(), anchors, stateBytes}, affinity);
         if(reservation)
         {
             std::copy(record.begin(), record.end(), reservation.entry()->tokens());
@@ -53,6 +103,216 @@ protected:
             prompt.data(), prompt.size(), eligibility);
     }
 };
+
+TEST_F(SessionCacheTest, NamedHostUsesNewestUsableOwnerBeforeLongerPrefixes)
+{
+    Cache cache(1<<20);
+    const auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+    const auto older=Cache::Affinity::completed("A", 7, true, true, true, now);
+    const auto newer=Cache::Affinity::completed("A", 8, true, true, true, now);
+    auto a=tokens(8), b=tokens(10);
+    a[4]=99;
+    ASSERT_TRUE(prepare(cache, scope, a, 32, {}, 0, newer).commit());
+    ASSERT_TRUE(prepare(cache, scope, b, 32, {}, 0, older).commit());
+    ASSERT_TRUE(put(cache, b));
+    const auto prompt=tokens(11);
+    auto named=[&](const Cache::Eligibility &eligible=allCells, uint64_t floor=0)
+    {
+        return cache.findBest(scope, nullptr, 0, prompt.data(), prompt.size(), eligible, "A", floor);
+    };
+    {
+        auto pin=named();
+        ASSERT_TRUE(pin);
+        EXPECT_EQ(pin.cells(), 4u);
+        EXPECT_EQ(pin.entry()->affinityOrder(), 8u);
+        EXPECT_EQ(cache.snapshot().hits, 0u);
+    }
+    // The newest binding cannot be replaced by an older same-key prefix.
+    auto rejected=named([](const Cache::Entry &entry, size_t cells)
+    {
+        return entry.affinityOrder()==8?0:cells;
+    });
+    ASSERT_TRUE(rejected);
+    EXPECT_EQ(rejected.cells(), 10u);
+    EXPECT_EQ(rejected.entry()->affinityOrder(), 0u);
+    rejected={};
+    {
+        auto pin=named(allCells, 9);
+        ASSERT_TRUE(pin);
+        EXPECT_EQ(pin.cells(), 10u)<<"newer resident order suppresses host preference";
+    }
+    {
+        auto pin=named();
+        ASSERT_TRUE(pin);
+        pin.failed();
+    }
+    EXPECT_EQ(cache.snapshot().restoreFailures, 1u);
+    auto fallback=named();
+    ASSERT_TRUE(fallback);
+    EXPECT_EQ(fallback.entry()->affinityOrder(), 7u);
+    EXPECT_EQ(fallback.cells(), 10u);
+    EXPECT_EQ(cache.snapshot().hits, 0u);
+}
+
+TEST_F(SessionCacheTest, SharedProtectionIsSoftExpiresAndPreservesPinnedAccounting)
+{
+    auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+    const size_t bytes=Cache::ownedBytes({8, 0, 0, 32, 1});
+    for(const int seconds:{0, 300})
+    {
+        for(const bool expired:{false, true})
+        {
+            SCOPED_TRACE(::testing::Message()<<"seconds="<<seconds<<" expired="<<expired);
+            now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+            Cache cache(bytes*2);
+            cache.setProtection(scope, seconds, [&]() { return now; });
+            const auto a=Cache::Affinity::completed("A", 1, true, true, true, now);
+            const auto b=Cache::Affinity::completed("B", 2, true, true, true, now-std::chrono::seconds(300));
+            ASSERT_TRUE(prepare(cache, scope, tokens(8), 32, {}, 0, a).commit());
+            ASSERT_TRUE(prepare(cache, scope, tokens(8, 100), 32, {}, 0, b).commit());
+            if(expired)
+                now+=std::chrono::seconds(300);
+            ASSERT_TRUE(put(cache, tokens(8, 200)));
+            const bool protectedA=seconds>0&&!expired;
+            EXPECT_EQ(cache.newestAffinityOrder(scope, "A"), protectedA?1u:0u);
+            EXPECT_EQ(cache.newestAffinityOrder(scope, "B"), protectedA?0u:2u);
+            EXPECT_EQ(cache.snapshot().evictions, 1u);
+            EXPECT_LE(cache.snapshot().retainedBytes+cache.snapshot().reservedBytes, bytes*2);
+        }
+    }
+    now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+    Cache cache(bytes*2);
+    cache.setProtection(scope, 300, [&]() { return now; });
+    const auto a=Cache::Affinity::completed("A", 1, true, true, true, now);
+    const auto b=Cache::Affinity::completed("B", 2, true, true, true, now);
+    ASSERT_TRUE(prepare(cache, scope, tokens(8), 32, {}, 0, a).commit());
+    ASSERT_TRUE(prepare(cache, scope, tokens(8, 100), 32, {}, 0, b).commit());
+    auto pin=find(cache, tokens(9)); // pins beat either protection class
+    ASSERT_TRUE(pin);
+    ASSERT_TRUE(put(cache, tokens(8, 200)));
+    EXPECT_EQ(cache.newestAffinityOrder(scope, "A"), 1u);
+    EXPECT_EQ(cache.newestAffinityOrder(scope, "B"), 0u);
+    EXPECT_EQ(pin.entry()->affinity().successfulUse, now);
+    pin={};
+    cache.setCap(bytes);
+    EXPECT_EQ(cache.newestAffinityOrder(scope, "A"), 1u)<<"unprotected C evicted before A during shrink";
+    // All protected: the existing LRU order wins and capacity is reclaimed.
+    cache.setCap(bytes*2);
+    ASSERT_TRUE(prepare(cache, scope, tokens(8, 100), 32, {}, 0, b).commit());
+    ASSERT_TRUE(prepare(cache, scope, tokens(8, 300), 32, {}, 0,
+        Cache::Affinity::completed("D", 3, true, true, true, now)).commit());
+    EXPECT_EQ(cache.newestAffinityOrder(scope, "A"), 0u);
+    EXPECT_EQ(cache.newestAffinityOrder(scope, "B"), 2u);
+    EXPECT_EQ(cache.newestAffinityOrder(scope, "D"), 3u);
+    cache.setCap(0);
+    EXPECT_EQ(cache.snapshot().retainedBytes, 0u);
+}
+
+TEST_F(SessionCacheTest, AffinityStorageIsChargedBeforeAdmissionAndUntilFinalPinRelease)
+{
+    const auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+    std::string key(256, 'A');
+    key[17]='\0'; // opaque bytes, no terminating sentinel in shared storage
+    const auto affinity=Cache::Affinity::completed(key, 7, true, true, true, now);
+    const Cache::Layout plain{8, 0, 0, 32};
+    const size_t bytes=Cache::ownedBytes(plain)+key.size();
+    EXPECT_EQ(Cache::ownedBytes({8, 0, 0, 32, key.size()}), bytes);
+    EXPECT_EQ(Cache::ownedBytes({8, 0, 0, 32, std::numeric_limits<size_t>::max()}), 0u);
+    Cache cache(bytes-1);
+    EXPECT_FALSE(prepare(cache, scope, tokens(8), 32, {}, 0, affinity));
+    EXPECT_EQ(cache.snapshot().reservedBytes, 0u);
+    cache.setCap(bytes);
+    auto pending=prepare(cache, scope, tokens(8), 32, {}, 0, affinity);
+    ASSERT_TRUE(pending);
+    EXPECT_EQ(cache.snapshot().reservedBytes, bytes);
+    EXPECT_EQ(pending.entry()->ownedBytes(), bytes);
+    EXPECT_EQ(pending.entry()->layout().affinityBytes, key.size());
+    ASSERT_TRUE(pending.commit());
+    EXPECT_EQ(cache.newestAffinityOrder(scope, key), 7u);
+    auto pin=find(cache, tokens(9));
+    ASSERT_TRUE(pin);
+    EXPECT_EQ(pin.entry()->affinityKey(), key);
+    const auto restored=pin.entry()->affinity();
+    EXPECT_EQ(restored.key, key);
+    EXPECT_EQ(restored.order, 7u);
+    EXPECT_EQ(restored.successfulUse, now);
+    pin.restored();
+    EXPECT_EQ(pin.entry()->affinity().successfulUse, now);
+    auto failed=find(cache, tokens(9));
+    ASSERT_TRUE(failed);
+    cache.setCap(0);
+    EXPECT_EQ(cache.snapshot().retainedBytes, bytes);
+    EXPECT_FALSE(prepare(cache, scope, tokens(8), 32, {}, 0, affinity));
+    failed.failed();
+    EXPECT_EQ(cache.newestAffinityOrder(scope, key), 0u);
+    EXPECT_EQ(cache.snapshot().entries, 0u);
+    EXPECT_EQ(cache.snapshot().retainedBytes, bytes);
+    failed={};
+    EXPECT_EQ(cache.snapshot().retainedBytes, bytes);
+    pin={};
+    EXPECT_EQ(cache.snapshot().retainedBytes, 0u);
+    EXPECT_EQ(cache.snapshot().reservedBytes, 0u);
+    EXPECT_EQ(cache.snapshot().peakOwnedBytes, bytes);
+}
+
+TEST_F(SessionCacheTest, AffinityOwnerFollowsSurvivingCopiesFailuresEvictionAndGeneration)
+{
+    Cache cache(1<<20);
+    const auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+    const auto older=Cache::Affinity::completed("A", 7, true, true, true, now);
+    const auto newer=Cache::Affinity::completed("A", 8, true, true, true, now);
+    const auto other=Cache::newGeneration();
+    ASSERT_TRUE(prepare(cache, scope, tokens(8), 32, {}, 0, older).commit());
+    ASSERT_TRUE(prepare(cache, scope, tokens(8, 100), 32, {}, 0, newer).commit());
+    ASSERT_TRUE(prepare(cache, scope, tokens(8, 200), 32, {}, 0, newer).commit());
+    ASSERT_TRUE(prepare(cache, other, tokens(8), 32, {}, 0, newer).commit());
+    EXPECT_EQ(cache.newestAffinityOrder(scope, "A"), 8u);
+    EXPECT_EQ(cache.newestAffinityOrder(scope, "a"), 0u);
+    EXPECT_EQ(cache.newestAffinityOrder(scope, ""), 0u);
+    auto failed=prepare(cache, scope, tokens(8, 300), 32, {}, 0,
+        Cache::Affinity::completed("A", 9, true, true, true, now));
+    ASSERT_TRUE(failed);
+    failed.fail();
+    EXPECT_EQ(cache.newestAffinityOrder(scope, "A"), 8u);
+    auto first=find(cache, tokens(9, 100));
+    ASSERT_TRUE(first);
+    first.failed();
+    EXPECT_EQ(cache.newestAffinityOrder(scope, "A"), 8u)<<"duplicate surviving copy still owns the binding";
+    auto second=find(cache, tokens(9, 200));
+    ASSERT_TRUE(second);
+    second.failed();
+    EXPECT_EQ(cache.newestAffinityOrder(scope, "A"), 7u)<<"retired pinned copies cannot remain preferred";
+    auto pending=prepare(cache, scope, tokens(8, 300), 32, {}, 0, newer);
+    ASSERT_TRUE(pending);
+    cache.invalidate(scope);
+    EXPECT_FALSE(pending.commit());
+    EXPECT_EQ(cache.newestAffinityOrder(scope, "A"), 0u);
+    EXPECT_EQ(cache.newestAffinityOrder(other, "A"), 8u);
+    first={};
+    second={};
+    cache.invalidate(other);
+    EXPECT_EQ(cache.snapshot().retainedBytes, 0u);
+
+    scope=Cache::newGeneration();
+    const size_t bytes=Cache::ownedBytes({8, 0, 0, 32, 32});
+    cache.setCap(bytes);
+    std::string previous;
+    for(uint64_t i=1; i<=128; ++i)
+    {
+        const std::string key=std::string(32-std::to_string(i).size(), 'K')+std::to_string(i);
+        const auto owner=Cache::Affinity::completed(key, i, true, true, true, now);
+        ASSERT_TRUE(prepare(cache, scope, tokens(8), 32, {}, 0, owner).commit());
+        EXPECT_EQ(cache.newestAffinityOrder(scope, key), i);
+        EXPECT_EQ(cache.newestAffinityOrder(scope, previous), 0u);
+        EXPECT_EQ(cache.snapshot().entries, 1u);
+        EXPECT_EQ(cache.snapshot().retainedBytes, bytes);
+        previous=key;
+    }
+    cache.setCap(0);
+    EXPECT_EQ(cache.newestAffinityOrder(scope, previous), 0u);
+    EXPECT_EQ(cache.snapshot().retainedBytes, 0u);
+    EXPECT_EQ(cache.snapshot().reservedBytes, 0u);
+}
 
 TEST_F(SessionCacheTest, ReservationsPinsAndCapReductionStayCharged)
 {
@@ -188,6 +448,63 @@ TEST_F(SessionCacheTest, LruUsesAdmissionsAndConfirmedRestoresAcrossEngines)
     EXPECT_EQ(cache.snapshot().evictions, 2u);
     EXPECT_EQ(cache.snapshot().entries, 2u);
     EXPECT_EQ(cache.snapshot().retainedBytes, bytes*2);
+}
+
+TEST_F(SessionCacheTest, EqualPrefixesUseAdmissionAndConfirmedRestoreOrder)
+{
+    Cache cache(1<<20);
+    std::vector<int32_t> a=tokens(8), b=a, divergent=tokens(9);
+    a[6]=101;
+    b[6]=202;
+    divergent[6]=303;
+    ASSERT_TRUE(put(cache, a));
+    ASSERT_TRUE(put(cache, b));
+    {
+        Cache::Pin candidate=find(cache, divergent);
+        ASSERT_TRUE(candidate);
+        EXPECT_EQ(candidate.cells(), 6u);
+        EXPECT_EQ(candidate.entry()->tokens()[6], 202);
+    }
+    EXPECT_EQ(cache.snapshot().hits, 0u);
+    std::vector<int32_t> follow=a;
+    follow.push_back(999);
+    {
+        Cache::Pin restored=find(cache, follow);
+        ASSERT_TRUE(restored);
+        ASSERT_EQ(restored.cells(), a.size());
+        restored.restored();
+    }
+    Cache::Pin candidate=find(cache, divergent);
+    ASSERT_TRUE(candidate);
+    EXPECT_EQ(candidate.cells(), 6u);
+    EXPECT_EQ(candidate.entry()->tokens()[6], 101);
+    EXPECT_EQ(cache.snapshot().hits, 1u);
+}
+
+TEST_F(SessionCacheTest, IncomingPinSurvivesOutgoingAdmissionAndFailedRestore)
+{
+    const size_t bytes=Cache::ownedBytes({8, 0, 0, 32});
+    Cache cache(bytes*2);
+    ASSERT_TRUE(put(cache, tokens(8)));
+    ASSERT_TRUE(put(cache, tokens(8, 100)));
+    Cache::Pin incoming=find(cache, tokens(9));
+    ASSERT_TRUE(incoming);
+    ASSERT_TRUE(put(cache, tokens(8, 200)));
+    EXPECT_EQ(incoming.entry()->tokens()[0], 0);
+    EXPECT_FALSE(find(cache, tokens(9, 100)));
+    EXPECT_TRUE(find(cache, tokens(9, 200)));
+    EXPECT_EQ(cache.snapshot().evictions, 1u);
+    EXPECT_EQ(cache.snapshot().hits, 0u);
+    incoming.failed();
+    EXPECT_FALSE(find(cache, tokens(9)));
+    EXPECT_TRUE(find(cache, tokens(9, 200)));
+    EXPECT_EQ(cache.snapshot().restoreFailures, 1u);
+    EXPECT_EQ(cache.snapshot().entries, 1u);
+    EXPECT_EQ(cache.snapshot().retainedBytes, bytes*2);
+    incoming={};
+    EXPECT_EQ(cache.snapshot().retainedBytes, bytes);
+    EXPECT_EQ(cache.snapshot().reservedBytes, 0u);
+    EXPECT_LE(cache.snapshot().peakOwnedBytes, cache.snapshot().capBytes);
 }
 
 TEST_F(SessionCacheTest, InvalidationRetiresEntriesAndCancelsInflightPublication)

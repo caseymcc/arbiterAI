@@ -114,6 +114,9 @@ jobs:
       # The long benchmark is collected here; SESSION_CACHE_BENCHMARK=1 opts in.
       run: ./runDocker.sh --ci ./build/linux_x64_debug/arbiterai_tests --gtest_filter='SessionCacheTest.*:SessionCacheWorkspaceTest.*:SessionCacheBenchmarkTest.*:ServerSessionCacheTest.*:LlamaSequenceStateTest.*:SlotSession*Test.*:ModelRuntimeTest.SessionCache*:LlamaRuntimeSessionCacheTest.*:LlamaVisionTest.SessionCache*'
 
+    - name: Run prompt-cache affinity contract tests
+      run: ./runDocker.sh --ci ./build/linux_x64_debug/arbiterai_tests --gtest_filter='CompletionRequestJson.PromptCacheKey*:ChatConfigJson.PromptCacheKey*:ChatClientAffinityTest.*:HttpClientTest.OpenAIPromptCacheKey*:ArbiterAITest.PromptCacheKeys*:ProviderTest.UnsupportedCloudProvidersOmitPromptCacheKey:ChatAffinityHttpTest.*:SessionAffinityTest.*:LlamaSessionAffinityTest.*:LlamaVisionTest.Affinity*:RuntimeOptionsHttpTest.InvalidAffinityProtection*:RuntimeOptionsRegistryTest.AffinityProtection*'
+
     - name: Run dashboard tests
       # the web dashboard rendered headless from fixtures (llvmpipe, no GPU)
       run: ./runDocker.sh --ci ./build/linux_x64_debug/dashboard/native/dashboard_tests --shots /app/build/dashboard-shots

@@ -925,6 +925,105 @@ counts actual reused cells. At least one prompt token is decoded for fresh logit
 With `false` the whole prompt is processed, bypassing both reuse paths. Assignment
 may still admit a previously completed outgoing text session.
 
+**`prompt_cache_key`** is an optional string naming a cached conversation for local
+soft affinity. When the body field is absent, the server uses the
+`x-session-affinity` HTTP header (header names are case-insensitive). Key values
+are opaque and case-sensitive. An explicitly empty body string disables affinity
+and ignores the header; an empty fallback header also disables affinity. With
+neither input, no key is generated. The effective key has a **256-byte** local
+limit, measured after JSON decoding. A body field of any other type, including
+null, or an oversized effective key returns an OpenAI-shaped HTTP 400 before
+variant loading or scheduling. An ignored fallback is not validated. Keys are
+kept out of ordinary request logs and provide no tenant isolation.
+
+For example, send the name in the JSON body:
+
+```sh
+curl http://localhost:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"my-local-model","prompt_cache_key":"task-1095","messages":[{"role":"user","content":"Continue our investigation."}]}'
+```
+
+Or use the fallback header with no body key:
+
+```sh
+curl http://localhost:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'x-session-affinity: task-1095' \
+  -d '{"model":"my-local-model","messages":[{"role":"user","content":"Continue our investigation."}]}'
+```
+
+Both forms work with streaming and non-streaming requests. A body containing
+`"prompt_cache_key":""` ignores even a nonempty or oversized fallback header.
+Continue sending the full conversation history; a key does not supply missing messages.
+
+<a id="prompt-cache-affinity"></a>
+**Local selection and soft protection.** A name prefers its valid idle resident
+conversation entry, or a usable retained host entry when the
+[shared cache](#shared-host-session-cache) is enabled. Host restoration can move
+the conversation to another execution slot; slot numbers are locations, not
+session identities. Token/image identity, LoRA identity/scales, context and
+target/draft/rollback compatibility still determine which cells can be reused.
+An unusable named host prefix causes no restore. Missing, incompatible or failed
+candidates fall back to ordinary compatible-prefix selection or cold prefill;
+only cells actually retained or restored count in `timings.cache_n`.
+
+A successful keyed inference gives its surviving entry **300 seconds (five
+minutes)** of soft protection, measured from completion with a monotonic clock.
+Configure the load-time model runtime option
+`prompt_cache_affinity_protection_seconds` with an integer ≥ 0. For example:
+
+```sh
+curl -X POST http://localhost:8080/api/models/my-local-model/load \
+  -H 'Content-Type: application/json' \
+  -d '{"runtime_options":{"prompt_cache_affinity_protection_seconds":300}}'
+```
+
+The same option can be set in a model config's `runtime_options`. It applies when
+the engine is constructed, including Ready promotion; reload to change a running
+engine. **Zero removes protection while keeping named lookup.** Expiry removes
+the eviction preference, leaving a valid entry and its name usable. Admission,
+save, restore, relocation and duplicate copies preserve the original successful-use
+time. Failed/cancelled requests and completed-response cache hits grant no new
+protection. `cache_prompt:false` bypasses named lookup and both reuse paths and
+grants no new protection; overwriting an entry still invalidates its old location
+unless an eligible copy survived in the shared cache.
+
+When the preferred slot is busy, work uses another eligible idle slot immediately;
+only exhaustion of all execution slots uses the existing queue. Otherwise,
+destination selection first considers unprotected idle capacity, so another
+conversation's common-prefix advantage cannot displace a protected entry while
+unprotected capacity is available. If all idle destinations are protected, the
+least recently used protected one is reclaimed. Shared byte-pressure eviction
+likewise chooses eligible unprotected entries first, then protected entries by
+the cache's LRU order, respecting pins and the existing cap.
+
+Concurrent requests may use the same key. Among successful requests with valid
+surviving entries, the newer engine-assigned request order wins future preference,
+regardless of completion order. A failed newer request cannot erase a separate
+valid entry by sharing its name. Copies have one preferred binding and do not
+multiply protection. Names expire with their last valid copy or engine/context
+generation: unload, Ready transition, reload, model/variant/context replacement
+and runtime reset do not preserve them.
+
+Shared caching can keep more warm text conversations than execution slots,
+within `session_cache_ram_mb`; with it off, affinity is resident-only. Keys cannot
+recreate evicted or incompatible tokens, allocate or reserve capacity, bypass a
+memory cap, keep a model loaded, or guarantee retention, hits or fair residency.
+Common prefixes remain available to unkeyed requests and other names; affinity
+provides no tenant isolation. Keep keys out of ordinary logs.
+
+The OpenAI provider forwards a supplied effective key as JSON `prompt_cache_key`
+in both call modes, including an explicit empty string; absence omits it. The
+ingress `x-session-affinity` header is never relayed as a header. Other cloud
+providers gain no field. Local protection settings make no promise about cloud
+cache duration. In C++, `ChatConfig::promptCacheKey` supplies a default and a
+present `CompletionRequest::prompt_cache_key` overrides it, including `""` to
+disable affinity. The client's internal session ID never supplies a key
+automatically; see [the library contract](developer.md#named-prompt-cache-affinity).
+Completed-response cache identity ignores the key, so a response-cache hit neither
+creates nor refreshes local KV affinity.
+
 <a id="shared-host-session-cache"></a>
 **Shared host session cache.** Add an explicit allowance to the server's startup
 configuration to retain displaced completed text sessions:
@@ -948,8 +1047,10 @@ The embedded library's byte setter can change the cap live.
 No session identifier or additional slot is required. Keep sending the full message
 history with `cache_prompt` omitted or true: with sufficient allowance,
 A → unrelated B → continue A can restore A after B reused its slot. Assignment
-compares compatible idle resident and host candidates by reachable prefix length,
-verifies tokens after hash lookup, and prefers resident state on ties.
+prefers a usable [named entry](#prompt-cache-affinity) when supplied; otherwise it
+compares compatible idle resident and host candidates by reachable prefix length
+within the soft-protection destination policy, verifies tokens after hash lookup,
+and prefers resident state on ties.
 Only the uncached suffix is prefilled. `timings.cache_n`, `timings.prompt_n` and
 cached-prompt telemetry describe actual reused/fresh cells, including restoration.
 
@@ -965,7 +1066,8 @@ require reachable saved state or an existing rollback anchor; a matching token
 record alone is insufficient.
 
 Admission and successful host use update LRU order. The cap includes snapshots,
-draft/drafter and rollback buffers, tokens, adapters, metadata and chunk index.
+draft/drafter and rollback buffers, tokens, adapters, metadata (including affinity
+key bytes and ownership/protection bookkeeping) and chunk index.
 Preflight reservations cover full payloads and serializer/restore workspace before
 allocation; an incoming entry is pinned against eviction without a full payload
 copy. Oversized or budget-rejected entries are skipped. Temporary restored
@@ -1506,6 +1608,7 @@ stays as it was. `GET /api/models/loaded` shows it as `locked`.
 | `prefill_yield` | integer 0 to 90 | 0 (off) | With `n_parallel` > 1 and equal active priorities, the percentage of the time that requests with far less left to do get while a long prompt is processed. Mixed-priority text fairness takes precedence, including at 0. See *Parallel slots* below. |
 | `ctx_checkpoints` | integer ≥ 0 | 32 | Context checkpoints per slot (`--ctx-checkpoints`) for models whose memory cannot drop the end of a sequence: hybrid and recurrent ones (Qwen3.5 and later, Mamba, LFM2) and SWA ones without `swa_full`. With `cache_prompt` the prefill saves the state the memory cannot roll back, `n_ubatch` + 4 and 4 tokens before the prompt's end and every `checkpoint_min_step` tokens before that, in RAM (one recurrent state each, tens of MiB on a 35B model); a request that shares only part of the slot's cells resumes from the newest checkpoint inside the shared prefix instead of decoding its whole prompt again. 0: off. |
 | `checkpoint_min_step` | integer ≥ 1 | 8192 | The fewest prompt tokens between two checkpoints in the middle of a prompt (`--checkpoint-min-step`). |
+| `prompt_cache_affinity_protection_seconds` | integer ≥ 0 | 300 | Load-time soft retention preference after successful keyed local inference. `0` keeps named lookup with no extra protection. Applies to fresh engines and Ready promotion; see [prompt cache affinity](#prompt-cache-affinity). |
 | `kv_unified` | boolean | llama.cpp's default (off) | With `n_parallel` > 1, one KV buffer the slots share (`-kvu`) instead of a fixed share per slot. |
 | `vulkan_no_host_visible_vram` | boolean | `false` | Vulkan: skip the host-visible (BAR) heap, device-local memory only. |
 | `reasoning_budget` | integer ≥ -1 | unlimited | Live: see below. |
@@ -1529,7 +1632,7 @@ GPU), so `min_vram_mb` counts the model alone.
 - A request never takes more than its context, with `kv_unified` too: a prompt larger than it fails at once, and a reply that fills it ends with an error on its own slot while the other slots go on.
 - With equal active priorities, a long prompt can fill every step, and the other slots then get one token (or one draft) per step until it is done. `prefill_yield: N` makes it take turns: while a slot is generating, or has a prompt at most a quarter as long, a prompt with 2048 or more tokens left is decoded 512 tokens at a time, and the other slots run on their own for N% of the time in between. A smaller cap on every step would not do: a step that mixes a prompt with generation costs about the same however few prompt tokens it has. It applies only for as long as such a request shares the model: a long prompt on its own, and every shorter prompt, runs at full speed. Mixed-priority text contention uses the policy below instead.
 - A client that disconnects frees its slot at the next step, retaining its confirmed prefix as described under `cache_prompt`; a waiting request selected by the priority/fairness cycle can take that slot. Cancelling a queued request changes no occupied or idle slot record. A cancellation or context-full error on one slot leaves healthy neighbouring slots progressing.
-- `cache_prompt` keeps a record of each slot's confirmed cells. With the host cache off, a request goes to a compatible idle continuation slot, else an empty slot, else the oldest idle slot. With the [host cache](#shared-host-session-cache) enabled, the longest actually restorable resident/host prefix wins; a host entry restores into an empty or oldest idle slot. An image is evaluated into its slot's sequence, and its record includes the image's SHA-256, so another image never reuses its cells.
+- `cache_prompt` keeps a record of each slot's confirmed cells. A usable [named entry](#prompt-cache-affinity) takes preference. Otherwise, selection considers unprotected idle destinations first, reclaiming the oldest protected idle slot if necessary. Within that policy, with the host cache off, a request goes to a compatible idle continuation slot, else an empty slot, else the oldest idle slot. With the [host cache](#shared-host-session-cache) enabled, the longest actually restorable resident/host prefix wins; a host entry restores into an eligible empty or oldest idle slot. A busy preferred slot never blocks another idle slot. An image is evaluated into its slot's sequence, and its record includes the image's SHA-256, so another image never reuses its cells.
 - Idle status eventually shows the retained record-cell count after completion. The completion callback sees the published record, but `/api/models/loaded` and `/api/stats` may still show the previous step's slot status until the engine publishes its next snapshot.
 - With `n_parallel` 1 (the default) a request that reuses nothing clears the resident KV memory, so its reply does not depend on the one before; with several slots a slot is cleared alone, and a long reply at `temperature: 0` may differ slightly from the one-slot reply (the cells land elsewhere in the cache).
 - Measured on Qwen2.5-1.5B-Instruct Q4_K_M (Radeon 8060S, Vulkan), 8 concurrent requests of 128 tokens: 159 tokens/s in total with `n_parallel` 1, 358 with 4.

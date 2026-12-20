@@ -2,10 +2,14 @@
 #define _ARBITERAI_SESSIONCACHE_H_
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
 
 namespace arbiterAI
 {
@@ -15,14 +19,32 @@ namespace arbiterAI
 class SessionCache {
     struct Impl;
 public:
+    using Clock=std::function<std::chrono::steady_clock::time_point()>;
     /// Owned by an engine. Invalidated before its context/adapters are destroyed.
     struct Generation {
     private:
         friend class SessionCache;
         friend struct Impl;
         std::atomic<bool> m_valid{true};
+        int m_protectionSeconds=0;
+        Clock m_now=[]() { return std::chrono::steady_clock::now(); };
     };
     using Scope=std::shared_ptr<Generation>;
+
+    /// Identity belongs to the owning engine generation, never an execution slot.
+    /// Copies describe the same successful publication and retain its timestamp.
+    struct Affinity {
+        std::string key;
+        uint64_t order=0;
+        std::chrono::steady_clock::time_point successfulUse;
+
+        explicit operator bool() const { return order!=0&&!key.empty(); }
+        static Affinity completed(const std::optional<std::string> &key, uint64_t order,
+            bool cachePrompt, bool success, bool valid,
+            std::chrono::steady_clock::time_point now);
+        bool preferredTo(const Affinity &other) const;
+        bool protectedAt(std::chrono::steady_clock::time_point now, int seconds) const;
+    };
 
     struct Adapter {
         uintptr_t identity=0;
@@ -48,6 +70,7 @@ public:
         size_t anchors=0;
         /// All final and anchor blobs, packed by the serializer.
         size_t stateBytes=0;
+        size_t affinityBytes=0;
     };
     struct Snapshot {
         size_t capBytes=0;
@@ -78,6 +101,13 @@ public:
         const Anchor *anchors() const { return m_anchors.get(); }
         uint8_t *state() { return m_state.get(); }
         const uint8_t *state() const { return m_state.get(); }
+        std::string_view affinityKey() const
+        {
+            return m_affinityKey?std::string_view(m_affinityKey.get(), m_layout.affinityBytes):std::string_view();
+        }
+        uint64_t affinityOrder() const { return m_affinityOrder; }
+        /// Materialize a resident copy outside the cache mutex.
+        Affinity affinity() const;
 
         size_t promptCells=0;
         int posMin=0;
@@ -97,6 +127,10 @@ public:
         std::unique_ptr<Anchor[]> m_anchors;
         std::unique_ptr<uint64_t[]> m_hashes;
         std::unique_ptr<uint8_t[]> m_state;
+        std::unique_ptr<char[]> m_affinityKey;
+        uint64_t m_affinityOrder=0;
+        uint64_t m_residentOrder=0;
+        std::chrono::steady_clock::time_point m_successfulUse;
         Entry *m_previous=nullptr;
         Entry *m_next=nullptr;
         size_t m_pins=0;
@@ -174,12 +208,25 @@ public:
     SessionCache(const SessionCache &)=delete;
     SessionCache &operator=(const SessionCache &)=delete;
     static Scope newGeneration();
+    /// Configure before publication; clock callbacks must be nonblocking and
+    /// thread-safe. They run under the cache mutex, without engine locks.
+    void setProtection(const Scope &scope, int seconds, Clock now);
     /// Returns 0 for arithmetic overflow or an empty layout.
     static size_t ownedBytes(const Layout &layout);
     Reservation reserve(const Scope &scope, const Layout &layout);
+    /// Key storage is exact-sized and charged before allocation. No key index.
+    Reservation reserve(const Scope &scope, const Layout &layout, const Affinity &affinity,
+        uint64_t residentOrder=0);
+    /// Bounded summaries on existing entries, without a key registry.
+    void residentChanged(const Scope &scope, std::string_view key, uint64_t newestOrder);
     Workspace workspace(size_t bytes);
+    /// A usable newest named publication wins before prefix length.
+    /// minimumOrder includes surviving resident owners.
     Pin findBest(const Scope &scope, const Adapter *adapters, size_t adapterCount,
-        const int32_t *prompt, size_t promptTokens, const Eligibility &eligible);
+        const int32_t *prompt, size_t promptTokens, const Eligibility &eligible,
+        std::string_view preferredKey={}, uint64_t minimumOrder=0);
+    /// Only searchable surviving copies participate; never creates a binding.
+    uint64_t newestAffinityOrder(const Scope &scope, std::string_view key) const;
     void invalidate(const Scope &scope);
     /// Evicts unpinned entries immediately. Existing pins/reservations remain
     /// charged until released; admissions cannot increase an excess after shrink.

@@ -64,5 +64,48 @@ TEST_F(HttpClientTest, OpenAIModelDiscoveryUsesConfiguredEndpointAndKey)
     EXPECT_EQ(requests[0].authorization, "Bearer discovery-key");
 }
 
+TEST_F(HttpClientTest, OpenAIPromptCacheKeyUsesBodyInBothModesIncludingExplicitEmpty)
+{
+    OpenAI provider;
+    provider.setApiUrl(m_server.url()+"/v1");
+    provider.setApiKey("affinity-key");
+    provider.initialize({});
+    ModelInfo model;
+    model.model=tests::HttpTestServer::model;
+    CompletionRequest request;
+    request.model=model.model;
+    request.messages={{"user", "continue"}};
+    size_t sent=0;
+    for(const std::optional<std::string> &key:
+        std::vector<std::optional<std::string>>{std::nullopt, "", "Task/A aB"})
+    {
+        SCOPED_TRACE(key.value_or("<absent>"));
+        request.prompt_cache_key=key;
+        CompletionResponse response{};
+        ASSERT_EQ(provider.completion(request, model, response), ErrorCode::Success);
+        EXPECT_EQ(response.text, tests::HttpTestServer::completionText);
+        std::string streamed;
+        ASSERT_EQ(provider.streamingCompletion(request, [&streamed](const std::string &text)
+        {
+            streamed+=text;
+        }), ErrorCode::Success);
+        EXPECT_EQ(streamed, tests::HttpTestServer::completionText);
+        const std::vector<tests::HttpTestRequest> captured=m_server.requests();
+        ASSERT_EQ(captured.size(), sent+2);
+        for(size_t i=sent; i<captured.size(); ++i)
+        {
+            const tests::HttpTestRequest &wire=captured[i];
+            EXPECT_EQ(wire.method, "POST");
+            EXPECT_EQ(wire.path, "/v1/chat/completions");
+            EXPECT_EQ(wire.body.at("stream"), i==sent+1);
+            EXPECT_FALSE(wire.hasSessionAffinity);
+            ASSERT_EQ(wire.body.contains("prompt_cache_key"), key.has_value());
+            if(key.has_value())
+                EXPECT_EQ(wire.body.at("prompt_cache_key"), *key);
+        }
+        sent+=2;
+    }
+}
+
 } // namespace
 } // namespace arbiterAI

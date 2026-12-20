@@ -154,6 +154,105 @@ TEST_F(ChatClientTest, CompletionRequestWithTools)
     EXPECT_EQ(request.tools->at(0).name, "get_weather");
 }
 
+TEST(ChatConfigJson, PromptCacheKeyRetainsAbsentEmptyAndOpaqueValues)
+{
+    const nlohmann::json base={{"model", "local"}, {"enable_cache", false}, {"cache_ttl", 3600}};
+    for(const std::optional<std::string> &key:
+        std::vector<std::optional<std::string>>{std::nullopt, "", "Task/A aB"})
+    {
+        SCOPED_TRACE(key.value_or("<absent>"));
+        nlohmann::json input=base;
+        if(key.has_value())
+            input["prompt_cache_key"]=*key;
+        ChatConfig decoded=input.get<ChatConfig>();
+        EXPECT_EQ(decoded.promptCacheKey, key);
+        ChatConfig config;
+        config.model="local";
+        config.promptCacheKey=key;
+        EXPECT_EQ(nlohmann::json(config), input);
+        decoded.promptCacheKey="stale";
+        base.get_to(decoded);
+        EXPECT_FALSE(decoded.promptCacheKey.has_value());
+    }
+    for(const nlohmann::json &invalid:std::vector<nlohmann::json>{nullptr, false, 7, 1.5,
+        nlohmann::json::array(), nlohmann::json::object()})
+    {
+        nlohmann::json input=base;
+        input["prompt_cache_key"]=invalid;
+        EXPECT_THROW(input.get<ChatConfig>(), nlohmann::json::type_error);
+    }
+}
+
+TEST(ChatClientAffinityTest, RequestOverridesConfiguredKeyInBothModesWithoutExportingSessionId)
+{
+    const std::vector<std::optional<std::string>> keys={std::nullopt, "", "Task/A aB"};
+    for(const std::optional<std::string> &configured:keys)
+    {
+        SCOPED_TRACE(configured.value_or("<absent>"));
+        ChatConfig config;
+        config.model="owned-affinity";
+        config.promptCacheKey=configured;
+        ModelInfo model;
+        model.model=config.model;
+        model.provider="llama";
+        std::shared_ptr<test::CompletionTestProvider> provider=std::make_shared<test::CompletionTestProvider>();
+        ChatClient client(config, provider, model);
+        ASSERT_FALSE(client.getSessionId().empty());
+        for(const std::optional<std::string> &override:
+            std::vector<std::optional<std::string>>{std::nullopt, "", "request-key"})
+        {
+            SCOPED_TRACE(override.value_or("<absent>"));
+            CompletionRequest request;
+            request.messages={{"user", "continue"}};
+            request.prompt_cache_key=override;
+            const std::optional<std::string> expected=override.has_value()?override:configured;
+            CompletionResponse response{};
+            ASSERT_EQ(client.completion(request, response), ErrorCode::Success);
+            EXPECT_EQ(provider->lastRequest.prompt_cache_key, expected);
+            EXPECT_NE(provider->lastRequest.prompt_cache_key, std::optional<std::string>(client.getSessionId()));
+            ASSERT_EQ(client.streamingCompletion(request, [](const std::string &, bool) {}), ErrorCode::Success);
+            EXPECT_EQ(provider->lastRequest.prompt_cache_key, expected);
+            EXPECT_NE(provider->lastRequest.prompt_cache_key, std::optional<std::string>(client.getSessionId()));
+            client.clearHistory();
+        }
+        EXPECT_EQ(provider->completionCalls, 3);
+        EXPECT_EQ(provider->streamCalls, 3);
+    }
+}
+
+TEST(ChatClientAffinityTest, ResponseCacheHitIgnoresKeyWithoutProviderDispatch)
+{
+    ChatConfig config;
+    config.model="owned-affinity-cache";
+    config.promptCacheKey="configured";
+    config.enableCache=true;
+    ModelInfo model;
+    model.model=config.model;
+    model.provider="llama";
+    std::shared_ptr<test::CompletionTestProvider> provider=std::make_shared<test::CompletionTestProvider>();
+    ChatClient client(config, provider, model);
+    test::SessionCacheCleanup cacheCleanup(client.getSessionId());
+    CompletionRequest request;
+    request.messages={{"user", "same conversation"}};
+    CompletionResponse original{};
+    ASSERT_EQ(client.completion(request, original), ErrorCode::Success);
+    ASSERT_EQ(provider->completionCalls, 1);
+    for(const std::optional<std::string> &key:
+        std::vector<std::optional<std::string>>{std::nullopt, "", "another-key", "Another-Key"})
+    {
+        SCOPED_TRACE(key.value_or("<absent>"));
+        client.clearHistory();
+        request.prompt_cache_key=key;
+        CompletionResponse response{};
+        ASSERT_EQ(client.completion(request, response), ErrorCode::Success);
+        EXPECT_TRUE(response.fromCache);
+        EXPECT_EQ(response.text, original.text);
+        EXPECT_EQ(provider->completionCalls, 1);
+        EXPECT_EQ(provider->streamCalls, 0);
+    }
+    EXPECT_EQ(client.getCachedResponseCount(), 4);
+}
+
 TEST(ChatClientThinkingTest, PreservesOverrideInCompletionAndStreamingRequests)
 {
     ChatConfig config;

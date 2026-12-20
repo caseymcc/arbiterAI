@@ -98,6 +98,8 @@ struct SlotJob {
     const MultimodalPrompt *multimodal=nullptr;
     /// Keep the KV prefix the slot's record shares with the prompt (cache_prompt).
     bool cachePrompt=false;
+    /// Caller-supplied conversation name; absent or empty disables affinity.
+    std::optional<std::string> promptCacheKey;
     /// The adapters every decode of the job applies.
     LoraSet lora;
     int maxTokens=0;
@@ -165,7 +167,8 @@ public:
     /// and host reuse. Entries belong to this engine's unique generation.
     SlotEngine(llama_model *model, llama_context *ctx, std::timed_mutex &gpuLock,
         std::unique_ptr<LlamaSpeculative> speculative=nullptr, const CheckpointConfig &checkpoints=CheckpointConfig(),
-        int prefillYield=0, std::shared_ptr<SessionCache> sessionCache=nullptr, std::shared_ptr<ModelDemand> demand=nullptr);
+        int prefillYield=0, std::shared_ptr<SessionCache> sessionCache=nullptr,
+        int affinityProtectionSeconds=300, std::shared_ptr<ModelDemand> demand=nullptr);
     ~SlotEngine();
 
     SlotEngine(const SlotEngine &)=delete;
@@ -307,6 +310,7 @@ private:
         std::vector<int32_t> promptRecord;  // the record the prompt leaves behind it
         int recordPromptCells=0;            // how much of record is the last prompt
         bool recordText=false;             // successful text only; images never enter the host cache
+        SessionCache::Affinity affinity;    // generation-scoped publication, not a slot identity
         LoraSet recordLora;                 // the adapters record was decoded with
         KvProgress confirmed;              // completed prompt work; generatedInKv holds committed output
 
@@ -359,13 +363,17 @@ private:
     /// Metadata eligibility first; keepResident performs and validates rollback.
     int residentReuseLength(const Slot &slot, const SlotJob &job) const;
     int keepResident(Slot &slot, const SlotJob &job, int cells);
-    Slot &replacementSlot();
+    uint64_t newestResidentOrder(std::string_view key) const;
+    void setAffinity(Slot &slot, SessionCache::Affinity affinity);
+    Slot *preferredResident(const SlotJob &job);
+    bool residentProtected(const Slot &slot, std::chrono::steady_clock::time_point now) const;
+    bool eligibleDestination(const Slot &slot, const Slot &replacement,
+        std::chrono::steady_clock::time_point now) const;
+    Slot &replacementSlot(std::chrono::steady_clock::time_point now);
     bool assign(const std::shared_ptr<SlotJob> &job);
 
-    /// The idle slot for \p job: the one whose record it continues (it keeps
-    /// the record's whole prompt, as a follow-up turn does), else an empty
-    /// one, else the one used longest ago, so a conversation that shares only
-    /// the system prompt does not overwrite a cached one.
+    /// Prefer a usable named resident, then continuation/empty/LRU among
+    /// unprotected idle destinations. All-protected pressure reclaims idle LRU.
     Slot &chooseSlot(const SlotJob &job);
 
     /// Places \p job on \p slot: keeps the KV prefix cache_prompt allows and
@@ -464,6 +472,11 @@ private:
     llama_batch_ext *m_batch;
     int m_slotContext; // the cells one slot may hold: one request's context
     int m_prefillYield;
+    int m_affinityProtectionSeconds;
+    std::function<std::chrono::steady_clock::time_point()> m_affinityNow=[]()
+    {
+        return std::chrono::steady_clock::now();
+    };
     double m_yieldedMs=0.0;       // what the yielding prompts still owe the other requests
     CheckpointConfig m_checkpointConfig;
     bool m_limitedRollback=false; // the memory cannot drop the end of a sequence (recurrent, hybrid or SWA)

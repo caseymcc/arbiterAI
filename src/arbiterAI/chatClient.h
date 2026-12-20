@@ -48,6 +48,7 @@ struct ChatConfig
     std::optional<double> presencePenalty;      ///< Presence penalty
     std::optional<double> frequencyPenalty;     ///< Frequency penalty
     std::optional<bool> cachePrompt;            ///< llama.cpp server extension: reuse KV cache for the common prompt prefix (local models: on unless false; only sent to a server when set)
+    std::optional<std::string> promptCacheKey;   ///< Default named affinity; requests can override it, including with an empty string.
 };
 
 inline void to_json(nlohmann::json &j, const ChatConfig &c)
@@ -65,6 +66,7 @@ inline void to_json(nlohmann::json &j, const ChatConfig &c)
     if (c.presencePenalty.has_value()) j["presence_penalty"] = c.presencePenalty.value();
     if (c.frequencyPenalty.has_value()) j["frequency_penalty"] = c.frequencyPenalty.value();
     if (c.cachePrompt.has_value()) j["cache_prompt"] = c.cachePrompt.value();
+    if(c.promptCacheKey.has_value()) j["prompt_cache_key"]=c.promptCacheKey.value();
 }
 
 inline void from_json(const nlohmann::json &j, ChatConfig &c)
@@ -79,6 +81,8 @@ inline void from_json(const nlohmann::json &j, ChatConfig &c)
     if (j.contains("top_p")) c.topP = j.at("top_p").get<double>();
     if (j.contains("presence_penalty")) c.presencePenalty = j.at("presence_penalty").get<double>();
     if (j.contains("frequency_penalty")) c.frequencyPenalty = j.at("frequency_penalty").get<double>();
+    c.promptCacheKey=j.contains("prompt_cache_key")
+        ?std::optional<std::string>(j.at("prompt_cache_key").get<std::string>()):std::nullopt;
 }
 
 /**

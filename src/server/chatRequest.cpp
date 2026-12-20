@@ -10,6 +10,31 @@ namespace arbiterAI
 namespace server
 {
 
+bool parsePromptCacheKey(const nlohmann::json &body, const std::optional<std::string> &header,
+    std::optional<std::string> &key, RequestError &error)
+{
+    key.reset();
+    if(body.contains("prompt_cache_key"))
+    {
+        const nlohmann::json &value=body.at("prompt_cache_key");
+        if(!value.is_string())
+        {
+            error={"prompt_cache_key must be a string", "prompt_cache_key", "invalid_request"};
+            return false;
+        }
+        key=value.get<std::string>();
+    }
+    else
+        key=header;
+
+    if(key.has_value() && key->size()>256)
+    {
+        error={"prompt_cache_key must not exceed 256 bytes", "prompt_cache_key", "invalid_request"};
+        return false;
+    }
+    return true;
+}
+
 bool parseChatMessages(const nlohmann::json &messagesJson, std::vector<Message> &messages, RequestError &error)
 {
     for(const nlohmann::json &msg:messagesJson)

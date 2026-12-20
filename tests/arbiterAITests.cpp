@@ -341,6 +341,80 @@ TEST_F(ArbiterAITest, MixedWarmBatchRetainsMetadataAndAccountsForEmptySuccess)
     EXPECT_DOUBLE_EQ(CostManager(costFile, 100.0).getTotalCost(), beforeFailure);
 }
 
+TEST_F(ArbiterAITest, PromptCacheKeysShareResponseCacheWithoutProviderDispatch)
+{
+    const std::filesystem::path cacheDir=test::configTestRoot()/"affinity-responses";
+    ArbiterAI ai(true, cacheDir, std::chrono::hours(1));
+    ai.initialized=true;
+    ModelInfo model;
+    model.model="owned-affinity-local";
+    model.provider="llama";
+    ModelManager::instance().addModel(model);
+    std::unique_ptr<test::CompletionTestProvider> owned=std::make_unique<test::CompletionTestProvider>();
+    test::CompletionTestProvider *provider=owned.get();
+    ai.providers["llama"]=std::move(owned);
+    CacheManager cache(cacheDir, std::chrono::hours(1));
+    CompletionRequest request;
+    request.model=model.model;
+    request.messages={{"user", "same conversation"}};
+    CompletionResponse cached{};
+    cached.model=model.model;
+    cached.text="cached without inference";
+
+    const std::vector<std::optional<std::string>> keys={std::nullopt, "", "Task-A", "task-a"};
+    for(const std::optional<std::string> &stored:keys)
+    {
+        SCOPED_TRACE(stored.value_or("<absent>"));
+        cache.clear();
+        request.prompt_cache_key=stored;
+        cache.put(request, cached);
+        for(const std::optional<std::string> &lookup:keys)
+        {
+            SCOPED_TRACE(lookup.value_or("<absent>"));
+            request.prompt_cache_key=lookup;
+            CompletionResponse response{};
+            ASSERT_EQ(ai.completion(request, response), ErrorCode::Success);
+            EXPECT_EQ(response.text, cached.text);
+            EXPECT_EQ(provider->completionCalls, 0);
+            const std::vector<CompletionResponse> batch=ai.batchCompletion({request});
+            ASSERT_EQ(batch.size(), 1u);
+            EXPECT_EQ(batch.front().text, cached.text);
+            EXPECT_EQ(provider->completionCalls, 0);
+        }
+    }
+    request.messages.front().content="different conversation";
+    EXPECT_FALSE(cache.get(request).has_value());
+}
+
+TEST(CompletionRequestJson, PromptCacheKeyRetainsAbsentEmptyAndOpaqueValues)
+{
+    const nlohmann::json base={{"model", "local"}, {"messages", nlohmann::json::array()}};
+    for(const std::optional<std::string> &key:
+        std::vector<std::optional<std::string>>{std::nullopt, "", "Task/A aB"})
+    {
+        SCOPED_TRACE(key.value_or("<absent>"));
+        nlohmann::json input=base;
+        if(key.has_value())
+            input["prompt_cache_key"]=*key;
+        CompletionRequest decoded=input.get<CompletionRequest>();
+        EXPECT_EQ(decoded.prompt_cache_key, key);
+        CompletionRequest request;
+        request.model="local";
+        request.prompt_cache_key=key;
+        EXPECT_EQ(nlohmann::json(request), input);
+        decoded.prompt_cache_key="stale";
+        base.get_to(decoded);
+        EXPECT_FALSE(decoded.prompt_cache_key.has_value());
+    }
+    for(const nlohmann::json &invalid:std::vector<nlohmann::json>{nullptr, false, 7, 1.5,
+        nlohmann::json::array(), nlohmann::json::object()})
+    {
+        nlohmann::json input=base;
+        input["prompt_cache_key"]=invalid;
+        EXPECT_THROW(input.get<CompletionRequest>(), nlohmann::json::type_error);
+    }
+}
+
 TEST(CompletionRequestJson, SeedRoundTrips)
 {
     CompletionRequest request;

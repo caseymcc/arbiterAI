@@ -29,6 +29,138 @@ struct SlotEngineTestAccess {
     static void checkpointStep(SlotEngine &engine, int cells) { engine.m_checkpointConfig.minStep=cells; }
     static bool exclusive(SlotEngine &engine, const std::function<void()> &task) { return engine.runExclusive(task); }
 
+    static SessionCache::Affinity affinity(const SlotEngine &engine, int slot=0)
+    {
+        std::lock_guard<std::mutex> lock(engine.m_recordMutex);
+        return engine.m_slots[slot].affinity;
+    }
+
+    static int affinityProtectionSeconds(const SlotEngine &engine) { return engine.m_affinityProtectionSeconds; }
+    static int preferredResident(SlotEngine &engine, const SlotJob &job)
+    {
+        int id=-1;
+        engine.runExclusive([&]()
+        {
+            const auto *slot=engine.preferredResident(job);
+            if(slot)
+                id=slot->id;
+        });
+        return id;
+    }
+
+    static bool residentProtected(SlotEngine &engine, int id)
+    {
+        bool protectedEntry=false;
+        engine.runExclusive([&]()
+        {
+            protectedEntry=engine.residentProtected(engine.m_slots[id], engine.m_affinityNow());
+        });
+        return protectedEntry;
+    }
+
+    static bool saveResident(SlotEngine &engine, int id)
+    {
+        bool saved=false;
+        engine.runExclusive([&]()
+        {
+            saved=engine.saveSession(engine.m_slots[id], *engine.m_sessionCache, engine.m_sessionScope);
+        });
+        return saved;
+    }
+
+    static uint64_t newestSharedOrder(SlotEngine &engine, std::string_view key)
+    {
+        return engine.m_sessionCache->newestAffinityOrder(engine.m_sessionScope, key);
+    }
+
+    static SessionCache::Pin pinBest(SlotEngine &engine, const std::vector<int32_t> &prompt)
+    {
+        SessionCache::Pin pin;
+        engine.runExclusive([&]()
+        {
+            pin=engine.m_sessionCache->findBest(engine.m_sessionScope, nullptr, 0,
+                prompt.data(), prompt.size(), [&](const SessionCache::Entry &entry, size_t cells)
+                { return engine.sessionReuseLength(entry, cells); });
+        });
+        return pin;
+    }
+
+    static void discardResident(SlotEngine &engine, int id)
+    {
+        engine.runExclusive([&]() { engine.discardSession(engine.m_slots[id]); });
+    }
+
+    static bool refuseSharedTarget(SlotEngine &engine, const std::vector<int32_t> &prompt)
+    {
+        bool found=false;
+        engine.runExclusive([&]()
+        {
+            auto pin=engine.m_sessionCache->findBest(engine.m_sessionScope, nullptr, 0,
+                prompt.data(), prompt.size(), [&](const SessionCache::Entry &entry, size_t cells)
+                { return engine.sessionReuseLength(entry, cells); });
+            if(pin)
+            {
+                // Refuse before passing any malformed envelope to llama.cpp.
+                const_cast<SessionCache::Entry *>(pin.entry())->target.size=0;
+                found=true;
+            }
+        });
+        return found;
+    }
+
+    static int restoreBest(SlotEngine &engine, int id, const std::vector<int32_t> &prompt)
+    {
+        int kept=0;
+        engine.runExclusive([&]()
+        {
+            auto pin=engine.m_sessionCache->findBest(engine.m_sessionScope, nullptr, 0,
+                prompt.data(), prompt.size(), [&](const SessionCache::Entry &entry, size_t cells)
+                { return engine.sessionReuseLength(entry, cells); });
+            if(!pin)
+                return;
+            kept=engine.restoreSession(engine.m_slots[id], *pin.entry(), pin.cells(), *engine.m_sessionCache);
+            if(kept>0)
+                pin.restored();
+            else
+                pin.failed();
+        });
+        return kept;
+    }
+
+    static int selectedSlot(SlotEngine &engine, const SlotJob &job)
+    {
+        int selected=-1;
+        engine.runExclusive([&]() { selected=engine.chooseSlot(job).id; });
+        return selected;
+    }
+
+    static void withBusySlot(SlotEngine &engine, int id, const std::function<void()> &check)
+    {
+        engine.runExclusive([&]()
+        {
+            engine.m_slots[id].state=SlotEngine::SlotState::Generating;
+            check();
+            engine.m_slots[id].state=SlotEngine::SlotState::Idle;
+        });
+    }
+
+    // Called inside exclusive(), without nesting another engine-thread task.
+    static int selectedSlotNow(SlotEngine &engine, const SlotJob &job)
+    {
+        return engine.chooseSlot(job).id;
+    }
+
+    static void affinityClock(SlotEngine &engine, std::function<std::chrono::steady_clock::time_point()> clock)
+    {
+        engine.runExclusive([&]()
+        {
+            engine.m_affinityNow=std::move(clock);
+            if(engine.m_sessionCache)
+                engine.m_sessionCache->setProtection(engine.m_sessionScope,
+                    engine.m_affinityProtectionSeconds, engine.m_affinityNow);
+        });
+    }
+
     static bool queued(SlotEngine &engine, uint64_t jobId)
     {
         std::lock_guard<std::mutex> lock(engine.m_mutex);
@@ -54,9 +186,9 @@ struct SlotEngineTestAccess {
     };
 
     // Called only by callbacks on the engine thread.
-    static Snapshot progress(const SlotEngine &engine)
+    static Snapshot progress(const SlotEngine &engine, int id=0)
     {
-        const SlotEngine::Slot &slot=engine.m_slots[0];
+        const SlotEngine::Slot &slot=engine.m_slots[id];
         return {slot.confirmed.promptCells, slot.confirmed.attemptedPromptCells,
             static_cast<int>(slot.generatedInKv.size()), slot.nPast, slot.hasPending, slot.confirmed.valid};
     }

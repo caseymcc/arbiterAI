@@ -1818,6 +1818,18 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
 
     try
     {
+        std::optional<std::string> affinityHeader;
+        if(!requestJson.contains("prompt_cache_key") && req.has_header("x-session-affinity"))
+            affinityHeader=req.get_header_value("x-session-affinity");
+        RequestError affinityError;
+        if(!parsePromptCacheKey(requestJson, affinityHeader, arbiterRequest.prompt_cache_key, affinityError))
+        {
+            res.status=400;
+            res.set_content(errorJson(affinityError.message, "invalid_request_error",
+                affinityError.param, affinityError.code).dump(), "application/json");
+            return;
+        }
+
         std::string thinkingErrorParam;
         if(parseCompletionEnableThinking(requestJson, arbiterRequest.enable_thinking, thinkingErrorParam)!=ErrorCode::Success)
         {

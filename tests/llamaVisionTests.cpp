@@ -572,6 +572,46 @@ TEST_F(LlamaVisionTest, CachePromptNeverReusesAnotherImagesCells)
     EXPECT_NE(same.text().find("(1 of 1 images)"), std::string::npos)<<same.text();
 }
 
+TEST_F(LlamaVisionTest, AffinityCannotReuseChangedImageCellsAndMatchesColdControl)
+{
+    if(!useTinyGemma())
+        GTEST_SKIP()<<"TINYGEMMA3_PATH not set or file missing";
+    ModelRuntime &runtime=ModelRuntime::instance();
+    runtime.setSessionCacheRamCap(128*1024*1024);
+    RuntimeOptions options;
+    options.nParallel=1;
+    options.nGpuLayers=0;
+    options.nThreads=4;
+    options.nThreadsBatch=4;
+    options.specTypes=std::vector<std::string>{"none"};
+    ASSERT_EQ(runtime.loadModel(Model, "test", 1024, options), ErrorCode::Success);
+    auto engine=runtime.getSlotEngine(Model);
+    CompletionRequest cat=request(testImage("8_cat")), airplane=request(testImage("10_airplane"));
+    cat.prompt_cache_key="same conversation";
+    airplane.prompt_cache_key=cat.prompt_cache_key;
+    cat.cache_prompt=true;
+    airplane.cache_prompt=true;
+    cat.max_tokens=1;
+    airplane.max_tokens=1;
+    auto warm=schedule(cat);
+    ASSERT_EQ(warm->result, ErrorCode::Success)<<warm->errorDetail;
+    ASSERT_EQ(SlotEngineTestAccess::affinity(*engine).key, *cat.prompt_cache_key);
+    LogCapture log;
+    auto changed=schedule(airplane);
+    ASSERT_EQ(changed->result, ErrorCode::Success)<<changed->errorDetail;
+    EXPECT_LT(changed->cachedPromptTokens, changed->promptTokens-1);
+    EXPECT_NE(log.text().find("(0 of 1 images)"), std::string::npos)<<log.text();
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().entries, 0u)<<"keyed images still cannot enter the text-only host cache";
+    airplane.cache_prompt=false;
+    auto cold=schedule(airplane);
+    ASSERT_EQ(cold->result, ErrorCode::Success)<<cold->errorDetail;
+    EXPECT_EQ(cold->cachedPromptTokens, 0);
+    EXPECT_EQ(changed->promptTokens, cold->promptTokens);
+    EXPECT_EQ(changed->completionTokens.load(), cold->completionTokens.load());
+    EXPECT_EQ(changed->reply.content, cold->reply.content);
+    EXPECT_FALSE(SlotEngineTestAccess::affinity(*engine));
+}
+
 TEST_F(LlamaVisionTest, SessionCacheExcludesImagesWhileResidentImageReuseStillWorks)
 {
     if(!useTinyGemma())

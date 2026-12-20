@@ -22,6 +22,7 @@ struct HttpTestRequest {
     std::string authorization;
     std::string host;
     nlohmann::json body;
+    bool hasSessionAffinity=false;
 };
 
 class HttpTestServer {
@@ -149,7 +150,7 @@ private:
     {
         std::lock_guard<std::mutex> guard(m_mutex);
         m_requests.push_back({request.method, request.path, request.get_header_value("Authorization"),
-            request.get_header_value("Host"), body});
+            request.get_header_value("Host"), body, request.has_header("x-session-affinity")});
     }
 
     httplib::Server m_server;
