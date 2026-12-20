@@ -838,6 +838,26 @@ part of the prompt that a slot's KV cache already holds, such as the earlier tur
 processed again; `timings.cache_n` counts those tokens. With `false` the whole prompt is processed, for replies
 that must not depend on what ran before.
 
+Cancellation (including a client disconnect) keeps the slot's confirmed prefix while its backend state
+remains valid: previously reused cells, successfully decoded prompt cells and committed generated tokens.
+Undecoded prompt suffixes, a sampled token still waiting to be decoded and unverified speculative guesses
+are excluded. A matching retry can reuse this prefix while the loaded model and compatible slot survive;
+at least one prompt cell is decoded for fresh
+logits. This is opportunistic KV reuse: the retry starts a new sampler and reply, rather than resuming an
+incomplete message.
+
+Context-full and other errors known to leave the relevant state intact can keep the confirmed prefix.
+An uncertain or partially mutating decode failure, or an opaque draft/image failure, invalidates the
+affected record and checkpoints. Reuse requires the same producing LoRA adapters and scales, complete
+matching images, and compatible target/draft state. M-RoPE keeps only text before the first image.
+Models with limited rollback, or a shortened MTP boundary, may resume from an earlier applicable checkpoint;
+otherwise they process the full prompt again. Reuse is therefore not guaranteed after cancellation or error.
+
+Records last only as long as their context: slot overwrite, embedding overwrite, unload/reload, backend reset
+or an ArbiterAI restart discards them. Restarting a master-mind client/worker can benefit only if ArbiterAI,
+the loaded context and its compatible slot record stayed alive. `timings.cache_n`, the existing reuse logs
+and inference telemetry show how much the next request actually reused.
+
 `stop` and `max_tokens` are the usual OpenAI fields. `seed` and `logit_bias` are not forwarded to cloud
 providers.
 
@@ -1125,7 +1145,7 @@ Model states: `Unloaded`, `Downloading`, `Ready`, `Loaded`, `Unloading`.
 | `id` | The slot (its llama.cpp sequence). |
 | `state` | `idle`, `prefill` (its prompt is being decoded) or `generating`. |
 | `job_id` | The `/api/scheduler/jobs` job on the slot; `null` when idle or for a library request (`ArbiterAI::completion`). |
-| `tokens_used` | The KV cells the slot holds: so far for a busy slot; an idle slot keeps its last request's for `cache_prompt`. |
+| `tokens_used` | The slot's current position while busy; once idle, its retained record-cell count for `cache_prompt`, including a confirmed prefix after cancellation or a safe error. Model positions can differ from record-cell counts for images/M-RoPE. |
 
 `lora_adapters` (a loaded local model with adapters): each adapter's `id` (its index in the config's
 `lora_adapters`, the `id` of a request's `lora`), `name` and current `scale` (see `GET /api/models/:name/lora`).
@@ -1248,8 +1268,9 @@ GPU), so `min_vram_mb` counts the model alone.
 - `context` (`context_size`) stays the context of **one** request: the KV cache holds `context × n_parallel` tokens (llama.cpp's `n_ctx`), and `context_size` in the responses is the per-slot context. The fit check counts every slot: each slot past the first adds its KV at the config's `base_context` to `min_vram_mb`, and the largest context offered is the one every slot can hold.
 - A request never takes more than its context, with `kv_unified` too: a prompt larger than it fails at once, and a reply that fills it ends with an error on its own slot while the other slots go on.
 - A long prompt can fill every step, and the other slots then get one token (or one draft) per step until it is done. `prefill_yield: N` makes it take turns: while a slot is generating, or has a prompt at most a quarter as long, a prompt with 2048 or more tokens left is decoded 512 tokens at a time, and the other slots run on their own for N% of the time in between. A smaller cap on every step would not do: a step that mixes a prompt with generation costs about the same however few prompt tokens it has. It applies only for as long as such a request shares the model: a long prompt on its own, and every shorter prompt, runs at full speed.
-- A client that disconnects frees its slot at once (at the next step), and the first queued request takes it.
-- `cache_prompt` keeps a record of each slot's cells. A request goes to the idle slot whose record its prompt continues (a follow-up turn keeps its whole previous prompt), else to an empty slot, else to the slot used longest ago; the log names it: `cache_prompt: reusing 51 of 66 prompt tokens from KV cache on slot 0`. An image is evaluated into its slot's sequence, and its record is the image's SHA-256, so another image never reuses its cells.
+- A client that disconnects frees its slot at the next step, retaining its confirmed prefix as described under `cache_prompt`; the next queued request can take that slot. Cancelling a queued request changes no occupied or idle slot record. A cancellation or context-full error on one slot leaves healthy neighbouring slots progressing.
+- `cache_prompt` keeps a record of each slot's confirmed cells. A request goes to the idle slot whose record its prompt continues (subject to adapter, image and rollback compatibility), else to an empty slot, else to the slot used longest ago; the log names it: `cache_prompt: reusing 51 of 66 prompt tokens from KV cache on slot 0`. An image is evaluated into its slot's sequence, and its record is the image's SHA-256, so another image never reuses its cells.
+- Idle status eventually shows the retained record-cell count after completion. The completion callback sees the published record, but `/api/models/loaded` and `/api/stats` may still show the previous step's slot status until the engine publishes its next snapshot.
 - With `n_parallel` 1 (the default) a request that reuses nothing clears the whole cache, so its reply does not depend on the one before; with several slots a slot is cleared alone, and a long reply at `temperature: 0` may differ slightly from the one-slot reply (the cells land elsewhere in the cache).
 - Measured on Qwen2.5-1.5B-Instruct Q4_K_M (Radeon 8060S, Vulkan), 8 concurrent requests of 128 tokens: 159 tokens/s in total with `n_parallel` 1, 358 with 4.
 

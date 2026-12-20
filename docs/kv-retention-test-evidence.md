@@ -1,8 +1,8 @@
 # Confirmed slot KV retention: investigation and test evidence
 
-Task #1103. This document accumulates evidence as the implementation steps land.
-Step 1 investigates the existing behavior; the retention feature is not implemented
-by this step.
+Task #1103. Steps 1–6 implement and validate confirmed-prefix retention; step 7
+documents the public contract and indexes the final review evidence below.
+The earlier sections retain their original step-specific baseline and results.
 
 ## Revisions and environment
 
@@ -811,13 +811,15 @@ initial affected compatibility failure. The archive's `final.patch` predates
 only this attachment-reference paragraph. All evidence is retained; failing
 mutation versions are never committed.
 
-## Coverage still required
+## Coverage still required after step 3 (historical)
 
 Steps 1–3 provide source investigation, accounting, cancellation retention and
 lifecycle validation. They do not claim executed target/draft/image fault
 recovery, adapter isolation, limited-rollback retention, scheduler telemetry
 equivalence, or full-feature final validation. Those belong to steps 4–7.
 Model-dependent skips will be listed separately from execution evidence.
+Steps 4–6 below supply that evidence; the final acceptance index records the
+remaining coverage limits.
 
 ## Step 4: safe errors and uncertain state
 
@@ -1828,3 +1830,183 @@ logs and XML, restoration hashes, the exact final test sources and patch,
 fixture/environment details, final build/focused/affected/full results,
 executable hashes and replay scripts. The archived evidence document and
 diff omit only this self-referential archive paragraph.
+
+## Step 7 — contract and final review index
+
+Documentation run33864 starts from clean
+`4e5aad0d15a48b49b6eb6e566aa15a446c858e72`, with `origin/main` still
+`df5f025260ba369f6434a3a17f69623b61fdb3ba`. Read the active mastermind
+skill, task context and CLAUDE.md; there is no AGENTS.md. This step changes
+only documentation. The developer slot-engine description and server
+`cache_prompt`, slot-status and parallel-slot descriptions now specify
+confirmed-prefix retention, safe versus uncertain failures, compatibility,
+publication order and lifecycle limits.
+
+### Acceptance-to-evidence index
+
+The test names below are selectable with
+`./build/linux_x64_debug/arbiterai_tests --gtest_filter='<name>'`, under
+`mm run --lock gpu --` with the fixture assignments in step 5. Each new or
+changed test indexed here has its own assertion-level falsification block
+earlier in this document; this table does not replace those replay recipes.
+
+| Acceptance criterion | Primary executed tests | Evidence |
+| --- | --- | --- |
+| 1. Generation cancellation, committed output, pending exclusion and retry | `LlamaSlotEngineTest.CancelledGenerationPublishesCommittedTokensBeforeCompletion`; `LlamaSlotEngineTest.ConfirmedGenerationExcludesSampledPendingToken` | Steps 2–3: record checked in `onFinish` and afterwards; pending-token mutation fails; continuation reports cached cells. |
+| 2. Prefill cancellation, actual reused boundary, zero progress, fresh logits | `LlamaSlotEngineTest.CancelledPrefillRetainsConfirmedPrefixIncludingReuse`; `LlamaSlotEngineTest.ConfirmedPrefillIncludesReusedAndCompletedBatches`; `SlotKvProgressTest.*` | Steps 2–3: cold/reused boundaries, no-progress empty record, completed-batch accounting and identical retry leaving one fresh cell. |
+| 3. Safe and uncertain errors, partial mutation, original error and exactly-once completion | `LlamaSlotEngineTest.SafeTargetFailuresRetainOnlyConfirmedPrefill`; `SafeGenerationFailureExcludesAttemptedPendingToken`; `ContextFullRetainsCommittedPrefix`; `UncertainTargetFailureInvalidatesPartiallyMutatedSequence` (all in `LlamaSlotEngineTest`) | Step 4: safe -1/1 results and real 16-of-32-cell partial target work; abort/fatal/unknown results invalidate. Draft and image failure tests below exercise opaque helpers, including partially mutating image work. |
+| 4. Speculative, image and limited-rollback compatibility | `LlamaSpeculativeTest.CancelledSpeculationRetainsOnlyCommittedTokens`; `FailedDraftCleanupDisablesReuseEvenBelowMinimum`; `MtpEarlyStopKeepsTheCommittedBoundaryHiddenState`; `CheckpointRestoreRejectsMissingOrMalformedAuxiliaryState` (all in `LlamaSpeculativeTest`); `LlamaVisionTest.CancellationRetainsCompleteImagesAndRespectsMRope`; `LlamaCheckpointTest.CancelledPrefillRestoresAnEarlierCheckpointOrPrefillsAgain` | Step 5: n-gram, real separate draft context and MTP; whole-image versus M-RoPE rules; actual hybrid checkpoint restore to 64 of 96 retained cells or zero-cache fallback. |
+| 5. Producing LoRA, cache bypass and independent slots | `LlamaLoraTest.CancelledRecordsKeepTheirProducingAdapterSet`; `LlamaParallelSlotsTest.QueuedCancellationPreservesOccupiedAndIdleRecords`; `LlamaParallelSlotsTest.CancellationAndContextFullRetainRecordsWhileANeighbourCompletes` | Steps 3, 5–6: same/different adapter cached counts 32/0, `cache_prompt:false` cold controls, occupied/warm-idle records unchanged, positive neighbour progress and exact final neighbour record. |
+| 6. Publication before completion, eventual idle status, statistics/logs/telemetry | `LlamaSlotEngineTest.CancelledGenerationPublishesCommittedTokensBeforeCompletion`; `LlamaParallelSlotsTest.TheLoadedModelShowsItsSlots`; `LlamaParallelSlotsTest.CancelledSchedulerRetriesMatchColdOutputAndReportAvoidedPrefill` | Steps 3 and 6: record metadata read from callback; bounded wait only for status publication; actual cached/processed contributions match existing reuse/completion logs and telemetry. #1068 remains unchanged. |
+| 7. Records bound to surviving context | `LlamaSlotEngineTest.StoppedAndUnloadedEnginesCannotExposeDetachedRecords`; `StopInvalidatesIdleRecordsBeforeRunningCompletion`; `EmbeddingOverwriteInvalidatesRetainedRecords` (all in `LlamaSlotEngineTest`); existing `LlamaParallelSlotsTest.AReloadedModelStartsFromEmptySlots` | Step 3 and integration audit: explicit stop/unload with retained engine references, idle-neighbour invalidation, fresh engine with zero reuse, embedding invalidation. Backend reset uses the audited stop path; process/worker restart limits below are not claimed as separate executed restart tests. |
+| 8. Deterministic reused versus cold control and avoided prefill | `LlamaParallelSlotsTest.CancelledSchedulerRetriesMatchColdOutputAndReportAvoidedPrefill` | Step 6: real scheduler cancellation during prefill/generation, repeated 1041-cell controls, equal raw greedy output and synchronous library parsed text; cold cached count zero. |
+
+The failure tests also include
+`LlamaSpeculativeTest.SafeTargetFailureAfterDraftingDisablesReuse`,
+`LlamaSpeculativeTest.OpaqueDraftFailureInvalidatesConfirmedPrefix`, and
+`LlamaVisionTest.OpaqueImageFailureInvalidatesConfirmedPrefixAndCheckpoints`.
+Their individual step 4 mutation recipes ensure that target success or a
+normally safe target result alone cannot certify an inconsistent auxiliary
+state.
+
+### Falsification inventory and scope review
+
+Compared the complete task diff against the actual implementation baseline
+`9f9ee317e86aead135a76445172e53765a77962f`. There are **27 new tests**:
+25 in `llamaProviderTests.cpp` and two in `llamaVisionTests.cpp`. Every new
+selectable name appears in an individual `test:` falsification block above.
+The changed existing
+`LlamaParallelSlotsTest.TheLoadedModelShowsItsSlots` has its own step 3
+mutation recipe and measured containing-suite failures. Other existing
+test bodies are unchanged. New helpers provide bounded completion and
+step-boundary synchronization for the new tests.
+
+Steps 1–6 record actual single-test failures, containing-suite collateral,
+original/mutated values, exact patches and byte-restoration checks. No
+falsification mutation is included in the final source. Step 7 adds no tests
+or executable changes and therefore adds no new falsification recipes.
+The final source hashes cover engine/speculative headers and sources,
+scheduler, both test translation units and the internal test-access helper.
+They are checked after each final validation selection.
+
+The production changes stay inside the existing slot engine and internal
+speculative wrapper. They add confirmed/attempted accounting, checked
+auxiliary validity and completion/lifecycle publication; they add no full KV
+copy, public cache API, endpoint or benchmark framework. The scheduler,
+provider and disconnect paths were audited and exercised through existing
+interfaces. Cache proposals #1091/#1092/#1094/#1095/#1096, cancellation
+latency and completion/status snapshot race #1068 remain outside this task.
+
+### Supported execution and remaining limits
+
+Step 7 searches and retrieves the same five existing references listed in
+step 5, via `mm ref search qwen`, `mm ref search tinygemma`,
+`mm ref search stories15m`, then `mm ref get <name>` for each. Exact paths
+and environment assignments are unchanged from that section. Model
+execution covers ordinary attention Qwen3, separately loaded self-draft,
+Qwen3.5 hybrid/recurrent/MTP, ordinary tinygemma images, real Qwen3.5
+M-RoPE images, and the stories15M MoE adapter. Model-independent accounting
+and result-validity tests run without GGUFs.
+
+Unavailable cancellation-recovery coverage remains distinct-weight draft
+pairs, chained/shared-memory MTP and a separate SWA-only model. The
+checkpoint policy for those unsupported fixtures is conservative
+restore-or-full-prefill; their execution is not inferred from hybrid tests.
+There is no dead-GPU recovery test, guaranteed deterministic equivalence
+for all architectures/batch shapes, or persistence across unload/process
+restart. A master-mind worker restart is not separately orchestrated in
+these tests; the documented benefit is conditional on the same ArbiterAI
+process, loaded context and compatible slot record surviving. Explicit
+stop/unload/reload and embedding lifecycle tests provide the executed
+boundary evidence; backend reset's use of stop is source-audited.
+
+The only known all-fixture affected-suite failure is the existing
+`LlamaSpeculativeTest.ADraftLoadPreservesTheTargetsDeviceAllocations`
+allocation-reporting assertion, filed separately as **#1116** in step 5.
+It expects positive target-model allocation while the CPU test
+configuration reports zero. It is not suppressed or fixed by this task.
+Opt-in throughput/speculation benchmark skips are not execution evidence.
+The standard full binary unsets the eight model-fixture variables and
+reports model skips separately; real-fixture focused/affected selections
+supply model execution evidence.
+
+### Final documentation-step validation
+
+Same Linux 6.19.14 / GCC 13.3 / Debug / Vulkan Radeon 8060S environment
+as steps 5–6. Rechecked the installed receipt: llama-cpp `12977#1`, ABI
+`de7abb951633b212c81daa7723e965ecc2677edcdf8c5a2dfd6825d995266357`.
+Every final command takes its own `mm run --lock gpu --` lease, including
+the build; waiting time is separate from the Google Test durations.
+The runner, exact selections, stdout/stderr, XML and source/executable
+checksums are retained under `$MM_TASK_DIR/step7`.
+
+`mm run --lock gpu -- ./build.sh` **passed**. The resulting test binary
+SHA-256 is
+`e2e11fe2f438424ff04f5bdd53c02585863fe9992bfe33e032dc7aaf2bebfdae`.
+Source/test hashes match the step-start committed source; the build updates
+generated build information and relinks the executables.
+
+The real-fixture focused selection **passed 31 tests, 0 failed, 0 skipped**
+in 53.588 s (`focused-final.{log,err,xml}`). It includes all 27 new tests,
+the existing four slot-engine tests and no model skips. The controlled
+long-prompt comparison repeats the earlier counts exactly:
+
+| Cancellation boundary | Retained record cells | Retry cached prompt cells | Retry processed prompt cells | Cold cached / processed |
+| --- | ---: | ---: | ---: | ---: |
+| Prefill | 96 | 96 | 945 | 0 / 1041 |
+| Generation | 1045 (1041 prompt + 4 committed output) | 1040 | 1 | 0 / 1041 |
+
+The pending fifth generated sample is excluded. Both retry outputs match
+their cold greedy controls:
+`The lighthouse keeper watches the sea, and the lighthouse keeper watches the sea`.
+The synchronous library parsed text also matches. Existing reuse logs,
+scheduler completion logs and telemetry assertions agree with the actual
+processed contributions. This demonstrates avoided prefill without a
+timing threshold or benchmark claim.
+
+The broader affected selection, with all eight model variables set, runs:
+
+```bash
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='SlotKvProgressTest.*:LlamaSlotEngineTest.*:LlamaParallelSlotsTest.*:LlamaLoraTest.*:LlamaSpeculativeTest.*:LlamaCheckpointTest.*:LlamaVisionTest.*:MultimodalReuse.*:TokenChannelTest.*:InferenceJobTest.*:InferenceSchedulerTest.*:InferenceSchedulerShutdownTest.*'
+```
+
+Result: **104 tests from 12 suites; 101 passed, 1 failed, 2 skipped**
+in 168.709 s (`affected-final.{log,err,xml}`). Every new/changed test passes
+with its required fixtures. The sole failure is the unchanged allocation
+assertion #1116 named above. The two skips are exactly
+`LlamaParallelSlotsTest.AggregateThroughputOnOneAndFourSlots` and
+`LlamaSpeculativeTest.BenchGenerationSpeedWithAndWithoutSpeculation`;
+both require explicit benchmark opt-in. Real speculative, image, adapter
+and checkpoint paths execute; no missing-fixture skips occur in this
+selection. All source and executable hashes still match after the run.
+
+The required full binary uses the standard model-independent configuration:
+
+```bash
+unset THINK_MODEL_PATH NOTHINK_MODEL_PATH DRAFT_TARGET_MODEL_PATH MTP_MODEL_PATH
+unset QWEN35_VL_PATH TINYGEMMA3_PATH MOE_MODEL_PATH MOE_LORA_PATH
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests
+```
+
+Result: **997 tests from 128 suites; 829 passed, 0 failed, 168 skipped**
+in 127.841 s (`full-final.{log,err,xml}`). These model-dependent skips are
+not model execution evidence: all 27 new tests and the changed status test
+executed successfully in the real-fixture selections above. Final
+source/test and executable hashes match after the full run.
+
+Reviewed the complete production diff and this step's unstaged/staged
+documentation diffs; whitespace checks pass. Only `docs/developer.md`,
+`docs/server.md` and this evidence document change in step 7. The task is
+ready for one review covering all seven steps; the known #1116 baseline
+failure and unsupported fixture/restart coverage remain explicitly listed,
+with no hidden skips or remaining implementation step.
+
+Portable final evidence: task attachment **4200**, `step7-evidence.tar.gz`,
+SHA-256 `1b02d0104f7bb8bac21e150fad851981394e4d2ab0a8c82d66b418479f291e4a`.
+It contains the final runner, exact fixture environment, linked receipt,
+build/focused/affected/full logs and XML, all source/executable hash checks,
+test-body inventory, reviewed implementation diff and staged documentation
+snapshot. The archived documentation/diff omit only this self-referential
+archive paragraph. Earlier per-test mutation replay evidence remains in
+attachments 4175, 4178, 4184, 4190 and 4198, indexed in the respective steps.

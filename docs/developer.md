@@ -703,19 +703,53 @@ that) are its slots.
   6. each slot samples from its own output index of the batch.
 - **KV records.** Each slot keeps the record of the tokens its cells hold (an image's as ids from its hash) for
   `cache_prompt`: `start()` keeps the prefix `kvPrefixReuseLength` / `multimodalReuseLength` allow and removes
-  the rest of the slot's sequence (with one slot, the whole cache is cleared as before). A record also keeps the
-  `LoraSet` its cells were decoded with (`Slot::recordLora`), and `reuseLength` is 0 for a job with another set.
-  Records are written
-  under a mutex; `kvRecord(slot)` and `ModelRuntime::kvCacheTokens(model)` (slot 0) return copies.
+  the rest of the slot's sequence; if nothing is reusable, a single-slot engine clears the whole cache.
+  Reuse leaves at least one prompt cell to decode for fresh logits. `cache_prompt:false` bypasses reuse.
+  A record also keeps the `LoraSet` its cells were decoded with (`Slot::recordLora`), and `reuseLength` is 0
+  for a job with another adapter set or scales.
+- **Confirmed progress.** A running slot tracks confirmed prompt-record cells separately from attempted
+  batch positions. It starts at the prefix actually retained or restored, adds text only after successful
+  target and required draft processing, and adds an image only after its whole evaluation succeeds.
+  Image record-cell counts can differ from model positions under M-RoPE. On success, cancellation or a
+  safe generation error, `finish()` retains that prompt prefix and committed generated tokens. It excludes
+  undecoded prompt suffixes, the sampled pending token and unverified speculative proposals. No confirmed
+  cells means an empty record. This permits a matching retry or continuation to avoid prefill; the new
+  request creates its own sampler and reply state.
+- **Failure policy.** A context-full error before relevant mutation preserves the confirmed prefix.
+  With the pinned llama.cpp b12977 contract, target results -1 (invalid input) and 1 (no KV slot) preserve
+  pre-call memory, so retention is allowed only if auxiliary state also stayed aligned. Abort, fatal and
+  unknown target failures can leave partial microbatches and invalidate every affected sequence's record
+  and checkpoints. Opaque draft-processing or image-helper failures likewise invalidate the affected state.
+  Advanced cursors or maximum positions never certify content. Draft suffix cleanup checks both contexts;
+  a refusal disables reuse, including for an empty or below-minimum proposal.
+- **Compatibility and publication.** Images require complete matching identities; the existing M-RoPE
+  rule limits reuse to text before the first image. Hybrid, recurrent and SWA memory that cannot roll
+  back restores an applicable earlier checkpoint or starts with full prefill. A shortened MTP boundary
+  also requires a checkpoint with matching draft-context and drafter state. Failed or incomplete restores
+  fall back to clearing the sequence. Checkpoints beyond the retained boundary are discarded.
+  `finish()` publishes the record, confirmed prompt length, producing LoRA set and applicable checkpoints
+  together under the record mutex before `onFinish`. `kvRecord(slot)` and
+  `ModelRuntime::kvCacheTokens(model)` (slot 0) return copies; a running slot's record is empty.
+  `SlotJob::cachedCells`, the existing reuse log and scheduler statistics/telemetry report actual reuse
+  on the next request. Cancelling a queued job changes no slot record; a cancelled running slot leaves
+  healthy neighbours independent.
 - **Status.** After each step the engine publishes `slotStatus()` (state, job id, tokens), which
   `getModelState(s)` copy into `LoadedModel::slots` for `GET /api/models/loaded` and `/api/stats`. The copies
-  never carry the engine, so they never keep a context alive.
+  never carry the engine, so they never keep a context alive. Idle status eventually shows retained cells;
+  completion can precede that status snapshot (the separate #1068 race).
 - **Stopping.** `stop()` ends every job (`ModelNotLoaded`), joins the thread and frees the context, so a request
   that still holds the engine never frees a context after its model. An unload, a move to Ready, an
   eviction and Vulkan device-lost recovery (`reinitLlamaBackend`, which frees every loaded model first) stop the
   engine before the projector and the model are freed, even while a request still holds it. `onFinish` must not take the runtime's
-  locks: the scheduler's only queues the job id for its accelerator thread.
-- **Embeddings** run as an exclusive task once no slot is busy (`embed`), without adapters.
+  locks: the scheduler's only queues the job id for its accelerator thread. Stopping invalidates every
+  record and checkpoint before ending running jobs; a retained engine reference exposes no detached record.
+- **Embeddings** run as an exclusive task once no slot is busy (`embed`), without adapters, and invalidate
+  every slot's records and checkpoints before overwriting cells. Unload/reload, backend reset and an
+  ArbiterAI restart cannot preserve this reuse. A master-mind client/worker restart can benefit only while
+  ArbiterAI, its loaded context and a compatible slot record survive; another request can overwrite the slot.
+
+The recovery policy, per-test falsification recipes, real-model results and unavailable coverage are recorded
+in [Confirmed slot KV retention evidence](kv-retention-test-evidence.md).
 
 #### LoRA adapters
 
