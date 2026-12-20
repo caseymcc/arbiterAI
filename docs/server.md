@@ -2588,7 +2588,10 @@ running.
     "prompt_tokens": 120,
     "completion_tokens": 34,
     "queue_position": 0,
-    "elapsed_ms": 2150.0
+    "elapsed_ms": 2150.0,
+    "prompt_tokens_per_second": 600.0,
+    "generation_tokens_per_second": 68.0,
+    "latency_ms": 1450.0
   }
 ]
 ```
@@ -2599,9 +2602,30 @@ running.
 | `stage` | `queued`, `tokenizing`, `waiting`, or `inferring` |
 | `streaming` | Whether the request is a streaming completion |
 | `prompt_tokens` | Prompt token count (available once tokenized) |
-| `completion_tokens` | Tokens generated so far (streaming jobs only) |
+| `completion_tokens` | Accounted output tokens so far, for streaming and non-streaming local jobs. Uses the same successful count increments as final usage, independent of buffered text, parser deltas or HTTP chunks |
 | `queue_position` | Current accelerator waiting-queue snapshot; `0` while running or before a waiting position is assigned. Not a promised future dispatch rank: priority/fairness and new arrivals can change which request runs next |
 | `elapsed_ms` | Time since the job was submitted |
+| `prompt_tokens_per_second` | After prefill finishes: `(prompt tokens - cached prompt tokens) / prompt processing seconds`, with the same counts and duration as successful final telemetry. Fixed after publication; cached work is excluded |
+| `generation_tokens_per_second` | Accounted output tokens divided by seconds since generation began, recomputed for each snapshot. A visible finished phase uses its frozen measured generation duration |
+| `latency_ms` | Submission to execution-slot acquisition, including queueing, tokenization/preparation and model loading. Retained once acquired; this is not time to first token |
+
+The three metrics are additive nullable numbers. Before slot acquisition,
+`latency_ms` is `null`; before generation starts, both rates are `null`.
+Prefill rates require a finished prompt phase and a positive finite prompt
+duration. Generation rates require a started generation phase and a positive
+finite live or finished duration. Zero-duration measurements (including
+zero-token warming) do not invent a rate; invalid or nonfinite measurements
+remain `null`. A valid phase with no processed/output tokens has numeric rate
+`0`, including a fully cached prompt measured over a positive duration.
+Clients should display unknown or absent metrics as a dash and preserve numeric
+zero. `elapsed_ms` continues to measure wall time since submission, independently
+of the phase durations. Terminal jobs disappear as before; final telemetry
+retains its existing zero-duration fallback and cancelled-history zero rates.
+
+Counts and phase data come from one synchronized request-owned progress
+snapshot. The endpoint neither reads mutable final-only provider results nor
+polls the engine, and publishes no per-token network updates. A short request
+can finish between dashboard polls.
 
 #### `GET /api/stats/swaps`
 

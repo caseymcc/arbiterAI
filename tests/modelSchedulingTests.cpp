@@ -16,12 +16,18 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <future>
+#include <limits>
 #include <thread>
 
 namespace arbiterAI
 {
 
 struct SchedulingTestAccess {
+    static void snapshotClock(std::function<InferenceProgress::Clock::time_point()> now)
+    {
+        InferenceScheduler::instance().m_snapshotNow=std::move(now);
+    }
+
     static void vocabulary(SlotEngine &engine, llama_model *model) { engine.m_model=model; }
 
     static void runtimeSessionCache(SlotEngine &engine)
@@ -1048,6 +1054,289 @@ TEST_P(LiveInferenceProgressTest, ConcurrentReadersSeeCoherentProductionProgress
 }
 
 INSTANTIATE_TEST_SUITE_P(ResponseModes, LiveInferenceProgressTest, ::testing::Bool());
+
+class JobsProgressHttpTest : public LiveInferenceProgressTest {
+protected:
+    void SetUp() override
+    {
+        LiveInferenceProgressTest::SetUp();
+        SchedulingTestAccess::snapshotClock([this]() { return now; });
+        server.new_task_queue=[]() { return new httplib::ThreadPool(2); };
+        server::registerRoutes(server);
+        port=server.bind_to_any_port("127.0.0.1");
+        ASSERT_GT(port, 0);
+        listener=std::thread([this]() { server.listen_after_bind(); });
+        server.wait_until_ready();
+    }
+
+    void TearDown() override
+    {
+        server.stop();
+        if(listener.joinable())
+            listener.join();
+        SchedulingTestAccess::snapshotClock(InferenceProgress::Clock::now);
+        LiveInferenceProgressTest::TearDown();
+    }
+
+    nlohmann::json poll()
+    {
+        httplib::Client client("127.0.0.1", port);
+        client.set_read_timeout(5);
+        const auto response=client.Get("/api/scheduler/jobs");
+        EXPECT_TRUE(response);
+        if(!response)
+            return nlohmann::json::array();
+        EXPECT_EQ(response->status, 200);
+        return nlohmann::json::parse(response->body);
+    }
+
+    nlohmann::json row(uint64_t id)
+    {
+        const auto jobs=poll();
+        for(const auto &item:jobs)
+        {
+            if(item["id"]!=id)
+                continue;
+            const auto snapshots=InferenceScheduler::instance().getActiveJobs();
+            const auto snapshot=std::find_if(snapshots.begin(), snapshots.end(),
+                [id](const JobSnapshot &job) { return job.id==id; });
+            EXPECT_NE(snapshot, snapshots.end());
+            if(snapshot!=snapshots.end())
+            {
+                EXPECT_EQ(item["completion_tokens"], snapshot->completionTokens);
+                EXPECT_EQ(item["elapsed_ms"], snapshot->elapsedMs);
+                EXPECT_EQ(item["prompt_tokens_per_second"].is_number(), snapshot->promptTokensPerSecond.has_value());
+                EXPECT_EQ(item["generation_tokens_per_second"].is_number(), snapshot->generationTokensPerSecond.has_value());
+                EXPECT_EQ(item["latency_ms"].is_number(), snapshot->latencyMs.has_value());
+                EXPECT_EQ(item.value("prompt_tokens_per_second", nlohmann::json()),
+                    snapshot->promptTokensPerSecond?nlohmann::json(*snapshot->promptTokensPerSecond):nlohmann::json());
+                EXPECT_EQ(item.value("generation_tokens_per_second", nlohmann::json()),
+                    snapshot->generationTokensPerSecond?nlohmann::json(*snapshot->generationTokensPerSecond):nlohmann::json());
+                EXPECT_EQ(item.value("latency_ms", nlohmann::json()),
+                    snapshot->latencyMs?nlohmann::json(*snapshot->latencyMs):nlohmann::json());
+            }
+            return item;
+        }
+        ADD_FAILURE()<<"Missing active job "<<id;
+        return nlohmann::json::object();
+    }
+
+    void unavailable(const nlohmann::json &item, bool latency=true)
+    {
+        for(const char *key:{"prompt_tokens_per_second", "generation_tokens_per_second", "latency_ms"})
+        {
+            EXPECT_TRUE(item.contains(key))<<key;
+            if(latency||std::string(key)!="latency_ms")
+                EXPECT_TRUE(item.value(key, nlohmann::json()).is_null())<<key<<": "<<item;
+        }
+    }
+
+    server::RequestLimitsServer server;
+    std::thread listener;
+    int port=0;
+};
+
+TEST_P(JobsProgressHttpTest, SuccessivePollsUseMeasuredPhasesAndFrozenFinalRates)
+{
+    for(int cached:{0, 2, 4})
+    {
+        SCOPED_TRACE(cached);
+        const auto job=submit();
+        const auto generation=start(job);
+        ASSERT_TRUE(generation);
+        const auto slot=job->progress->snapshot().slotStart;
+        now=slot;
+        const double latency=std::chrono::duration<double, std::milli>(slot-job->submitTime).count();
+        unavailable(row(job->id), false);
+        EXPECT_EQ(row(job->id)["latency_ms"], latency);
+        SchedulingTestAccess::prefill(*engine, 4, cached, now-std::chrono::milliseconds(200));
+        EXPECT_EQ(row(job->id)["prompt_tokens_per_second"], (4-cached)/0.2);
+        EXPECT_TRUE(row(job->id)["generation_tokens_per_second"].is_null());
+        now-=std::chrono::milliseconds(1);
+        EXPECT_TRUE(row(job->id)["generation_tokens_per_second"].is_null());
+        now+=std::chrono::milliseconds(1);
+        now+=std::chrono::milliseconds(250);
+        EXPECT_EQ(row(job->id)["generation_tokens_per_second"], 0.0);
+        EXPECT_FALSE(generation->onToken(7)); // Buffered UTF-8, still counted.
+        auto item=row(job->id);
+        EXPECT_EQ(item["completion_tokens"], 1);
+        EXPECT_EQ(item["generation_tokens_per_second"], 4.0);
+        EXPECT_EQ(item["streaming"], GetParam());
+        now+=std::chrono::milliseconds(250);
+        EXPECT_FALSE(generation->onToken(8));
+        EXPECT_FALSE(generation->onToken(9));
+        item=row(job->id);
+        EXPECT_EQ(item["completion_tokens"], 3); // One delta, three accounted tokens.
+        EXPECT_EQ(item["generation_tokens_per_second"], 6.0);
+        EXPECT_EQ(item["prompt_tokens_per_second"], (4-cached)/0.2);
+        EXPECT_EQ(item["latency_ms"], latency);
+        EXPECT_EQ(item["elapsed_ms"],
+            (std::chrono::duration<double, std::milli>(now-job->submitTime).count()));
+        SchedulingTestAccess::release(*engine, ErrorCode::Success); // Completion held.
+        now+=std::chrono::seconds(10);
+        item=row(job->id);
+        EXPECT_EQ(item["generation_tokens_per_second"], 6.0);
+        EXPECT_EQ(item["prompt_tokens_per_second"], (4-cached)/0.2);
+        EXPECT_EQ(item["latency_ms"], latency);
+        SchedulingTestAccess::completeHanded(queue);
+        EXPECT_TRUE(poll().empty());
+        const auto accounting=server::localChatCompletionAccounting(*job);
+        EXPECT_EQ(accounting["usage"]["completion_tokens"], item["completion_tokens"]);
+        EXPECT_EQ(accounting["timings"]["prompt_per_second"], item["prompt_tokens_per_second"]);
+        EXPECT_EQ(accounting["timings"]["predicted_per_second"], item["generation_tokens_per_second"]);
+        const auto history=TelemetryCollector::instance().getHistory(std::chrono::minutes(1));
+        const auto stats=std::find_if(history.begin(), history.end(),
+            [&](const InferenceStats &value) { return value.jobId==job->id; });
+        ASSERT_NE(stats, history.end());
+        EXPECT_EQ(item["prompt_tokens_per_second"], stats->promptTokensPerSecond);
+        EXPECT_EQ(item["generation_tokens_per_second"], stats->generationTokensPerSecond);
+        EXPECT_EQ(item["latency_ms"], stats->latencyMs);
+    }
+}
+
+TEST_P(JobsProgressHttpTest, AvailabilityDistinguishesUnknownInvalidAndMeasuredZero)
+{
+    CompletionRequest request;
+    request.model="live-progress";
+    const auto queued=InferenceScheduler::instance().submit(request, GetParam());
+    unavailable(row(queued->id));
+    queued->stage=InferenceStage::Tokenizing;
+    unavailable(row(queued->id));
+    SchedulingTestAccess::finishScheduler(queued, ErrorCode::Cancelled);
+    EXPECT_TRUE(poll().empty());
+
+    for(int duration:{0, 200})
+    {
+        for(int maxTokens:{0, 8})
+        {
+            SCOPED_TRACE(::testing::Message()<<duration<<"/"<<maxTokens);
+            const auto job=submit("", maxTokens);
+            unavailable(row(job->id));
+            const auto generation=start(job);
+            ASSERT_TRUE(generation);
+            job->submitTime=job->progress->snapshot().slotStart;
+            now=job->submitTime;
+            unavailable(row(job->id), false);
+            EXPECT_EQ(row(job->id)["latency_ms"], 0.0);
+            SchedulingTestAccess::prefill(*engine, 4, 4, now-std::chrono::milliseconds(duration));
+            now+=std::chrono::seconds(1);
+            const auto item=row(job->id);
+            if(duration>0)
+                EXPECT_EQ(item["prompt_tokens_per_second"], 0.0);
+            else
+                EXPECT_TRUE(item["prompt_tokens_per_second"].is_null());
+            if(maxTokens>0)
+            {
+                EXPECT_EQ(item["generation_tokens_per_second"], 0.0);
+                SchedulingTestAccess::release(*engine, ErrorCode::Success);
+            }
+            else
+                EXPECT_TRUE(item["generation_tokens_per_second"].is_null());
+            SchedulingTestAccess::completeHanded(queue);
+            EXPECT_TRUE(poll().empty());
+        }
+    }
+
+    // Normal lifecycle produces finite, nonnegative durations. Exercise
+    // defensive API guards without undefined conversions to clock ticks.
+    struct Invalid {
+        int prompt;
+        int cached;
+        double promptMs;
+        double generationMs;
+    };
+    const double nan=std::numeric_limits<double>::quiet_NaN();
+    const double infinity=std::numeric_limits<double>::infinity();
+    const double tiny=std::numeric_limits<double>::denorm_min();
+    for(const Invalid &invalid:std::vector<Invalid>{
+        {4, 0, -1, -1}, {4, 0, nan, nan}, {4, 0, infinity, infinity},
+        {4, 0, tiny, tiny}, {4, 5, 200, 0}, {4, -1, 200, 0}})
+    {
+        SCOPED_TRACE(::testing::Message()<<invalid.promptMs<<"/"<<invalid.generationMs<<"/"<<invalid.cached);
+        const auto job=submit();
+        const auto generation=start(job);
+        ASSERT_TRUE(generation);
+        now=job->progress->snapshot().slotStart;
+        job->progress->beginGeneration(invalid.prompt, invalid.cached, invalid.promptMs, now);
+        EXPECT_FALSE(generation->onToken(3));
+        job->progress->finish(invalid.generationMs);
+        const auto item=row(job->id);
+        EXPECT_TRUE(item["prompt_tokens_per_second"].is_null());
+        EXPECT_TRUE(item["generation_tokens_per_second"].is_null());
+        EXPECT_GE(item["elapsed_ms"].get<double>(), 0.0);
+        const auto submitTime=job->submitTime;
+        job->submitTime=now+std::chrono::milliseconds(1);
+        EXPECT_TRUE(row(job->id)["latency_ms"].is_null());
+        EXPECT_EQ(row(job->id)["elapsed_ms"], 0.0);
+        job->submitTime=submitTime;
+        SchedulingTestAccess::release(*engine, ErrorCode::GenerationError);
+        SchedulingTestAccess::completeHanded(queue);
+    }
+    InferenceScheduler::instance().shutdown();
+    EXPECT_TRUE(poll().empty());
+}
+
+TEST_P(JobsProgressHttpTest, IndependentJobsAndTerminalFilteringSurviveHeldCompletions)
+{
+    for(ErrorCode result:{ErrorCode::Success, ErrorCode::GenerationError, ErrorCode::Cancelled})
+    {
+        SCOPED_TRACE(static_cast<int>(result));
+        const auto first=submit();
+        const auto second=submit();
+        const auto firstGeneration=start(first);
+        const auto secondGeneration=start(second, 1);
+        ASSERT_TRUE(firstGeneration);
+        ASSERT_TRUE(secondGeneration);
+        now=second->progress->snapshot().slotStart;
+        SchedulingTestAccess::prefill(*engine, 4, 0, now-std::chrono::milliseconds(200));
+        SchedulingTestAccess::prefill(*engine, 4, 2, now-std::chrono::milliseconds(100), 1);
+        EXPECT_FALSE(firstGeneration->onToken(3));
+        EXPECT_FALSE(secondGeneration->onToken(7));
+        EXPECT_FALSE(secondGeneration->onToken(8));
+        const auto lateFinish=firstGeneration->onFinish;
+        now+=std::chrono::milliseconds(500);
+        EXPECT_EQ(row(first->id)["generation_tokens_per_second"], 2.0);
+        EXPECT_EQ(row(second->id)["generation_tokens_per_second"], 4.0);
+        if(result==ErrorCode::Cancelled)
+        {
+            InferenceScheduler::instance().cancel(first->id);
+            ASSERT_EQ(poll().size(), 1u);
+            EXPECT_EQ(poll()[0]["id"], second->id);
+        }
+        SchedulingTestAccess::release(*engine, result);
+        SchedulingTestAccess::completeHanded(queue);
+        ASSERT_EQ(poll().size(), 1u);
+        EXPECT_EQ(row(second->id)["completion_tokens"], 2);
+        now+=std::chrono::milliseconds(500);
+        EXPECT_EQ(row(second->id)["generation_tokens_per_second"], 2.0);
+        const auto replacement=submit();
+        const auto replacementGeneration=start(replacement);
+        ASSERT_TRUE(replacementGeneration);
+        unavailable(row(replacement->id), false);
+        SchedulingTestAccess::release(*engine, ErrorCode::GenerationError);
+        unavailable(row(replacement->id), false); // Interrupted prefill has no rates.
+        EXPECT_FALSE(firstGeneration->onToken(4));
+        EXPECT_EQ(row(second->id)["completion_tokens"], 2);
+        lateFinish(result); // Late completion cannot resurrect first.
+        SchedulingTestAccess::completeHanded(queue);
+        ASSERT_EQ(poll().size(), 1u);
+        EXPECT_EQ(poll()[0]["id"], second->id);
+        SchedulingTestAccess::releaseSlot(*engine, ErrorCode::Success, 1);
+        SchedulingTestAccess::completeHanded(queue);
+        EXPECT_TRUE(poll().empty());
+        if(result==ErrorCode::Cancelled)
+        {
+            const auto history=TelemetryCollector::instance().getHistory(std::chrono::minutes(1));
+            const auto stats=std::find_if(history.begin(), history.end(),
+                [&](const InferenceStats &value) { return value.jobId==first->id; });
+            ASSERT_NE(stats, history.end());
+            EXPECT_DOUBLE_EQ(stats->promptTokensPerSecond, 0.0);
+            EXPECT_DOUBLE_EQ(stats->generationTokensPerSecond, 0.0);
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(ResponseModes, JobsProgressHttpTest, ::testing::Bool());
 
 TEST(ModelSchedulingLifecycleTest, RealWorkerKeepsPausedWaitingDemandUntilCancelled)
 {

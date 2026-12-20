@@ -4443,7 +4443,10 @@ void handleGetSchedulerJobs(const httplib::Request &, httplib::Response &res)
             {"prompt_tokens", j.promptTokens},
             {"completion_tokens", j.completionTokens},
             {"queue_position", j.queuePosition},
-            {"elapsed_ms", j.elapsedMs}
+            {"elapsed_ms", j.elapsedMs},
+            {"prompt_tokens_per_second", j.promptTokensPerSecond?nlohmann::json(*j.promptTokensPerSecond):nlohmann::json(nullptr)},
+            {"generation_tokens_per_second", j.generationTokensPerSecond?nlohmann::json(*j.generationTokensPerSecond):nlohmann::json(nullptr)},
+            {"latency_ms", j.latencyMs?nlohmann::json(*j.latencyMs):nlohmann::json(nullptr)}
         });
     }
 

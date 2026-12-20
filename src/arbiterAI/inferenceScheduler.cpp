@@ -12,6 +12,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cmath>
 
 namespace arbiterAI
 {
@@ -382,7 +383,7 @@ InferenceStage InferenceScheduler::getJobStage(uint64_t jobId) const
 std::vector<JobSnapshot> InferenceScheduler::getActiveJobs() const
 {
     std::vector<JobSnapshot> result;
-    auto now=std::chrono::steady_clock::now();
+    const auto now=m_snapshotNow();
 
     std::lock_guard<std::mutex> lock(m_jobsMutex);
     for(const auto &[id, weak]:m_activeJobs)
@@ -404,9 +405,35 @@ std::vector<JobSnapshot> InferenceScheduler::getActiveJobs() const
         {
             snap.promptTokens=static_cast<int>(job->tokens.size());
         }
-        snap.completionTokens=job->progress->snapshot().completionTokens;
+        const InferenceProgress::Snapshot progress=job->progress->snapshot();
+        snap.completionTokens=progress.completionTokens;
+        if(progress.slotStarted)
+        {
+            const double latency=std::chrono::duration<double, std::milli>(progress.slotStart-job->submitTime).count();
+            if(std::isfinite(latency)&&latency>=0.0)
+                snap.latencyMs=latency;
+        }
+        if(progress.promptFinished)
+        {
+            if(std::isfinite(progress.promptTimeMs)&&progress.promptTimeMs>0.0
+                &&progress.cachedPromptTokens>=0&&progress.promptTokens>=progress.cachedPromptTokens)
+            {
+                const double rate=InferenceStats::promptRate(progress.promptTokens,
+                    progress.cachedPromptTokens, progress.promptTimeMs);
+                if(std::isfinite(rate)&&rate>=0.0)
+                    snap.promptTokensPerSecond=rate;
+            }
+            const double generationMs=progress.finished?progress.generationTimeMs:
+                std::chrono::duration<double, std::milli>(now-progress.generationStart).count();
+            if(std::isfinite(generationMs)&&generationMs>0.0&&progress.completionTokens>=0)
+            {
+                const double rate=progress.completionTokens/(generationMs/1000.0);
+                if(std::isfinite(rate)&&rate>=0.0)
+                    snap.generationTokensPerSecond=rate;
+            }
+        }
         snap.queuePosition=job->queuePosition.load();
-        snap.elapsedMs=std::chrono::duration<double, std::milli>(now-job->submitTime).count();
+        snap.elapsedMs=std::max(0.0, std::chrono::duration<double, std::milli>(now-job->submitTime).count());
         result.push_back(snap);
     }
     return result;

@@ -622,3 +622,335 @@ Google Test trace:
 Step 2 does not change a renderer or its tests. Full core and dashboard suites,
 actual API rate/latency assertions, actual successive UI polls and matched After
 images remain required in the following steps; this is not final repair signoff.
+
+## Step 3 — additive jobs API and server rate semantics
+
+`JobSnapshot` now carries optional `promptTokensPerSecond`,
+`generationTokensPerSecond` and `latencyMs`. `/api/scheduler/jobs` always emits
+these as `prompt_tokens_per_second`, `generation_tokens_per_second` and
+`latency_ms`, with explicit JSON null for unavailable values. Existing fields,
+terminal filtering and final metadata/history publication remain intact.
+
+`getActiveJobs` takes one coherent `InferenceProgress::Snapshot` for each job.
+It calculates prompt throughput with `InferenceStats::promptRate` only after a
+completed prompt phase, excluding cached tokens and retaining the measured
+prefill duration. Generation throughput uses that snapshot's authoritative
+count, generation start and either the snapshot's frozen finished duration or
+elapsed generation time. Slot latency uses the published slot timestamp and
+submission timestamp; it never reads mutable final-only `inferenceStartTime`.
+The availability guards reject negative, zero-denominator and nonfinite rates
+or measurements. Numeric zero remains available for positive-duration phases
+with no processed/output work and for measured zero slot latency. Total elapsed
+remains submission wall time, bounded below by zero.
+
+The only extra test seam is private scheduler `m_snapshotNow`, defaulting to
+`steady_clock::now`. `SchedulingTestAccess` installs it before an owned HTTP
+listener begins requests and resets it after stopping/joining the listener.
+The seam affects dashboard snapshot time only; engine, service, scheduling and
+final accounting clocks are untouched. HTTP polling does not poll the engine.
+
+### Step 3 regression coverage
+
+Three new tests, each parameterized as `/0` non-streaming and `/1` streaming,
+run in `ResponseModes/JobsProgressHttpTest` in `tests/modelSchedulingTests.cpp`.
+They inherit the production-callback/vocabulary-only setup from step 2 and own
+an ephemeral two-worker HTTP server with `registerRoutes`; no user-run server,
+GPU inference or external model is needed. Each poll actually requests the
+registered `/api/scheduler/jobs` endpoint and checks agreement with the
+`JobSnapshot` optionals (including availability, so JSON's nonfinite-to-null
+conversion cannot conceal an invalid available C++ metric).
+
+- `SuccessivePollsUseMeasuredPhasesAndFrozenFinalRates`: cold, partial and equal
+  cache inputs; slot/prefill/generation transitions; positive prompt duration;
+  negative/zero/positive elapsed generation time; numeric zero before output;
+  successive production token callbacks buffering three UTF-8 fragments into
+  one delta; count/rate advancement; unchanged prompt rate and latency; total
+  elapsed; held completion with frozen generation rate; row removal and exact
+  agreement with successful final HTTP accounting and telemetry definitions.
+- `AvailabilityDistinguishesUnknownInvalidAndMeasuredZero`: queued, tokenizing,
+  waiting and prefill nulls; zero-duration prefill; positive-duration fully
+  cached prompt rate zero; zero-output generation rate zero; zero-token warming
+  with frozen zero generation duration; measured zero latency; stopped scheduler
+  returns `[]`. Explicit defensive writer inputs cover negative/NaN/infinite/
+  underflowing denominators and invalid cache counts, without undefined clock
+  conversions; future submission input confirms no negative latency/elapsed.
+  These invalid-input subcases intentionally call the progress publication API
+  directly; ordinary phase and every output count in the other subcases use
+  production handoff/provider/engine callbacks.
+- `IndependentJobsAndTerminalFilteringSurviveHeldCompletions`: two handed jobs
+  with independent counts and rates; success/failure/cancellation; held callback
+  removal; slot reuse; failure during prefill without invented rates; late token
+  and completion callbacks cannot resurrect the old row; the other job continues
+  updating; cancelled history retains its deliberate zero rates.
+
+The initial harness run revealed `bad_function_call` in the late-completion
+simulation because engine finish moves `onFinish`. The test now saves the
+callback before finish, matching the established step-2 pattern. That harness
+exception and an earlier GTest macro-comma compilation correction are not
+falsification evidence. Only assertion failures from the narrow restored
+production mutations below count.
+
+### Step 3 falsification recipes
+Parent commit: `2b6313a`. The following mutations were applied individually
+to the completed step-3 production code, compiled successfully, and run
+against each named test alone and then its entire 45-test containing file.
+Each assertion failure below was observed; no build/collection/harness
+failure is counted. Full logs, GTest JSON, source backups and machine-readable
+records remain at `/mm/task/step3-falsification`. All source files were
+restored byte-for-byte with SHA-256 verification after each mutation.
+All six new parameter instances are falsified; no exception is claimed.
+
+Mutation `freeze`, `src/arbiterAI/inferenceScheduler.cpp:426`:
+
+```cpp
+const double generationMs=progress.finished?progress.generationTimeMs:
+                std::chrono::duration<double, std::milli>(now-progress.generationStart).count();
+```
+
+becomes
+
+```cpp
+const double generationMs=
+                std::chrono::duration<double, std::milli>(now-progress.generationStart).count();
+```
+
+Isolated build command (successful with this mutation):
+
+```sh
+mm run --lock builder -- cmake --build build/linux_x64_debug --target arbiterai_tests
+```
+
+Containing-file command (executed with the same mutation):
+
+```sh
+./build/linux_x64_debug/arbiterai_tests '--gtest_filter=ModelScheduling*:ResponseModes/LiveInferenceProgressTest.*:ResponseModes/JobsProgressHttpTest.*' --gtest_output=json:/mm/task/step3-falsification/freeze-suite.json
+```
+
+Measured: 45 tests ran; 4 failed.
+
+Test: `ResponseModes/JobsProgressHttpTest.SuccessivePollsUseMeasuredPhasesAndFrozenFinalRates/0`
+
+- Break: mutation `freeze` above.
+- Isolated command:
+
+  ```sh
+  ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ResponseModes/JobsProgressHttpTest.SuccessivePollsUseMeasuredPhasesAndFrozenFinalRates/0 --gtest_output=json:/mm/task/step3-falsification/freeze-0.json
+  ```
+
+- Failed at its claimed assertion:
+
+```text
+/app/tests/modelSchedulingTests.cpp:1178
+Expected equality of these values:
+  item["generation_tokens_per_second"]
+    Which is: 0.2857142857142857
+  6.0
+    Which is: 6
+Google Test trace:
+/app/tests/modelSchedulingTests.cpp:1143: 0
+```
+
+- Also failed (measured in the containing-file run): `ResponseModes/JobsProgressHttpTest.SuccessivePollsUseMeasuredPhasesAndFrozenFinalRates/1`, `ResponseModes/JobsProgressHttpTest.AvailabilityDistinguishesUnknownInvalidAndMeasuredZero/0`, `ResponseModes/JobsProgressHttpTest.AvailabilityDistinguishesUnknownInvalidAndMeasuredZero/1`.
+
+Test: `ResponseModes/JobsProgressHttpTest.SuccessivePollsUseMeasuredPhasesAndFrozenFinalRates/1`
+
+- Break: mutation `freeze` above.
+- Isolated command:
+
+  ```sh
+  ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ResponseModes/JobsProgressHttpTest.SuccessivePollsUseMeasuredPhasesAndFrozenFinalRates/1 --gtest_output=json:/mm/task/step3-falsification/freeze-1.json
+  ```
+
+- Failed at its claimed assertion:
+
+```text
+/app/tests/modelSchedulingTests.cpp:1178
+Expected equality of these values:
+  item["generation_tokens_per_second"]
+    Which is: 0.2857142857142857
+  6.0
+    Which is: 6
+Google Test trace:
+/app/tests/modelSchedulingTests.cpp:1143: 0
+```
+
+- Also failed (measured in the containing-file run): `ResponseModes/JobsProgressHttpTest.SuccessivePollsUseMeasuredPhasesAndFrozenFinalRates/0`, `ResponseModes/JobsProgressHttpTest.AvailabilityDistinguishesUnknownInvalidAndMeasuredZero/0`, `ResponseModes/JobsProgressHttpTest.AvailabilityDistinguishesUnknownInvalidAndMeasuredZero/1`.
+
+Mutation `zero`, `src/server/routes.cpp:4449`:
+
+```cpp
+{"latency_ms", j.latencyMs?nlohmann::json(*j.latencyMs):nlohmann::json(nullptr)}
+```
+
+becomes
+
+```cpp
+{"latency_ms", j.latencyMs&&*j.latencyMs>0.0?nlohmann::json(*j.latencyMs):nlohmann::json(nullptr)}
+```
+
+Isolated build command (successful with this mutation):
+
+```sh
+mm run --lock builder -- cmake --build build/linux_x64_debug --target arbiterai_tests
+```
+
+Containing-file command (executed with the same mutation):
+
+```sh
+./build/linux_x64_debug/arbiterai_tests '--gtest_filter=ModelScheduling*:ResponseModes/LiveInferenceProgressTest.*:ResponseModes/JobsProgressHttpTest.*' --gtest_output=json:/mm/task/step3-falsification/zero-suite.json
+```
+
+Measured: 45 tests ran; 2 failed.
+
+Test: `ResponseModes/JobsProgressHttpTest.AvailabilityDistinguishesUnknownInvalidAndMeasuredZero/0`
+
+- Break: mutation `zero` above.
+- Isolated command:
+
+  ```sh
+  ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ResponseModes/JobsProgressHttpTest.AvailabilityDistinguishesUnknownInvalidAndMeasuredZero/0 --gtest_output=json:/mm/task/step3-falsification/zero-0.json
+  ```
+
+- Failed at its claimed assertion:
+
+```text
+/app/tests/modelSchedulingTests.cpp:1220
+Expected equality of these values:
+  row(job->id)["latency_ms"]
+    Which is: null
+  0.0
+    Which is: 0
+Google Test trace:
+/app/tests/modelSchedulingTests.cpp:1212: 0/0
+```
+
+- Also failed (measured in the containing-file run): `ResponseModes/JobsProgressHttpTest.AvailabilityDistinguishesUnknownInvalidAndMeasuredZero/1`.
+
+Test: `ResponseModes/JobsProgressHttpTest.AvailabilityDistinguishesUnknownInvalidAndMeasuredZero/1`
+
+- Break: mutation `zero` above.
+- Isolated command:
+
+  ```sh
+  ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ResponseModes/JobsProgressHttpTest.AvailabilityDistinguishesUnknownInvalidAndMeasuredZero/1 --gtest_output=json:/mm/task/step3-falsification/zero-1.json
+  ```
+
+- Failed at its claimed assertion:
+
+```text
+/app/tests/modelSchedulingTests.cpp:1220
+Expected equality of these values:
+  row(job->id)["latency_ms"]
+    Which is: null
+  0.0
+    Which is: 0
+Google Test trace:
+/app/tests/modelSchedulingTests.cpp:1212: 0/0
+```
+
+- Also failed (measured in the containing-file run): `ResponseModes/JobsProgressHttpTest.AvailabilityDistinguishesUnknownInvalidAndMeasuredZero/0`.
+
+Mutation `independent`, `src/arbiterAI/inferenceScheduler.cpp:432`:
+
+```cpp
+snap.generationTokensPerSecond=rate;
+```
+
+becomes
+
+```cpp
+snap.generationTokensPerSecond=result.empty()?rate:result.front().generationTokensPerSecond;
+```
+
+Isolated build command (successful with this mutation):
+
+```sh
+mm run --lock builder -- cmake --build build/linux_x64_debug --target arbiterai_tests
+```
+
+Containing-file command (executed with the same mutation):
+
+```sh
+./build/linux_x64_debug/arbiterai_tests '--gtest_filter=ModelScheduling*:ResponseModes/LiveInferenceProgressTest.*:ResponseModes/JobsProgressHttpTest.*' --gtest_output=json:/mm/task/step3-falsification/independent-suite.json
+```
+
+Measured: 45 tests ran; 2 failed.
+
+Test: `ResponseModes/JobsProgressHttpTest.IndependentJobsAndTerminalFilteringSurviveHeldCompletions/0`
+
+- Break: mutation `independent` above.
+- Isolated command:
+
+  ```sh
+  ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ResponseModes/JobsProgressHttpTest.IndependentJobsAndTerminalFilteringSurviveHeldCompletions/0 --gtest_output=json:/mm/task/step3-falsification/independent-0.json
+  ```
+
+- Failed at its claimed assertion:
+
+```text
+/app/tests/modelSchedulingTests.cpp:1299
+Expected equality of these values:
+  row(second->id)["generation_tokens_per_second"]
+    Which is: 2.0
+  4.0
+    Which is: 4
+Google Test trace:
+/app/tests/modelSchedulingTests.cpp:1283: 0
+```
+
+- Also failed (measured in the containing-file run): `ResponseModes/JobsProgressHttpTest.IndependentJobsAndTerminalFilteringSurviveHeldCompletions/1`.
+
+Test: `ResponseModes/JobsProgressHttpTest.IndependentJobsAndTerminalFilteringSurviveHeldCompletions/1`
+
+- Break: mutation `independent` above.
+- Isolated command:
+
+  ```sh
+  ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ResponseModes/JobsProgressHttpTest.IndependentJobsAndTerminalFilteringSurviveHeldCompletions/1 --gtest_output=json:/mm/task/step3-falsification/independent-1.json
+  ```
+
+- Failed at its claimed assertion:
+
+```text
+/app/tests/modelSchedulingTests.cpp:1299
+Expected equality of these values:
+  row(second->id)["generation_tokens_per_second"]
+    Which is: 2.0
+  4.0
+    Which is: 4
+Google Test trace:
+/app/tests/modelSchedulingTests.cpp:1283: 0
+```
+
+- Also failed (measured in the containing-file run): `ResponseModes/JobsProgressHttpTest.IndependentJobsAndTerminalFilteringSurviveHeldCompletions/0`.
+
+### Step 3 restored validation
+
+After all three mutations were restored and their original SHA-256 hashes
+verified again:
+
+- `mm run --lock builder -- ./build.sh`: passed (core, server, tests and enabled
+  dashboard sub-builds). Log: `/mm/task/step3-restored-build.log`.
+- `mm run --lock builder -- cmake --build build/linux_x64_debug --target dashboard_native dashboard_web`:
+  passed explicitly. Both `BUILD_TESTING:BOOL=ON` and
+  `ARBITERAI_WEB_DASHBOARD:BOOL=ON` were verified in CMakeCache. Log:
+  `/mm/task/step3-dashboard-build.log`.
+- Restored focused core/server command:
+
+  ```sh
+  ./build/linux_x64_debug/arbiterai_tests --gtest_filter='InferenceScheduler*:InferenceJobTest.*:TokenChannelTest.*:ModelScheduling*:ResponseModes/LiveInferenceProgressTest.*:ResponseModes/JobsProgressHttpTest.*:LocalChatCompletionUsageTest.*' --gtest_output=json:/mm/task/step3-restored-tests.json
+  ```
+
+  Passed **71/71 across ten suites**, no skips (5575ms), including all 45 tests
+  from the new tests' containing file. Log:
+  `/mm/task/step3-restored-tests.log`.
+- `git diff --check` passed. Working and staged source diffs were inspected;
+  no mutation remains. There was no GPU inference, rendering or performance
+  measurement. Builder wrappers reported that the lock is unmanaged on this
+  host, consistent with the active skill's CPU-build permission. The existing
+  linker `.note.GNU-stack` warning is unchanged.
+
+Step 3 changes the API and its documentation, not a renderer or polling cadence.
+The populated baseline images remain unchanged. Both dashboard implementations,
+actual successive timer-driven UI polls, full core/dashboard suites and matched
+After images with independent image review remain required in steps 4 and 5.

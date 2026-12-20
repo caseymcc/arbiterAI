@@ -166,6 +166,10 @@ struct JobSnapshot {
     int completionTokens=0;
     int queuePosition=0;
     double elapsedMs=0.0;
+    /// Unknown until the relevant phase and a valid measurement are available.
+    std::optional<double> promptTokensPerSecond;
+    std::optional<double> generationTokensPerSecond;
+    std::optional<double> latencyMs;
 };
 
 /// A job the accelerator thread handed to its model's SlotEngine.
@@ -280,6 +284,8 @@ private:
     std::atomic<uint64_t> m_nextJobId{1};
 
     std::atomic<bool> m_running{false};
+    // Snapshot-time seam; production uses the same monotonic clock as phases.
+    std::function<InferenceProgress::Clock::time_point()> m_snapshotNow=InferenceProgress::Clock::now;
 };
 
 } // namespace arbiterAI
