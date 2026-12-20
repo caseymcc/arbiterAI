@@ -837,19 +837,20 @@ void SlotEngine::step()
         finish(slot, ErrorCode::Cancelled);
     }
 
-    const auto runnableText=[this](const Slot &slot)
+    const auto runnable=[this](const Slot &slot)
     {
-        return slot.state!=SlotState::Idle&&!(slot.job->multimodal&&slot.job->multimodal->valid())
-            &&((slot.state==SlotState::Prefill&&!prefillDone(slot))
-                ||(slot.state==SlotState::Generating&&slot.hasPending));
+        return slot.state!=SlotState::Idle&&((slot.state==SlotState::Prefill&&!prefillDone(slot))
+            ||(slot.state==SlotState::Generating&&slot.hasPending));
     };
+    const auto text=[](const Slot &slot) { return !(slot.job->multimodal&&slot.job->multimodal->valid()); };
+    const auto runnableText=[&](const Slot &slot) { return runnable(slot)&&text(slot); };
     const auto priority=[](const Slot &slot) { return slot.job->priority; };
     const bool mixed=detail::mixedActivePriorities(m_slots.begin(), m_slots.end(), runnableText, priority);
     std::vector<Slot>::iterator longest=detail::selectActiveRequest(m_slots.begin(), m_slots.end(),
         [](const Slot &slot) { return slot.state!=SlotState::Idle; },
         [](const Slot &slot) { return slot.lastDecode; });
     if(mixed)
-        longest=detail::selectActiveAnchor(m_slots.begin(), m_slots.end(), m_activeCycle, runnableText, priority,
+        longest=detail::selectMixedActiveAnchor(m_slots.begin(), m_slots.end(), m_activeCycle, runnable, text, priority,
             [](const Slot &slot) { return slot.service.last(); },
             [](const Slot &slot) { return slot.jobSerial; });
     if(longest==m_slots.end())

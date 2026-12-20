@@ -133,6 +133,17 @@ Iterator selectActiveAnchor(Iterator begin, Iterator end, const ActiveRequestCyc
     return selected;
 }
 
+template<typename Iterator, typename Runnable, typename Text, typename Priority, typename LastService, typename Arrival>
+Iterator selectMixedActiveAnchor(Iterator begin, Iterator end, const ActiveRequestCycle &cycle,
+    Runnable runnable, Text text, Priority priority, LastService lastService, Arrival arrival)
+{
+    return selectActiveAnchor(begin, end, cycle,
+        [&](const typename std::iterator_traits<Iterator>::value_type &request)
+        {
+            return runnable(request)&&(!cycle.priorityTurn()||text(request));
+        }, priority, lastService, arrival);
+}
+
 // One shared prefill allowance, with one useful token held for the anchor.
 class ActiveBatchBudget {
 public:

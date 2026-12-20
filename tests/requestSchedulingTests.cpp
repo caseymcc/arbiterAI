@@ -113,9 +113,9 @@ struct BatchHarness {
         return index;
     }
 
-    void build(int capacity, bool mixed=true, bool priorityTurn=true, int share=-1)
+    void build(int capacity, bool mixed=true, bool priorityTurn=true, int share=-1, int32_t anchorPriority=0)
     {
-        detail::assembleSlotBatch(requests, capacity, YieldingPieceTokens, mixed, priorityTurn, 0, share,
+        detail::assembleSlotBatch(requests, capacity, YieldingPieceTokens, mixed, priorityTurn, anchorPriority, share,
             [&](size_t i) { return static_cast<int>(i)==failedPending?-1:append(i, -1); },
             [&](size_t i, int j) { return j==failedDraft?-1:append(i, j); },
             [&](size_t i, int room)
@@ -689,6 +689,73 @@ TEST(RequestSchedulingTest, AdapterAnchorsKeepCompatibleTurnsAndFairness)
     ASSERT_EQ(equal.size(), 2u);
     EXPECT_EQ(equal[0]->id, 1);
     EXPECT_EQ(equal[1]->id, 2);
+}
+
+TEST(RequestSchedulingTest, MixedTextFairnessPreservesMultimodalAdapterProgress)
+{
+    struct ModelRequest {
+        int id;
+        int32_t priority;
+        bool text;
+        LoraSet lora;
+        detail::ActiveService service;
+        int services=0;
+        int lastTurn=0;
+        bool runnable=true;
+    };
+    for(bool generating:{false, true})
+    {
+        SCOPED_TRACE(generating);
+        detail::ActiveRequestCycle cycle;
+        const LoraSet textLora{{nullptr}, {0.5f}};
+        const LoraSet imageLora{{nullptr}, {1.0f}};
+        std::vector<ModelRequest> requests{{0, 0, true, textLora}, {1, 10, true, textLora},
+            {2, std::numeric_limits<int32_t>::min(), false, imageLora}};
+        for(ModelRequest &request:requests)
+            request.service.admit(cycle);
+        const auto runnable=[](const ModelRequest &request) { return request.runnable; };
+        const auto priority=[](const ModelRequest &request) { return request.priority; };
+        for(int turn=1; turn<=100; ++turn)
+        {
+            ASSERT_TRUE(detail::mixedActivePriorities(requests.begin(), requests.end(),
+                [&](const ModelRequest &request) { return runnable(request)&&request.text; }, priority));
+            const auto anchor=detail::selectMixedActiveAnchor(requests.begin(), requests.end(), cycle,
+                runnable, [](const ModelRequest &request) { return request.text; }, priority,
+                [](const ModelRequest &request) { return request.service.last(); },
+                [](const ModelRequest &request) { return request.id; });
+            ASSERT_NE(anchor, requests.end());
+            if(cycle.priorityTurn())
+                EXPECT_EQ(anchor->id, 0);
+            std::vector<ModelRequest *> ordered=detail::compatibleSlotOrder(requests, &*anchor, true,
+                runnable, [&](const ModelRequest &request) { return request.lora==anchor->lora; });
+            ASSERT_FALSE(ordered.empty());
+            EXPECT_EQ(ordered.front(), &*anchor);
+            BatchHarness batch;
+            for(ModelRequest *request:ordered)
+            {
+                batch.requests.push_back(batchRequest(request==&*anchor, false, generating, request->priority));
+                batch.work.push_back(2000);
+            }
+            batch.build(1, true, cycle.priorityTurn(), -1, anchor->priority);
+            std::vector<ModelRequest *> served;
+            for(size_t i=0; i<ordered.size(); ++i)
+            {
+                if(batch.requests[i].indices.empty()&&batch.requests[i].prefillTokens==0)
+                    continue;
+                ++ordered[i]->services;
+                EXPECT_LE(turn-ordered[i]->lastTurn, 4*static_cast<int>(requests.size()));
+                ordered[i]->lastTurn=turn;
+                served.push_back(ordered[i]);
+            }
+            ASSERT_TRUE(detail::recordUsefulBatch(cycle, true, served.begin(), served.end(),
+                [](const ModelRequest *) { return true; },
+                [](ModelRequest *request, uint64_t service) { request->service.served(service); }));
+        }
+        EXPECT_GT(requests[2].services, 0);
+        EXPECT_LE(100-requests[2].lastTurn, 12);
+        EXPECT_GT(requests[1].services, 0);
+        EXPECT_GT(requests[0].services, requests[2].services);
+    }
 }
 
 } // namespace arbiterAI

@@ -1468,6 +1468,8 @@ service, slot-admission order). Fairness turns choose (least recent useful servi
 regardless of rank. New admissions start behind requests already awaiting fairness. Only productive turns
 count, and compatible peers served in a batch also receive useful-service stamps. Completion, cancellation,
 unload and slot reuse clear the request's service state.
+Fairness turns also include runnable multimodal slots so a different adapter set can continue making
+progress; priority turns rank only text requests.
 
 The selected request anchors the batch: choose its LoRA set first and reserve useful capacity for at least
 one prefill token or a decode opportunity before peers or speculative drafts. Different LoRA sets take
