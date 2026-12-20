@@ -8234,6 +8234,258 @@ TEST_F(LlamaCheckpointTest, WithoutCheckpointsAFollowUpTurnPrefillsAgain)
     ModelRuntime::instance().unloadModel(Hybrid);
 }
 
+class LlamaCacheLookupAgreementTest : public LlamaCheckpointTest {
+protected:
+    void compare(const CompletionRequest &request, CacheLookupResult &estimate, CompletionResponse &response,
+        bool scheduled=false)
+    {
+        ASSERT_EQ(ArbiterAI::instance().lookupCache(request, estimate, "test"), ErrorCode::Success);
+        ASSERT_EQ(estimate.status, CacheLookupResult::Status::Estimated)<<estimate.reason;
+        ASSERT_TRUE(estimate.promptTokens);
+        ASSERT_TRUE(estimate.estimatedReusableTokens);
+        ASSERT_TRUE(estimate.remainingPromptTokens);
+        EXPECT_EQ(*estimate.remainingPromptTokens, *estimate.promptTokens-*estimate.estimatedReusableTokens);
+        EXPECT_LT(*estimate.estimatedReusableTokens, *estimate.promptTokens);
+        if(scheduled)
+        {
+            const std::shared_ptr<InferenceJob> job=schedule(request);
+            ASSERT_TRUE(job->complete);
+            ASSERT_EQ(job->result, ErrorCode::Success)<<job->errorDetail;
+            EXPECT_EQ(*estimate.promptTokens, job->tokens.size());
+            EXPECT_EQ(*estimate.estimatedReusableTokens, job->cachedPromptTokens);
+            EXPECT_EQ(*estimate.remainingPromptTokens, job->tokens.size()-job->cachedPromptTokens);
+            response.text=job->reply.content;
+            response.usage.prompt_tokens=job->tokens.size();
+            // complete is published before telemetry's final runtime read.
+            // Joining the idle workers makes the next observation stable.
+            InferenceScheduler::instance().shutdown();
+        }
+        else
+        {
+            ASSERT_EQ(ArbiterAI::instance().completion(request, response), ErrorCode::Success);
+            const std::vector<InferenceStats> history=TelemetryCollector::instance().getHistory(std::chrono::minutes(5));
+            ASSERT_FALSE(history.empty());
+            EXPECT_EQ(*estimate.promptTokens, response.usage.prompt_tokens);
+            EXPECT_EQ(*estimate.estimatedReusableTokens, history.back().cachedPromptTokens);
+            EXPECT_EQ(*estimate.remainingPromptTokens, history.back().promptTokens-history.back().cachedPromptTokens);
+        }
+        std::cout<<"lookup agreement model="<<request.model<<" scheduled="<<scheduled
+            <<" source="<<static_cast<int>(estimate.source)<<" prompt="<<*estimate.promptTokens
+            <<" reuse="<<*estimate.estimatedReusableTokens<<" remaining="<<*estimate.remainingPromptTokens<<std::endl;
+    }
+};
+
+TEST_F(LlamaCacheLookupAgreementTest, OrdinaryMultiSlotContinuationIdenticalAndDisabledMatchMeasuredReuse)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    for(bool speculate:{false, true})
+    {
+        SCOPED_TRACE(speculate);
+        ASSERT_EQ(loadSpeculative({speculate?"ngram_cache":"none"}, 4), ErrorCode::Success);
+        CompletionRequest a=request(NOTHINK_MODEL_NAME);
+        a.cache_prompt.reset(); // exercise generation's default
+        a.max_tokens=16;
+        a.messages={{"user", "Name three colours."}};
+        CompletionRequest b=a;
+        b.messages={{"user", "Name three animals."}};
+        CacheLookupResult aEstimate, bEstimate;
+        CompletionResponse aReply, bReply;
+        ASSERT_NO_FATAL_FAILURE(compare(a, aEstimate, aReply));
+        ASSERT_NO_FATAL_FAILURE(compare(b, bEstimate, bReply));
+        EXPECT_EQ(*aEstimate.estimatedReusableTokens, 0u);
+        EXPECT_EQ(*bEstimate.estimatedReusableTokens, 0u);
+        ASSERT_TRUE(aEstimate.slotId);
+        ASSERT_TRUE(bEstimate.slotId);
+        EXPECT_NE(aEstimate.slotId, bEstimate.slotId);
+        for(const auto &conversation:{std::make_pair(a, aReply), std::make_pair(b, bReply)})
+        {
+            CompletionRequest followUp=conversation.first;
+            followUp.messages.push_back({"assistant", conversation.second.text});
+            followUp.messages.push_back({"user", "Now name one more."});
+            CacheLookupResult estimate;
+            CompletionResponse reply;
+            ASSERT_NO_FATAL_FAILURE(compare(followUp, estimate, reply, true));
+            EXPECT_GE(*estimate.estimatedReusableTokens, conversation.second.usage.prompt_tokens);
+            EXPECT_EQ(estimate.slotId, conversation.first.messages[0].content==a.messages[0].content
+                ?aEstimate.slotId:bEstimate.slotId);
+            ASSERT_NO_FATAL_FAILURE(compare(followUp, estimate, reply));
+            EXPECT_EQ(*estimate.estimatedReusableTokens, *estimate.promptTokens-1);
+            EXPECT_EQ(*estimate.remainingPromptTokens, 1u);
+            followUp.cache_prompt=false;
+            ASSERT_NO_FATAL_FAILURE(compare(followUp, estimate, reply, true));
+            EXPECT_EQ(*estimate.estimatedReusableTokens, 0u);
+            EXPECT_EQ(estimate.reason, "cache_disabled");
+        }
+    }
+}
+
+TEST_F(LlamaCacheLookupAgreementTest, HybridCheckpointAndMtpResumeMatchMeasuredReuse)
+{
+    if(!useModels({{"MTP_MODEL_PATH", Hybrid}}))
+        GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing";
+    for(bool speculate:{false, true})
+    {
+        SCOPED_TRACE(speculate);
+        ASSERT_EQ(loadHybrid(speculate, 8), ErrorCode::Success);
+        CompletionResponse first;
+        CacheLookupResult estimate;
+        ASSERT_NO_FATAL_FAILURE(compare(turn(firstTurn()), estimate, first));
+        EXPECT_EQ(*estimate.estimatedReusableTokens, 0u);
+        if(speculate)
+            EXPECT_GT(TelemetryCollector::instance().getHistory(std::chrono::minutes(5)).back().draftTokens, 0);
+        const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(Hybrid);
+        const std::vector<int> checkpoints=engine->checkpointCells(0);
+        ASSERT_FALSE(checkpoints.empty());
+        std::vector<Message> messages=firstTurn();
+        messages.push_back({"assistant", first.text});
+        messages.push_back({"user", "Now rename count to paid_count. One sentence."});
+        CompletionResponse next;
+        ASSERT_NO_FATAL_FAILURE(compare(turn(messages), estimate, next, true));
+        EXPECT_EQ(*estimate.estimatedReusableTokens, checkpoints.back());
+        EXPECT_GT(*estimate.estimatedReusableTokens, 0u);
+        // Rewinding an identical hybrid prompt still needs a resumable boundary.
+        ASSERT_NO_FATAL_FAILURE(compare(turn(messages), estimate, next));
+        EXPECT_GT(*estimate.estimatedReusableTokens, 0u);
+    }
+}
+
+TEST_F(LlamaCacheLookupAgreementTest, HybridWithoutCheckpointReportsZeroDespiteMatchingPrefix)
+{
+    if(!useModels({{"MTP_MODEL_PATH", Hybrid}}))
+        GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing";
+    for(bool speculate:{false, true})
+    {
+        SCOPED_TRACE(speculate);
+        ASSERT_EQ(loadHybrid(speculate, 0), ErrorCode::Success);
+        CompletionResponse first;
+        CacheLookupResult estimate;
+        ASSERT_NO_FATAL_FAILURE(compare(turn(firstTurn()), estimate, first));
+        if(speculate)
+            EXPECT_GT(TelemetryCollector::instance().getHistory(std::chrono::minutes(5)).back().draftTokens, 0);
+        EXPECT_TRUE(ModelRuntime::instance().getSlotEngine(Hybrid)->checkpointCells(0).empty());
+        std::vector<Message> messages=firstTurn();
+        messages.push_back({"assistant", first.text});
+        messages.push_back({"user", "Thanks. What is the variable named?"});
+        CompletionResponse next;
+        ASSERT_NO_FATAL_FAILURE(compare(turn(messages), estimate, next, true));
+        EXPECT_EQ(*estimate.estimatedReusableTokens, 0u);
+        EXPECT_EQ(*estimate.remainingPromptTokens, *estimate.promptTokens);
+        ASSERT_NO_FATAL_FAILURE(compare(turn(messages), estimate, next));
+        EXPECT_EQ(*estimate.estimatedReusableTokens, 0u);
+    }
+}
+
+TEST_F(LlamaCacheLookupAgreementTest, HostRestoreIntoReplacementSlotMatchesMeasuredReuse)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ModelRuntime::instance().setSessionCacheRamCap(128*1024*1024);
+    ASSERT_EQ(loadSpeculative({"none"}), ErrorCode::Success);
+    CompletionRequest a=request(NOTHINK_MODEL_NAME);
+    a.cache_prompt=true;
+    a.max_tokens=16;
+    a.messages={{"user", "Name three colours."}};
+    CompletionRequest b=a;
+    b.messages={{"user", "Name three animals."}};
+    CompletionResponse reply;
+    CacheLookupResult estimate;
+    ASSERT_NO_FATAL_FAILURE(compare(a, estimate, reply));
+    ASSERT_NO_FATAL_FAILURE(compare(b, estimate, reply));
+    ASSERT_GT(ModelRuntime::instance().getSessionCacheSnapshot().entries, 0u);
+    ASSERT_NO_FATAL_FAILURE(compare(a, estimate, reply, true));
+    EXPECT_EQ(estimate.source, CacheLookupResult::Source::Host);
+    EXPECT_EQ(estimate.slotId, 0);
+    EXPECT_EQ(*estimate.estimatedReusableTokens, *estimate.promptTokens-1);
+    EXPECT_GT(ModelRuntime::instance().getSessionCacheSnapshot().hits, 0u);
+}
+
+TEST_F(LlamaCacheLookupAgreementTest, RegisteredHttpLookupMatchesCompletionCacheN)
+{
+    const std::filesystem::path file=modelFileFromEnv("NOTHINK_MODEL_PATH");
+    if(file.empty())
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_TRUE(registerModelFile(file, NOTHINK_MODEL_NAME, "Q4_K_M"));
+    RuntimeOptions options;
+    options.nParallel=2;
+    options.specTypes=std::vector<std::string>{"none"};
+    ASSERT_EQ(ArbiterAI::instance().loadModel(NOTHINK_MODEL_NAME, "Q4_K_M", 4096, &options), ErrorCode::Success);
+    server::RequestLimitsServer http;
+    http.new_task_queue=[]() { return new httplib::ThreadPool(2); };
+    const server::OriginPolicyParseResult policy=server::parseOriginPolicy(nlohmann::json::object());
+    ASSERT_TRUE(policy.policy)<<policy.error;
+    server::registerRoutes(http, *policy.policy, 64*1024);
+    const int port=http.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    std::atomic<bool> exited{false};
+    std::thread listener([&]() { http.listen_after_bind(); exited=true; });
+    struct Stop {
+        httplib::Server &http;
+        std::thread &thread;
+        ~Stop() { http.stop(); if(thread.joinable()) thread.join(); }
+    } stop{http, listener};
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+    while(!http.is_running()&&!exited&&std::chrono::steady_clock::now()<deadline)
+        std::this_thread::yield();
+    ASSERT_TRUE(http.is_running());
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(3);
+    client.set_read_timeout(120);
+    nlohmann::json body={{"model", NOTHINK_MODEL_NAME+":Q4_K_M"}, {"max_tokens", 16}, {"temperature", 0.0},
+        {"messages", {{{"role", "user"}, {"content", "Name three colours."}}}},
+        {"tool_choice", "none"}, {"stop", {"END"}}, {"lora", nlohmann::json::array()},
+        {"speculative.n_max", 3}, {"cache_prompt", true}};
+    const nlohmann::json parameters={{"type", "object"}, {"properties", {{"city", {{"type", "string"}}}}}};
+    const nlohmann::json function={{"name", "weather"}, {"parameters", parameters}};
+    body["tools"]=nlohmann::json::array({{{"type", "function"}, {"function", function}}});
+    body["messages"]=nlohmann::json::array({
+        {{"role", "user"}, {"content", "What is the weather in Paris?"}},
+        {{"role", "assistant"}, {"content", nullptr}, {"tool_calls", {{{"id", "call1"}, {"type", "function"},
+            {"function", {{"name", "weather"}, {"arguments", "{\"city\":\"Paris\"}"}}}}}}},
+        {{"role", "tool"}, {"name", "weather"}, {"tool_call_id", "call1"}, {"content", "Sunny."}},
+        {{"role", "user"}, {"content", "Name three colours."}}
+    });
+    for(int turn=0; turn<4; ++turn)
+    {
+        SCOPED_TRACE(turn);
+        const httplib::Result lookup=client.Post("/v1/cache/lookup", body.dump(), "application/json");
+        ASSERT_TRUE(lookup);
+        ASSERT_EQ(lookup->status, 200)<<lookup->body;
+        const nlohmann::json estimate=nlohmann::json::parse(lookup->body);
+        ASSERT_EQ(estimate["status"], "estimated")<<estimate;
+        EXPECT_EQ(estimate["requested_variant"], "Q4_K_M");
+        EXPECT_EQ(estimate["resident_variant"], "Q4_K_M");
+        InferenceScheduler::instance().initialize({});
+        const httplib::Result completion=client.Post("/v1/chat/completions", body.dump(), "application/json");
+        ASSERT_TRUE(completion);
+        ASSERT_EQ(completion->status, 200)<<completion->body;
+        const nlohmann::json measured=nlohmann::json::parse(completion->body);
+        ASSERT_TRUE(measured.contains("timings"))<<measured;
+        EXPECT_EQ(estimate["estimated_reusable_tokens"], measured["timings"]["cache_n"]);
+        EXPECT_EQ(estimate["prompt_tokens"], measured["usage"]["prompt_tokens"]);
+        EXPECT_EQ(estimate["remaining_prompt_tokens"],
+            measured["usage"]["prompt_tokens"].get<int>()-measured["timings"]["cache_n"].get<int>());
+        EXPECT_EQ(estimate["estimated_reusable_tokens"], measured["usage"]["prompt_tokens_details"]["cached_tokens"]);
+        InferenceScheduler::instance().shutdown();
+        std::cout<<"HTTP lookup="<<estimate<<" measured timings="<<measured["timings"]<<std::endl;
+        if(turn==0)
+        {
+            EXPECT_EQ(estimate["estimated_reusable_tokens"], 0);
+            body["messages"].push_back(measured["choices"][0]["message"]);
+            body["messages"].push_back({{"role", "user"}, {"content", "Now name one more."}});
+        }
+        else if(turn==1)
+            EXPECT_GT(estimate["estimated_reusable_tokens"].get<int>(), 0);
+        else if(turn==2)
+        {
+            EXPECT_EQ(estimate["remaining_prompt_tokens"], 1);
+            body["cache_prompt"]=false;
+        }
+        else
+            EXPECT_EQ(estimate["estimated_reusable_tokens"], 0);
+    }
+}
+
 static void expectWarmSlotIdle(const std::shared_ptr<SlotEngine> &engine)
 {
     const std::chrono::steady_clock::time_point until=std::chrono::steady_clock::now()+std::chrono::seconds(2);
