@@ -27,6 +27,7 @@ struct SlotEngineTestAccess {
 
     static int outputIndex(const SlotEngine &engine) { return engine.m_slots[0].outputIndex; }
     static int prefillYield(const SlotEngine &engine) { return engine.m_prefillYield; }
+    static double yieldDebt(const SlotEngine &engine) { return engine.m_yieldedMs; }
     static bool hasSpeculation(const SlotEngine &engine) { return engine.m_speculative!=nullptr; }
 
     struct PrefillStep {

@@ -195,3 +195,54 @@ entry/exit boundaries, full-prefill delivery gaps and fixed post-completion
 bursts against corresponding baseline exit bursts. It retains every trial and
 reports mean/min/max; no numeric tail, returning-turn or transition threshold is
 imposed.
+
+## Accounted time and host variability
+
+For benchmark-only timing investigation, set `COLD_PREFILL_TRACE_TIMING=1`
+before the same replay loop. This enables a harness observer through existing
+test hooks and wraps each binary invocation in `scripts/monitorColdPrefill.py`
+**inside** that invocation's quiet/GPU locks. Unset it for the original
+uninstrumented reference. No production telemetry, scheduler option or timing
+threshold is added.
+
+The JSON adds `timing_steps`: target-decode start timestamps, process CPU time,
+actual yield debt before decode, attempted prefill cells, remaining uncached
+work, compatible generator count, and first/last delivery timestamps and CPU
+time. Accounted duration is recovered from actual debt changes only across
+consecutive steps with an eligible long prefill and three generators, where
+the eligibility check cannot reset debt. Generation uses debt read at its
+first delivery; prefill uses debt read at the following target step. Windows
+with retirement, short tails or no contention are excluded from that inference.
+Baseline steps have no yield-debt timer and no fabricated accounted duration.
+
+The production timer covers assembly/decode/synchronization and ends before
+sampling/delivery, status publication and the next worker iteration.
+Target-start-to-target-start elapsed time covers those intervening operations;
+its difference from accounted time is an aggregate residual, not a separate
+backend or sampling profiler. Process CPU time sums CPU usage across threads,
+and is not GPU time or a single thread's elapsed time.
+
+Adjacent `*.host.json` files retain sampled monotonic timestamps, available
+GPU busy/frequency/temperature/power and CPU frequency counters, `/proc`
+CPU/memory/pressure counters, child thread scheduler counters and cgroup
+throttle/memory counters. Sampling is every 250ms plus recorded read overhead;
+unavailable values are null. Counters can correlate with a stall without
+establishing its cause. Quiet locks exclude other orchestrated locked jobs,
+not every possible source of host/runtime variation. No clock, power or
+governor settings are changed.
+
+Analyze one predetermined set of traced baseline/cold reports:
+
+```bash
+python3 scripts/summarizeColdPrefillTiming.py \
+    "$MM_TASK_DIR"/timing/baselines/baseline-[123].json \
+    "$MM_TASK_DIR"/timing/diagnostics/50-[123].json \
+    "$MM_TASK_DIR"/timing/diagnostics/25-[123].json \
+    > "$MM_TASK_DIR/timing/analysis.json"
+```
+
+The analysis recalculates every per-generator burst and ratio, checks overlap,
+and reports complete interior steps within the intersection of the three
+bursts. Boundary steps are excluded from component attribution, not from the
+burst target comparison. Keep both traced and untraced results and identify
+instrumentation in every interpretation; instrumentation has overhead.

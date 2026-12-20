@@ -13,6 +13,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -39,6 +40,23 @@ protected:
     int m_yield=50;
     int m_trial=1;
     bool m_baseline=false;
+    bool m_traceTiming=false;
+    struct TimedStep {
+        double start;
+        double cpu;
+        double debt;
+        int remaining;
+        int attempted;
+        int generators;
+        double firstDelivery=-1;
+        double lastDelivery=-1;
+        double firstDeliveryCpu=-1;
+        double lastDeliveryCpu=-1;
+        double deliveryDebt=0;
+    };
+    std::vector<TimedStep> m_timedSteps;
+
+    static double cpuNow() { return 1000.0*std::clock()/CLOCKS_PER_SEC; }
 
     struct Stream {
         std::vector<int32_t> prompt;
@@ -128,6 +146,18 @@ protected:
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             stream.delivery.push_back(now());
+            if(m_traceTiming&&!m_timedSteps.empty())
+            {
+                TimedStep &step=m_timedSteps.back();
+                step.lastDelivery=stream.delivery.back();
+                step.lastDeliveryCpu=cpuNow();
+                if(step.firstDelivery<0)
+                {
+                    step.firstDelivery=step.lastDelivery;
+                    step.firstDeliveryCpu=step.lastDeliveryCpu;
+                    step.deliveryDebt=SlotEngineTestAccess::yieldDebt(*m_engine);
+                }
+            }
             stream.output.push_back(token);
             m_cv.notify_all();
             return stream.retire||stream.delivery.size()>=static_cast<size_t>(count);
@@ -184,6 +214,8 @@ protected:
         ASSERT_NE(mode, nullptr);
         ASSERT_TRUE(std::string(mode)=="baseline"||std::string(mode)=="cold");
         m_baseline=std::string(mode)=="baseline";
+        const char *trace=std::getenv("COLD_PREFILL_TRACE_TIMING");
+        m_traceTiming=trace&&std::string(trace)=="1";
         ASSERT_FALSE(transitions&&m_baseline);
         const char *path=std::getenv("COLD_PREFILL_MODEL_PATH");
         ASSERT_NE(path, nullptr);
@@ -243,12 +275,23 @@ protected:
         ASSERT_EQ(warm.result, ErrorCode::Success)<<warm.job->errorDetail;
         std::cout<<"cold prefill phase=backend-warmed ms="<<now()<<std::endl;
         nlohmann::json prefillTrace=nlohmann::json::array();
-        if(transitions)
+        if(transitions||m_traceTiming)
         {
             ASSERT_TRUE(SlotEngineTestAccess::exclusive(*m_engine, [&]()
             {
                 SlotEngineTestAccess::inject(*m_engine, [&](SlotEngineTestAccess::BackendCall call)
                 {
+                    if(call==SlotEngineTestAccess::BackendCall::Target&&m_traceTiming)
+                    {
+                        TimedStep timed{now(), cpuNow(), SlotEngineTestAccess::yieldDebt(*m_engine), 0, 0, 0};
+                        for(const SlotEngineTestAccess::PrefillStep &step:SlotEngineTestAccess::prefillSteps(*m_engine))
+                        {
+                            timed.remaining=std::max(timed.remaining, step.remaining);
+                            timed.attempted+=step.attempted;
+                            timed.generators=std::max(timed.generators, step.generators);
+                        }
+                        m_timedSteps.push_back(timed);
+                    }
                     if(call==SlotEngineTestAccess::BackendCall::Target&&m_streams[3].started>=0)
                         for(const SlotEngineTestAccess::PrefillStep &step:SlotEngineTestAccess::prefillSteps(*m_engine))
                             if(step.remaining>=LongPromptTokens)
@@ -516,6 +559,49 @@ protected:
             report["retirement_requested_ms"]=retirement;
             report["lone_observation_ms"]=loneObservation;
             report["prefill_steps"]=std::move(prefillTrace);
+            report["valid"]=valid&&!HasFailure();
+        }
+        if(m_traceTiming)
+        {
+            nlohmann::json steps=nlohmann::json::array();
+            double prefillAccounted=0;
+            double generationAccounted=0;
+            for(size_t i=0; i<m_timedSteps.size(); ++i)
+            {
+                const TimedStep &step=m_timedSteps[i];
+                nlohmann::json row={{"target_start_ms", step.start}, {"process_cpu_ms", step.cpu},
+                    {"debt_before_ms", step.debt}, {"remaining_cells", step.remaining},
+                    {"attempted_cells", step.attempted}, {"generators", step.generators},
+                    {"first_delivery_ms", step.firstDelivery}, {"last_delivery_ms", step.lastDelivery},
+                    {"first_delivery_cpu_ms", step.firstDeliveryCpu},
+                    {"last_delivery_cpu_ms", step.lastDeliveryCpu}};
+                // Only consecutive long-prefill/three-generator steps have no
+                // yieldShare reset. Read actual engine debt, not a fixture timer.
+                if(i+1<m_timedSteps.size()&&step.remaining>=LongPromptTokens&&step.generators==3
+                    &&m_timedSteps[i+1].remaining>=LongPromptTokens&&m_timedSteps[i+1].generators==3
+                    &&m_yield>0)
+                {
+                    const double after=step.firstDelivery>=0?step.deliveryDebt:m_timedSteps[i+1].debt;
+                    const double delta=after-step.debt;
+                    const double accounted=step.attempted>0?delta*(100-m_yield)/m_yield:-delta;
+                    EXPECT_GE(accounted, 0);
+                    row["accounted_ms"]=accounted;
+                    row["debt_after_ms"]=after;
+                    if(step.attempted>0)
+                        prefillAccounted+=accounted;
+                    else
+                        generationAccounted+=accounted;
+                }
+                steps.push_back(std::move(row));
+            }
+            if(!m_baseline&&m_yield>0)
+            {
+                EXPECT_GT(prefillAccounted, 0)<<"trace must observe actual prefill debt accrual";
+                EXPECT_GT(generationAccounted, 0)<<"trace must observe actual generation debt repayment";
+            }
+            report["timing_steps"]=std::move(steps);
+            report["timing_epoch_ms"]=std::chrono::duration<double, std::milli>(m_epoch.time_since_epoch()).count();
+            report["timing_trace_boundary"]="before target decode; CPU is process CPU; accounted time inferred from actual debt without a reset";
             report["valid"]=valid&&!HasFailure();
         }
         std::ofstream file(output);
