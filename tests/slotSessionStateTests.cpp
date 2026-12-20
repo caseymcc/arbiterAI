@@ -346,7 +346,11 @@ protected:
         follow->promptTokens=&tokens;
         follow->cachePrompt=false;
         follow->onFinish=[completed](ErrorCode code) { completed->set_value(code); };
-        exclusive([&]() { ASSERT_TRUE(m_engine->start(m_engine->m_slots[2], follow)); });
+        exclusive([&]()
+        {
+            follow->scheduling=m_engine->m_demand->accept(m_engine->schedulingProfile(*follow));
+            ASSERT_TRUE(m_engine->start(m_engine->m_slots[2], follow));
+        });
         const std::future_status status=result.wait_for(std::chrono::seconds(30));
         if(status!=std::future_status::ready)
             m_engine->stop();
@@ -1038,6 +1042,7 @@ protected:
             auto failing=std::make_shared<SlotJob>();
             failing->promptTokens=&b;
             failing->cachePrompt=true;
+            failing->scheduling=m_engine->m_demand->accept(m_engine->schedulingProfile(*failing));
             ASSERT_TRUE(m_engine->start(m_engine->m_slots[0], failing));
             m_engine->finish(m_engine->m_slots[0], ErrorCode::GenerationError);
             EXPECT_TRUE(m_engine->m_slots[0].record.empty());
