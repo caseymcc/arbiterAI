@@ -85,6 +85,55 @@ For quick harness verification, `COLD_PREFILL_CELLS=4096`,
 `COLD_PREFILL_GENERATOR_CELLS=128`, `COLD_PREFILL_BURST=8` reduce the dimensions.
 Such reports carry `reference_size=false`; the summary refuses them as
 reference evidence. The CPU placement override is
-`COLD_PREFILL_GPU_LAYERS=0`. Returning short turns and lone-prefill diagnostics
-are separate work in this task; the sustained reference does not change its
-three generators mid-burst.
+`COLD_PREFILL_GPU_LAYERS=0`.
+
+## Returning-turn and retirement diagnostics
+
+`ColdPrefillBenchmarkTest.ReturningShortTurnThenLoneColdPrefill` uses the same
+model, allocation, inputs, sampling, warmup and sustained burst. After that burst,
+it retires generator 0 by ending its delivery callback successfully, then submits
+its prompt plus decoded output and a new 32-token text suffix as a 16-token short
+turn. Only this returning request enables `cache_prompt`; the cold request and
+original generators still disable reuse. The test verifies resident prefix reuse
+and at most 33 uncached cells, with successful returning completion strictly
+before the cold first token. This is a pretokenized text continuation through
+SlotEngine, not a ChatClient/chat-template or HTTP latency measurement.
+
+After the short turn completes, the other two generators retire successfully.
+The cold prefill must still be active, make multiple backend steps with decreasing
+confirmed remaining work, and finish its 16-token completion. A test-only observer
+records target-step start timestamps, remaining uncached work, attempted cells and
+compatible pending generator count. It adds no production telemetry. The lone
+throughput window uses confirmed work differences between step starts, excluding
+the last observed step and final tail below 2048 cells. Retirement latency starts
+at the last generator's finish callback; the later main-thread observation marker
+is also retained.
+With a 512-token batch, both contended and lone pieces can be 512; progress and
+elapsed time, rather than a larger piece size, demonstrate the transition here.
+
+Run separate comparable trials, each under its own quiet/GPU locks:
+
+```bash
+export COLD_PREFILL_MODEL_PATH=/refs/qwen35-0.8b-vision-test/Qwen3.5-0.8B-Q8_0.gguf
+export COLD_PREFILL_BINARY=./build/linux_x64_release/arbiterai_tests
+export COLD_PREFILL_FILTER=ColdPrefillBenchmarkTest.ReturningShortTurnThenLoneColdPrefill
+for trial in 1 2 3; do
+    for mode in 50 25; do
+        bash scripts/runColdPrefill.sh "$mode" "$trial" "$MM_TASK_DIR/step5/diagnostics"
+    done
+done
+python3 scripts/summarizeColdPrefillDiagnostics.py \
+    --reference "$MM_TASK_DIR"/reference/*.json \
+    --diagnostics "$MM_TASK_DIR"/step5/diagnostics/*.json \
+    > "$MM_TASK_DIR/step5/diagnostics-summary.md"
+```
+
+Unset `COLD_PREFILL_FILTER` before replaying the sustained reference. Diagnostics
+carry `scenario=returning-and-lone`; the reference summarizer rejects that scenario.
+Their cold TTFT/completion contains a much shorter generation-contention phase
+and a long lone phase, so it cannot establish a sustained-policy speedup.
+The diagnostics summary also analyzes the original sustained reference's raw
+entry/exit boundaries, full-prefill delivery gaps and fixed post-completion
+bursts against corresponding baseline exit bursts. It retains every trial and
+reports mean/min/max; no numeric tail, returning-turn or transition threshold is
+imposed.

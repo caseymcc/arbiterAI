@@ -1,6 +1,7 @@
 #include "arbiterAI/slotEngine.h"
 #include "arbiterAI/llamaSampler.h"
 #include "arbiterAI/llamaSpeculative.h"
+#include "llamaSlotEngineTestAccess.h"
 
 #include <gtest/gtest.h>
 #include <llama.h>
@@ -53,7 +54,7 @@ protected:
     };
 
     // Jobs' callbacks reference these; the engine must stop before they die.
-    std::array<Stream, 5> m_streams;
+    std::array<Stream, 6> m_streams;
     double m_entry=-1;
 
     void TearDown() override { m_engine.reset(); }
@@ -98,9 +99,10 @@ protected:
         return tokens;
     }
 
-    void prepare(Stream &stream, int cells, int id, int count)
+    void prepare(Stream &stream, int cells, int id, int count,
+        const std::vector<int32_t> *tokens=nullptr)
     {
-        stream.prompt=prompt(cells, id);
+        stream.prompt=tokens?*tokens:prompt(cells, id);
         CompletionRequest sampling;
         sampling.temperature=0.0;
         sampling.seed=1234;
@@ -161,6 +163,7 @@ protected:
         return {{"submitted_ms", stream.submitted}, {"started_ms", stream.started},
             {"finished_ms", stream.finished}, {"delivery_ms", stream.delivery},
             {"output_tokens", stream.output}, {"prompt_cells", stream.job->promptCells},
+            {"cache_prompt", stream.job->cachePrompt},
             {"max_tokens", stream.job->maxTokens},
             {"cached_cells", stream.job->cachedCells},
             {"engine_prompt_ms", stream.job->promptTimeMs},
@@ -168,7 +171,7 @@ protected:
             {"result", static_cast<int>(stream.result)}, {"error", stream.job->errorDetail}};
     }
 
-    void measure()
+    void measure(bool transitions=false)
     {
         setting("COLD_PREFILL_CELLS", m_coldCells, 4096, 120000);
         setting("COLD_PREFILL_GENERATOR_CELLS", m_generatorCells, 128, 32768);
@@ -181,6 +184,7 @@ protected:
         ASSERT_NE(mode, nullptr);
         ASSERT_TRUE(std::string(mode)=="baseline"||std::string(mode)=="cold");
         m_baseline=std::string(mode)=="baseline";
+        ASSERT_FALSE(transitions&&m_baseline);
         const char *path=std::getenv("COLD_PREFILL_MODEL_PATH");
         ASSERT_NE(path, nullptr);
         ASSERT_TRUE(std::filesystem::is_regular_file(path));
@@ -237,6 +241,33 @@ protected:
         submit(warm);
         ASSERT_TRUE(waitFor([&]() { return warm.finished>=0; }));
         ASSERT_EQ(warm.result, ErrorCode::Success)<<warm.job->errorDetail;
+        std::cout<<"cold prefill phase=backend-warmed ms="<<now()<<std::endl;
+        nlohmann::json prefillTrace=nlohmann::json::array();
+        if(transitions)
+        {
+            ASSERT_TRUE(SlotEngineTestAccess::exclusive(*m_engine, [&]()
+            {
+                SlotEngineTestAccess::inject(*m_engine, [&](SlotEngineTestAccess::BackendCall call)
+                {
+                    if(call==SlotEngineTestAccess::BackendCall::Target&&m_streams[3].started>=0)
+                        for(const SlotEngineTestAccess::PrefillStep &step:SlotEngineTestAccess::prefillSteps(*m_engine))
+                            if(step.remaining>=LongPromptTokens)
+                                prefillTrace.push_back({{"target_start_ms", now()},
+                                    {"remaining_cells", step.remaining}, {"attempted_cells", step.attempted},
+                                    {"generators", step.generators}});
+                    return 0;
+                });
+            }));
+        }
+        // Clear the observer before local trace storage dies, including assertion exits.
+        struct ClearObserver {
+            SlotEngine *engine;
+            ~ClearObserver()
+            {
+                engine->stop();
+                SlotEngineTestAccess::inject(*engine, {});
+            }
+        } clearObserver{m_engine.get()};
         for(int i=0; i<3; ++i)
             prepare(m_streams[i], m_generatorCells, i, context-m_generatorCells-1);
         prepare(m_streams[3], m_coldCells, 3, 16);
@@ -259,6 +290,7 @@ protected:
             }
             m_entry=now();
         }
+        std::cout<<"cold prefill phase=generators-ready ms="<<now()<<std::endl;
         if(!m_baseline)
             submit(m_streams[3]);
         // The cold start callback is after actual slot admission. Use it, rather
@@ -277,8 +309,47 @@ protected:
             }
             return true;
         }));
+        std::cout<<"cold prefill phase=burst-finished ms="<<now()<<std::endl;
+        double retirement=-1;
+        double loneObservation=-1;
+        if(transitions)
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                ASSERT_TRUE(m_streams[3].delivery.empty())<<"retirement must follow the sustained burst during prefill";
+                for(int i=0; i<3; ++i)
+                    ASSERT_LT(m_streams[i].finished, 0)<<"all comparison generators must remain active through every burst";
+                retirement=now();
+                m_streams[0].retire=true;
+            }
+            ASSERT_TRUE(waitFor([&]() { return m_streams[0].finished>=0; }));
+            std::vector<int32_t> returning=m_streams[0].prompt;
+            // The terminating onToken delivery is intentionally not decoded.
+            returning.insert(returning.end(), m_streams[0].output.begin(), m_streams[0].output.end()-1);
+            const std::vector<int32_t> suffix=prompt(32, 7);
+            returning.insert(returning.end(), suffix.begin(), suffix.end());
+            prepare(m_streams[5], 0, 5, 16, &returning);
+            m_streams[5].job->cachePrompt=true;
+            ASSERT_FALSE(HasFatalFailure());
+            submit(m_streams[5]);
+            ASSERT_TRUE(waitFor([&]() { return m_streams[5].finished>=0; }));
+            std::cout<<"cold prefill phase=return-finished ms="<<now()<<std::endl;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                ASSERT_TRUE(m_streams[3].delivery.empty())<<"returning turn must complete during cold prefill";
+                m_streams[1].retire=true;
+                m_streams[2].retire=true;
+            }
+            ASSERT_TRUE(waitFor([&]() { return m_streams[1].finished>=0&&m_streams[2].finished>=0; }));
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                ASSERT_TRUE(m_streams[3].delivery.empty())<<"cold prefill must still have lone work";
+                loneObservation=now();
+            }
+        }
         if(!m_baseline)
             ASSERT_TRUE(waitFor([&]() { return m_streams[3].finished>=0; }));
+        std::cout<<"cold prefill phase=cold-finished ms="<<now()<<std::endl;
         // Keep generators active through cold completion; measure the return to
         // no-cold service for another fixed burst before retiring them.
         double exit;
@@ -286,26 +357,29 @@ protected:
             std::lock_guard<std::mutex> lock(m_mutex);
             exit=now();
         }
-        ASSERT_TRUE(waitFor([&]()
+        if(!transitions)
         {
-            for(int i=0; i<3; ++i)
+            ASSERT_TRUE(waitFor([&]()
             {
-                const Stream &stream=m_streams[i];
-                const auto begin=std::lower_bound(stream.delivery.begin(), stream.delivery.end(), exit);
-                if(stream.delivery.end()-begin<m_burst+1&&stream.finished<0)
-                    return false;
+                for(int i=0; i<3; ++i)
+                {
+                    const Stream &stream=m_streams[i];
+                    const auto begin=std::lower_bound(stream.delivery.begin(), stream.delivery.end(), exit);
+                    if(stream.delivery.end()-begin<m_burst+1&&stream.finished<0)
+                        return false;
+                }
+                return true;
+            }));
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                for(int i=0; i<3; ++i)
+                    m_streams[i].retire=true;
             }
-            return true;
-        }));
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            for(int i=0; i<3; ++i)
-                m_streams[i].retire=true;
+            ASSERT_TRUE(waitFor([&]()
+            {
+                return m_streams[0].finished>=0&&m_streams[1].finished>=0&&m_streams[2].finished>=0;
+            }));
         }
-        ASSERT_TRUE(waitFor([&]()
-        {
-            return m_streams[0].finished>=0&&m_streams[1].finished>=0&&m_streams[2].finished>=0;
-        }));
         m_engine->stop();
         const double entry=m_baseline?m_entry:m_streams[3].started;
         nlohmann::json streams=nlohmann::json::array();
@@ -344,11 +418,11 @@ protected:
             EXPECT_EQ(stream.result, ErrorCode::Success)<<stream.job->errorDetail;
             EXPECT_EQ(stream.job->cachedCells, 0);
             EXPECT_EQ(stream.job->promptCells, m_generatorCells);
-            if(!m_baseline)
+            if(!m_baseline&&!transitions)
                 EXPECT_GT(stream.finished, m_streams[3].finished)
                     <<"all comparison generators must remain active through cold completion";
             valid=valid&&stream.result==ErrorCode::Success&&stream.job->cachedCells==0
-                &&(m_baseline||stream.finished>m_streams[3].finished);
+                &&(m_baseline||transitions||stream.finished>m_streams[3].finished);
             streams.push_back(std::move(row));
         }
         nlohmann::json cold=nullptr;
@@ -379,6 +453,7 @@ protected:
         const bool cppAssertions=true;
 #endif
         nlohmann::json report={{"format_version", 1}, {"valid", valid&&!HasFailure()},
+            {"scenario", transitions?"returning-and-lone":"sustained"},
             {"cpp_assertions", cppAssertions},
             {"reference_size", m_coldCells==120000&&m_generatorCells==4096&&m_burst==128},
             {"revision", revision?revision:"UNDECLARED"}, {"library_version", version.toString()},
@@ -402,6 +477,47 @@ protected:
             {"timestamp_boundary", "SlotJob onToken delivery on engine thread"},
             {"entry_ms", entry}, {"exit_observation_ms", exit},
             {"warmup", describe(warm)}, {"generators", streams}, {"cold", cold}};
+        if(transitions)
+        {
+            const Stream &returning=m_streams[5];
+            EXPECT_EQ(returning.result, ErrorCode::Success)<<returning.job->errorDetail;
+            EXPECT_EQ(returning.delivery.size(), 16u);
+            ASSERT_FALSE(returning.delivery.empty());
+            ASSERT_FALSE(m_streams[3].delivery.empty());
+            EXPECT_GE(returning.job->cachedCells, m_generatorCells)<<"returning turn must reuse the retired resident prefix";
+            EXPECT_LE(returning.job->promptCells-returning.job->cachedCells, 33)
+                <<"only the new short suffix should require prefill";
+            EXPECT_LT(returning.finished, m_streams[3].delivery.front());
+            int contended=0;
+            int lone=0;
+            int firstLoneRemaining=0;
+            int lastLoneRemaining=0;
+            for(const nlohmann::json &step:prefillTrace)
+            {
+                if(step["generators"].get<int>()>0)
+                {
+                    ++contended;
+                    EXPECT_LE(step["attempted_cells"].get<int>(), YieldingPieceTokens);
+                }
+                else if(step["target_start_ms"].get<double>()>=loneObservation)
+                {
+                    if(lone==0)
+                        firstLoneRemaining=step["remaining_cells"].get<int>();
+                    lastLoneRemaining=step["remaining_cells"].get<int>();
+                    ++lone;
+                }
+            }
+            EXPECT_GT(contended, 0);
+            EXPECT_GT(lone, 1)<<"lone prefill must make repeated real backend steps";
+            EXPECT_GT(firstLoneRemaining, lastLoneRemaining)<<"confirmed uncached work must decrease while alone";
+            report["returning"]=describe(returning);
+            report["returning"]["ttft_ms"]=returning.delivery.front()-returning.submitted;
+            report["returning"]["completion_ms"]=returning.finished-returning.submitted;
+            report["retirement_requested_ms"]=retirement;
+            report["lone_observation_ms"]=loneObservation;
+            report["prefill_steps"]=std::move(prefillTrace);
+            report["valid"]=valid&&!HasFailure();
+        }
         std::ofstream file(output);
         ASSERT_TRUE(file.good())<<output;
         file<<report.dump(2)<<'\n';
@@ -417,6 +533,14 @@ TEST_F(ColdPrefillBenchmarkTest, ThreeGeneratorsAndOneColdTextPrefill)
     if(!enabled||std::string(enabled)!="1")
         GTEST_SKIP()<<"set COLD_PREFILL_BENCHMARK=1; see docs/cold-prefill-benchmark.md";
     measure();
+}
+
+TEST_F(ColdPrefillBenchmarkTest, ReturningShortTurnThenLoneColdPrefill)
+{
+    const char *enabled=std::getenv("COLD_PREFILL_BENCHMARK");
+    if(!enabled||std::string(enabled)!="1")
+        GTEST_SKIP()<<"set COLD_PREFILL_BENCHMARK=1; see docs/cold-prefill-benchmark.md";
+    measure(true);
 }
 
 } // namespace arbiterAI

@@ -24,6 +24,8 @@ def main():
         "equal_priority",
     )
     for report in reports:
+        if report.get("scenario", "sustained") != "sustained":
+            parser.error("returning/lone diagnostics are not sustained reference evidence")
         if not report["valid"]:
             parser.error("invalid report; reject and rerun: " + str(report.get("trial")))
         if not report["reference_size"]:
