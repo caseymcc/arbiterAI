@@ -7,6 +7,7 @@
 #include "arbiterAI/sessionCache.h"
 #include "arbiterAI/modelScheduling.h"
 #include "arbiterAI/cacheObservation.h"
+#include "arbiterAI/inferenceProgress.h"
 
 #include <atomic>
 #include <chrono>
@@ -92,6 +93,8 @@ struct CheckpointConfig {
 /// One generation on a slot of a SlotEngine: what the caller gives it, and
 /// what it reports back once SlotEngine::run returns.
 struct SlotJob {
+    /// Attached before submit, shared with the scheduler; absent for library work.
+    std::shared_ptr<InferenceProgress> progress;
     /// Shared with the scheduler before handoff; created at submit for library work.
     std::shared_ptr<SchedulingRequest> scheduling;
     /// The scheduler's job id, shown in the slot's status; 0 for none.
@@ -491,6 +494,11 @@ private:
     int m_prefillYield;
     int m_affinityProtectionSeconds;
     std::function<std::chrono::steady_clock::time_point()> m_affinityNow=[]()
+    {
+        return std::chrono::steady_clock::now();
+    };
+    /// Phase boundaries only; independent of scheduling and cache-protection clocks.
+    std::function<std::chrono::steady_clock::time_point()> m_phaseNow=[]()
     {
         return std::chrono::steady_clock::now();
     };

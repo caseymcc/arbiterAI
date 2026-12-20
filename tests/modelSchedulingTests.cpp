@@ -8,6 +8,8 @@
 #include "arbiterAI/llamaSampler.h"
 #include "arbiterAI/providers/llama.h"
 #include "routes.h"
+#include "chatCompletionResponse.h"
+#include "arbiterAI/telemetryCollector.h"
 
 #include <gtest/gtest.h>
 #include <gguf.h>
@@ -103,6 +105,28 @@ struct SchedulingTestAccess {
     static void release(SlotEngine &engine, ErrorCode result)
     {
         engine.finish(engine.m_slots[0], result);
+    }
+
+    static void phaseClock(SlotEngine &engine, EngineDemand::Now now)
+    {
+        engine.m_phaseNow=std::move(now);
+    }
+
+    // Backend-free seam at the successful prefill boundary, shared by decoded
+    // prefill and already-prefilled prompts. No output counters are assigned.
+    static void prefill(SlotEngine &engine, int prompt, int cached,
+        std::chrono::steady_clock::time_point start, int id=0)
+    {
+        SlotEngine::Slot &slot=engine.m_slots[id];
+        slot.startTime=start;
+        slot.job->promptCells=prompt;
+        slot.job->cachedCells=cached;
+        engine.beginGeneration(slot);
+    }
+
+    static void releaseSlot(SlotEngine &engine, ErrorCode result, int id)
+    {
+        engine.finish(engine.m_slots[id], result);
     }
 
     static bool exclusive(SlotEngine &engine, const std::function<void()> &task)
@@ -202,7 +226,7 @@ struct StopScheduler {
 };
 
 // A generated vocabulary only: real sampler/preparation, no weights or decode.
-std::unique_ptr<llama_model, decltype(&llama_model_free)> schedulingVocabulary()
+std::unique_ptr<llama_model, decltype(&llama_model_free)> schedulingVocabulary(bool progress=false)
 {
     std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(gguf_init_empty(), gguf_free);
     gguf_set_val_str(metadata.get(), "general.architecture", "llama");
@@ -219,6 +243,16 @@ std::unique_ptr<llama_model, decltype(&llama_model_free)> schedulingVocabulary()
     gguf_set_arr_str(metadata.get(), "tokenizer.ggml.tokens", tokens, 7);
     gguf_set_arr_data(metadata.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores, 7);
     gguf_set_arr_data(metadata.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types, 7);
+    if(progress)
+    {
+        const char *pieces[]={"<unk>", "<s>", "</s>", "a", "b", "\n", "▁",
+            "\xE2", "\x82", "\xAC", "<think>a</think>b", "<|call|>", "<|return|>"};
+        const float pieceScores[13]={};
+        const int32_t pieceTypes[]={2, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3};
+        gguf_set_arr_str(metadata.get(), "tokenizer.ggml.tokens", pieces, 13);
+        gguf_set_arr_data(metadata.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, pieceScores, 13);
+        gguf_set_arr_data(metadata.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, pieceTypes, 13);
+    }
     gguf_set_val_u32(metadata.get(), "tokenizer.ggml.bos_token_id", 1);
     gguf_set_val_u32(metadata.get(), "tokenizer.ggml.eos_token_id", 2);
     const std::string path=test::configPath("scheduling-vocabulary.gguf");
@@ -634,6 +668,386 @@ TEST(ModelSchedulingLifecycleTest, ProductionHandoffTransfersDemandForBothRespon
         }
     }
 }
+
+class LiveInferenceProgressTest : public ::testing::TestWithParam<bool> {
+protected:
+    void SetUp() override
+    {
+        ModelRuntime::reset();
+        vocabulary=schedulingVocabulary(true);
+        ASSERT_TRUE(vocabulary);
+        engine=SchedulingTestAccess::engine(2, gpu, "live-progress");
+        SchedulingTestAccess::vocabulary(*engine, vocabulary.get());
+        SchedulingTestAccess::phaseClock(*engine, [this]() { return now; });
+        modelConfig={
+            {"model", "live-progress"}, {"provider", "llama"}, {"mode", "chat"}, {"ranking", 1},
+            {"api_format", ""}, {"context_window", 128}, {"max_tokens", 128},
+            {"variants", nlohmann::json::array({{{"quantization", "Q4_K_M"}, {"file_size_mb", 1}}})}
+        };
+        std::string error;
+        ASSERT_TRUE(ModelManager::instance().addModelFromJson(modelConfig, error))<<error;
+        SchedulingTestAccess::install("live-progress", engine);
+        SchedulingTestAccess::acceptWithoutWorkers();
+    }
+
+    void TearDown() override
+    {
+        // Drain held completions before scheduler shutdown releases queue storage.
+        engine->stop();
+        SchedulingTestAccess::completeHanded(queue);
+        InferenceScheduler::instance().shutdown();
+        ModelRuntime::reset();
+        engine.reset();
+    }
+
+    std::shared_ptr<InferenceJob> submit(const std::string &format="", int maxTokens=128,
+        const std::vector<std::string> &stops={})
+    {
+        CompletionRequest request;
+        request.model="live-progress";
+        modelConfig["api_format"]=format;
+        std::string error;
+        EXPECT_TRUE(ModelManager::instance().updateModelFromJson(modelConfig, error))<<error;
+        request.max_tokens=maxTokens;
+        request.cache_prompt=false;
+        if(!stops.empty())
+            request.stop=stops;
+        std::shared_ptr<InferenceJob> job=InferenceScheduler::instance().submit(request, GetParam());
+        job->tokens={3, 4, 3, 4};
+        SchedulingTestAccess::handOff(queue, job);
+        return job;
+    }
+
+    std::shared_ptr<LlamaGeneration> start(const std::shared_ptr<InferenceJob> &job, int slot=0)
+    {
+        std::shared_ptr<LlamaGeneration> generation;
+        for(const HandedJob &handed:queue.handed)
+            if(handed.job==job)
+                generation=handed.generation;
+        EXPECT_TRUE(generation)<<job->errorDetail;
+        if(!generation)
+            return {};
+        EXPECT_EQ(SchedulingTestAccess::dequeue(*engine), generation);
+        SchedulingTestAccess::occupy(*engine, generation, slot);
+        generation->onStart();
+        return generation;
+    }
+
+    int liveCount(uint64_t id)
+    {
+        for(const JobSnapshot &job:InferenceScheduler::instance().getActiveJobs())
+            if(job.id==id)
+                return job.completionTokens;
+        return -1;
+    }
+
+    std::timed_mutex gpu;
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> vocabulary{nullptr, llama_model_free};
+    std::shared_ptr<SlotEngine> engine;
+    AcceleratorQueue queue;
+    nlohmann::json modelConfig;
+    InferenceProgress::Clock::time_point now{std::chrono::seconds(10)};
+};
+
+TEST_P(LiveInferenceProgressTest, CountsAccountedTokensDespiteBufferedOutputAndFinalFlush)
+{
+    const auto job=submit();
+    const auto generation=start(job);
+    ASSERT_TRUE(generation);
+    SchedulingTestAccess::prefill(*engine, 4, 0, now-std::chrono::milliseconds(200));
+    EXPECT_FALSE(generation->onToken(7)); // Incomplete UTF-8: no delta yet.
+    EXPECT_EQ(liveCount(job->id), 1);
+    EXPECT_FALSE(generation->onToken(8));
+    EXPECT_EQ(liveCount(job->id), 2);
+    EXPECT_FALSE(generation->onToken(9)); // Three counted tokens, one text delta.
+    EXPECT_EQ(liveCount(job->id), 3);
+    EXPECT_FALSE(generation->onToken(1)); // Suppressed control piece.
+    EXPECT_EQ(liveCount(job->id), 3);
+    EXPECT_FALSE(generation->onToken(7)); // Held text will flush after engine finish.
+    EXPECT_EQ(liveCount(job->id), 4);
+    EXPECT_TRUE(generation->onToken(2)); // Ordinary EOG is not counted.
+    EXPECT_EQ(liveCount(job->id), 4);
+    if(GetParam())
+    {
+        ChatDelta delta;
+        ASSERT_TRUE(job->channel->pop(delta, std::chrono::milliseconds(0)));
+        EXPECT_EQ(delta.content, "\xE2\x82\xAC");
+        delta={};
+        EXPECT_TRUE(job->channel->pop(delta, std::chrono::milliseconds(0)));
+        EXPECT_TRUE(delta.empty());
+    }
+    now+=std::chrono::milliseconds(500);
+    SchedulingTestAccess::release(*engine, ErrorCode::Success);
+    EXPECT_EQ(liveCount(job->id), 4); // Held completion still visible.
+    EXPECT_EQ(generation->completionTokens(), 4);
+    SchedulingTestAccess::completeHanded(queue);
+    EXPECT_EQ(job->progress->snapshot().completionTokens, 4);
+    EXPECT_EQ(job->completionTokens.load(), 4);
+    EXPECT_EQ(liveCount(job->id), -1);
+    EXPECT_EQ(server::localChatCompletionAccounting(*job)["usage"]["completion_tokens"], 4);
+    if(GetParam())
+    {
+        int promptTokens=0;
+        int completionTokens=0;
+        std::string finishReason;
+        nlohmann::json timings;
+        EXPECT_EQ(server::readLocalChatCompletionStreamResult(*job, promptTokens,
+            completionTokens, finishReason, timings), ErrorCode::Success);
+        EXPECT_EQ(completionTokens, 4);
+        EXPECT_EQ(promptTokens, 4);
+        ChatDelta tail;
+        ASSERT_TRUE(job->channel->pop(tail, std::chrono::milliseconds(0)));
+        EXPECT_EQ(tail.content, "\xE2");
+        EXPECT_FALSE(job->channel->pop(tail, std::chrono::milliseconds(0)));
+    }
+    const auto stopped=submit("", 128, {"ab"});
+    const auto stopGeneration=start(stopped);
+    ASSERT_TRUE(stopGeneration);
+    SchedulingTestAccess::prefill(*engine, 4, 0, now);
+    EXPECT_FALSE(stopGeneration->onToken(3));
+    EXPECT_TRUE(stopGeneration->onToken(4)); // Stop-string token still counts.
+    EXPECT_EQ(liveCount(stopped->id), 2);
+    EXPECT_TRUE(stopped->resultText.empty()); // Stop text stripped, usage retained.
+    SchedulingTestAccess::release(*engine, ErrorCode::Success);
+    SchedulingTestAccess::completeHanded(queue);
+    EXPECT_EQ(stopped->completionTokens.load(), 2);
+}
+
+TEST_P(LiveInferenceProgressTest, PublishesAndFreezesMeasuredPhaseBoundaries)
+{
+    // Equal-cache is a lifecycle input, not a change to textPrefixReuse's
+    // fresh-logit policy. The same beginGeneration handles both prefill paths.
+    for(int cached:{0, 2, 4})
+    {
+        for(int duration:{0, 200})
+        {
+            for(int maxTokens:{0, 8})
+            {
+                SCOPED_TRACE(::testing::Message()<<cached<<"/"<<duration<<"/"<<maxTokens);
+                const auto job=submit("", maxTokens);
+                const auto waiting=job->progress->snapshot();
+                EXPECT_FALSE(waiting.slotStarted);
+                EXPECT_FALSE(waiting.promptFinished);
+                EXPECT_FALSE(waiting.finished);
+                const auto generation=start(job);
+                ASSERT_TRUE(generation);
+                std::optional<InferenceProgress::Snapshot> atFinish;
+                const auto originalFinish=generation->onFinish;
+                generation->onFinish=[&, progress=job->progress](ErrorCode result)
+                {
+                    atFinish=progress->snapshot();
+                    originalFinish(result);
+                };
+                const auto prefill=job->progress->snapshot();
+                EXPECT_TRUE(prefill.slotStarted);
+                EXPECT_EQ(prefill.slotStart, job->inferenceStartTime);
+                EXPECT_FALSE(prefill.promptFinished);
+                SchedulingTestAccess::prefill(*engine, 4, cached, now-std::chrono::milliseconds(duration));
+                const auto generating=job->progress->snapshot();
+                EXPECT_TRUE(generating.promptFinished);
+                EXPECT_EQ(generating.promptTokens, 4);
+                EXPECT_EQ(generating.cachedPromptTokens, cached);
+                EXPECT_DOUBLE_EQ(generating.promptTimeMs, duration);
+                EXPECT_EQ(generating.generationStart, now);
+                if(maxTokens>0)
+                {
+                    EXPECT_FALSE(generating.finished);
+                    EXPECT_FALSE(generation->onToken(3));
+                    now+=std::chrono::milliseconds(500);
+                    SchedulingTestAccess::release(*engine, ErrorCode::Success);
+                }
+                const auto finished=job->progress->snapshot();
+                ASSERT_TRUE(atFinish.has_value());
+                EXPECT_TRUE(atFinish->finished);
+                EXPECT_DOUBLE_EQ(atFinish->generationTimeMs, maxTokens>0?500:0);
+                EXPECT_TRUE(finished.finished);
+                EXPECT_DOUBLE_EQ(finished.generationTimeMs, maxTokens>0?500:0);
+                now+=std::chrono::seconds(1);
+                EXPECT_DOUBLE_EQ(job->progress->snapshot().generationTimeMs, finished.generationTimeMs);
+                EXPECT_DOUBLE_EQ(generation->promptTimeMs, finished.promptTimeMs);
+                EXPECT_DOUBLE_EQ(generation->generationTimeMs, finished.generationTimeMs);
+                SchedulingTestAccess::completeHanded(queue);
+                const auto accounting=server::localChatCompletionAccounting(*job);
+                EXPECT_EQ(accounting["usage"]["completion_tokens"], finished.completionTokens);
+                EXPECT_EQ(accounting["timings"]["prompt_per_second"],
+                    InferenceStats::promptRate(finished.promptTokens, finished.cachedPromptTokens, finished.promptTimeMs));
+                EXPECT_EQ(accounting["timings"]["predicted_per_second"],
+                    finished.generationTimeMs>0?finished.completionTokens/(finished.generationTimeMs/1000):0);
+                const auto history=TelemetryCollector::instance().getHistory(std::chrono::minutes(1));
+                const auto stats=std::find_if(history.begin(), history.end(),
+                    [&](const InferenceStats &item) { return item.jobId==job->id; });
+                ASSERT_NE(stats, history.end());
+                EXPECT_EQ(stats->completionTokens, finished.completionTokens);
+                EXPECT_EQ(stats->promptTokens, finished.promptTokens);
+                EXPECT_EQ(stats->cachedPromptTokens, finished.cachedPromptTokens);
+                EXPECT_DOUBLE_EQ(stats->promptTimeMs, finished.promptTimeMs);
+                EXPECT_DOUBLE_EQ(stats->generationTimeMs, finished.generationTimeMs);
+                EXPECT_EQ(accounting["timings"]["prompt_per_second"], stats->promptTokensPerSecond);
+                EXPECT_EQ(accounting["timings"]["predicted_per_second"], stats->generationTokensPerSecond);
+            }
+        }
+    }
+}
+
+TEST_P(LiveInferenceProgressTest, IndependentJobsStayRemovedAfterTerminalCallbacksAndSlotReuse)
+{
+    for(ErrorCode result:{ErrorCode::Success, ErrorCode::GenerationError, ErrorCode::Cancelled})
+    {
+        SCOPED_TRACE(static_cast<int>(result));
+        const auto waiting=submit();
+        ASSERT_FALSE(queue.handed.empty());
+        const auto queuedGeneration=queue.handed.back().generation;
+        EXPECT_EQ(SchedulingTestAccess::dequeue(*engine), queuedGeneration);
+        SchedulingTestAccess::endQueued(queuedGeneration, ErrorCode::Cancelled);
+        const auto withdrawn=waiting->progress->snapshot();
+        EXPECT_TRUE(withdrawn.finished);
+        EXPECT_FALSE(withdrawn.slotStarted);
+        EXPECT_FALSE(withdrawn.promptFinished);
+        SchedulingTestAccess::completeHanded(queue);
+        EXPECT_EQ(liveCount(waiting->id), -1);
+        const auto first=submit();
+        const auto second=submit();
+        const auto firstGeneration=start(first);
+        const auto secondGeneration=start(second, 1);
+        ASSERT_TRUE(firstGeneration);
+        ASSERT_TRUE(secondGeneration);
+        SchedulingTestAccess::prefill(*engine, 4, 0, now);
+        SchedulingTestAccess::prefill(*engine, 4, 2, now-std::chrono::milliseconds(100), 1);
+        EXPECT_FALSE(firstGeneration->onToken(3));
+        EXPECT_FALSE(secondGeneration->onToken(4));
+        EXPECT_FALSE(secondGeneration->onToken(4));
+        EXPECT_EQ(liveCount(first->id), 1);
+        EXPECT_EQ(liveCount(second->id), 2);
+        if(result==ErrorCode::Cancelled)
+        {
+            InferenceScheduler::instance().cancel(first->id);
+            EXPECT_EQ(liveCount(first->id), -1);
+        }
+        const auto lateFinish=firstGeneration->onFinish;
+        SchedulingTestAccess::release(*engine, result);
+        SchedulingTestAccess::completeHanded(queue);
+        EXPECT_EQ(liveCount(first->id), -1);
+        const auto replacement=submit();
+        const auto replacementGeneration=start(replacement);
+        ASSERT_TRUE(replacementGeneration);
+        SchedulingTestAccess::prefill(*engine, 4, 0, now);
+        EXPECT_FALSE(replacementGeneration->onToken(3));
+        lateFinish(result); // Duplicate completion retains its original job id.
+        SchedulingTestAccess::completeHanded(queue);
+        EXPECT_FALSE(firstGeneration->onToken(3)); // An old record is frozen.
+        EXPECT_EQ(first->progress->snapshot().completionTokens, 1);
+        EXPECT_EQ(liveCount(first->id), -1);
+        EXPECT_EQ(liveCount(replacement->id), 1);
+        EXPECT_EQ(liveCount(second->id), 2);
+        EXPECT_EQ(second->progress->snapshot().cachedPromptTokens, 2);
+        SchedulingTestAccess::release(*engine, ErrorCode::Success);
+        SchedulingTestAccess::releaseSlot(*engine, ErrorCode::Success, 1);
+        SchedulingTestAccess::completeHanded(queue);
+        EXPECT_TRUE(InferenceScheduler::instance().getActiveJobs().empty());
+        if(result==ErrorCode::Cancelled)
+        {
+            const auto history=TelemetryCollector::instance().getHistory(std::chrono::minutes(1));
+            const auto cancelled=std::find_if(history.begin(), history.end(),
+                [&](const InferenceStats &stats) { return stats.jobId==first->id; });
+            ASSERT_NE(cancelled, history.end());
+            EXPECT_TRUE(cancelled->cancelled);
+            EXPECT_DOUBLE_EQ(cancelled->tokensPerSecond, 0);
+            EXPECT_DOUBLE_EQ(cancelled->promptTokensPerSecond, 0);
+            EXPECT_DOUBLE_EQ(cancelled->generationTokensPerSecond, 0);
+        }
+    }
+}
+
+TEST_P(LiveInferenceProgressTest, ParserAndHarmonyControlTokensShareFinalAccounting)
+{
+    for(const std::string &format:{"think_tags", "harmony"})
+    {
+        for(int endToken:{11, 12})
+        {
+            SCOPED_TRACE(format);
+            SCOPED_TRACE(endToken);
+            const auto job=submit(format);
+            const auto generation=start(job);
+            ASSERT_TRUE(generation);
+            SchedulingTestAccess::prefill(*engine, 4, 0, now);
+            EXPECT_FALSE(generation->onToken(10)); // One token may split reasoning/content.
+            EXPECT_EQ(liveCount(job->id), 1);
+            if(format=="harmony")
+            {
+                EXPECT_TRUE(generation->onToken(endToken));
+                EXPECT_EQ(liveCount(job->id), 2);
+            }
+            else if(GetParam())
+            {
+                ChatDelta delta;
+                ASSERT_TRUE(job->channel->pop(delta, std::chrono::milliseconds(0)));
+                EXPECT_EQ(delta.reasoningContent, "a");
+                EXPECT_EQ(delta.content, "b");
+            }
+            SchedulingTestAccess::release(*engine, ErrorCode::Success);
+            const int count=job->progress->snapshot().completionTokens;
+            EXPECT_EQ(generation->completionTokens(), count);
+            SchedulingTestAccess::completeHanded(queue);
+            EXPECT_EQ(server::localChatCompletionAccounting(*job)["usage"]["completion_tokens"], count);
+        }
+    }
+}
+
+TEST_P(LiveInferenceProgressTest, ConcurrentReadersSeeCoherentProductionProgress)
+{
+    const auto job=submit();
+    const auto generation=start(job);
+    ASSERT_TRUE(generation);
+    EXPECT_FALSE(job->progress->snapshot().promptFinished);
+    std::mutex barrierMutex;
+    std::condition_variable barrier;
+    int ready=0;
+    int observed=0;
+    bool stop=false;
+    std::thread writer([&]()
+    {
+        SchedulingTestAccess::prefill(*engine, 4, 2, now-std::chrono::milliseconds(200));
+        for(int i=1; i<=64; ++i)
+        {
+            generation->onToken(3);
+            std::unique_lock<std::mutex> lock(barrierMutex);
+            ready=i;
+            barrier.notify_all();
+            barrier.wait(lock, [&]() { return observed>=i||stop; });
+            if(stop)
+                break;
+        }
+    });
+    for(int i=1; i<=64; ++i)
+    {
+        std::unique_lock<std::mutex> lock(barrierMutex);
+        const bool reached=barrier.wait_for(lock, std::chrono::seconds(5), [&]() { return ready>=i; });
+        EXPECT_TRUE(reached);
+        if(!reached)
+        {
+            stop=true;
+            barrier.notify_all();
+            break;
+        }
+        const auto progress=job->progress->snapshot();
+        EXPECT_TRUE(progress.slotStarted);
+        EXPECT_TRUE(progress.promptFinished);
+        EXPECT_EQ(progress.promptTokens, 4);
+        EXPECT_EQ(progress.cachedPromptTokens, 2);
+        EXPECT_DOUBLE_EQ(progress.promptTimeMs, 200);
+        EXPECT_EQ(progress.generationStart, now);
+        EXPECT_EQ(progress.completionTokens, i);
+        EXPECT_EQ(liveCount(job->id), i);
+        observed=i;
+        barrier.notify_all();
+    }
+    writer.join();
+    SchedulingTestAccess::release(*engine, ErrorCode::Success);
+    SchedulingTestAccess::completeHanded(queue);
+    EXPECT_EQ(job->completionTokens.load(), 64);
+}
+
+INSTANTIATE_TEST_SUITE_P(ResponseModes, LiveInferenceProgressTest, ::testing::Bool());
 
 TEST(ModelSchedulingLifecycleTest, RealWorkerKeepsPausedWaitingDemandUntilCancelled)
 {

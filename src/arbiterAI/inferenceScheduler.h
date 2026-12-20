@@ -71,6 +71,7 @@ private:
 
 /// A single inference request flowing through the pipeline.
 struct InferenceJob {
+    std::shared_ptr<InferenceProgress> progress=std::make_shared<InferenceProgress>();
     std::shared_ptr<SchedulingRequest> scheduling;
     /// Unique job ID for tracking.
     uint64_t id=0;
@@ -130,8 +131,8 @@ struct InferenceJob {
     /// "length" when generation reached max_tokens, "stop" otherwise (set on success)
     std::string finishReason;
 
-    /// Completion token count. Atomic because the dashboard snapshots it
-    /// while the accelerator thread is still generating.
+    /// Final completion count, published with completion/channel metadata.
+    /// Live readers use progress, never mutable generation result fields.
     std::atomic<int> completionTokens{0};
 
     /// For streaming requests — tokens pushed here by accelerator.

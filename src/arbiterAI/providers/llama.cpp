@@ -1327,13 +1327,15 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     generation->sampler=state->sampler.get();
     generation->shouldAbort=std::move(shouldAbort);
     // true ends the reply: an end-of-generation token or a stop string
-    generation->onToken=[state, vocab, harmonyMode, harmonyCallToken, harmonyReturnToken, special=harmonyMode||session](int32_t token)
+    generation->onToken=[state, job=generation.get(), vocab, harmonyMode, harmonyCallToken, harmonyReturnToken, special=harmonyMode||session](int32_t token)
     {
         if(harmonyMode&&(token==harmonyCallToken||token==harmonyReturnToken))
         {
             if(token==harmonyCallToken)
                 state->writer.write("<|call|>", token);
             state->completionTokens++;
+            if(job->progress)
+                job->progress->countedToken(state->completionTokens);
             return true;
         }
 
@@ -1351,6 +1353,8 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
         if(tokenText.empty())
             return false;
         state->completionTokens++;
+        if(job->progress)
+            job->progress->countedToken(state->completionTokens);
         return state->writer.write(tokenText, token);
     };
     return ErrorCode::Success;

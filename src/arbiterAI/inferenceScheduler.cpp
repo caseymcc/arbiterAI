@@ -404,7 +404,7 @@ std::vector<JobSnapshot> InferenceScheduler::getActiveJobs() const
         {
             snap.promptTokens=static_cast<int>(job->tokens.size());
         }
-        snap.completionTokens=job->completionTokens.load();
+        snap.completionTokens=job->progress->snapshot().completionTokens;
         snap.queuePosition=job->queuePosition.load();
         snap.elapsedMs=std::chrono::duration<double, std::milli>(now-job->submitTime).count();
         result.push_back(snap);
@@ -646,7 +646,6 @@ void InferenceScheduler::handOff(AcceleratorQueue &queue, const std::shared_ptr<
         {
             if(raw->channel->isCancelled()) return;
             raw->channel->push(delta);
-            raw->completionTokens.fetch_add(1);
         };
     }
 
@@ -669,13 +668,15 @@ void InferenceScheduler::handOff(AcceleratorQueue &queue, const std::shared_ptr<
     }
 
     generation->jobId=job->id;
+    generation->progress=job->progress;
     generation->scheduling=job->scheduling;
     const int gpuIndex=queue.gpuIndex;
     generation->onStart=[raw, gpuIndex]()
     {
+        raw->inferenceStartTime=std::chrono::steady_clock::now();
+        raw->progress->startSlot(raw->inferenceStartTime);
         if(!raw->cancelled.load())
             raw->stage.store(InferenceStage::Inferring);
-        raw->inferenceStartTime=std::chrono::steady_clock::now();
         raw->queuePosition.store(0);
         spdlog::info("[scheduler:accel:{}] starting inference for job {} (model='{}', {} prompt tokens)",
             gpuIndex, raw->id, raw->request.model, raw->tokens.size());

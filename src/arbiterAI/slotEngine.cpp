@@ -273,6 +273,8 @@ bool SlotEngine::runExclusive(const std::function<void()> &task)
 
 void SlotEngine::finishQueued(const std::shared_ptr<SlotJob> &job, ErrorCode result)
 {
+    if(job->progress)
+        job->progress->finish(0.0);
     if(job->scheduling)
         job->scheduling->finish();
     if(result==ErrorCode::ModelNotLoaded)
@@ -865,7 +867,7 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared, int p
     slot.history.clear();
     slot.draft.clear();
     slot.draftIndices.clear();
-    slot.startTime=std::chrono::steady_clock::now();
+    slot.startTime=m_phaseNow();
     slot.lastUsed=slot.startTime;
     slot.jobSerial=++m_jobSerial;
     slot.checkpointAt.clear();
@@ -1691,8 +1693,12 @@ void SlotEngine::step()
 
 void SlotEngine::beginGeneration(Slot &slot)
 {
-    slot.job->promptTimeMs=msSince(slot.startTime);
-    slot.generationStart=std::chrono::steady_clock::now();
+    const auto now=m_phaseNow();
+    slot.job->promptTimeMs=std::chrono::duration<double, std::milli>(now-slot.startTime).count();
+    slot.generationStart=now;
+    if(slot.job->progress)
+        slot.job->progress->beginGeneration(slot.job->promptCells, slot.job->cachedCells,
+            slot.job->promptTimeMs, now);
     slot.state=SlotState::Generating;
     if(slot.speculating)
     {
@@ -1822,10 +1828,13 @@ void SlotEngine::verifyDraft(Slot &slot)
 void SlotEngine::finish(Slot &slot, ErrorCode result)
 {
     SlotJob &job=*slot.job;
+    const auto now=m_phaseNow();
     if(slot.state==SlotState::Generating)
-        job.generationTimeMs=msSince(slot.generationStart);
+        job.generationTimeMs=std::chrono::duration<double, std::milli>(now-slot.generationStart).count();
     else
-        job.promptTimeMs=msSince(slot.startTime);
+        job.promptTimeMs=std::chrono::duration<double, std::milli>(now-slot.startTime).count();
+    if(job.progress)
+        job.progress->finish(job.generationTimeMs);
     if(slot.speculating)
         spdlog::info("[llama] slot {}: speculative decoding kept {} of {} drafted tokens", slot.id,
             job.acceptedTokens, job.draftTokens);
