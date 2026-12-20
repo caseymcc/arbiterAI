@@ -1989,25 +1989,27 @@ Containing-suite command:
 mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.* --gtest_output=json:/mm/task/logs/step4-item_error-suite.json --shots /mm/task/shots/falsification
 ```
 
-### Step 4 remaining normalization experiment and shared-lease checkpoint
+#### Mutation `line_normalization`
 
-The normalization experiment's standalone assertion ran, but its containing
-suite **did not start**. It is not a completed falsification record yet.
+Exact break at `src/dashboard/panels/configPanel.cpp:1801`:
 
-Test: `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`,
-`src/dashboard/tests/configTests.cpp:1677`.
+```cpp
+line->newChild<RuntimeMultiline>()
+// becomes
+line->newChild<gweni::controls::TextBoxMultiline>()
+```
 
-Exact break at `src/dashboard/panels/configPanel.cpp:1801`: replace
-`line->newChild<RuntimeMultiline>()` with
-`line->newChild<gweni::controls::TextBoxMultiline>()`.
+Containing suite: 64 ran, 63 passed, 1 failed, 16.622s. Snapshot SHA256: `cd95b3de77782148cd17016b148877a138cc23048bd1cad456d778eb055a201b`.
 
-Command (ran alone after a successful native build):
+Test: `ConfigTest.StringListWidgetsPreserveEachItemAndOrder`, `src/dashboard/tests/configTests.cpp:1677`.
+
+Command (ran alone):
 
 ```sh
 mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.StringListWidgetsPreserveEachItemAndOrder --gtest_output=json:/mm/task/logs/step4-line_normalization-StringListWidgetsPreserveEachItemAndOrder.json --shots /mm/task/shots/falsification
 ```
 
-Observed assertion failure:
+Failed with:
 
 ```text
 /app/src/dashboard/tests/configTests.cpp:1687
@@ -2015,52 +2017,89 @@ Expected equality of these values:
   list->items[2].field->getText()
     Which is: "two\nlines\t"
   "two\r\nlines\t"
+With diff:
+@@ -1,2 +1,2 @@
+-two
++two\r
+ lines\t
+
+
 ```
 
-Also failed: **not yet measured**. The following containing-suite request
-waited five minutes without starting and was cancelled with our own
-`kill -TERM 18396`; the driver reports exit 143, not an assertion failure:
+Also failed (measured containing `ConfigTest.*` suite): none.
+
+Containing-suite command:
 
 ```sh
 mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.* --gtest_output=json:/mm/task/logs/step4-line_normalization-suite.json --shots /mm/task/shots/falsification
 ```
 
-The GPU holder was task 1106's Qwen inference check, lease `e49ef7395a0f`,
-since `2026-12-20T21:04:24Z`; task 1133's build was also queued.
-`mm lock status` again returned `worker: {}`, without version/release.
-No lock was bypassed. The cancelled waiter remained visible in a subsequent
-status response despite its client having exited; run teardown must withdraw
-any stale request.
+### Step 4 final restored verification
 
-All four exact pre-break source snapshots compare byte-for-byte with the
-restored production file, whose SHA256 is
+The remaining normalization experiment is now complete: the standalone test
+failed at the CR/LF assertion, and its measured containing suite ran 64 tests,
+63 passed, with only `StringListWidgetsPreserveEachItemAndOrder` failing.
+Production source was restored byte-for-byte before the ordinary native build.
+All four mutation snapshots match SHA256
 `cd95b3de77782148cd17016b148877a138cc23048bd1cad456d778eb055a201b`.
-Working/staged diffs were inspected; the only retained change in this resumed
-run is this evidence document. No deliberate source break remains. The generated
-native `dashboard_tests`, `libdashboard_core.a` and
-`CMakeFiles/dashboard_core.dir/panels/configPanel.cpp.o` from the last mutation
-were removed so no executable mutation remains. **Rebuild the native target
-before any ordinary test run.** These ignored build artifacts are not committed.
+No intentional break remains in source or the rebuilt native executable.
 
-Step 4 remains **unfinished and unticked**, despite the successful current-source
-73-test run and visual PASS. Remaining work:
+Final restored native C++17 build passed. The affected suite passed **73/73,
+20.444s**, and the matched screenshot pair passed **2/2, 4.813s**:
 
-- Rerun the normalization experiment through its measured containing suite,
-  restore exact source, and append its full recipe/other failures.
-- Rebuild the restored native binary and rerun the affected 73 tests.
-- Run `RuntimeOptionsShot:DashboardTest.WritesAPngPerTab` together into
-  `/mm/task/shots/after-step4`; the matching runtime image already exists in
-  the passing affected run, while the full two-test capture remains pending.
-- Build the latest source for WASM. Earlier intermediate WASM builds passed
-  but predate the final multiline/input changes.
-- Update this checkpoint with actual final results, make the finishing commit,
-  and tick step 4. Steps 5 and 6 remain later work.
+```sh
+mm run --lock gpu -- cmake --build build/linux_x64_debug/dashboard/native --target dashboard_tests -j 4
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests '--gtest_filter=ConfigTest.*:ConfigInitializationTest.*:EachAuxiliary/*:DashboardTest.ConfigPollRetriesAuxiliariesWithoutReloadingEditedConfig:DashboardTest.CrossTabOverridesRefreshHardwareAndPreserveConfigEdits' --gtest_output=json:/mm/task/logs/step4-final-affected.json --shots /mm/task/shots/step4-final
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.RuntimeOptionsShot:DashboardTest.WritesAPngPerTab --shots /mm/task/shots/after-step4
+```
 
-Continuation scripts are under `/mm/task`. Do not rerun `resume-step4.sh`
-unchanged: it repeats completed experiments. `run-step4-break.sh
-line_normalization StringListWidgetsPreserveEachItemAndOrder` performs the
-remaining experiment with exact restoration. `append-step4-break-evidence.py`
-can regenerate the narrow-record section once all four suite JSON files exist,
-but truncates everything after that section's heading; preserve this resumed
-verification/visual/checkpoint text first. The old baseline generators also
-rewrite their sections and must not erase later evidence.
+Build/test logs use `/mm/task/logs/step4-final-native-build.log`,
+`step4-final-affected.log`/`.json` and `step4-matched-shots.log`.
+Every job acquired/released its own GPU lock. All 24 original fixture JSON files
+still compare byte-for-byte with `/mm/task/baseline/fixtures`.
+
+Matched Before/After are `/mm/task/shots/before` and
+`/mm/task/shots/after-step4`, using the original fixtures, `/dashboard/config`,
+1280x800 and `FixtureNow=1795392000`. `config.png` uses the top page scroll;
+`runtime-options.png` uses the expanded startup/LoRA sections and Flash
+Attention parent anchored 60px below the page-scroll origin. The latter's
+SHA256 `32fa108de76bfafe9f4b580b9d8d38e5e9a723308cef98772c67d02c2ebb877d`
+is identical to the already reviewed current-source runtime capture.
+Report-only images remain outside the repository.
+
+The full Config pair was also inspected locally and reviewed through the
+`image-review` skill with foreground `mm codex-ask`, using both `config.png`
+paths. Verdict **PASS**: Add property sits above the two saved overrides,
+Remove override actions and labels are readable, and model/device/LoRA controls
+remain visibly intact without overlap or unexpected clipping. Full response:
+`/mm/task/logs/step4-full-config-image-review.txt`. The runner emitted missing
+fallback-font warnings; these captures showed no rendering fault. Prior
+multiline, seven-item numeric and narrow string-list visual PASS remains
+applicable because production source has not changed.
+
+### Step 4 final WASM lease checkpoint
+
+The final WASM command remained queued from 21:53:18 UTC until 22:03:01 UTC
+(about 9 minutes 43 seconds), behind task 1106/run 38274's inference lease
+`8a265e27611d`. The build **never started**; its log is empty. At the announced
+cutoff, this run sent `kill -TERM 9472` to its own queued `mm run` client.
+The pipeline exited 143 with `mm: cancelled while waiting for gpu`; no own
+pipeline/client process remains. No lock was bypassed. The worker still listed
+the cancelled waiter immediately afterwards (already tracked in issue #1122),
+and returned `worker: {}` without version/release.
+
+Pending command:
+
+```sh
+mm run --lock gpu -- cmake --build build/linux_x64_debug/dashboard/wasm --target dashboard_web -j 4
+```
+
+**Step 4 remains open and unticked solely for this current-source WASM build.**
+The completed falsification, restored native tests and matched captures above
+must not be rerun just to resume it. `/mm/task/finish-step4-wasm.sh` runs only
+this remaining build and logs to `/mm/task/logs/step4-final-wasm-build.log`.
+After inspecting a successful result, append the actual result, commit, tick
+step 4 and end the run without overall completion. Steps 5 and 6 remain later
+work. Production source and all original fixtures are unchanged in this run;
+only this evidence document is retained. No deliberate source or native-binary
+break remains.
