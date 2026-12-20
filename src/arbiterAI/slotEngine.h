@@ -267,6 +267,7 @@ private:
     // Internal synchronization seam: called only after successful backend work.
     std::function<void(bool mixed, bool priorityTurn, const std::vector<ServiceObservation> &)> m_serviceObserver;
     friend class SlotSessionStateTest;
+    friend class SessionCacheBenchmarkTest;
 
     enum class SlotState {
         Idle,

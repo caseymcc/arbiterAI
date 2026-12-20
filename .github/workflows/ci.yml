@@ -111,7 +111,8 @@ jobs:
 
     - name: Run host-session cache and sequence-state contract tests
       # Real-model cases skip unless their documented GGUF fixture variables are set.
-      run: ./runDocker.sh --ci ./build/linux_x64_debug/arbiterai_tests --gtest_filter='SessionCacheTest.*:SessionCacheWorkspaceTest.*:ServerSessionCacheTest.*:LlamaSequenceStateTest.*:SlotSession*Test.*:ModelRuntimeTest.SessionCache*:LlamaRuntimeSessionCacheTest.*:LlamaVisionTest.SessionCache*'
+      # The long benchmark is collected here; SESSION_CACHE_BENCHMARK=1 opts in.
+      run: ./runDocker.sh --ci ./build/linux_x64_debug/arbiterai_tests --gtest_filter='SessionCacheTest.*:SessionCacheWorkspaceTest.*:SessionCacheBenchmarkTest.*:ServerSessionCacheTest.*:LlamaSequenceStateTest.*:SlotSession*Test.*:ModelRuntimeTest.SessionCache*:LlamaRuntimeSessionCacheTest.*:LlamaVisionTest.SessionCache*'
 
     - name: Run dashboard tests
       # the web dashboard rendered headless from fixtures (llvmpipe, no GPU)
