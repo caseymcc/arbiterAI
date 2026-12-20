@@ -1280,6 +1280,12 @@ List currently loaded or tracked models.
       "gpu_indices": [0],
       "pinned": false,
       "locked": false,
+      "scheduling": {
+        "capacity": 2,
+        "busy_slots": 1,
+        "waiting_requests": 0,
+        "estimated_wait_ms": 0
+      },
       "slots": [
         {"id": 0, "state": "generating", "job_id": 113, "tokens_used": 1650},
         {"id": 1, "state": "idle", "job_id": null, "tokens_used": 310}
@@ -1306,7 +1312,95 @@ Model states: `Unloaded`, `Downloading`, `Ready`, `Loaded`, `Unloading`.
 `lora_adapters` (a loaded local model with adapters): each adapter's `id` (its index in the config's
 `lora_adapters`, the `id` of a request's `lora`), `name` and current `scale` (see `GET /api/models/:name/lora`).
 
-`GET /api/stats` lists the same entries under `models`.
+`GET /api/stats` uses the same serialization for its `models` entries, including `scheduling`.
+The endpoints observe the runtime when called; observations fetched at different times need not match.
+
+**Local chat scheduling pressure**
+
+`scheduling` is present for local llama chat models with a live execution engine. Unsupported
+providers/modalities, provider-managed entries and entries without a live engine omit the entire
+object. An unsupported request cost profile can still have counts; only its delayed-start estimate
+is unknown.
+
+| Field | Type / unit | Meaning |
+|-------|-------------|---------|
+| `capacity` | Nonnegative integer, slots | Actual slot count of this live engine. |
+| `busy_slots` | Nonnegative integer, slots | Slots occupied by requests in preparation/prefill or generation. Tokenization does not occupy a slot. |
+| `waiting_requests` | Nonnegative integer, requests | Accepted work for this model that has not acquired a slot: scheduler Queued, Tokenizing and WaitingAccelerator work, plus submitted engine work, including direct library requests. |
+| `estimated_wait_ms` | Nonnegative integer, milliseconds, or `null` | Advisory additional delay until a hypothetical request joining the **back of the current model execution queue** can acquire a slot and start prefill. |
+
+The estimate excludes the hypothetical request's own tokenization, model loading, prefill and
+generation. It is neither time to first token nor completion time. Earlier scheduler stages
+contribute to `waiting_requests`, but their tokenization delay and future engine arrival order
+are not predicted. Thus waiting demand can be positive while the execution-start estimate is zero.
+The scheduler's accelerator `queue_position` is not a position in this per-model execution queue.
+
+Each `scheduling` object is one coherent lifecycle observation: a request transfers from scheduler
+ownership to engine waiting without a gap or double count, then atomically leaves waiting and
+occupies a slot at acquisition. Work dequeued by the worker but still waiting for compute remains
+waiting. Running requests are not waiting; cancelled/terminal requests leave waiting demand, and
+occupied slots remain busy until released. Direct library work is observed only after submission
+through `SlotEngine::submit`/`run`, including requests with no scheduler job ID.
+Both streaming and non-streaming requests share this accounting with other clients and library users.
+
+Counts describe the current engine generation. Unload removes the summary; replacement/reload
+starts cold history and excludes the old engine's submitted/running work. Still-accepted earlier
+scheduler work remains model-owned and counts against a replacement until handed off or ended.
+The legacy `slots` list retains its last-decode semantics, including `job_id` and retained
+`tokens_used`; it is sampled separately and need not agree with `scheduling` at a transition.
+Use `scheduling`, rather than counting legacy slot states, to observe admission pressure.
+
+**Estimator parameters and limits**
+
+Successful scheduler and library requests supply slot acquisition-to-release durations, including
+preparation, prefill and generation. Queue-to-slot latency, failures, cancellations, rejections
+and withdrawals do not supply normal service samples. History holds at most **32** successful
+samples; a delayed-start prediction requires at least **3** comparable samples completed within
+**60 monotonic seconds**. Their arithmetic mean is `S` milliseconds.
+
+Comparison requires the same engine generation/configuration, exact prompt token count,
+output-token ceiling and resolved sampling settings (random seed excluded). Historical peak
+occupied slots must equal `min(capacity, busy_slots + execution_waiting + 1)`, so solo measurements
+do not predict saturated continuous batching. An incompatible request profile invalidates history
+and in-flight samples. Cache-prompt reuse, LoRA, multimodal input, speculative decoding, prefill
+yielding, grammars, reasoning-budget sampling and sampling profiles over 8192 bytes currently have
+no supported delayed-start cost profile. Prompt content and actual output lengths can still vary.
+
+The estimator assigns each free slot availability zero and each busy slot the residual
+`max(1 ms, S / 4, S - active_age)`. In execution admission order, each queued request takes the
+earliest available slot and moves its availability forward by `S`. The hypothetical request's
+estimate is the earliest remaining availability, rounded up to an integer millisecond.
+This accounts for parallel slots and queued waves; even an active request older than `S` retains
+a positive residual. When simulation is needed, at most **256** execution-waiting requests are
+simulated; larger queues or nonfinite/out-of-range predictions return `null`.
+
+An unblocked engine with enough immediately usable free slots for all execution-waiting work
+and the hypothetical request returns **zero without history**. Otherwise insufficient, stale or
+incompatible history returns **`null`**, never zero. A closed ComputeGate (including quiet mode)
+overrides even idle zero. Queued/in-flight exclusive tasks, observed compute-lock contention and
+other active local engines also make estimates unknown. Pauses, exclusive work and observed
+shared compute invalidate prior/interrupted service samples; reload or incompatible execution
+settings require fresh history. Concurrent engines are conservatively treated as sharing compute,
+including CPU engines or engines on different devices. External device users remain unobserved.
+See [the estimator implementation notes](modelScheduling.md) for lifecycle and lock ordering.
+
+Examples below show model-entry fragments. The busy example assumes comparable `S = 100 ms`
+samples at peak occupancy four and four active requests aged 25 ms; the predicted wait is
+75 ms even with two requests ahead, because four slots are predicted to become available in parallel.
+
+| Situation | Model-entry fragment |
+|-----------|----------------------|
+| Idle, immediately usable; history may be empty | `{"scheduling":{"capacity":4,"busy_slots":0,"waiting_requests":0,"estimated_wait_ms":0}}` |
+| Four busy, two execution-waiting, comparable history | `{"scheduling":{"capacity":4,"busy_slots":4,"waiting_requests":2,"estimated_wait_ms":75}}` |
+| Same pressure, cold/insufficient history | `{"scheduling":{"capacity":4,"busy_slots":4,"waiting_requests":2,"estimated_wait_ms":null}}` |
+| Two earlier-stage scheduler requests, no execution backlog | `{"scheduling":{"capacity":4,"busy_slots":0,"waiting_requests":2,"estimated_wait_ms":0}}` |
+| Paused, even with idle slots | `{"scheduling":{"capacity":4,"busy_slots":0,"waiting_requests":2,"estimated_wait_ms":null}}` |
+| Unsupported provider; `scheduling` omitted | `{"model":"gpt-4","provider":"openai"}` |
+
+Polling reserves no capacity and is not a latency promise. Capacity is an execution slot count,
+not a suggested client concurrency limit or a throughput guarantee. Multiple models sharing a
+GPU do not have independent throughput capacities. Counts remain available when the estimator
+cannot describe the workload.
 
 Measured llama.cpp allocations appear in `device_allocations`, keyed by the actual backend
 name (for example `Vulkan0`, `CUDA0` or `CPU`). Each entry contains:
@@ -2073,6 +2167,11 @@ Current system snapshot including hardware, loaded models, and performance metri
   "compute": {"paused": false}
 }
 ```
+
+`models` contains the same model-entry contract as [`GET /api/models/loaded`](#get-apimodelsloaded),
+including optional local llama `scheduling` pressure and execution-start wait estimates.
+Each summary is a snapshot, and `estimated_wait_ms: null` means unknown; see that endpoint for
+zero/omission rules, estimator bounds and examples.
 
 `compute` reports whether local inference is held (see `mastermind_quiet`). While held it reads
 `{"paused": true, "reason": "master-mind quiet mode (perf run)", "since": 1760620000, "paused_seconds": 95}`.

@@ -39,8 +39,8 @@ to an integer millisecond. The residual floor keeps overdue occupied slots
 from implying certain immediate admission. The simulation includes jobs
 removed from the engine deque into its local `starting` collection.
 
-Polling simulates at most **256** execution-waiting requests; longer queues
-return unknown. Nonfinite or out-of-range results also return unknown.
+When simulation is needed, polling simulates at most **256** execution-waiting
+requests; longer queues return unknown. Nonfinite or out-of-range results also return unknown.
 Counters remain authoritative regardless of estimator eligibility or bounds.
 
 ## Comparability and invalidation
