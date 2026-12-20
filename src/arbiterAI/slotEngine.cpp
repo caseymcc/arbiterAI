@@ -1016,9 +1016,42 @@ void SlotEngine::step()
         }
     }
 
-    detail::recordUsefulBatch(m_activeCycle, mixed, decoded.begin(), decoded.end(),
+    const bool priorityTurn=m_activeCycle.priorityTurn();
+    const bool productive=detail::recordUsefulBatch(m_activeCycle, mixed, decoded.begin(), decoded.end(),
         [](const Slot *slot) { return slot->state!=SlotState::Idle; },
         [](Slot *slot, uint64_t service) { slot->service.served(service); });
+
+    decltype(m_serviceObserver) observer;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        observer=m_serviceObserver;
+    }
+    if(productive&&observer)
+    {
+        llama_synchronize(m_ctx);
+        std::vector<ServiceObservation> observations;
+        for(const Slot &slot:m_slots)
+        {
+            if(slot.state==SlotState::Idle)
+                continue;
+            ServiceObservation observation;
+            observation.jobId=slot.job->jobId;
+            observation.priority=slot.job->priority;
+            observation.cells=slot.nPast;
+            observation.promptCells=slot.job->promptCells;
+            observation.prefilling=slot.state==SlotState::Prefill;
+            observation.anchor=&slot==anchor;
+            for(size_t i=0; i<ordered.size(); ++i)
+            {
+                if(ordered[i]!=&slot)
+                    continue;
+                observation.prefillTokens=requests[i].prefillTokens;
+                observation.decodeTokens=static_cast<int>(requests[i].indices.size());
+            }
+            observations.push_back(observation);
+        }
+        observer(mixed, priorityTurn, observations);
+    }
 
     if(share>=0)
     {

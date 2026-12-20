@@ -248,6 +248,21 @@ private:
         }
     };
     friend class SchedulingSlotEngineTestAccess;
+    friend class SlotEngineProgressTestAccess;
+
+    struct ServiceObservation {
+        uint64_t jobId=0;
+        int32_t priority=0;
+        int cells=0;
+        int promptCells=0;
+        int prefillTokens=0;
+        int decodeTokens=0;
+        bool prefilling=false;
+        bool anchor=false;
+    };
+
+    // Internal synchronization seam: called only after successful backend work.
+    std::function<void(bool mixed, bool priorityTurn, const std::vector<ServiceObservation> &)> m_serviceObserver;
 
     enum class SlotState {
         Idle,
