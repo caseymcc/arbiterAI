@@ -2103,3 +2103,23 @@ step 4 and end the run without overall completion. Steps 5 and 6 remain later
 work. Production source and all original fixtures are unchanged in this run;
 only this evidence document is retained. No deliberate source or native-binary
 break remains.
+
+### Step 4 final WASM verification completed
+
+On 2026-12-20, the remaining current-source WASM check passed:
+
+```sh
+mm run --lock gpu -- cmake --build build/linux_x64_debug/dashboard/wasm --target dashboard_web -j 4
+```
+
+The command acquired the GPU lease after 25 seconds, compiled
+`web/main.cpp`, `dashboardApp.cpp` and `configPanel.cpp`, linked
+`libdashboard_core.a`, and linked `app.js`; exit status was 0.
+The complete build output is `/mm/task/logs/step4-final-wasm-build.log`.
+Production source still has SHA256
+`cd95b3de77782148cd17016b148877a138cc23048bd1cad456d778eb055a201b`;
+the working tree was clean before this evidence-only update.
+No implementation, fixtures, tests or captures changed, so the restored native
+73/73 tests, matched 2/2 capture tests and image-review PASS above remain
+applicable. No deliberate breaks remain. This supersedes the pending WASM
+checkpoint: step 4 is complete; steps 5 and 6 remain open.
