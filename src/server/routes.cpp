@@ -931,6 +931,18 @@ nlohmann::json loadedModelToJson(const LoadedModel &m)
         j["runtime_options"]=activeOpts;
     }
 
+    if(m.scheduling)
+    {
+        const SchedulingSnapshot &scheduling=*m.scheduling;
+        j["scheduling"]={
+            {"capacity", scheduling.capacity},
+            {"busy_slots", scheduling.busySlots},
+            {"waiting_requests", scheduling.waitingRequests},
+            {"estimated_wait_ms", scheduling.estimatedWaitMs
+                ?nlohmann::json(*scheduling.estimatedWaitMs):nlohmann::json(nullptr)}
+        };
+    }
+
     if(!m.slots.empty())
     {
         nlohmann::json slots=nlohmann::json::array();

@@ -2316,6 +2316,81 @@ TEST(LlamaLoadLogSerialization, MeasuredFieldsIncludeDistinctRecurrentState)
     EXPECT_EQ(mapped.at("device_allocations").at("Vulkan0").at("rs_buffer_mb"), 0);
 }
 
+TEST(LoadedModelSchedulingSerialization, PressureSummaryPreservesLegacyFields)
+{
+    LoadedModel entry;
+    entry.modelName="local-chat";
+    entry.variant="Q4_K_M";
+    entry.provider="llama";
+    entry.mode="chat";
+    entry.state=ModelState::Loaded;
+    entry.contextSize=4096;
+    entry.slots={{0, "idle", 0, 128}, {1, "generating", 42, 256}, {2, "prefill", 0, 64}};
+    ModelRuntime::instance().parseDeviceAllocations(entry, capturedLlamaLog("lfm3_split_mmap"));
+    const nlohmann::json legacy=server::loadedModelToJson(entry);
+    entry.scheduling=SchedulingSnapshot{4, 4, 2, 75};
+
+    nlohmann::json model=server::loadedModelToJson(entry);
+    ASSERT_TRUE(model.contains("scheduling"));
+    const nlohmann::json &scheduling=model.at("scheduling");
+    EXPECT_EQ(scheduling, (nlohmann::json{
+        {"capacity", 4}, {"busy_slots", 4}, {"waiting_requests", 2}, {"estimated_wait_ms", 75}
+    }));
+    for(const std::string key:{"capacity", "busy_slots", "waiting_requests", "estimated_wait_ms"})
+    {
+        EXPECT_TRUE(scheduling.at(key).is_number_unsigned()) << key;
+    }
+    EXPECT_TRUE(model.at("slots").at(0).at("job_id").is_null());
+    EXPECT_EQ(model.at("slots").at(0).at("tokens_used"), 128);
+    EXPECT_EQ(model.at("slots").at(1).at("job_id"), 42);
+    EXPECT_TRUE(model.at("slots").at(2).at("job_id").is_null());
+    EXPECT_EQ(model.at("device_allocations").at("CPU").at("rs_buffer_mb"), 1);
+    EXPECT_EQ(model.at("cpu_mapped_buffer_mb"), 1040);
+    model.erase("scheduling");
+    EXPECT_EQ(model, legacy);
+    EXPECT_FALSE(entry.engine);
+}
+
+TEST(LoadedModelSchedulingSerialization, WaitEstimateDistinguishesUnknownAndZero)
+{
+    LoadedModel entry;
+    entry.scheduling=SchedulingSnapshot{4, 4, 2, std::nullopt};
+    const nlohmann::json cold=server::loadedModelToJson(entry);
+    ASSERT_TRUE(cold.contains("scheduling"));
+    EXPECT_TRUE(cold.at("scheduling").at("estimated_wait_ms").is_null());
+    EXPECT_EQ(cold.at("scheduling").at("waiting_requests"), 2);
+
+    entry.scheduling=SchedulingSnapshot{4, 0, 0, 0};
+    const nlohmann::json idle=server::loadedModelToJson(entry);
+    ASSERT_TRUE(idle.contains("scheduling"));
+    EXPECT_EQ(idle.at("scheduling").at("estimated_wait_ms"), 0);
+    EXPECT_FALSE(idle.at("scheduling").at("estimated_wait_ms").is_null());
+
+    entry.scheduling->estimatedWaitMs.reset();
+    const nlohmann::json paused=server::loadedModelToJson(entry);
+    EXPECT_TRUE(paused.at("scheduling").at("estimated_wait_ms").is_null());
+    EXPECT_EQ(paused.at("scheduling").at("busy_slots"), 0);
+}
+
+TEST(LoadedModelSchedulingSerialization, EntriesWithoutExecutionSnapshotOmitScheduling)
+{
+    for(const std::string provider:{"llama", "mock", "openai", "whisper", "sherpa-onnx"})
+    {
+        for(const ModelState state:{ModelState::Unloaded, ModelState::Ready, ModelState::Loaded})
+        {
+            SCOPED_TRACE(provider);
+            SCOPED_TRACE(static_cast<int>(state));
+            LoadedModel entry;
+            entry.provider=provider;
+            entry.state=state;
+            entry.mode=provider=="llama"?"chat":"transcription";
+            EXPECT_FALSE(server::loadedModelToJson(entry).contains("scheduling"));
+            entry.providerManaged=true;
+            EXPECT_FALSE(server::loadedModelToJson(entry).contains("scheduling"));
+        }
+    }
+}
+
 TEST_F(ModelRuntimeTest, ProjectorDownloadsWithTheVariantAndItsProgressCoversIt)
 {
     const std::string modelBytes(4096, 'm');

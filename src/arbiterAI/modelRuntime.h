@@ -138,7 +138,7 @@ struct LoadedModel {
     llama_model *llamaModel=nullptr;
     std::shared_ptr<SlotEngine> engine; // owns the llama_context and serves its slots; null in Ready and in getModelState(s)' copies
     std::vector<SlotStatus> slots; // the engine's slots, in getModelState(s)' copies
-    std::optional<SchedulingSnapshot> scheduling;
+    std::optional<SchedulingSnapshot> scheduling; // present only in snapshots of a live local llama execution engine
     mtmd_context *mtmdCtx=nullptr; // the variant's projector (vision models), null otherwise
     std::vector<LoadedLora> loraAdapters; // in the config's order
     llama_model *draftModel=nullptr; // the draft model of speculative type draft, null otherwise
