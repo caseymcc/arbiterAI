@@ -1265,9 +1265,38 @@ bool SlotEngine::saveSequence(Slot &slot, SessionCache &cache, const SessionCach
             ||!addBytes(checkpoint.drafter.size()))
             return false;
     }
+    const int posMin=llama_memory_seq_pos_min(llama_get_memory(m_ctx), slot.id);
+    const auto compatible=[&](const SessionCache::Entry &entry)
+    {
+        if(entry.promptCells!=promptCells||entry.posMin!=posMin
+            ||entry.posMax!=static_cast<int>(count)-1||entry.layout().adapters!=layout.adapters
+            ||entry.layout().anchors!=layout.anchors||entry.layout().stateBytes!=layout.stateBytes
+            ||entry.target.size!=targetBytes||entry.draft.size!=draftBytes||entry.drafter.size!=drafterBytes)
+            return false;
+        for(size_t i=0; i<layout.adapters; ++i)
+            if(!(entry.adapters()[i]==SessionCache::Adapter{reinterpret_cast<uintptr_t>(lora.adapters[i]), lora.scales[i]}))
+                return false;
+        for(size_t i=0; i<layout.anchors; ++i)
+        {
+            const Checkpoint &checkpoint=slot.checkpoints[i];
+            const SessionCache::Anchor &anchor=entry.anchors()[i];
+            if(anchor.cells!=static_cast<size_t>(checkpoint.cells)||anchor.posMin!=checkpoint.posMin
+                ||anchor.posMax!=checkpoint.posMax||anchor.target.size!=checkpoint.context.size()
+                ||anchor.draft.size!=checkpoint.draftContext.size()||anchor.drafter.size!=checkpoint.drafter.size())
+                return false;
+        }
+        return true;
+    };
+    if(cache.containsExact(scope, tokens, count, std::cref(compatible)))
+        return true;
+    const size_t bytes=SessionCache::ownedBytes(layout);
+    const size_t scratchBytes=m_speculative?m_speculative->sessionScratchBytes():0;
+    const size_t cap=cache.snapshot().capBytes;
+    if(bytes==0||bytes>cap||scratchBytes>cap-bytes)
+        return false;
     // Upstream exposes the MTP carry-over row through a vector-only API.
     // Charge its bounded scratch before either it or the full payload allocates.
-    SessionCache::Workspace scratch=cache.workspace(m_speculative?m_speculative->sessionScratchBytes():0);
+    SessionCache::Workspace scratch=cache.workspace(scratchBytes);
     if(!scratch)
         return false;
     SessionCache::Reservation reservation=cache.reserve(scope, layout, slot.affinity,
@@ -1277,7 +1306,7 @@ bool SlotEngine::saveSequence(Slot &slot, SessionCache &cache, const SessionCach
     SessionCache::Entry &entry=*reservation.entry();
     entry.promptCells=promptCells;
     entry.captureReason=reason;
-    entry.posMin=llama_memory_seq_pos_min(llama_get_memory(m_ctx), slot.id);
+    entry.posMin=posMin;
     entry.posMax=llama_memory_seq_pos_max(llama_get_memory(m_ctx), slot.id);
     std::copy(tokens, tokens+count, entry.tokens());
     for(size_t i=0; i<layout.adapters; ++i)
@@ -1334,7 +1363,6 @@ bool SlotEngine::saveSequence(Slot &slot, SessionCache &cache, const SessionCach
     if(reason!=SessionCache::CaptureReason::CompletedSession
         &&(m_stopping||(slot.job->shouldAbort&&slot.job->shouldAbort())))
         return false;
-    const size_t bytes=entry.ownedBytes();
     const bool saved=reservation.commit();
     if(saved)
         spdlog::debug("[llama] session cache: saved slot {} endpoint {} reason {} ({} bytes, {:.3f} ms)",

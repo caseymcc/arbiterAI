@@ -2281,6 +2281,245 @@ protected:
         });
     }
 
+    void portableRepeatedSessionAdmission()
+    {
+        load("NOTHINK_MODEL_PATH", "none", 4, true);
+        if(!m_engine)
+            return;
+        m_engine->m_checkpointing=false;
+        const auto tokens=prompt();
+        const int source=completePrompt(tokens);
+        exclusive([&]()
+        {
+            auto &slot=m_engine->m_slots[source];
+            ASSERT_TRUE(m_engine->saveSession(slot, m_cache, m_engine->m_sessionScope));
+            const auto before=m_cache.snapshot();
+            // Exact admission must be checked before requesting another payload.
+            m_cache.setCap(before.retainedBytes);
+            auto extended=tokens;
+            extended.push_back(tokens.back());
+            auto pin=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0, extended.data(), extended.size(),
+                [](const SessionCache::Entry &, size_t common) { return common; });
+            ASSERT_TRUE(pin);
+            EXPECT_TRUE(m_engine->saveSession(slot, m_cache, m_engine->m_sessionScope))
+                <<"an already cached compatible session needs no second reservation";
+            EXPECT_EQ(m_cache.snapshot().entries, before.entries);
+            EXPECT_EQ(m_cache.snapshot().retainedBytes, before.retainedBytes);
+            EXPECT_EQ(m_cache.snapshot().peakOwnedBytes, before.peakOwnedBytes);
+            EXPECT_EQ(m_cache.snapshot().evictions, before.evictions);
+        });
+    }
+
+    void portableOversizeScratchAdmission(bool payloadFits=false)
+    {
+        load("MTP_MODEL_PATH", "mtp", 4, true);
+        if(!m_engine)
+            return;
+        m_engine->m_checkpointing=false;
+        const auto tokens=prompt();
+        SlotJob job;
+        job.promptTokens=&tokens;
+        job.cachePrompt=true;
+        job.promptCheckpoints.endpoints={{0, 33, true, true}};
+        ASSERT_EQ(m_engine->run(job), ErrorCode::Success);
+        size_t bytes=0;
+        {
+            auto pin=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0, tokens.data(), tokens.size(),
+                [](const SessionCache::Entry &, size_t common) { return common; });
+            ASSERT_TRUE(pin);
+            bytes=pin.entry()->ownedBytes();
+        }
+        size_t fullBytes=0, scratchBytes=0;
+        exclusive([&]()
+        {
+            size_t draft=0, drafter=0;
+            ASSERT_TRUE(m_engine->m_speculative->sessionSizes(0, draft, drafter));
+            const size_t target=llama_state_seq_get_size_ext(m_engine->m_ctx, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+            fullBytes=SessionCache::ownedBytes({tokens.size(), 0, 0, target+draft+drafter});
+            scratchBytes=m_engine->m_speculative->sessionScratchBytes();
+        });
+        ASSERT_GT(fullBytes, bytes);
+        ASSERT_GT(scratchBytes, 0u);
+        m_cache.setCap(payloadFits?fullBytes:bytes);
+        const auto before=m_cache.snapshot();
+        exclusive([&]()
+        {
+            // The completed payload and its MTP scratch cannot fit together.
+            // A doomed save must not evict the useful prefix.
+            auto &slot=m_engine->m_slots[0];
+            EXPECT_FALSE(m_engine->saveSession(slot, m_cache, m_engine->m_sessionScope));
+        });
+        EXPECT_EQ(m_cache.snapshot().entries, 1u);
+        EXPECT_EQ(m_cache.snapshot().retainedBytes, bytes);
+        EXPECT_EQ(m_cache.snapshot().evictions, before.evictions)<<"oversize admission must precede scratch eviction";
+        EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
+        EXPECT_LE(m_cache.snapshot().peakOwnedBytes, 512u*1024*1024);
+        if(payloadFits)
+        {
+            // With scratch now allowed, a completed session competes with the
+            // boundary in the same LRU and evicts it under the same allowance.
+            m_cache.setCap(fullBytes+scratchBytes);
+            exclusive([&]()
+            {
+                ASSERT_TRUE(m_engine->saveSession(m_engine->m_slots[0], m_cache, m_engine->m_sessionScope));
+            });
+            EXPECT_EQ(m_cache.snapshot().entries, 1u);
+            EXPECT_EQ(m_cache.snapshot().retainedBytes, fullBytes);
+            EXPECT_EQ(m_cache.snapshot().evictions, before.evictions+1);
+            EXPECT_LE(m_cache.snapshot().peakOwnedBytes, fullBytes+scratchBytes);
+            EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
+            EXPECT_FALSE(m_cache.containsExact(m_engine->m_sessionScope, tokens.data(), 33,
+                [](const SessionCache::Entry &) { return true; }));
+            auto follow=tokens;
+            follow.push_back(tokens.back());
+            auto pin=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0, follow.data(), follow.size(),
+                [](const SessionCache::Entry &, size_t common) { return common; });
+            ASSERT_TRUE(pin);
+            EXPECT_EQ(pin.entry()->captureReason, SessionCache::CaptureReason::CompletedSession);
+            m_cache.setCap(0);
+            EXPECT_EQ(m_cache.snapshot().retainedBytes, fullBytes)<<"pin stays charged after cap shrink";
+            EXPECT_FALSE(m_cache.findBest(m_engine->m_sessionScope, nullptr, 0, follow.data(), follow.size(),
+                [](const SessionCache::Entry &, size_t common) { return common; }));
+            pin={};
+            EXPECT_EQ(m_cache.snapshot().retainedBytes, 0u);
+        }
+    }
+
+    void portableCancellationDuringSave()
+    {
+        load("MTP_MODEL_PATH", "mtp", 4, true);
+        if(!m_engine)
+            return;
+        m_engine->m_checkpointing=false;
+        const auto tokens=prompt();
+        SlotJob job;
+        job.promptTokens=&tokens;
+        job.cachePrompt=true;
+        job.promptCheckpoints.endpoints={{0, 33, true, true}};
+        bool cancelled=false;
+        job.shouldAbort=[&]()
+        {
+            cancelled|=m_cache.snapshot().reservedBytes>0;
+            return cancelled;
+        };
+        EXPECT_EQ(m_engine->run(job), ErrorCode::Cancelled);
+        EXPECT_TRUE(cancelled)<<"cancellation is observed after serialization but before publication";
+        EXPECT_EQ(m_cache.snapshot().entries, 0u)<<"cancelled snapshot must never be searchable";
+        EXPECT_EQ(m_cache.snapshot().retainedBytes, 0u);
+        EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
+        EXPECT_EQ(m_cache.snapshot().hits, 0u);
+        exclusive([&]()
+        {
+            for(auto &slot:m_engine->m_slots)
+            {
+                EXPECT_FALSE(slot.recordText);
+                EXPECT_FALSE(m_engine->saveSession(slot, m_cache, m_engine->m_sessionScope));
+            }
+        });
+    }
+
+    void portableRestoreFailureCleanup()
+    {
+        load("MTP_MODEL_PATH", "mtp", 4, true);
+        if(!m_engine)
+            return;
+        m_engine->m_checkpointing=false;
+        auto tokens=prompt();
+        SlotJob job;
+        job.promptTokens=&tokens;
+        job.cachePrompt=true;
+        job.promptCheckpoints.endpoints={{0, 33, true, true}};
+        ASSERT_EQ(m_engine->run(job), ErrorCode::Success);
+        auto pin=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0, tokens.data(), tokens.size(),
+            [](const SessionCache::Entry &, size_t common) { return common; });
+        ASSERT_TRUE(pin);
+        auto &entry=const_cast<SessionCache::Entry &>(*pin.entry());
+        exclusive([&]()
+        {
+            auto state=[&](int seq)
+            {
+                std::vector<uint8_t> bytes(llama_state_seq_get_size_ext(m_engine->m_ctx, seq, LLAMA_STATE_SEQ_FLAGS_NONE));
+                EXPECT_EQ(llama_state_seq_get_data_ext(m_engine->m_ctx, bytes.data(), bytes.size(), seq,
+                    LLAMA_STATE_SEQ_FLAGS_NONE), bytes.size());
+                return bytes;
+            };
+            const auto source=state(0);
+            auto &destination=m_engine->m_slots[2];
+            const auto target=entry.target, draft=entry.draft;
+            for(int failure=0; failure<3; ++failure)
+            {
+                SCOPED_TRACE(failure);
+                ASSERT_EQ(m_engine->restoreSession(destination, entry, 33, m_cache), 33);
+                ASSERT_TRUE(m_engine->m_speculative->sessionSynchronized(2));
+                if(failure==0)
+                    --entry.target.size;
+                else if(failure==1)
+                    --entry.draft.size;
+                else
+                    m_cache.setCap(entry.ownedBytes()); // pin fits, restore workspace does not
+                EXPECT_EQ(m_engine->restoreSession(destination, entry, 33, m_cache), 0);
+                EXPECT_EQ(llama_memory_seq_pos_max(llama_get_memory(m_engine->m_ctx), 2), -1);
+                EXPECT_EQ(llama_memory_seq_pos_max(llama_get_memory(m_engine->m_speculative->m_draftCtx), 2), -1);
+                EXPECT_TRUE(destination.record.empty());
+                EXPECT_TRUE(destination.checkpoints.empty());
+                EXPECT_FALSE(destination.draftInSync);
+                EXPECT_EQ(destination.nPast, 0);
+                EXPECT_EQ(destination.recordPromptCells, 0);
+                EXPECT_TRUE(destination.recordLora.adapters.empty());
+                EXPECT_FALSE(destination.hasPending);
+                size_t contextBytes=0, drafterBytes=0;
+                ASSERT_TRUE(m_engine->m_speculative->sessionSizes(2, contextBytes, drafterBytes));
+                std::vector<uint8_t> context(contextBytes), drafter(drafterBytes);
+                ASSERT_TRUE(m_engine->m_speculative->saveSession(2, context.data(), context.size(),
+                    drafter.data(), drafter.size()));
+                EXPECT_EQ(drafter, m_engine->m_speculative->m_emptyDrafter)<<"failed restore resets MTP carry-over";
+                EXPECT_EQ(state(0), source);
+                EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
+                entry.target=target;
+                entry.draft=draft;
+                m_cache.setCap(512*1024*1024);
+            }
+        });
+        EXPECT_EQ(m_cache.snapshot().hits, 0u);
+        pin={};
+        const auto generation=m_engine->m_sessionScope;
+        m_engine.reset();
+        EXPECT_EQ(m_cache.snapshot().entries, 0u)<<"engine generation invalidation releases portable entries";
+        EXPECT_EQ(m_cache.snapshot().retainedBytes, 0u);
+        EXPECT_FALSE(m_cache.reserve(generation, {33, 0, 0, 32}));
+    }
+
+    void portableWarmOptOut()
+    {
+        load("NOTHINK_MODEL_PATH", "none", 4, true);
+        if(!m_engine)
+            return;
+        m_engine->m_checkpointing=false;
+        const auto tokens=prompt();
+        SlotJob warm;
+        warm.promptTokens=&tokens;
+        warm.cachePrompt=true;
+        warm.promptCheckpoints.endpoints={{0, 33, true, true}};
+        ASSERT_EQ(m_engine->run(warm), ErrorCode::Success);
+        const auto before=m_cache.snapshot();
+        auto follow=tokens;
+        follow[80]=tokens[85];
+        SlotJob disabled;
+        disabled.promptTokens=&follow;
+        disabled.cachePrompt=false;
+        disabled.promptCheckpoints.endpoints={{0, 33, true, true}, {1, 65, false, true}};
+        ASSERT_EQ(m_engine->run(disabled), ErrorCode::Success);
+        EXPECT_EQ(disabled.cachedCells, 0);
+        EXPECT_EQ(disabled.promptCells, static_cast<int>(follow.size()));
+        EXPECT_EQ(m_cache.snapshot().hits, before.hits);
+        EXPECT_EQ(m_cache.snapshot().misses, before.misses)<<"opt-out must bypass portable lookup";
+        EXPECT_FALSE(m_cache.containsExact(m_engine->m_sessionScope, follow.data(), 65,
+            [](const SessionCache::Entry &) { return true; }));
+        // Ordinary completed records remain available independently of portable policy.
+        EXPECT_EQ(runPrompt(follow), static_cast<int>(follow.size())-1);
+        EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
+    }
+
     void portableMultipleBoundaries()
     {
         load("MTP_MODEL_PATH", "none", 4, true);
@@ -2354,6 +2593,37 @@ TEST_F(SlotCheckpointStatusTest, PublishesPayloadAcrossSaveReplacePruneTransferA
 
 class SlotSessionSelectionTest : public SlotSessionStateTest {};
 class SlotSessionPortableParallelTest : public SlotSessionStateTest {};
+class SlotSessionBudgetFailureTest : public SlotSessionStateTest {};
+
+TEST_F(SlotSessionBudgetFailureTest, RepeatedCompatibleSessionAvoidsAnotherReservation)
+{
+    portableRepeatedSessionAdmission();
+}
+
+TEST_F(SlotSessionBudgetFailureTest, OversizeMtpSavePreservesExistingPortableEntry)
+{
+    portableOversizeScratchAdmission();
+}
+
+TEST_F(SlotSessionBudgetFailureTest, MtpScratchAndSessionPayloadCompeteWithPortableEntries)
+{
+    portableOversizeScratchAdmission(true);
+}
+
+TEST_F(SlotSessionBudgetFailureTest, CancellationDuringBoundarySaveAbandonsPublication)
+{
+    portableCancellationDuringSave();
+}
+
+TEST_F(SlotSessionBudgetFailureTest, PartialTargetDraftAndWorkspaceFailuresClearDestination)
+{
+    portableRestoreFailureCleanup();
+}
+
+TEST_F(SlotSessionBudgetFailureTest, WarmOptOutBypassesLookupAndBoundaryPublication)
+{
+    portableWarmOptOut();
+}
 
 TEST_F(SlotSessionSelectionTest, HybridChoosesLongestSavedBoundaryAfterOverwriteAndBeforeFinalToken)
 {
