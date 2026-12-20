@@ -954,3 +954,214 @@ Step 3 changes the API and its documentation, not a renderer or polling cadence.
 The populated baseline images remain unchanged. Both dashboard implementations,
 actual successive timer-driven UI polls, full core/dashboard suites and matched
 After images with independent image review remain required in steps 4 and 5.
+
+## Step 4 — both renderers and actual successive polls (2026-12-20)
+
+This run resumed at automatically preserved commit `283b67b8298c4a9579060b4a72392806a65eb8e5`.
+It contained the interrupted run's classic renderer, draft UI tests and harness
+refactor, but native production still had its original placeholders. This run
+reviewed and executed that work, implemented native formatting, and measured the
+falsifications below anew. No test in this step depends on a model or inference.
+
+Both renderers read `prompt_tokens_per_second`, `generation_tokens_per_second`
+and `latency_ms` directly from each jobs reply. Rates have one decimal place;
+latency reuses each view's existing milliseconds/seconds/minutes formatter.
+Missing and null values display the view's existing dash; numeric zero displays
+`0.0` or `0ms`. The formatters also reject nonnumeric, negative and nonfinite
+inputs. Output remains the API's `completion_tokens`. No polling, layout, gweni
+version or global statistic changes were needed. The numeric/null fixture added
+in step 1 is reused without alteration.
+
+The native app regression drives real `DashboardApp::pollOverview` through
+stepped frames: waiting with older-server absent fields, acquired slot/prefill
+with zero latency, then output 2 and 6 with generation rates 4.0 and 3.0. Prompt
+rate and latency stay fixed while elapsed changes from 9.0s to 11.0s. It checks
+one request each two-second interval, unchanged queued second row, held replies,
+retention after an unsuccessful jobs poll, and successive row removals.
+`scripts/testActiveRequests.cjs` executes the actual classic HTML/JavaScript in
+a browser against an owned ephemeral HTTP fixture server. Its two tests check
+formatting/availability and successive real timer refreshes with output/rate
+changes, fixed prompt/latency, independent queued row and removal. The harness
+closes browser and server in `finally`; it never starts arbiterAI-server.
+
+### Falsification recipes for every added or changed UI test
+
+Logs from this run are under `/mm/task/step4-falsification`. The native baseline
+runs occurred **before** editing `overviewPanel.cpp`. Its production bytes at
+HEAD `283b67b` matched `e875c72806ea77d3906e4bbaa991c675b4cedb41` exactly,
+SHA-256 `fe816ff2df1226b4ce7a76e4a3a5dc959667d6ad74c169e84c081f2fcb1929db`.
+Only the new tests were present against that unchanged native renderer.
+Rebuild before replaying native baseline selections:
+
+```sh
+mm run --lock builder -- cmake --build build/linux_x64_debug --target dashboard_native
+```
+
+1. **`OverviewTest.ActiveRequestsAndDownloads`** (changed assertion).
+   Baseline: unchanged native production at the SHA above,
+   `src/dashboard/panels/overviewPanel.cpp:448`, timing cells `"-", "-", "-"`.
+   Isolated command:
+
+   ```sh
+   mm run --lock renderer -- ./build/linux_x64_debug/dashboard/native/dashboard_tests \
+     --gtest_filter=OverviewTest.ActiveRequestsAndDownloads \
+     --shots /mm/task/shots/step4-baseline-check
+   ```
+
+   Observed assertion at `overviewTests.cpp:668`: expected row
+   `{"#113","gpt-oss-120b","Inferring","15,234","412","1000.0","60.0","300ms","8.3s"}`,
+   actual same row with `"-","-","-"` in the three metric cells.
+   Isolated log: `native-populated-baseline.log`. Containing run:
+
+   ```sh
+   mm run --lock renderer -- ./build/linux_x64_debug/dashboard/native/dashboard_tests \
+     --gtest_filter='OverviewTest.*' --shots /mm/task/shots/step4-baseline-check
+   ```
+
+   Measured 23 tests: 21 passed, this test and
+   `OverviewTest.ActiveRequestMetricsDistinguishUnknownAndZero` failed.
+   Log: `native-overview-suite-baseline.log`.
+
+2. **`OverviewTest.ActiveRequestMetricsDistinguishUnknownAndZero`**.
+   Same unchanged native baseline. Isolated command:
+
+   ```sh
+   mm run --lock renderer -- ./build/linux_x64_debug/dashboard/native/dashboard_tests \
+     --gtest_filter=OverviewTest.ActiveRequestMetricsDistinguishUnknownAndZero \
+     --shots /mm/task/shots/step4-baseline-check
+   ```
+
+   Observed assertions at `overviewTests.cpp:705`: expected
+   `{"12.3","12.3","12ms"}`, `{"0.0","0.0","0ms"}`,
+   `{"1260.0","1260.0","1.3s"}` and `{"61000.0","61000.0","1m 1s"}`;
+   actual `{"-","-","-"}` for each. Null/missing cases still passed.
+   Isolated log: `native-availability-baseline.log`. Same measured 23-test
+   containing command as recipe 1: the only other failure was
+   `OverviewTest.ActiveRequestsAndDownloads`.
+
+3. **`DashboardTest.ActiveRequestsAdvanceThroughSuccessiveTimerPolls`**.
+   Same unchanged native baseline. Isolated command:
+
+   ```sh
+   mm run --lock renderer -- ./build/linux_x64_debug/dashboard/native/dashboard_tests \
+     --gtest_filter=DashboardTest.ActiveRequestsAdvanceThroughSuccessiveTimerPolls \
+     --shots /mm/task/shots/step4-baseline-check
+   ```
+
+   Observed assertion at `appTests.cpp:197`: after the second timer poll,
+   latency expected `"0ms"`, actual `"-"`. Later prompts expected `"1000.0"`
+   and generations `"4.0"` then `"3.0"`, actual `"-"`. Request counts, output
+   updates, held replies and removals still passed.
+   Isolated log: `native-poll-baseline.log`. Containing command:
+
+   ```sh
+   mm run --lock renderer -- ./build/linux_x64_debug/dashboard/native/dashboard_tests \
+     --gtest_filter='DashboardTest.*:DirectLinks/*' \
+     --shots /mm/task/shots/step4-baseline-check
+   ```
+
+   Measured 55 tests, 54 passed; **no other failures**.
+   Log: `native-app-suite-baseline.log`.
+
+The classic recipes use a narrow reversible production mutation at
+`src/server/dashboard.h:1727-1729`: replace each of
+`${formatJobMetric(j.prompt_tokens_per_second)}`,
+`${formatJobMetric(j.generation_tokens_per_second)}` and
+`${formatJobMetric(j.latency_ms, true)}` with literal `—`, restoring the old
+three placeholder cells. No other renderer, output, lifecycle or timer code is
+changed. The browser reads this production header directly, so no rebuild is
+needed. All commands below use:
+
+```sh
+export PLAYWRIGHT_MODULE=/opt/playwright/node_modules/playwright
+export PLAYWRIGHT_BROWSERS_PATH=/opt/playwright/browsers
+```
+
+4. **`ClassicMetricsAvailabilityAndFormatting`**. Mutation as above.
+   Isolated command:
+
+   ```sh
+   mm run --lock renderer -- node --test \
+     --test-name-pattern=ClassicMetricsAvailabilityAndFormatting scripts/testActiveRequests.cjs
+   ```
+
+   Observed assertion at `testActiveRequests.cjs:31`: expected
+   `["412","1000.0","60.0","300ms"]`, actual `["412","—","—","—"]`.
+   Isolated log: `classic-format-mutation.log`. Containing command:
+
+   ```sh
+   mm run --lock renderer -- node --test scripts/testActiveRequests.cjs
+   ```
+
+   Measured both tests failing at their metric assertions; the only other
+   failure was `ClassicSuccessiveTimerPolls`.
+   Log: `classic-suite-mutation.log`.
+
+5. **`ClassicSuccessiveTimerPolls`**. Same mutation. Isolated command:
+
+   ```sh
+   mm run --lock renderer -- node --test \
+     --test-name-pattern=ClassicSuccessiveTimerPolls scripts/testActiveRequests.cjs
+   ```
+
+   Observed assertion at `testActiveRequests.cjs:70`: after slot acquisition,
+   expected `["0","—","—","250ms"]`, actual `["0","—","—","—"]`.
+   Waiting-state and cadence assertions passed before this failure.
+   Isolated log: `classic-poll-mutation.log`. Same measured two-test containing
+   command as recipe 4: only other failure
+   `ClassicMetricsAvailabilityAndFormatting`.
+
+The classic header was saved before mutation and restored byte-for-byte in
+`finally`, verified SHA-256
+`426e74d3bf4fc3377a7a6d9691188e76cc47535fe964618a6b108b7f2fa966e9`.
+The native baseline runs needed no mutation. No production break remains.
+Every added/changed test in this step has an observed assertion failure;
+there are no unfalsifiable-test exceptions.
+
+### Step 4 checks and matched visual evidence
+
+- `BUILD_TESTING=ON` and `ARBITERAI_WEB_DASHBOARD=ON` verified in CMakeCache.
+  Inspected both `cmake/webDashboard.cmake` and `src/dashboard/CMakeLists.txt`:
+  the same `dashboard_core` renderer builds for native tests and WebAssembly.
+- `mm run --lock builder -- cmake --build build/linux_x64_debug --target dashboard_native dashboard_web`:
+  passed; `step4-renderer-build.log`.
+- `mm run --lock builder -- ./build.sh`: passed, including core/server/tests
+  and embedding the new WebAssembly assets; `step4-full-build.log`.
+- Restored focused native filter
+  `OverviewTest.ActiveRequestsAndDownloads:OverviewTest.ActiveRequestMetricsDistinguishUnknownAndZero:DashboardTest.ActiveRequestsAdvanceThroughSuccessiveTimerPolls`:
+  3/3 passed, no skips; `step4-focused-restored.log`.
+- Restored `node --test scripts/testActiveRequests.cjs` in the environment
+  above: 2/2 passed, no skips; `step4-classic-tests-restored.log`.
+- `mm run --lock renderer -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --shots /mm/task/shots/step4-after`:
+  complete dashboard suite passed **184/184 across 16 suites**, no skips,
+  167249ms; `step4-dashboard-all.log`. This includes the responsive viewport
+  and resize regressions. Builder/renderer wrappers reported those locks
+  unmanaged on this host; native headless rendering uses software llvmpipe.
+  No GPU inference or performance measurement was used.
+
+Matched After previews are `/mm/task/shots/step4-after/overview-bottom.png` and
+`classic-active-requests.png`. Native uses the unchanged
+`OverviewTest.WritesTheWholeOverview` capture sequence (1280x800, FixtureNow,
+six frames, bottom scroll) exactly as step 1. Classic uses the same capture
+command from step 1 with output `/mm/task/shots/step4-after`; metadata comparison
+asserted identical viewport, fixed clock, browser version, supplied jobs
+(including numeric/null metrics) and scroll `(0,788)`. No settings changed.
+Both images were opened before reporting.
+
+Independent image review command:
+
+```sh
+mm codex-ask "Review these matched Before/After UI pairs. Images 1 and 2 are Overview Before then After; images 3 and 4 are classic Before then After. Active Requests job #113 must retain Output=412 and now show Prompt t/s=1000.0, Gen t/s=60.0, Latency=300ms; queued #114 must retain Output=0 and timing dashes. Check all affected headers/cells are legible without clipping, and surrounding responsive layout unchanged. Answer PASS or FAIL with any concrete issue." \
+  -i /mm/task/shots/before/overview-bottom.png \
+  -i /mm/task/shots/step4-after/overview-bottom.png \
+  -i /mm/task/shots/before/classic-active-requests.png \
+  -i /mm/task/shots/step4-after/classic-active-requests.png
+```
+
+Verbatim result (`/mm/task/step4-image-review.log`):
+
+> PASS — Both After views show #113 with Output=412, Prompt t/s=1000.0, Gen t/s=60.0, and Latency=300ms. Queued #114 retains Output=0 and timing dashes. Affected headers and cells are legible without clipping; surrounding layout is unchanged in the supplied pairs.
+
+These are step 4 previews, attached as Before/After task comments. Step 5 still
+owns the final complete core/server run, final dashboard run/captures in
+`shots/after`, final evidence audit and completion attachments.

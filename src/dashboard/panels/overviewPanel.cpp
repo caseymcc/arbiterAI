@@ -2,6 +2,7 @@
 #include "widgets.h"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 
 namespace arbiterAI
@@ -435,6 +436,16 @@ void OverviewPanel::updateSwaps(const nlohmann::json &swaps)
 void OverviewPanel::updateJobs(const nlohmann::json &jobs)
 {
     std::vector<std::vector<std::string>> rows;
+    auto metric=[](const nlohmann::json &job, const char *key, bool elapsed=false)
+    {
+        const auto value=job.find(key);
+        if(value==job.end() || !value->is_number())
+            return std::string("-");
+        const double measured=value->get<double>();
+        if(!std::isfinite(measured) || measured<0.0)
+            return std::string("-");
+        return elapsed?formatElapsedMs(measured):formatFixed(measured, 1);
+    };
 
     if(jobs.is_array())
     {
@@ -445,7 +456,9 @@ void OverviewPanel::updateJobs(const nlohmann::json &jobs)
                 stageName(text(job, "stage")),
                 formatThousands(static_cast<long long>(number(job, "prompt_tokens"))),
                 formatThousands(static_cast<long long>(number(job, "completion_tokens"))),
-                "-", "-", "-",
+                metric(job, "prompt_tokens_per_second"),
+                metric(job, "generation_tokens_per_second"),
+                metric(job, "latency_ms", true),
                 formatFixed(number(job, "elapsed_ms")/1000.0, 1)+"s"});
         }
     }
