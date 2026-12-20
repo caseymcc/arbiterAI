@@ -18,15 +18,6 @@ namespace
 
 const int RowHeight=24;
 const int LabelHeight=18;
-/// integer options shown as presets rather than typed; a saved value that is
-/// no preset shows as its own item, with the unit
-struct Presets {
-    std::vector<std::pair<std::string, std::string>> items;
-    std::string unit;
-};
-const std::map<std::string, Presets> IntegerPresets={
-    {"reasoning_budget", {{{"Off", "0"}, {"1K", "1024"}, {"4K", "4096"}, {"8K", "8192"}, {"16K", "16384"}}, " tokens"}}};
-
 std::string modelKey(const std::string &model, const std::string &variant)
 {
     return model+"||"+variant;
@@ -365,6 +356,90 @@ std::string runtimeValueError(const nlohmann::json &spec, const nlohmann::json &
         return "one of "+spec["valid_values"].dump();
     return std::string();
 }
+
+/// Keep invalid keyboard input visible rather than DragNumber's normal clamp.
+class RuntimeNumber: public gweni::controls::DragNumber {
+    GWENI_CONTROL_INLINE(RuntimeNumber, gweni::controls::DragNumber) {}
+public:
+    nlohmann::json spec;
+    std::function<void(const std::string &)> feedback;
+    std::function<std::string(const nlohmann::json &)> submit;
+
+    std::function<nlohmann::json()> currentValue;
+
+    void exactInput(bool wasEditing)
+    {
+        if(!wasEditing && isEditing() && isInteger() && currentValue && currentValue().is_number_integer())
+        {
+            getEditBox()->setText(currentValue().dump());
+            getEditBox()->setSelectAllOnFocus(true);
+        }
+    }
+
+    bool onKeyReturn(bool down) override
+    {
+        const bool editing=isEditing();
+        const bool handled=gweni::controls::DragNumber::onKeyReturn(down);
+        exactInput(editing);
+        return handled;
+    }
+
+    void onMouseDoubleClickLeft(int x, int y) override
+    {
+        const bool editing=isEditing();
+        gweni::controls::DragNumber::onMouseDoubleClickLeft(x, y);
+        exactInput(editing);
+    }
+
+    void onMouseClickLeft(int x, int y, bool down) override
+    {
+        const bool editing=isEditing();
+        gweni::controls::DragNumber::onMouseClickLeft(x, y, down);
+        exactInput(editing);
+    }
+
+    void commitEdit(bool refocus=true) override
+    {
+        if(!isEditing())
+            return;
+        nlohmann::json value;
+        std::string error;
+        const std::string input=getEditBox()->getText();
+        if(isInteger())
+        {
+            long long integer=0;
+            if(integerValue(input, integer))
+                value=integer;
+            else
+            {
+                uint64_t positive=0;
+                const std::from_chars_result parsed=std::from_chars(input.data(), input.data()+input.size(), positive);
+                if(input.empty() || parsed.ec!=std::errc() || parsed.ptr!=input.data()+input.size())
+                    error="a whole number";
+                else
+                    value=positive;
+            }
+        }
+        else
+        {
+            char *end=nullptr;
+            const double number=std::strtod(input.c_str(), &end);
+            if(input.empty() || end!=input.c_str()+input.size())
+                error="a number";
+            else
+                value=number;
+        }
+        if(error.empty())
+            error=runtimeValueError(spec, value);
+        if(!error.empty())
+        {
+            feedback(error);
+            return;
+        }
+        gweni::controls::DragNumber::commitEdit(refocus);
+        feedback(submit(value));
+    }
+};
 
 std::string selectedName(gweni::controls::ComboBox *combo)
 {
@@ -1043,7 +1118,7 @@ std::string ConfigPanel::setRuntimeOption(size_t index, const std::string &optio
     const std::string group=text(*spec, "group");
     const std::string key=text(*spec, "name");
     const std::string type=text(*spec, "type");
-    // Temporary adapter for the exhaustive controls; typed editors never infer
+    // Compatibility adapter for text callers; typed editors never infer
     // absence from a value, including empty strings and arrays.
     if(value.empty() && type!="string")
     {
@@ -1194,6 +1269,7 @@ void ConfigPanel::renderModels()
     for(gweni::controls::Base *child:previous)
         child->delayedDelete();
     m_entries.clear();
+    ++m_runtimeGeneration;
 
     int listHeight=0;
     if(m_models.empty())
@@ -1319,26 +1395,7 @@ void ConfigPanel::renderModels()
 
         height+=addLoraRows(view, i);
 
-        addLine(view.box, "Runtime Options", LabelHeight);
-        height+=LabelHeight;
-        if(m_catalog.empty())
-        {
-            const std::string note=!m_catalogError.empty()?"The runtime options are unavailable: "+m_catalogError:
-                m_catalogRequest.complete?"The server lists no runtime options.":"Loading the runtime options...";
-            view.runtimeNote=addLine(view.box, note, LabelHeight, m_catalogError.empty()?palette::muted:palette::bad);
-            height+=LabelHeight;
-        }
-        std::string group;
-        for(const nlohmann::json &option:m_catalog)
-        {
-            if(text(option, "group")!=group)
-            {
-                group=text(option, "group");
-                addLine(view.box, groupHeader(group), LabelHeight);
-                height+=LabelHeight;
-            }
-            height+=addRuntimeRow(view, i, option);
-        }
+        height+=addRuntimeProperties(view, i);
 
         view.box->setHeight(height+16);
         listHeight+=height+16+10;
@@ -1447,72 +1504,370 @@ int ConfigPanel::addLoraRows(Entry &view, size_t index)
     return height;
 }
 
-int ConfigPanel::addRuntimeRow(Entry &view, size_t index, const nlohmann::json &option)
+int ConfigPanel::addRuntimeEditor(gweni::controls::Base *parent, Entry::RuntimeRow &row,
+    const nlohmann::json &option, const nlohmann::json &value,
+    std::function<std::string(const nlohmann::json &)> submit, std::function<void(bool)> validity)
 {
-    const std::string name=text(option, "name");
-    const std::string group=text(option, "group");
-    const std::string qualified=group.empty()?name:group+"."+name;
-    const uint64_t id=m_models[index].id;
     const std::string type=text(option, "type");
+    const std::string name=text(option, "name");
     const std::string label=text(option, "label").empty()?name:text(option, "label");
-    const std::string tip=name+": "+text(option, "description")+(text(option, "apply")=="live"?" Applies to a loaded model on Save & Load.":"");
-    const std::string saved=optionText(optionGroup(m_models[index].runtimeOptions, option), name);
-
-    std::vector<std::pair<std::string, std::string>> items;
-    std::string unit;
+    const std::string tip=text(option, "description")+
+        (text(option, "apply")=="live"?" Applies to a loaded model on Save & Load.":" Applies on Save & Load.");
+    gweni::controls::Base *line=parent->newChild<gweni::controls::Base>();
+    line->setDock(gweni::DockPosition::Top);
+    line->setHeight(RowHeight);
+    gweni::controls::Label *title=line->newChild<gweni::controls::Label>();
+    title->setText(label);
+    title->setToolTipText(text(option, "group").empty()?name:text(option, "group")+"."+name);
+    title->setDock(gweni::DockPosition::Left);
+    fixWidth(title, 220);
+    // Reserve one error line: validation never moves the focused control.
+    row.error=addLine(parent, "", LabelHeight, palette::bad);
+    const auto feedback=[error=row.error, label, validity](const std::string &message)
+    {
+        error->setText(message.empty()?"":label+" must be "+message);
+        error->setToolTipText(error->getText());
+        if(validity)
+            validity(message.empty());
+    };
+    const auto current=std::make_shared<nlohmann::json>(value);
+    const auto update=[submit, feedback, current](const nlohmann::json &next)
+    {
+        const std::string error=submit(next);
+        feedback(error);
+        if(error.empty())
+            *current=next;
+        return error;
+    };
     if(type=="boolean")
     {
-        items={{defaultLabel(option), ""}, {"Enabled", "true"}, {"Disabled", "false"}};
-    }
-    else if(type=="string" && option.contains("valid_values") && option["valid_values"].is_array() && !option["valid_values"].empty())
-    {
-        items.push_back({defaultLabel(option), ""});
-        for(const nlohmann::json &value:option["valid_values"])
+        row.check=line->newChild<gweni::controls::CheckBox>();
+        row.check->setChecked(value.is_boolean() && value.get<bool>());
+        row.check->onCheckChanged.addCallback(row.check, [check=row.check, update](gweni::event::Handler &, gweni::event::Info)
         {
-            if(value.is_string())
-                items.push_back({value.get<std::string>(), value.get<std::string>()});
-        }
-    }
-    else if(type=="integer" && IntegerPresets.count(name))
-    {
-        items.push_back({defaultLabel(option), ""});
-        const Presets &presets=IntegerPresets.at(name);
-        items.insert(items.end(), presets.items.begin(), presets.items.end());
-        unit=presets.unit;
-    }
-
-    if(!items.empty())
-    {
-        // a saved value that is no item (hand-edited) shows as itself and is kept
-        if(std::none_of(items.begin(), items.end(), [&saved](const auto &item) { return item.second==saved; }))
-            items.push_back({saved+unit, saved});
-        gweni::controls::ComboBox *combo=addChoice(view.box, label, items, saved);
-        combo->setToolTipText(tip);
-        combo->onSelection.addCallback(combo, [this, id, combo, group, name, qualified](gweni::event::Handler &, gweni::event::Info)
-        {
-            const size_t current=indexOf(id);
-            if(selectedName(combo).empty())
-                removeRuntimeOption(current, group, name);
-            else
-                setRuntimeOption(current, qualified, selectedName(combo));
+            update(check->isChecked());
         });
-        view.runtimeChoices[name]=combo;
-        return RowHeight+2;
+        row.editor=row.check;
     }
-
-    gweni::controls::TextBox *field=addField(view.box, label, saved);
-    field->setPlaceholder(defaultLabel(option));
-    field->setToolTipText(tip);
-    const gweni::Color normal=field->getTextColor();
-    field->onTextChangedCaller.addCallback(field, [this, id, field, qualified, label, tip, normal](gweni::event::Handler &, gweni::event::Info)
+    else if(type=="string" && option.contains("valid_values") && option["valid_values"].is_array())
     {
-        const std::string error=setRuntimeOption(indexOf(id), qualified, field->getText());
-        // not saved until it is valid: the saved value stays
-        field->setTextColor(error.empty()?normal:palette::bad);
-        field->setToolTipText(error.empty()?tip:label+" must be "+error);
+        row.choice=line->newChild<gweni::controls::SearchComboBox>();
+        row.choice->setFilterable(true);
+        for(const nlohmann::json &item:option["valid_values"])
+        {
+            if(item.is_string())
+                row.choice->addOption(item.get<std::string>(), item.get<std::string>());
+        }
+        row.choice->setSelectedIndex(gweni::controls::SearchComboBox::NoOption);
+        for(size_t i=0; i<row.choice->getOptionCount(); ++i)
+        {
+            if(value==row.choice->getOption(i).name)
+                row.choice->setSelectedIndex(static_cast<int>(i));
+        }
+        row.choice->onSelection.addCallback(row.choice, [choice=row.choice, update](gweni::event::Handler &, gweni::event::Info)
+        {
+            update(choice->getValue());
+        });
+        row.editor=row.choice;
+    }
+    else if(type=="integer" || type=="number")
+    {
+        RuntimeNumber *number=line->newChild<RuntimeNumber>();
+        row.number=number;
+        number->spec=option;
+        number->setInteger(type=="integer");
+        number->setFormat(type=="integer"?"%.0f":"%.17g");
+        const double minimum=option.contains("minimum") && option["minimum"].is_number()?option["minimum"].get<double>():-std::numeric_limits<double>::max();
+        const double maximum=option.contains("maximum") && option["maximum"].is_number()?option["maximum"].get<double>():std::numeric_limits<double>::max();
+        number->setRange(minimum, maximum);
+        number->setNumber(value.is_number()?value.get<double>():std::clamp(0.0, minimum, maximum), false);
+        number->feedback=feedback;
+        number->submit=[number, update](const nlohmann::json &value)
+        {
+            const std::string error=update(value);
+            if(error.empty() && number->isInteger())
+                number->setText(value.dump());
+            return error;
+        };
+        number->currentValue=[current]() { return *current; };
+        if(type=="integer" && value.is_number_integer())
+            number->setText(value.dump());
+        number->onValueChanged.addCallback(number, [number, update](gweni::event::Handler &, gweni::event::Info)
+        {
+            const double next=number->getNumber();
+            if(number->isInteger())
+            {
+                if(next>=static_cast<double>(std::numeric_limits<long long>::max()))
+                {
+                    if(next<static_cast<double>(std::numeric_limits<uint64_t>::max()))
+                        update(static_cast<uint64_t>(next));
+                }
+                else if(next>=static_cast<double>(std::numeric_limits<long long>::min()))
+                    update(static_cast<long long>(next));
+            }
+            else
+                update(next);
+        });
+        // A drag updates the draft without rebuilding it; Escape restores it.
+        const auto before=std::make_shared<nlohmann::json>(value);
+        number->asValueEditor()->onEdit.addCallback(number, [number, before, current, update, feedback](gweni::event::Handler &, gweni::event::Info info)
+        {
+            const gweni::controls::EditPhase phase=static_cast<gweni::controls::EditPhase>(info.integer);
+            if(phase==gweni::controls::EditPhase::Begin)
+            {
+                *before=*current;
+            }
+            else if(phase==gweni::controls::EditPhase::Cancel)
+            {
+                update(*before);
+                if(!before->is_null())
+                    feedback("");
+            }
+        });
+        row.editor=number;
+    }
+    else
+    {
+        row.field=line->newChild<gweni::controls::TextBox>();
+        const nlohmann::json holder={{name, value}};
+        row.field->setText(value.is_null()?"":optionText(holder, name));
+        row.field->setPlaceholder(defaultLabel(option));
+        const gweni::Color normal=row.field->getTextColor();
+        row.field->onTextChangedCaller.addCallback(row.field, [field=row.field, type, option, update, feedback, normal](gweni::event::Handler &, gweni::event::Info)
+        {
+            nlohmann::json parsed=field->getText();
+            std::string error;
+            if(type=="array")
+            {
+                // Replaced by ordered item controls in the following step.
+                if(text(option, "items")=="string")
+                {
+                    std::vector<std::string> items;
+                    if(!field->getText().empty() && !stringList(field->getText(), items))
+                        error="strings separated by ;";
+                    parsed=items;
+                }
+                else
+                {
+                    std::vector<double> items;
+                    if(!field->getText().empty() && !numberList(field->getText(), items))
+                        error="numbers separated by commas";
+                    parsed=items;
+                }
+            }
+            if(error.empty())
+                error=update(parsed);
+            else
+                feedback(error);
+            field->setTextColor(error.empty()?normal:palette::bad);
+        });
+        row.editor=row.field;
+    }
+    row.editor->setDock(row.check?gweni::DockPosition::Left:gweni::DockPosition::Center);
+    if(row.check)
+        fixWidth(row.check, RowHeight);
+    row.editor->setToolTipText(tip);
+    row.supported=true;
+    return RowHeight+LabelHeight;
+}
+
+int ConfigPanel::addRuntimeRow(Entry &view, size_t index, const std::string &group, const std::string &key,
+    const nlohmann::json &value, const nlohmann::json *option)
+{
+    const uint64_t id=m_models[index].id;
+    const uint64_t generation=m_runtimeGeneration;
+    const std::string qualified=group.empty()?key:group+"."+key;
+    Entry::RuntimeRow row;
+    gweni::controls::Base *holder=view.box->newChild<gweni::controls::Base>();
+    holder->setDock(gweni::DockPosition::Top);
+    row.remove=holder->newChild<gweni::controls::Button>();
+    row.remove->setText("Remove override");
+    row.remove->setToolTipText("Remove "+qualified+" and resume inheritance on Save & Load.");
+    row.remove->setDock(gweni::DockPosition::Right);
+    fixWidth(row.remove, 120);
+    row.remove->onPressCaller.addCallback(row.remove, [this, id, generation, group, key](gweni::event::Handler &, gweni::event::Info)
+    {
+        if(generation!=m_runtimeGeneration || indexOf(id)>=m_models.size())
+            return;
+        removeRuntimeOption(indexOf(id), group, key);
+        renderModels();
     });
-    view.runtimeFields[name]=field;
-    return RowHeight+2;
+    gweni::controls::Base *content=holder->newChild<gweni::controls::Base>();
+    content->setDock(gweni::DockPosition::Center);
+    int height=RowHeight+LabelHeight;
+    if(option && runtimeValueError(*option, value).empty())
+    {
+        height=addRuntimeEditor(content, row, *option, value, [this, id, generation, group, key](const nlohmann::json &next)
+        {
+            if(generation!=m_runtimeGeneration)
+                return std::string("an active editor");
+            return setRuntimeValue(indexOf(id), group, key, next);
+        });
+    }
+    else
+    {
+        gweni::controls::Label *label=addLine(content, qualified+"  (unsupported property)", LabelHeight, palette::warn);
+        label->setToolTipText(option?"Saved value does not match the current catalog. Remove and add it to change its type.":"Not registered in the current runtime catalog.");
+        gweni::controls::Label *raw=addLine(content, value.dump(), RowHeight);
+        raw->setToolTipText(value.dump());
+        row.editor=raw;
+    }
+    holder->setHeight(height);
+    view.runtimeRows[qualified]=row;
+    if(row.choice)
+        view.runtimeChoices[qualified]=row.choice;
+    if(row.field)
+        view.runtimeFields[qualified]=row.field;
+    return height;
+}
+
+int ConfigPanel::addRuntimeProperties(Entry &view, size_t index)
+{
+    const uint64_t id=m_models[index].id;
+    const uint64_t generation=m_runtimeGeneration;
+    const nlohmann::json &overrides=m_models[index].runtimeOptions;
+    addLine(view.box, "Runtime Options", LabelHeight);
+    int height=LabelHeight;
+    view.addProperty=view.box->newChild<gweni::controls::SearchComboBox>();
+    view.addProperty->setDock(gweni::DockPosition::Top);
+    view.addProperty->setHeight(RowHeight);
+    view.addProperty->setFilterable(true);
+    view.addProperty->setToolTipText("Add property: search by label, group or qualified key. Changes remain a draft until Save & Load.");
+    view.addProperty->addOption("+ Add property...", "");
+    for(const nlohmann::json &option:m_catalog)
+    {
+        const std::string group=text(option, "group");
+        const std::string key=text(option, "name");
+        const nlohmann::json &parent=optionGroup(overrides, option);
+        if(parent.contains(key))
+            continue;
+        const std::string qualified=group.empty()?key:group+"."+key;
+        view.addProperty->addOption(text(option, "label")+"  ("+qualified+")", qualified);
+    }
+    view.addProperty->setDisabled(m_catalog.empty());
+    height+=RowHeight;
+    view.addProperty->onSelection.addCallback(view.addProperty, [this, id, generation, picker=view.addProperty](gweni::event::Handler &, gweni::event::Info)
+    {
+        if(generation!=m_runtimeGeneration || indexOf(id)>=m_models.size())
+            return;
+        const nlohmann::json *option=nullptr;
+        for(const nlohmann::json &registered:m_catalog)
+        {
+            const std::string group=text(registered, "group");
+            const std::string qualified=group.empty()?text(registered, "name"):group+"."+text(registered, "name");
+            if(qualified==picker->getValue())
+            {
+                option=&registered;
+                break;
+            }
+        }
+        if(!option)
+            return;
+        const auto pending=std::make_shared<PendingProperty>();
+        pending->group=text(*option, "group");
+        pending->key=text(*option, "name");
+        if(option->contains("default") && !(*option)["default"].is_null() && runtimeValueError(*option, (*option)["default"]).empty())
+        {
+            pending->value=(*option)["default"];
+            pending->hasValue=true;
+        }
+        m_pendingProperties[id]=pending;
+        renderModels();
+    });
+    const auto pendingIt=m_pendingProperties.find(id);
+    if(pendingIt!=m_pendingProperties.end())
+    {
+        const auto pending=pendingIt->second;
+        const nlohmann::json *option=findCatalogOption(pending->group, pending->key);
+        if(option)
+        {
+            gweni::controls::Base *buttons=view.box->newChild<gweni::controls::Base>();
+            buttons->setDock(gweni::DockPosition::Top);
+            buttons->setHeight(RowHeight);
+            view.cancelProperty=buttons->newChild<gweni::controls::Button>();
+            view.cancelProperty->setText("Cancel");
+            view.cancelProperty->setDock(gweni::DockPosition::Right);
+            fixWidth(view.cancelProperty, 80);
+            view.confirmProperty=buttons->newChild<gweni::controls::Button>();
+            view.confirmProperty->setText("Add override");
+            view.confirmProperty->setDock(gweni::DockPosition::Right);
+            fixWidth(view.confirmProperty, 120);
+            view.confirmProperty->setDisabled(!pending->hasValue);
+            height+=RowHeight;
+            height+=addRuntimeEditor(view.box, view.pendingProperty, *option, pending->value,
+                [this, id, generation, pending, spec=*option, confirm=view.confirmProperty](const nlohmann::json &value)
+            {
+                if(generation!=m_runtimeGeneration)
+                    return std::string("an active editor");
+                const std::string error=runtimeValueError(spec, value);
+                pending->hasValue=error.empty();
+                confirm->setDisabled(!pending->hasValue);
+                if(error.empty())
+                    pending->value=value;
+                return error;
+            }, [pending, confirm=view.confirmProperty](bool valid)
+            {
+                pending->hasValue=valid;
+                confirm->setDisabled(!valid);
+            });
+            if(!pending->hasValue)
+                view.pendingProperty.error->setText("Enter a value before adding this property.");
+            view.cancelProperty->onPressCaller.addCallback(view.cancelProperty, [this, id, generation](gweni::event::Handler &, gweni::event::Info)
+            {
+                if(generation!=m_runtimeGeneration)
+                    return;
+                m_pendingProperties.erase(id);
+                renderModels();
+            });
+            view.confirmProperty->onPressCaller.addCallback(view.confirmProperty, [this, id, generation, pending, errorLabel=view.pendingProperty.error](gweni::event::Handler &, gweni::event::Info)
+            {
+                if(generation!=m_runtimeGeneration || !pending->hasValue)
+                    return;
+                const std::string error=setRuntimeValue(indexOf(id), pending->group, pending->key, pending->value);
+                if(error.empty())
+                {
+                    m_pendingProperties.erase(id);
+                    renderModels();
+                }
+                else
+                {
+                    errorLabel->setText("Cannot add property: "+error);
+                    errorLabel->setToolTipText(errorLabel->getText());
+                }
+            });
+        }
+        else
+            m_pendingProperties.erase(pendingIt);
+    }
+    if(m_catalog.empty())
+    {
+        const std::string note=!m_catalogError.empty()?"The runtime options are unavailable: "+m_catalogError:
+            m_catalogRequest.complete?"The server lists no runtime options.":"Loading the runtime options...";
+        view.runtimeNote=addLine(view.box, note, LabelHeight, m_catalogError.empty()?palette::muted:palette::bad);
+        height+=LabelHeight;
+    }
+    if(overrides.empty())
+    {
+        gweni::controls::Label *empty=addLine(view.box, "No explicit runtime overrides. Add a property to override an inherited value.", LabelHeight);
+        if(!view.runtimeNote)
+            view.runtimeNote=empty;
+        return height+LabelHeight;
+    }
+    // Enumerate the draft, never model values or catalog defaults. Objects are
+    // groups unless registered as a top-level property; unknown children stay.
+    for(auto property=overrides.begin(); property!=overrides.end(); ++property)
+    {
+        if(property.value().is_object() && !findCatalogOption("", property.key()) && !property.value().empty())
+        {
+            addLine(view.box, groupHeader(property.key()), LabelHeight);
+            height+=LabelHeight;
+            for(auto nested=property.value().begin(); nested!=property.value().end(); ++nested)
+                height+=addRuntimeRow(view, index, property.key(), nested.key(), nested.value(), findCatalogOption(property.key(), nested.key()));
+        }
+        else
+            height+=addRuntimeRow(view, index, "", property.key(), property.value(), findCatalogOption("", property.key()));
+    }
+    return height;
 }
 
 void ConfigPanel::layoutContent()

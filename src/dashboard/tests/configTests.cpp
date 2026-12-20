@@ -25,6 +25,32 @@ std::string selected(gweni::controls::ComboBox *combo)
     return item?item->getName():std::string();
 }
 
+std::string selected(gweni::controls::SearchComboBox *combo)
+{
+    return combo->getValue();
+}
+
+void choose(gweni::controls::SearchComboBox *combo, const std::string &name)
+{
+    for(size_t i=0; i<combo->getOptionCount(); ++i)
+    {
+        if(combo->getOption(i).name==name)
+        {
+            combo->setSelectedIndex(static_cast<int>(i));
+            combo->onSelection.call(combo);
+            return;
+        }
+    }
+    ADD_FAILURE()<<"Missing picker option "<<name;
+}
+
+void numberText(gweni::controls::DragNumber *number, const std::string &value)
+{
+    number->beginEdit();
+    number->getEditBox()->setText(value);
+    number->commitEdit();
+}
+
 }//namespace
 
 class ConfigTest: public DashboardTest
@@ -47,6 +73,36 @@ protected:
                 list.push_back(request.method+" "+request.path);
         }
         return list;
+    }
+
+    void reveal(gweni::controls::Base *control)
+    {
+        frames(2);
+        const int top=control->localPosToCanvas(gweni::Point(0, 0)).y
+            -config().scroll()->localPosToCanvas(gweni::Point(0, 0)).y;
+        config().scroll()->setVerticalScrollOffset(config().scroll()->getVerticalScrollOffset()+top-80);
+        frames(2);
+    }
+
+    void pick(gweni::controls::SearchComboBox *combo, const std::string &query)
+    {
+        reveal(combo);
+        click(combo->getField());
+        ASSERT_TRUE(m_headless->key("ctrl+a"));
+        m_headless->type(query);
+        frames(2);
+        ASSERT_TRUE(m_headless->key("return"));
+        frames(2);
+    }
+
+    void addProperty(size_t index, const std::string &qualified)
+    {
+        pick(config().entries()[index].addProperty, "("+qualified+")");
+        ASSERT_NE(config().entries()[index].confirmProperty, nullptr)<<qualified;
+        ASSERT_FALSE(config().entries()[index].confirmProperty->isDisabled())<<qualified;
+        reveal(config().entries()[index].confirmProperty);
+        click(config().entries()[index].confirmProperty);
+        frames(2);
     }
 
     const nlohmann::json *lastBody(const std::string &method, const std::string &path)
@@ -301,9 +357,9 @@ TEST_F(ConfigTest, ShowsTheSavedStartupModels)
     EXPECT_TRUE(first.noDevices->hidden());
     EXPECT_EQ(selected(first.apiFormat), "harmony");
     EXPECT_EQ(selected(first.runtimeChoices.at("kv_cache_type_k")), "q8_0");
-    EXPECT_EQ(selected(first.runtimeChoices.at("kv_cache_type_v")), "");
-    EXPECT_EQ(selected(first.runtimeChoices.at("flash_attn")), "true");
-    EXPECT_EQ(selected(first.runtimeChoices.at("vulkan_no_host_visible_vram")), "");
+    EXPECT_EQ(first.runtimeRows.count("kv_cache_type_v"), 0u);
+    EXPECT_TRUE(first.runtimeRows.at("flash_attn").check->isChecked());
+    EXPECT_EQ(first.runtimeRows.count("vulkan_no_host_visible_vram"), 0u);
 
     const ConfigPanel::Entry &second=config().entries()[1];
     EXPECT_EQ(second.contextLabel->getText(), "Context Size  Auto");
@@ -472,10 +528,12 @@ TEST_F(ConfigTest, ChoosingAModelTakesItsDefaults)
 TEST_F(ConfigTest, EditsInTheControlsReachTheSavedBody)
 {
     start("/dashboard/config");
+    addProperty(1, "kv_cache_type_v");
+    addProperty(1, "vulkan_no_host_visible_vram");
     const ConfigPanel::Entry &second=config().entries()[1];
     second.devices[1]->checkBox()->setChecked(true);
-    second.runtimeChoices.at("kv_cache_type_v")->selectItemByName("f16");
-    second.runtimeChoices.at("vulkan_no_host_visible_vram")->selectItemByName("true");
+    choose(second.runtimeChoices.at("kv_cache_type_v"), "f16");
+    second.runtimeRows.at("vulkan_no_host_visible_vram").check->setChecked(true);
     second.apiFormat->selectItemByName("harmony");
     second.context->setFloatValue(20480.0f, true);
     frames(2);
@@ -709,12 +767,12 @@ TEST_F(ConfigTest, NegativeFractionalZeroAndInclusiveFloatBoundsAreSavedAsLoraDe
     }
 }
 
-TEST_F(ConfigTest, ReasoningBudgetShowsTheSavedPreset)
+TEST_F(ConfigTest, ReasoningBudgetShowsTheSavedInteger)
 {
     start("/dashboard/config");
-    EXPECT_EQ(selected(config().entries()[0].runtimeChoices.at("reasoning_budget")), "");
-    EXPECT_EQ(selected(config().entries()[1].runtimeChoices.at("reasoning_budget")), "4096");
-    EXPECT_EQ(config().entries()[1].runtimeChoices.at("reasoning_budget")->getSelectedItem()->getText(), "4K");
+    EXPECT_EQ(config().entries()[0].runtimeRows.count("reasoning_budget"), 0u);
+    EXPECT_EQ(config().entries()[1].runtimeRows.at("reasoning_budget").number->getNumber(), 4096);
+    EXPECT_TRUE(config().entries()[1].runtimeRows.at("reasoning_budget").number->isInteger());
 }
 
 TEST_F(ConfigTest, ReasoningBudgetIsSavedAndLoadedAsAnInteger)
@@ -723,8 +781,14 @@ TEST_F(ConfigTest, ReasoningBudgetIsSavedAndLoadedAsAnInteger)
     ok("/api/server/config", "PUT", loadFixture("serverConfig.json"));
     ok("/api/models/gpt-oss-120b/load", "POST", {{"status", "loaded"}});
     start("/dashboard/config");
-    config().entries()[0].runtimeChoices.at("reasoning_budget")->selectItemByName("0");
+    pick(config().entries()[0].addProperty, "(reasoning_budget)");
+    ASSERT_NE(config().entries()[0].pendingProperty.number, nullptr);
+    numberText(config().entries()[0].pendingProperty.number, "0");
+    reveal(config().entries()[0].confirmProperty);
+    click(config().entries()[0].confirmProperty);
     frames(2);
+    frames(2);
+    reveal(config().entries()[0].save);
     click(config().entries()[0].save);
 
     ASSERT_NE(lastBody("PUT", "/api/server/config"), nullptr);
@@ -736,9 +800,9 @@ TEST_F(ConfigTest, ReasoningBudgetIsSavedAndLoadedAsAnInteger)
     EXPECT_TRUE(loaded.is_number_integer())<<loaded.dump();
     EXPECT_EQ(loaded, 0);
 
-    config().entries()[0].runtimeChoices.at("reasoning_budget")->selectItemByName("16384");
+    numberText(config().entries()[0].runtimeRows.at("reasoning_budget").number, "16385");
     frames(2);
-    EXPECT_EQ(config().configBody()["startup_models"][0]["runtime_options"]["reasoning_budget"], 16384);
+    EXPECT_EQ(config().configBody()["startup_models"][0]["runtime_options"]["reasoning_budget"], 16385);
 }
 
 /// the label of the row \p control sits in
@@ -759,57 +823,76 @@ std::string rowLabel(gweni::controls::Base *control)
 /// type it; \return the runtime_options the edits save
 nlohmann::json editEveryRuntimeOption(ConfigPanel &panel, size_t index)
 {
-    const ConfigPanel::Entry &entry=panel.entries()[index];
+    for(const nlohmann::json &option:panel.catalog())
+    {
+        const std::string type=option["type"];
+        nlohmann::json initial;
+        if(option.contains("default") && !option["default"].is_null())
+            initial=option["default"];
+        else if(type=="boolean") initial=false;
+        else if(type=="integer") initial=option.value("minimum", nlohmann::json(0));
+        else if(type=="number") initial=option.value("minimum", nlohmann::json(0.0));
+        else if(type=="array") initial=nlohmann::json::array();
+        else if(option.contains("valid_values")) initial=option["valid_values"].front();
+        else initial="initial";
+        EXPECT_EQ(panel.setRuntimeValue(index, arbiterAI::dashboard::text(option, "group"), option["name"], initial), "");
+    }
+    panel.updateHardware(loadFixture("hardware.json"));
     nlohmann::json expected=nlohmann::json::object();
     for(const nlohmann::json &option:panel.catalog())
     {
-        const std::string name=arbiterAI::dashboard::text(option, "name");
-        const std::string type=arbiterAI::dashboard::text(option, "type");
-        std::string value;
-        auto choice=entry.runtimeChoices.find(name);
-        if(choice!=entry.runtimeChoices.end())
+        const std::string name=option["name"];
+        const std::string group=arbiterAI::dashboard::text(option, "group");
+        const std::string qualified=group.empty()?name:group+"."+name;
+        const std::string type=option["type"];
+        const ConfigPanel::Entry::RuntimeRow &row=panel.entries()[index].runtimeRows.at(qualified);
+        nlohmann::json value;
+        if(type=="boolean")
         {
-            // a value, never the default
-            if(type=="boolean")
-                value="true";
-            else if(option.contains("valid_values"))
-                value=option["valid_values"].back().get<std::string>();
-            else
-                value="16384";
-            choice->second->selectItemByName(value);
-            EXPECT_EQ(selected(choice->second), value)<<name;
+            value=true;
+            row.check->setChecked(false);
+            row.check->setChecked(true);
         }
-        else
+        else if(row.choice)
+        {
+            value=option["valid_values"].back();
+            choose(row.choice, value.get<std::string>());
+        }
+        else if(type=="integer")
+        {
+            value=option.contains("maximum")?option["maximum"]:nlohmann::json(7);
+            numberText(row.number, value.dump());
+        }
+        else if(type=="number")
+        {
+            value=option.contains("maximum")?0.5:1.25;
+            numberText(row.number, value.dump());
+        }
+        else if(type=="array")
         {
             const bool strings=arbiterAI::dashboard::text(option, "items")=="string";
-            if(type=="integer")
-                value=option.contains("maximum")?option["maximum"].dump():"7";
-            else if(type=="number")
-                value=option.contains("maximum")?"0.5":"1.25";
-            else if(type=="array" && strings)
-                value=option.contains("valid_values")?option["valid_values"].back().get<std::string>()+";"
-                    +option["valid_values"][1].get<std::string>():"\\n;.";
-            else if(type=="array")
-                value="3,1";
+            if(strings && option.contains("valid_values"))
+            {
+                value={option["valid_values"].back(), option["valid_values"][1]};
+                row.field->setText(value[0].get<std::string>()+";"+value[1].get<std::string>());
+            }
+            else if(strings)
+            {
+                value={"\n", "."};
+                row.field->setText("\\n;.");
+            }
             else
-                value="blk\\.0\\.ffn_up.*=CPU";
-            entry.runtimeFields.at(name)->setText(value);
+            {
+                value={3.0, 1.0};
+                row.field->setText("3,1");
+            }
         }
-        const std::string group=arbiterAI::dashboard::text(option, "group");
-        nlohmann::json &saved=group.empty()?expected:expected[group];
-        if(type=="boolean")
-            saved[name]=value=="true";
-        else if(type=="integer")
-            saved[name]=std::stoi(value);
-        else if(type=="number")
-            saved[name]=std::stod(value);
-        else if(type=="array" && arbiterAI::dashboard::text(option, "items")=="string")
-            saved[name]=option.contains("valid_values")?nlohmann::json({option["valid_values"].back(), option["valid_values"][1]})
-                :nlohmann::json({"\n", "."});
-        else if(type=="array")
-            saved[name]={3.0, 1.0};
         else
-            saved[name]=value;
+        {
+            value="blk\\.0\\.ffn_up.*=CPU";
+            row.field->setText(value.get<std::string>());
+        }
+        (group.empty()?expected:expected[group])[name]=value;
     }
     return expected;
 }
@@ -817,43 +900,212 @@ nlohmann::json editEveryRuntimeOption(ConfigPanel &panel, size_t index)
 TEST_F(ConfigTest, RuntimeOptionRowsComeFromTheCatalog)
 {
     nlohmann::json catalog=loadFixture("runtimeOptions.json");
-    // an option the dashboard has never heard of gets a row too
-    catalog["runtime_options"].push_back({{"name", "future_option"}, {"label", "Future Option"}, {"type", "integer"},
-        {"apply", "load"}, {"description", "An option a later server adds."}, {"default", 2048}, {"minimum", 1}});
+    catalog["runtime_options"].push_back({{"name", "future_option"}, {"group", "sampling"}, {"label", "Future Option"},
+        {"type", "integer"}, {"apply", "load"}, {"default", 2048}, {"minimum", 1}});
     m_data.setJson("/api/runtime-options", catalog);
     start("/dashboard/config");
-
     ASSERT_EQ(config().catalog().size(), catalog["runtime_options"].size());
-    for(const ConfigPanel::Entry &entry:config().entries())
+    EXPECT_EQ(config().entries()[0].runtimeRows.size(), 2u);
+    EXPECT_EQ(config().entries()[0].addProperty->getOptionCount(), catalog["runtime_options"].size()-2+1);
+    EXPECT_EQ(config().entries()[0].runtimeRows.count("sampling.future_option"), 0u);
+    const nlohmann::json before=config().configBody();
+    pick(config().entries()[0].addProperty, "(sampling.future_option)");
+    EXPECT_EQ(config().configBody(), before);
+    ASSERT_NE(config().entries()[0].pendingProperty.number, nullptr);
+    EXPECT_EQ(config().entries()[0].pendingProperty.number->getNumber(), 2048);
+    numberText(config().entries()[0].pendingProperty.number, "12345");
+    EXPECT_EQ(config().configBody(), before);
+    click(config().entries()[0].confirmProperty);
+    frames(2);
+    ASSERT_EQ(config().entries()[0].runtimeRows.count("sampling.future_option"), 1u);
+    EXPECT_EQ(config().models()[0].runtimeOptions["sampling"]["future_option"], 12345);
+    EXPECT_TRUE(writes().empty());
+}
+
+TEST_F(ConfigTest, AddPropertyFiltersExplicitKeysAndCancelsWithoutChangingTheDraft)
+{
+    nlohmann::json catalog=loadFixture("runtimeOptions.json");
+    catalog["runtime_options"].push_back({{"name", "exact_count"}, {"group", "sampling"},
+        {"label", "Future exact count"}, {"type", "integer"}, {"default", nullptr}, {"minimum", 1}});
+    m_data.setJson("/api/runtime-options", catalog);
+    start("/dashboard/config");
+    const nlohmann::json before=config().configBody();
+    const auto offers=[this](const std::string &key)
     {
-        EXPECT_EQ(entry.runtimeNote, nullptr);
-        EXPECT_EQ(entry.runtimeChoices.size()+entry.runtimeFields.size(), catalog["runtime_options"].size());
-        for(const nlohmann::json &option:catalog["runtime_options"])
-        {
-            const std::string name=option["name"];
-            const std::string type=option["type"];
-            // a list of strings is typed, even with valid values
-            const bool listed=option.contains("valid_values") && type=="string";
-            const bool choice=type=="boolean" || listed || name=="reasoning_budget";
-            gweni::controls::Base *control=choice?static_cast<gweni::controls::Base *>(entry.runtimeChoices.count(name)?entry.runtimeChoices.at(name):nullptr):
-                static_cast<gweni::controls::Base *>(entry.runtimeFields.count(name)?entry.runtimeFields.at(name):nullptr);
-            ASSERT_NE(control, nullptr)<<name<<(choice?" has no combo":" has no text box");
-            EXPECT_EQ(rowLabel(control), option["label"].get<std::string>())<<name;
-            if(listed)
-            {
-                // the default, then every valid value
-                gweni::controls::ComboBox *combo=entry.runtimeChoices.at(name);
-                for(const nlohmann::json &value:option["valid_values"])
-                {
-                    combo->selectItemByName(value.get<std::string>(), false);
-                    EXPECT_EQ(selected(combo), value.get<std::string>())<<name<<" lacks "<<value;
-                }
-            }
-        }
-    }
-    EXPECT_EQ(config().entries()[0].runtimeFields.at("future_option")->getText(), "");
-    EXPECT_EQ(config().entries()[0].runtimeFields.at("future_option")->getPlaceholder(), "Default (2048)");
-    EXPECT_EQ(rowLabel(config().entries()[0].runtimeChoices.at("kv_cache_type_k")), "KV Cache (K)");
+        auto *picker=config().entries()[0].addProperty;
+        for(size_t i=0; i<picker->getOptionCount(); ++i)
+            if(picker->getOption(i).name==key)
+                return true;
+        return false;
+    };
+    EXPECT_FALSE(offers("flash_attn"));
+    EXPECT_FALSE(offers("kv_cache_type_k"));
+    EXPECT_TRUE(offers("sampling.exact_count"));
+    reveal(config().entries()[0].addProperty);
+    click(config().entries()[0].addProperty->getField());
+    ASSERT_TRUE(m_headless->key("ctrl+a"));
+    m_headless->type("sampling");
+    frames(2);
+    shot("runtime-add-picker");
+    ASSERT_TRUE(m_headless->key("escape"));
+    // Labels and qualified keys are both searchable; arbitrary text cannot add.
+    pick(config().entries()[0].addProperty, "unregistered property");
+    EXPECT_EQ(config().entries()[0].confirmProperty, nullptr);
+    EXPECT_EQ(config().configBody(), before);
+    pick(config().entries()[0].addProperty, "Future exact count");
+    ASSERT_NE(config().entries()[0].confirmProperty, nullptr);
+    EXPECT_TRUE(config().entries()[0].confirmProperty->isDisabled());
+    auto *number=config().entries()[0].pendingProperty.number;
+    ASSERT_NE(number, nullptr);
+    reveal(number);
+    click(number);
+    ASSERT_TRUE(m_headless->key("return"));
+    ASSERT_TRUE(number->isEditing());
+    m_headless->type("19");
+    ASSERT_TRUE(m_headless->key("escape"));
+    EXPECT_EQ(config().configBody(), before);
+    EXPECT_TRUE(config().entries()[0].confirmProperty->isDisabled());
+    reveal(config().entries()[0].cancelProperty);
+    click(config().entries()[0].cancelProperty);
+    frames(2);
+    EXPECT_EQ(config().configBody(), before);
+    EXPECT_EQ(config().entries()[0].confirmProperty, nullptr);
+    EXPECT_TRUE(offers("sampling.exact_count"));
+
+    pick(config().entries()[0].addProperty, "sampling.exact_count");
+    number=config().entries()[0].pendingProperty.number;
+    numberText(number, "12345");
+    EXPECT_FALSE(config().entries()[0].confirmProperty->isDisabled());
+    numberText(number, "0");
+    EXPECT_TRUE(config().entries()[0].confirmProperty->isDisabled());
+    EXPECT_EQ(config().entries()[0].pendingProperty.error->getText(), "Future exact count must be at least 1");
+    EXPECT_EQ(config().configBody(), before);
+    numberText(number, "12345");
+    reveal(config().entries()[0].confirmProperty);
+    click(config().entries()[0].confirmProperty);
+    frames(2);
+    EXPECT_EQ(config().models()[0].runtimeOptions["sampling"]["exact_count"], 12345);
+    EXPECT_FALSE(offers("sampling.exact_count"));
+    reveal(config().entries()[0].runtimeRows.at("sampling.exact_count").remove);
+    click(config().entries()[0].runtimeRows.at("sampling.exact_count").remove);
+    frames(2);
+    EXPECT_TRUE(offers("sampling.exact_count"));
+    EXPECT_EQ(config().configBody(), before);
+    EXPECT_TRUE(writes().empty());
+}
+
+TEST_F(ConfigTest, ScalarWidgetEventsKeepExactNumbersAndRestoreCancelledDrags)
+{
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    saved["startup_models"][0]["runtime_options"]["reasoning_budget"]=12345;
+    saved["startup_models"][0]["runtime_options"]["future_integer"]=INT64_C(9007199254740993);
+    nlohmann::json catalog=loadFixture("runtimeOptions.json");
+    catalog["runtime_options"].push_back({{"name", "future_integer"}, {"label", "Future integer"}, {"type", "integer"}});
+    m_data.setJson("/api/runtime-options", catalog);
+    m_data.setJson("/api/server/config", saved);
+    start("/dashboard/config");
+    auto *number=config().entries()[0].runtimeRows.at("reasoning_budget").number;
+    auto *form=config().entries()[0].box;
+    reveal(number);
+    click(number);
+    ASSERT_TRUE(m_headless->key("return"));
+    ASSERT_TRUE(number->isEditing());
+    m_headless->type("12347");
+    ASSERT_TRUE(m_headless->key("return"));
+    EXPECT_EQ(config().models()[0].runtimeOptions["reasoning_budget"], 12347);
+    EXPECT_TRUE(config().models()[0].runtimeOptions["reasoning_budget"].is_number_integer());
+    number=config().entries()[0].runtimeRows.at("future_integer").number;
+    reveal(number);
+    click(number);
+    ASSERT_TRUE(m_headless->key("return"));
+    m_headless->type("9007199254740993");
+    ASSERT_TRUE(m_headless->key("return"));
+    EXPECT_EQ(config().models()[0].runtimeOptions["future_integer"], nlohmann::json(INT64_C(9007199254740993)));
+    EXPECT_EQ(number->getText(), "9007199254740993");
+    // Reopening exact entry must retain all digits, including beyond double precision.
+    click(number);
+    ASSERT_TRUE(m_headless->key("return"));
+    EXPECT_EQ(number->getEditBox()->getText(), "9007199254740993");
+    ASSERT_TRUE(m_headless->key("escape"));
+    number=config().entries()[0].runtimeRows.at("reasoning_budget").number;
+    reveal(number);
+    const auto before=config().configBody();
+    const gweni::Point at=number->localPosToCanvas(gweni::Point(number->getWidth()/2, number->getHeight()/2));
+    m_headless->press(at.x, at.y);
+    m_headless->move(at.x+40, at.y);
+    frames(2);
+    EXPECT_NE(config().configBody(), before);
+    EXPECT_EQ(config().entries()[0].box, form);
+    ASSERT_TRUE(m_headless->key("escape"));
+    m_headless->release(at.x+40, at.y);
+    frames(2);
+    EXPECT_EQ(config().configBody(), before);
+    EXPECT_EQ(config().entries()[0].box, form);
+    reveal(config().entries()[0].runtimeRows.at("flash_attn").check);
+    click(config().entries()[0].runtimeRows.at("flash_attn").check);
+    EXPECT_EQ(config().models()[0].runtimeOptions["flash_attn"], false);
+    pick(config().entries()[0].runtimeChoices.at("kv_cache_type_k"), "f16");
+    EXPECT_EQ(config().models()[0].runtimeOptions["kv_cache_type_k"], "f16");
+    EXPECT_EQ(config().models()[1].runtimeOptions, saved["startup_models"][1]["runtime_options"]);
+    EXPECT_TRUE(writes().empty());
+}
+
+TEST_F(ConfigTest, UnsupportedPropertiesRemainVisibleAndRemoveTheirExactNestedKey)
+{
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    const nlohmann::json original={{"future_top", {false, " ", nullptr}},
+        {"sampling", {{"future_nested", {"a;b", "\\", "\n", ""}}, {"temperature", 0}}},
+        {"speculative", {{"future_only", {{"raw", true}}}}}};
+    saved["startup_models"][0]["runtime_options"]=original;
+    saved["startup_models"][1]["runtime_options"]=nlohmann::json::object();
+    m_data.setJson("/api/server/config", saved);
+    start("/dashboard/config");
+    EXPECT_EQ(config().entries()[0].runtimeRows.size(), 4u);
+    EXPECT_FALSE(config().entries()[0].runtimeRows.at("future_top").supported);
+    EXPECT_FALSE(config().entries()[0].runtimeRows.at("sampling.future_nested").supported);
+    EXPECT_FALSE(config().entries()[0].runtimeRows.at("speculative.future_only").supported);
+    EXPECT_TRUE(config().entries()[1].runtimeRows.empty());
+    ASSERT_NE(config().entries()[1].runtimeNote, nullptr);
+    EXPECT_EQ(config().entries()[1].runtimeNote->getText(), "No explicit runtime overrides. Add a property to override an inherited value.");
+    EXPECT_FALSE(config().entries()[1].addProperty->isDisabled());
+    reveal(config().entries()[1].runtimeNote);
+    shot("runtime-empty");
+    resize(gweni::Point(960, 800));
+    reveal(config().entries()[1].runtimeNote);
+    shot("runtime-empty-narrow");
+    resize(gweni::Point(1280, 800));
+    numberText(config().entries()[0].runtimeRows.at("sampling.temperature").number, "0.75");
+    nlohmann::json expected=original;
+    expected["sampling"]["temperature"]=0.75;
+    EXPECT_EQ(config().models()[0].runtimeOptions, expected);
+    reveal(config().entries()[0].runtimeRows.at("speculative.future_only").remove);
+    click(config().entries()[0].runtimeRows.at("speculative.future_only").remove);
+    frames(2);
+    expected.erase("speculative");
+    EXPECT_EQ(config().models()[0].runtimeOptions, expected);
+    EXPECT_EQ(config().entries()[0].runtimeRows.count("speculative.future_only"), 0u);
+    reveal(config().entries()[0].runtimeRows.at("sampling.future_nested").remove);
+    click(config().entries()[0].runtimeRows.at("sampling.future_nested").remove);
+    frames(2);
+    expected["sampling"].erase("future_nested");
+    EXPECT_EQ(config().models()[0].runtimeOptions, expected);
+    saved["startup_models"][0]["runtime_options"]={{"sampling", "unsupported saved group"}};
+    config().updateConfig(saved);
+    const auto blocked=config().configBody();
+    pick(config().entries()[0].addProperty, "(sampling.top_p)");
+    ASSERT_NE(config().entries()[0].confirmProperty, nullptr);
+    reveal(config().entries()[0].confirmProperty);
+    click(config().entries()[0].confirmProperty);
+    EXPECT_EQ(config().configBody(), blocked);
+    EXPECT_EQ(config().entries()[0].pendingProperty.error->getText(), "Cannot add property: sampling must be an object");
+    reveal(config().entries()[0].runtimeRows.at("sampling").remove);
+    click(config().entries()[0].runtimeRows.at("sampling").remove);
+    frames(2);
+    reveal(config().entries()[0].confirmProperty);
+    click(config().entries()[0].confirmProperty);
+    frames(2);
+    EXPECT_EQ(config().models()[0].runtimeOptions, nlohmann::json({{"sampling", {{"top_p", 0.95}}}}));
+    EXPECT_TRUE(writes().empty());
 }
 
 TEST_F(ConfigTest, RuntimeRowsContainOnlyExplicitOverrides)
@@ -873,10 +1125,10 @@ TEST_F(ConfigTest, RuntimeRowsContainOnlyExplicitOverrides)
 
     ASSERT_EQ(config().entries().size(), 2u);
     const ConfigPanel::Entry &populated=config().entries()[0];
-    EXPECT_EQ(populated.runtimeChoices.size()+populated.runtimeFields.size(), 3u);
-    EXPECT_EQ(populated.runtimeChoices.count("flash_attn"), 1u);
+    EXPECT_EQ(populated.runtimeRows.size(), 3u);
+    EXPECT_EQ(populated.runtimeRows.count("flash_attn"), 1u);
     EXPECT_EQ(populated.runtimeChoices.count("kv_cache_type_k"), 1u);
-    EXPECT_EQ(populated.runtimeFields.count("temperature"), 1u);
+    EXPECT_EQ(populated.runtimeRows.count("sampling.temperature"), 1u);
     EXPECT_EQ(populated.runtimeChoices.count("kv_cache_type_v"), 0u);
     EXPECT_EQ(populated.runtimeFields.count("top_p"), 0u);
     EXPECT_EQ(populated.runtimeFields.count("future_option"), 0u);
@@ -902,11 +1154,11 @@ TEST_F(ConfigTest, EmptyStringEditKeepsOtherExplicitValues)
 
     EXPECT_EQ(config().models()[0].runtimeOptions, overrides);
     const ConfigPanel::Entry &entry=config().entries()[0];
-    EXPECT_EQ(selected(entry.runtimeChoices.at("flash_attn")), "false");
-    EXPECT_EQ(selected(entry.runtimeChoices.at("reasoning_budget")), "-1");
+    EXPECT_FALSE(entry.runtimeRows.at("flash_attn").check->isChecked());
+    EXPECT_EQ(entry.runtimeRows.at("reasoning_budget").number->getNumber(), -1);
     EXPECT_EQ(selected(entry.runtimeChoices.at("kv_cache_type_k")), "f16");
-    EXPECT_EQ(entry.runtimeFields.at("n_gpu_layers")->getText(), "0");
-    EXPECT_EQ(entry.runtimeFields.at("temperature")->getText(), "0.8");
+    EXPECT_EQ(entry.runtimeRows.at("n_gpu_layers").number->getNumber(), 0);
+    EXPECT_EQ(entry.runtimeRows.at("sampling.temperature").number->getNumber(), 0.8);
 
     gweni::controls::TextBox *field=entry.runtimeFields.at("chat_template");
     const int top=field->localPosToCanvas(gweni::Point(0, 0)).y
@@ -929,21 +1181,23 @@ TEST_F(ConfigTest, EmptyStringEditKeepsOtherExplicitValues)
 
 TEST_F(ConfigTest, InvalidRuntimeEditsPreserveTheCompleteDraft)
 {
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    saved["startup_models"][0]["runtime_options"]["sampling"]={{"temperature", 0.5}, {"top_p", 0.9}};
+    m_data.setJson("/api/server/config", saved);
     start("/dashboard/config");
     const nlohmann::json before=config().configBody();
-    gweni::controls::TextBox *topP=config().entries()[0].runtimeFields.at("top_p");
-    topP->setText("1.5");
-    EXPECT_EQ(config().configBody(), before)<<"invalid nested edits must not create an empty group";
-    EXPECT_TRUE(topP->getTextColor()==palette::bad);
-
-    gweni::controls::TextBox *temperature=config().entries()[0].runtimeFields.at("temperature");
-    temperature->setText("0.5");
-    const nlohmann::json valid=config().configBody();
+    const auto &row=config().entries()[0].runtimeRows.at("sampling.top_p");
+    numberText(row.number, "1.5");
+    EXPECT_EQ(config().configBody(), before);
+    EXPECT_EQ(row.error->getText(), "Top-P must be at most 1");
+    row.number->cancelEdit();
+    const auto &temperature=config().entries()[0].runtimeRows.at("sampling.temperature");
     for(const std::string &invalid:{"nan", "inf", "1e999", "-0.1", "broken"})
     {
-        temperature->setText(invalid);
-        EXPECT_EQ(config().configBody(), valid)<<invalid;
-        EXPECT_TRUE(temperature->getTextColor()==palette::bad)<<invalid;
+        numberText(temperature.number, invalid);
+        EXPECT_EQ(config().configBody(), before)<<invalid;
+        EXPECT_FALSE(temperature.error->getText().empty())<<invalid;
+        temperature.number->cancelEdit();
     }
     EXPECT_TRUE(writes().empty());
 }
@@ -958,7 +1212,7 @@ TEST_F(ConfigTest, TypedRuntimeValuesPreservePresenceAndUnsupportedKeys)
     m_data.setJson("/api/server/config", saved);
     start("/dashboard/config");
     const nlohmann::json other=config().models()[1].toJson();
-    gweni::controls::TextBox *retained=config().entries()[0].runtimeFields.at("n_gpu_layers");
+    gweni::controls::Base *retained=config().entries()[0].runtimeRows.at("future.raw").editor;
     struct Value {
         std::string group;
         std::string key;
@@ -984,7 +1238,7 @@ TEST_F(ConfigTest, TypedRuntimeValuesPreservePresenceAndUnsupportedKeys)
         EXPECT_EQ(config().configBody()["startup_models"][0]["runtime_options"], expected);
     }
     EXPECT_EQ(config().models()[1].toJson(), other);
-    EXPECT_EQ(config().entries()[0].runtimeFields.at("n_gpu_layers"), retained);
+    EXPECT_EQ(config().entries()[0].runtimeRows.at("future.raw").editor, retained);
     EXPECT_TRUE(writes().empty());
 }
 
@@ -1113,6 +1367,35 @@ TEST_F(ConfigTest, RuntimeCatalogIdentityUsesGroupAndKey)
     EXPECT_TRUE(writes().empty());
 }
 
+TEST_F(ConfigTest, PropertyPickerUsesGroupAndKeyWhenLabelsAndNamesAreShared)
+{
+    nlohmann::json catalog=loadFixture("runtimeOptions.json");
+    for(const std::string &group:{"", "sampling", "speculative"})
+        catalog["runtime_options"].push_back({{"name", "shared_key"}, {"group", group},
+            {"label", "Same label"}, {"type", "string"}, {"default", "initial"}});
+    m_data.setJson("/api/runtime-options", catalog);
+    start("/dashboard/config");
+    for(const std::string &key:{"shared_key", "sampling.shared_key", "speculative.shared_key"})
+    {
+        pick(config().entries()[0].addProperty, "("+key+")");
+        ASSERT_NE(config().entries()[0].confirmProperty, nullptr)<<key;
+        ASSERT_NE(config().entries()[0].pendingProperty.field, nullptr)<<key;
+        reveal(config().entries()[0].pendingProperty.field);
+        click(config().entries()[0].pendingProperty.field);
+        ASSERT_TRUE(m_headless->key("ctrl+a"));
+        m_headless->type(key);
+        reveal(config().entries()[0].confirmProperty);
+        click(config().entries()[0].confirmProperty);
+        frames(2);
+        EXPECT_EQ(config().entries()[0].runtimeRows.count(key), 1u);
+    }
+    const auto &options=config().models()[0].runtimeOptions;
+    EXPECT_EQ(options.at("shared_key"), "shared_key");
+    EXPECT_EQ(options.at("sampling").at("shared_key"), "sampling.shared_key");
+    EXPECT_EQ(options.at("speculative").at("shared_key"), "speculative.shared_key");
+    EXPECT_TRUE(writes().empty());
+}
+
 TEST_F(ConfigTest, EveryCatalogOptionEditReachesBothSavePaths)
 {
     ok("/api/models/config", "PUT");
@@ -1139,14 +1422,16 @@ TEST_F(ConfigTest, SamplingOptionsAreSavedInTheSamplingObject)
     saved["startup_models"][1]["runtime_options"]["sampling"]={{"temperature", 0.6}, {"dry_sequence_breakers", {"\n", ":"}}};
     m_data.setJson("/api/server/config", saved);
     start("/dashboard/config");
+    addProperty(1, "sampling.samplers");
+    addProperty(1, "sampling.top_p");
     const ConfigPanel::Entry &entry=config().entries()[1];
-    EXPECT_EQ(entry.runtimeFields.at("temperature")->getText(), "0.6");
-    EXPECT_EQ(entry.runtimeFields.at("dry_sequence_breakers")->getText(), "\\n;:");
-    EXPECT_EQ(entry.runtimeFields.at("samplers")->getPlaceholder(),
+    EXPECT_EQ(entry.runtimeRows.at("sampling.temperature").number->getNumber(), 0.6);
+    EXPECT_EQ(entry.runtimeFields.at("sampling.dry_sequence_breakers")->getText(), "\\n;:");
+    EXPECT_EQ(entry.runtimeFields.at("sampling.samplers")->getPlaceholder(),
         "Default (penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature)");
     auto options=[this]() { return config().configBody()["startup_models"][1]["runtime_options"]; };
 
-    gweni::controls::TextBox *samplers=entry.runtimeFields.at("samplers");
+    gweni::controls::TextBox *samplers=entry.runtimeFields.at("sampling.samplers");
     samplers->setText("top_k;temperature");
     EXPECT_EQ(options()["sampling"]["samplers"], nlohmann::json({"top_k", "temperature"}));
     EXPECT_FALSE(options().contains("samplers"));
@@ -1154,42 +1439,42 @@ TEST_F(ConfigTest, SamplingOptionsAreSavedInTheSamplingObject)
     EXPECT_EQ(options()["sampling"]["samplers"], nlohmann::json({"top_k", "temperature"}));
     EXPECT_TRUE(samplers->getTextColor()==palette::bad);
 
-    gweni::controls::TextBox *topP=entry.runtimeFields.at("top_p");
-    topP->setText("1.5");
-    EXPECT_FALSE(options()["sampling"].contains("top_p"));
-    EXPECT_EQ(topP->getToolTipText(), "Top-P must be at most 1");
-    topP->setText("0.9");
+    const auto &topP=entry.runtimeRows.at("sampling.top_p");
+    const auto previous=options()["sampling"]["top_p"];
+    numberText(topP.number, "1.5");
+    EXPECT_EQ(options()["sampling"]["top_p"], previous);
+    EXPECT_EQ(topP.error->getText(), "Top-P must be at most 1");
+    numberText(topP.number, "0.9");
     EXPECT_EQ(options()["sampling"]["top_p"], 0.9);
 
-    entry.runtimeFields.at("temperature")->setText("");
-    entry.runtimeFields.at("dry_sequence_breakers")->setText("");
-    samplers->setText("");
-    topP->setText("");
+    for(const std::string &key:{"temperature", "dry_sequence_breakers", "samplers", "top_p"})
+    {
+        reveal(config().entries()[1].runtimeRows.at("sampling."+key).remove);
+        click(config().entries()[1].runtimeRows.at("sampling."+key).remove);
+        frames(2);
+    }
     EXPECT_FALSE(options().contains("sampling"));
 }
 
 TEST_F(ConfigTest, AnInvalidNumberIsNotSavedAndShowsWhy)
 {
     start("/dashboard/config");
-    gweni::controls::TextBox *layers=config().entries()[0].runtimeFields.at("n_gpu_layers");
-    const gweni::Color normal=layers->getTextColor();
-    auto saved=[this]() { return config().configBody()["startup_models"][0]["runtime_options"]; };
-
-    layers->setText("abc");
-    EXPECT_FALSE(saved().contains("n_gpu_layers"));
-    EXPECT_TRUE(layers->getTextColor()==palette::bad);
-    EXPECT_EQ(layers->getToolTipText(), "GPU Layers must be a whole number");
-
-    layers->setText("-1");
-    EXPECT_FALSE(saved().contains("n_gpu_layers"));
-    EXPECT_EQ(layers->getToolTipText(), "GPU Layers must be at least 0");
-
-    layers->setText("12");
-    EXPECT_EQ(saved()["n_gpu_layers"], 12);
-    EXPECT_TRUE(layers->getTextColor()==normal);
-
-    layers->setText("");
-    EXPECT_FALSE(saved().contains("n_gpu_layers"));
+    addProperty(0, "n_gpu_layers");
+    const auto &row=config().entries()[0].runtimeRows.at("n_gpu_layers");
+    const auto before=config().models()[0].runtimeOptions;
+    numberText(row.number, "abc");
+    EXPECT_EQ(config().models()[0].runtimeOptions, before);
+    EXPECT_EQ(row.error->getText(), "GPU Layers must be a whole number");
+    numberText(row.number, "-1");
+    EXPECT_EQ(config().models()[0].runtimeOptions, before);
+    EXPECT_EQ(row.error->getText(), "GPU Layers must be at least 0");
+    numberText(row.number, "12");
+    EXPECT_EQ(config().models()[0].runtimeOptions["n_gpu_layers"], 12);
+    EXPECT_TRUE(row.error->getText().empty());
+    reveal(row.remove);
+    click(row.remove);
+    frames(2);
+    EXPECT_FALSE(config().models()[0].runtimeOptions.contains("n_gpu_layers"));
 }
 
 TEST_F(ConfigTest, ATensorSplitIsSavedAsAListOfNumbers)
@@ -1207,9 +1492,9 @@ TEST_F(ConfigTest, ATensorSplitIsSavedAsAListOfNumbers)
 
     split->setText("3,x");
     EXPECT_EQ(options()["tensor_split"], nlohmann::json({3.0, 1.0, 2.0}));
-    EXPECT_EQ(split->getToolTipText(), "Tensor Split must be numbers separated by commas");
+    EXPECT_EQ(config().entries()[1].runtimeRows.at("tensor_split").error->getText(), "Tensor Split must be numbers separated by commas");
     split->setText("1,-1");
-    EXPECT_EQ(split->getToolTipText(), "Tensor Split must be numbers of at least 0");
+    EXPECT_EQ(config().entries()[1].runtimeRows.at("tensor_split").error->getText(), "Tensor Split must be item 2 must be at least 0");
 }
 
 TEST_F(ConfigTest, AMissingCatalogSaysSoAndIsAskedAgain)
@@ -1305,6 +1590,8 @@ TEST_F(ConfigTest, EmptyAndNamelessCatalogsCompleteWithoutRetries)
             EXPECT_EQ(entry.runtimeNote->getText(), "The server lists no runtime options.");
             EXPECT_TRUE(entry.runtimeChoices.empty());
             EXPECT_TRUE(entry.runtimeFields.empty());
+            EXPECT_FALSE(entry.runtimeRows.empty());
+            EXPECT_TRUE(entry.addProperty->isDisabled());
         }
         frames(125);
         config().load();
@@ -1341,7 +1628,7 @@ TEST_F(ConfigTest, RuntimeOptionsShot)
 {
     start("/dashboard/config");
     frames(2);
-    gweni::controls::Base *anchor=config().entries()[0].runtimeChoices.at("flash_attn")->getParent();
+    gweni::controls::Base *anchor=config().entries()[0].runtimeRows.at("flash_attn").editor->getParent();
     const int top=anchor->localPosToCanvas(gweni::Point(0, 0)).y-config().scroll()->localPosToCanvas(gweni::Point(0, 0)).y;
     config().scroll()->setVerticalScrollOffset(top-60);
     frames(4);
@@ -1353,35 +1640,38 @@ TEST_F(ConfigTest, RuntimeOptionsAfterSamplingShot)
 {
     start("/dashboard/config");
     frames(2);
-    gweni::controls::Base *anchor=config().entries()[0].runtimeFields.at("samplers")->getParent();
+    addProperty(0, "sampling.samplers");
+    gweni::controls::Base *anchor=config().entries()[0].runtimeFields.at("sampling.samplers")->getParent();
     const int top=anchor->localPosToCanvas(gweni::Point(0, 0)).y-config().scroll()->localPosToCanvas(gweni::Point(0, 0)).y;
     config().scroll()->setVerticalScrollOffset(top-60);
     frames(4);
     shot("runtime-options-after-sampling");
 }
 
-TEST_F(ConfigTest, DefaultReasoningBudgetRemovesTheKey)
+TEST_F(ConfigTest, RemoveReasoningBudgetDeletesTheKey)
 {
     start("/dashboard/config");
-    config().entries()[1].runtimeChoices.at("reasoning_budget")->selectItemByName("");
+    reveal(config().entries()[1].runtimeRows.at("reasoning_budget").remove);
+    click(config().entries()[1].runtimeRows.at("reasoning_budget").remove);
     frames(2);
 
     const nlohmann::json options=config().configBody()["startup_models"][1]["runtime_options"];
     EXPECT_FALSE(options.contains("reasoning_budget"))<<options.dump();
 }
 
-TEST_F(ConfigTest, ANonPresetReasoningBudgetShowsAsItselfAndIsKept)
+TEST_F(ConfigTest, AnArbitraryReasoningBudgetShowsAsItselfAndIsKept)
 {
     nlohmann::json saved=loadFixture("serverConfig.json");
     saved["startup_models"][1]["runtime_options"]["reasoning_budget"]=2000;
     m_data.setJson("/api/server/config", saved);
     start("/dashboard/config");
 
-    gweni::controls::ComboBox *budget=config().entries()[1].runtimeChoices.at("reasoning_budget");
-    EXPECT_EQ(selected(budget), "2000");
-    EXPECT_EQ(budget->getSelectedItem()->getText(), "2000 tokens");
+    gweni::controls::DragNumber *budget=config().entries()[1].runtimeRows.at("reasoning_budget").number;
+    EXPECT_EQ(budget->getNumber(), 2000);
+    EXPECT_TRUE(budget->isInteger());
     // an unrelated edit on the same entry keeps it
-    config().entries()[1].runtimeChoices.at("kv_cache_type_v")->selectItemByName("f16");
+    addProperty(1, "kv_cache_type_v");
+    pick(config().entries()[1].runtimeChoices.at("kv_cache_type_v"), "f16");
     frames(2);
     EXPECT_EQ(config().configBody()["startup_models"][1]["runtime_options"]["reasoning_budget"], 2000);
 }

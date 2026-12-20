@@ -8,8 +8,10 @@
 #include <gweni/controls.h>
 #include <gweni/controls/checkBox.h>
 #include <gweni/controls/comboBox.h>
+#include <gweni/controls/dragNumber.h>
 #include <gweni/controls/horizontalSlider.h>
 #include <gweni/controls/scrollControl.h>
+#include <gweni/controls/searchComboBox.h>
 #include <gweni/controls/textBox.h>
 
 #include <nlohmann/json.hpp>
@@ -62,7 +64,7 @@ ContextFit contextFit(const nlohmann::json &option, double vramMb);
 /// The Config tab (the old Configuration page): the startup models, each with
 /// its model and variant, context size, compute devices, API format, LoRA
 /// adapters (the model config's lora_adapters and their default scales) and
-/// runtime options (one row per option of /api/runtime-options), saved to
+/// explicit runtime overrides (editors from /api/runtime-options), saved to
 /// /api/server/config and loaded at once; the VRAM overrides; and
 /// the update settings (UpdateSettings).
 /// Each initialization request retries until it succeeds; successful config
@@ -84,7 +86,7 @@ public:
     bool configReady() const { return m_configRequest.complete; }
 
     void updateConfig(const nlohmann::json &config);
-    /// a /api/runtime-options reply: the runtime option rows of every entry
+    /// a /api/runtime-options reply: property editor metadata and add choices
     void updateCatalog(const nlohmann::json &catalog);
     void updateHardware(const nlohmann::json &hardware);
     /// a /api/server/startup-options reply, merged into the model list:
@@ -146,11 +148,26 @@ public:
         gweni::controls::Label *noDevices=nullptr;
         gweni::controls::CheckBoxWithLabel *locked=nullptr;
         gweni::controls::ComboBox *apiFormat=nullptr;
-        /// the runtime option rows by option name: a combo for booleans, value
-        /// lists and presets, a text box for the rest
-        std::map<std::string, gweni::controls::ComboBox *> runtimeChoices;
+        struct RuntimeRow {
+            gweni::controls::Base *editor=nullptr;
+            gweni::controls::CheckBox *check=nullptr;
+            gweni::controls::SearchComboBox *choice=nullptr;
+            gweni::controls::DragNumber *number=nullptr;
+            gweni::controls::TextBox *field=nullptr;
+            gweni::controls::Label *error=nullptr;
+            gweni::controls::Button *remove=nullptr;
+            bool supported=false;
+        };
+        /// Only explicit overrides, indexed by qualified group.key identity.
+        std::map<std::string, RuntimeRow> runtimeRows;
+        /// Transitional field lookup for strings/lists, using qualified keys.
         std::map<std::string, gweni::controls::TextBox *> runtimeFields;
-        /// Loading, unavailable or an empty catalog; null with the rows
+        std::map<std::string, gweni::controls::SearchComboBox *> runtimeChoices;
+        gweni::controls::SearchComboBox *addProperty=nullptr;
+        RuntimeRow pendingProperty;
+        gweni::controls::Button *confirmProperty=nullptr;
+        gweni::controls::Button *cancelProperty=nullptr;
+        /// Loading, unavailable, empty catalog or empty override state.
         gweni::controls::Label *runtimeNote=nullptr;
         struct LoraRow {
             gweni::controls::TextBox *name=nullptr;
@@ -180,8 +197,21 @@ private:
     const nlohmann::json *findOption(const std::string &model, const std::string &variant) const;
     const nlohmann::json *findCatalogOption(const std::string &name) const;
     const nlohmann::json *findCatalogOption(const std::string &group, const std::string &key) const;
-    /// the row of catalog \p option for entry \p index; \return its height
-    int addRuntimeRow(Entry &view, size_t index, const nlohmann::json &option);
+    /// One explicit property; a null option preserves unsupported JSON. Returns its height.
+    int addRuntimeRow(Entry &view, size_t index, const std::string &group, const std::string &key,
+        const nlohmann::json &value, const nlohmann::json *option);
+    int addRuntimeProperties(Entry &view, size_t index);
+    int addRuntimeEditor(gweni::controls::Base *parent, Entry::RuntimeRow &row, const nlohmann::json &option,
+        const nlohmann::json &value, std::function<std::string(const nlohmann::json &)> submit,
+        std::function<void(bool)> validity={});
+    struct PendingProperty {
+        std::string group;
+        std::string key;
+        nlohmann::json value;
+        bool hasValue=false;
+    };
+    std::map<uint64_t, std::shared_ptr<PendingProperty>> m_pendingProperties;
+    uint64_t m_runtimeGeneration=0;
     /// the entry's LoRA adapter rows and their add button; \return their height
     int addLoraRows(Entry &view, size_t index);
     /// the edited adapters into the model's config; \p done with the outcome

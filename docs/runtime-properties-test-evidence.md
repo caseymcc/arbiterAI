@@ -394,3 +394,409 @@ API; the text adapter remains temporary. Step 4 supplies lossless list and
 multiline widgets; step 5 covers their lifecycle/save/reopen integration and
 documentation. Full dashboard/repository checks and matched reviewed after
 captures remain in step 6. No completed UI replacement is claimed by step 2.
+
+## Step 3: explicit properties, composer and typed scalar controls
+
+The Config form now enumerates the entry's draft JSON. Registered explicit
+properties receive typed editors; unsupported saved properties (including
+nested objects/arrays and values incompatible with current metadata) keep
+readable JSON and a Remove override action. Metadata/defaults/model options
+never supply rows. Nonempty nested objects supply headings only while they
+contain properties; empty saved objects remain removable unsupported values.
+
+The Add property picker precedes the properties. It searches labels and
+qualified keys and excludes already-set options. Selection creates a separate
+candidate, with a non-null valid catalog default as an optional suggestion.
+Neither selection nor editing a candidate changes the startup draft. Explicit
+confirmation validates/stores the complete JSON value; Cancel discards it. A
+null default keeps confirmation disabled until an actual value is entered.
+A saved scalar occupying a group is preserved, with an inline confirmation
+error until the operator removes that unsupported value.
+
+Booleans use checkboxes, enumerated strings use searchable combos and numeric
+properties use DragNumber with integer mode/bounds as appropriate. Exact
+keyboard entry validates before accepting, keeps invalid input/error visible,
+and retains integer JSON (including exact digits beyond double precision for
+a future unbounded integer fixture). Drag changes do not reconstruct the
+form; Escape restores the complete pre-gesture JSON. Ordinary strings update
+through the typed API. Runtime callbacks carry entry IDs and a form generation
+so delayed controls cannot edit newly rebuilt or moved entries.
+
+List controls in this commit remain transitional text editors and the
+chat-template field remains single-line. Step 4 replaces those with lossless
+ordered item/multiline controls. Persistence, unrelated Config controls and
+the server schema are unchanged. The existing Save & Load parity test still
+edits every catalog type; its setup now explicitly seeds registered properties
+before exercising their controls. Preset-budget tests now assert exact integer
+editing and explicit removal.
+
+Migration compilation exposed the remaining old ComboBox callers and a test
+using `width()/height()` instead of Gweni's `getWidth()/getHeight()`; those
+callers were corrected. The first executable Config run was 56/57 passing:
+`EveryCatalogOptionEditReachesBothSavePaths` seeded an empty string for null-
+default enums, so validation rejected its setup and its later row lookup
+threw. The helper now seeds an allowed enum value. That setup failure is
+recorded in `$MM_TASK_DIR/logs/step3-initial.log` and is **not** counted as a
+falsification. The following restored run was green.
+
+Initial restored native Config run: 57/57 passed in 14.637 seconds, including
+the formerly red configured-only assertion. The command was:
+
+```sh
+mm run --lock gpu -- bash -c \
+  'cmake --build build/linux_x64_debug/dashboard/native --target dashboard_tests -j 4 && ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.* --shots /mm/task/shots/step3'
+```
+
+Log: `$MM_TASK_DIR/logs/step3-green.log`. A subsequently added same-label/key
+picker test raises the final Config count to 58. First screenshot inspection
+caught the checkbox filling its value column; its width is now fixed to one
+row height. This is a composition correction using the pinned toolkit.
+
+### Step 3 falsification method
+
+Each experiment takes a byte-for-byte copy of the current production file,
+applies the exact narrow mutation below, builds the native target, runs every
+listed selector **separately**, then runs `ConfigTest.*` with the same break.
+The wrapper requires exit 1 from every selected test and its suite, restores
+the snapshot even on exit, compares the source byte-for-byte, and runs
+`git diff --check`, `git diff --stat` and `git diff --cached --stat`.
+All screenshots/logs/JSON results/snapshots are under `$MM_TASK_DIR`, outside
+Git. The per-test entries below quote assertion/value failures from the actual
+single-test reports, and enumerate other failing selectors from the actual
+containing-suite reports.
+
+
+### Step 3 checkpoint: waiting for the shared GPU lock
+
+This is an **incomplete implementation checkpoint**, not a completed step or a
+ready-for-review result. The next falsification job (`remove_action`) waited
+from 19:43:13 UTC until cancellation at about 19:54 UTC on 2026-12-20. The GPU
+was held by task 1106, lease `0a1e36795815`, for its model inference tests. The
+lock status reply reported an empty `worker` object, so no worker version or
+release was available. In accordance with the mastermind bounded-wait rule,
+only this run's queued request was cancelled; the shared holder was untouched.
+The verification pipeline exited 143 while waiting, before applying a break.
+
+Four experiments completed: `explicit_rows`, `numeric_init`, `numeric_updates`
+and `boolean_update`. Their nine selected tests have individual assertion
+failures and containing-suite records below. `configPanel.cpp` matches the
+restored snapshot for the last three modes byte-for-byte, SHA256
+`0123f747f86755eb2dff10c6babe25bea1f7458de85029467c9f4e49a4ce1517`.
+The earlier explicit-row snapshot predates legitimate confirmation-error
+feedback/tooltip changes. No deliberate break remains. Working and staged
+diffs were inspected before the checkpoint commit.
+
+The following tests remain **pending falsification**, rather than exempt or
+claimed complete. Their planned exact mutations are in
+`$MM_TASK_DIR/falsify-step3.py` and their standalone/suite commands in
+`$MM_TASK_DIR/resume-step3-falsifications.sh`. The GPU lock prevented running
+those commands in this session:
+
+- `ConfigTest.RemoveReasoningBudgetDeletesTheKey` (`remove_action`).
+- `ConfigTest.UnsupportedPropertiesRemainVisibleAndRemoveTheirExactNestedKey` (`remove_action`).
+- `ConfigTest.EmptyStringEditKeepsOtherExplicitValues` (`empty_string`; its prior step 1/2 proof is also retained above).
+- `ConfigTest.TypedRuntimeValuesPreservePresenceAndUnsupportedKeys` (`empty_string`; prior step 2 proof retained above).
+- `ConfigTest.InvalidRuntimeEditsPreserveTheCompleteDraft` (`numeric_error`; prior step 2 proof retained above).
+- `ConfigTest.AnInvalidNumberIsNotSavedAndShowsWhy` (`numeric_error`).
+- `ConfigTest.SamplingOptionsAreSavedInTheSamplingObject` (`nested_editor`).
+- `ConfigTest.ATensorSplitIsSavedAsAListOfNumbers` (`list_invalid`).
+- `ConfigTest.EmptyAndNamelessCatalogsCompleteWithoutRetries` (`empty_metadata`).
+- `ConfigTest.AddPropertyFiltersExplicitKeysAndCancelsWithoutChangingTheDraft` (`picker_filter`).
+- `ConfigTest.PropertyPickerUsesGroupAndKeyWhenLabelsAndNamesAreShared` (`picker_identity`).
+
+Two changed tests only produce PNG artifacts: `ConfigTest.RuntimeOptionsShot`
+and `ConfigTest.RuntimeOptionsAfterSamplingShot`. They have no behavioral
+assertions to falsify: a narrow production mutation changes their pixels while
+the runner still passes. Their verification is capture inspection and the
+required image-review workflow; no assertion-level failure is claimed.
+
+Still required within step 3: cover full-precision floating-number reopening
+through actual keyboard events (DragNumber's ordinary `%g` entry starts with
+six digits; `exactInput` currently handles integers only), finish the eleven
+pending test falsifications, run a restored 58-test Config/67-test affected
+suite, compile the current WASM target, capture and review corrected matched
+before/after plus empty/picker/narrow views, then tick step 3. The final-check
+commands are prepared in `$MM_TASK_DIR/run-step3-final.sh`. Full dashboard and
+repository checks and `docs/server.md` remain assigned to steps 5/6.
+
+Original before evidence and fixtures are preserved. Early step 3 PNGs are not
+final evidence: the first runtime screenshot exposed the checkbox width issue
+that was subsequently fixed. No after image is claimed reviewed, and no
+report-only PNG is committed.
+
+<!-- STEP3_GENERATED_FALSIFICATION_RECORD -->
+
+#### Mutation `explicit_rows`
+Location: `src/dashboard/panels/configPanel.cpp:1842` at experiment time. Exact change:
+```cpp
+// Before
+    if(overrides.empty())
+// Deliberate break
+    for(const nlohmann::json &extra:m_catalog)
+    {
+        if(!optionGroup(overrides, extra).contains(text(extra, "name")))
+            height+=addRuntimeRow(view, index, text(extra, "group"), text(extra, "name"), extra.value("default", nlohmann::json()), &extra);
+    }
+    if(overrides.empty())
+```
+Actual locked wrapper command:
+
+```sh
+mm run --lock gpu -- bash /mm/task/run-step3-break.sh explicit_rows ConfigTest.RuntimeOptionRowsComeFromTheCatalog ConfigTest.RuntimeRowsContainOnlyExplicitOverrides ConfigTest.ShowsTheSavedStartupModels
+```
+Containing suite: `58` ran, `53` passed, `5` failed, exit 1. The wrapper ran `./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.* --gtest_output=json:/mm/task/logs/step3-explicit_rows-suite.json --shots /mm/task/shots/falsification`.
+
+**test:** `ConfigTest.RuntimeOptionRowsComeFromTheCatalog` — `src/dashboard/tests/configTests.cpp:900` at run time.
+
+**break:** `src/dashboard/panels/configPanel.cpp:1842`, mutation `explicit_rows` above.
+
+**command** (inside the locked wrapper):
+
+```sh
+./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.RuntimeOptionRowsComeFromTheCatalog --gtest_output=json:/mm/task/logs/step3-explicit_rows-ConfigTest.RuntimeOptionRowsComeFromTheCatalog.json --shots /mm/task/shots/falsification
+```
+
+**failed with** (single test exited 1):
+
+```text
+/app/src/dashboard/tests/configTests.cpp:908
+Expected equality of these values:
+  config().entries()[0].runtimeRows.size()
+    Which is: 65
+  2u
+    Which is: 2
+```
+
+**also failed:** `ConfigTest.ShowsTheSavedStartupModels`, `ConfigTest.ReasoningBudgetShowsTheSavedInteger`, `ConfigTest.UnsupportedPropertiesRemainVisibleAndRemoveTheirExactNestedKey`, `ConfigTest.RuntimeRowsContainOnlyExplicitOverrides`. These names come from the containing-suite run.
+
+**test:** `ConfigTest.RuntimeRowsContainOnlyExplicitOverrides` — `src/dashboard/tests/configTests.cpp:1095` at run time.
+
+**break:** `src/dashboard/panels/configPanel.cpp:1842`, mutation `explicit_rows` above.
+
+**command** (inside the locked wrapper):
+
+```sh
+./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.RuntimeRowsContainOnlyExplicitOverrides --gtest_output=json:/mm/task/logs/step3-explicit_rows-ConfigTest.RuntimeRowsContainOnlyExplicitOverrides.json --shots /mm/task/shots/falsification
+```
+
+**failed with** (single test exited 1):
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1112
+Expected equality of these values:
+  populated.runtimeRows.size()
+    Which is: 65
+  3u
+    Which is: 3
+```
+
+**also failed:** `ConfigTest.ShowsTheSavedStartupModels`, `ConfigTest.ReasoningBudgetShowsTheSavedInteger`, `ConfigTest.RuntimeOptionRowsComeFromTheCatalog`, `ConfigTest.UnsupportedPropertiesRemainVisibleAndRemoveTheirExactNestedKey`. These names come from the containing-suite run.
+
+**test:** `ConfigTest.ShowsTheSavedStartupModels` — `src/dashboard/tests/configTests.cpp:343` at run time.
+
+**break:** `src/dashboard/panels/configPanel.cpp:1842`, mutation `explicit_rows` above.
+
+**command** (inside the locked wrapper):
+
+```sh
+./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.ShowsTheSavedStartupModels --gtest_output=json:/mm/task/logs/step3-explicit_rows-ConfigTest.ShowsTheSavedStartupModels.json --shots /mm/task/shots/falsification
+```
+
+**failed with** (single test exited 1):
+
+```text
+/app/src/dashboard/tests/configTests.cpp:360
+Expected equality of these values:
+  first.runtimeRows.count("kv_cache_type_v")
+    Which is: 1
+  0u
+    Which is: 0
+```
+
+**also failed:** `ConfigTest.ReasoningBudgetShowsTheSavedInteger`, `ConfigTest.RuntimeOptionRowsComeFromTheCatalog`, `ConfigTest.UnsupportedPropertiesRemainVisibleAndRemoveTheirExactNestedKey`, `ConfigTest.RuntimeRowsContainOnlyExplicitOverrides`. These names come from the containing-suite run.
+
+Restoration: snapshot `$MM_TASK_DIR/step3-pre-break-explicit_rows.cpp` compared equal byte-for-byte after restoring; working/staged diff summaries and `git diff --check` passed. Single-test and suite JSON/logs: `$MM_TASK_DIR/logs/step3-explicit_rows-*`.
+
+#### Mutation `numeric_init`
+Location: `src/dashboard/panels/configPanel.cpp:1583` at experiment time. Exact change:
+```cpp
+// Before
+number->setNumber(value.is_number()?value.get<double>():std::clamp(0.0, minimum, maximum), false);
+// Deliberate break
+number->setNumber(value.is_number()?value.get<double>()+1:std::clamp(0.0, minimum, maximum), false);
+```
+Actual locked wrapper command:
+
+```sh
+mm run --lock gpu -- bash /mm/task/run-step3-break.sh numeric_init ConfigTest.AnArbitraryReasoningBudgetShowsAsItselfAndIsKept ConfigTest.ReasoningBudgetShowsTheSavedInteger
+```
+Containing suite: `58` ran, `53` passed, `5` failed, exit 1. The wrapper ran `./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.* --gtest_output=json:/mm/task/logs/step3-numeric_init-suite.json --shots /mm/task/shots/falsification`.
+
+**test:** `ConfigTest.AnArbitraryReasoningBudgetShowsAsItselfAndIsKept` — `src/dashboard/tests/configTests.cpp:1662` at run time.
+
+**break:** `src/dashboard/panels/configPanel.cpp:1583`, mutation `numeric_init` above.
+
+**command** (inside the locked wrapper):
+
+```sh
+./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.AnArbitraryReasoningBudgetShowsAsItselfAndIsKept --gtest_output=json:/mm/task/logs/step3-numeric_init-ConfigTest.AnArbitraryReasoningBudgetShowsAsItselfAndIsKept.json --shots /mm/task/shots/falsification
+```
+
+**failed with** (single test exited 1):
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1670
+Expected equality of these values:
+  budget->getNumber()
+    Which is: 2001
+  2000
+```
+
+**also failed:** `ConfigTest.ReasoningBudgetShowsTheSavedInteger`, `ConfigTest.RuntimeOptionRowsComeFromTheCatalog`, `ConfigTest.EmptyStringEditKeepsOtherExplicitValues`, `ConfigTest.SamplingOptionsAreSavedInTheSamplingObject`. These names come from the containing-suite run.
+
+**test:** `ConfigTest.ReasoningBudgetShowsTheSavedInteger` — `src/dashboard/tests/configTests.cpp:770` at run time.
+
+**break:** `src/dashboard/panels/configPanel.cpp:1583`, mutation `numeric_init` above.
+
+**command** (inside the locked wrapper):
+
+```sh
+./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.ReasoningBudgetShowsTheSavedInteger --gtest_output=json:/mm/task/logs/step3-numeric_init-ConfigTest.ReasoningBudgetShowsTheSavedInteger.json --shots /mm/task/shots/falsification
+```
+
+**failed with** (single test exited 1):
+
+```text
+/app/src/dashboard/tests/configTests.cpp:774
+Expected equality of these values:
+  config().entries()[1].runtimeRows.at("reasoning_budget").number->getNumber()
+    Which is: 4097
+  4096
+```
+
+**also failed:** `ConfigTest.RuntimeOptionRowsComeFromTheCatalog`, `ConfigTest.EmptyStringEditKeepsOtherExplicitValues`, `ConfigTest.SamplingOptionsAreSavedInTheSamplingObject`, `ConfigTest.AnArbitraryReasoningBudgetShowsAsItselfAndIsKept`. These names come from the containing-suite run.
+
+Restoration: snapshot `$MM_TASK_DIR/step3-pre-break-numeric_init.cpp` compared equal byte-for-byte after restoring; working/staged diff summaries and `git diff --check` passed. Single-test and suite JSON/logs: `$MM_TASK_DIR/logs/step3-numeric_init-*`.
+
+#### Mutation `numeric_updates`
+Location: `src/dashboard/panels/configPanel.cpp:1083` at experiment time. Exact change:
+```cpp
+// Before
+    if(group.empty())
+        options[key]=value;
+// Deliberate break
+    if(key=="reasoning_budget" && group.empty() && options.contains(key))
+        return std::string();
+    if(group.empty())
+        options[key]=value;
+```
+Actual locked wrapper command:
+
+```sh
+mm run --lock gpu -- bash /mm/task/run-step3-break.sh numeric_updates ConfigTest.EveryCatalogOptionEditReachesBothSavePaths ConfigTest.ReasoningBudgetIsSavedAndLoadedAsAnInteger ConfigTest.ScalarWidgetEventsKeepExactNumbersAndRestoreCancelledDrags
+```
+Containing suite: `58` ran, `54` passed, `4` failed, exit 1. The wrapper ran `./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.* --gtest_output=json:/mm/task/logs/step3-numeric_updates-suite.json --shots /mm/task/shots/falsification`.
+
+**test:** `ConfigTest.EveryCatalogOptionEditReachesBothSavePaths` — `src/dashboard/tests/configTests.cpp:1399` at run time.
+
+**break:** `src/dashboard/panels/configPanel.cpp:1083`, mutation `numeric_updates` above.
+
+**command** (inside the locked wrapper):
+
+```sh
+./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.EveryCatalogOptionEditReachesBothSavePaths --gtest_output=json:/mm/task/logs/step3-numeric_updates-ConfigTest.EveryCatalogOptionEditReachesBothSavePaths.json --shots /mm/task/shots/falsification
+```
+
+**failed with** (single test exited 1):
+
+```text
+PUT and POST runtime_options comparisons failed: expected reasoning_budget:7, actual reasoning_budget:-1. Both failures are full explicit-JSON equality assertions; the other fields matched.
+```
+
+**also failed:** `ConfigTest.ReasoningBudgetIsSavedAndLoadedAsAnInteger`, `ConfigTest.ScalarWidgetEventsKeepExactNumbersAndRestoreCancelledDrags`, `ConfigTest.TypedRuntimeValuesPreservePresenceAndUnsupportedKeys`. These names come from the containing-suite run.
+
+**test:** `ConfigTest.ReasoningBudgetIsSavedAndLoadedAsAnInteger` — `src/dashboard/tests/configTests.cpp:778` at run time.
+
+**break:** `src/dashboard/panels/configPanel.cpp:1083`, mutation `numeric_updates` above.
+
+**command** (inside the locked wrapper):
+
+```sh
+./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.ReasoningBudgetIsSavedAndLoadedAsAnInteger --gtest_output=json:/mm/task/logs/step3-numeric_updates-ConfigTest.ReasoningBudgetIsSavedAndLoadedAsAnInteger.json --shots /mm/task/shots/falsification
+```
+
+**failed with** (single test exited 1):
+
+```text
+/app/src/dashboard/tests/configTests.cpp:805
+Expected equality of these values:
+  config().configBody()["startup_models"][0]["runtime_options"]["reasoning_budget"]
+    Which is: 0
+  16385
+```
+
+**also failed:** `ConfigTest.ScalarWidgetEventsKeepExactNumbersAndRestoreCancelledDrags`, `ConfigTest.TypedRuntimeValuesPreservePresenceAndUnsupportedKeys`, `ConfigTest.EveryCatalogOptionEditReachesBothSavePaths`. These names come from the containing-suite run.
+
+**test:** `ConfigTest.ScalarWidgetEventsKeepExactNumbersAndRestoreCancelledDrags` — `src/dashboard/tests/configTests.cpp:997` at run time.
+
+**break:** `src/dashboard/panels/configPanel.cpp:1083`, mutation `numeric_updates` above.
+
+**command** (inside the locked wrapper):
+
+```sh
+./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.ScalarWidgetEventsKeepExactNumbersAndRestoreCancelledDrags --gtest_output=json:/mm/task/logs/step3-numeric_updates-ConfigTest.ScalarWidgetEventsKeepExactNumbersAndRestoreCancelledDrags.json --shots /mm/task/shots/falsification
+```
+
+**failed with** (single test exited 1):
+
+```text
+/app/src/dashboard/tests/configTests.cpp:1015
+Expected equality of these values:
+  config().models()[0].runtimeOptions["reasoning_budget"]
+    Which is: 12345
+  12347
+```
+
+**also failed:** `ConfigTest.ReasoningBudgetIsSavedAndLoadedAsAnInteger`, `ConfigTest.TypedRuntimeValuesPreservePresenceAndUnsupportedKeys`, `ConfigTest.EveryCatalogOptionEditReachesBothSavePaths`. These names come from the containing-suite run.
+
+Restoration: snapshot `$MM_TASK_DIR/step3-pre-break-numeric_updates.cpp` compared equal byte-for-byte after restoring; working/staged diff summaries and `git diff --check` passed. Single-test and suite JSON/logs: `$MM_TASK_DIR/logs/step3-numeric_updates-*`.
+
+#### Mutation `boolean_update`
+Location: `src/dashboard/panels/configPanel.cpp:1548` at experiment time. Exact change:
+```cpp
+// Before
+            update(check->isChecked());
+// Deliberate break
+            update(false);
+```
+Actual locked wrapper command:
+
+```sh
+mm run --lock gpu -- bash /mm/task/run-step3-break.sh boolean_update ConfigTest.EditsInTheControlsReachTheSavedBody
+```
+Containing suite: `58` ran, `56` passed, `2` failed, exit 1. The wrapper ran `./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.* --gtest_output=json:/mm/task/logs/step3-boolean_update-suite.json --shots /mm/task/shots/falsification`.
+
+**test:** `ConfigTest.EditsInTheControlsReachTheSavedBody` — `src/dashboard/tests/configTests.cpp:528` at run time.
+
+**break:** `src/dashboard/panels/configPanel.cpp:1548`, mutation `boolean_update` above.
+
+**command** (inside the locked wrapper):
+
+```sh
+./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.EditsInTheControlsReachTheSavedBody --gtest_output=json:/mm/task/logs/step3-boolean_update-ConfigTest.EditsInTheControlsReachTheSavedBody.json --shots /mm/task/shots/falsification
+```
+
+**failed with** (single test exited 1):
+
+```text
+/app/src/dashboard/tests/configTests.cpp:543
+Expected equality of these values:
+  body["startup_models"][1]
+    Which is: {"api_format":"harmony","context_size":20480,"devices":[1],"model":"qwen3-8b","runtime_options":{"kv_cache_type_v":"f16","reasoning_budget":4096,"vulkan_no_host_visible_vram":false},"variant":"Q8_0"}
+  nlohmann::json({{"model", "qwen3-8b"}, {"variant", "Q8_0"}, {"context_size", 20480}, {"runtime_options", {{"kv_cache_type_v", "f16"}, {"vulkan_no_host_visible_vram", true}, {"reasoning_budget", 4096}}}, {"devices", {1}}, {"api_format", "harmony"}})
+    Which is: {"api_format":"harmony","context_size":20480,"devices":[1],"model":"qwen3-8b","runtime_options":{"kv_cache_type_v":"f16","reasoning_budget":4096,"vulkan_no_host_visible_vram":true},"variant":"Q8_0"}
+```
+
+**also failed:** `ConfigTest.EveryCatalogOptionEditReachesBothSavePaths`. These names come from the containing-suite run.
+
+Restoration: snapshot `$MM_TASK_DIR/step3-pre-break-boolean_update.cpp` compared equal byte-for-byte after restoring; working/staged diff summaries and `git diff --check` passed. Single-test and suite JSON/logs: `$MM_TASK_DIR/logs/step3-boolean_update-*`.
