@@ -206,6 +206,7 @@ public:
     /// Each slot's state as of the engine's last step.
     std::vector<SlotStatus> slotStatus() const;
     SchedulingSnapshot schedulingSnapshot() const { return m_demand->snapshot(); }
+    void invalidateSchedulingHistory() { m_demand->invalidate(); }
 
     /// Whether the engine keeps context checkpoints: its model's memory
     /// cannot drop the end of a sequence and the config asks for some.

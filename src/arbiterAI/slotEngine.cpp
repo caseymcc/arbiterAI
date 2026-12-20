@@ -598,15 +598,16 @@ bool SlotEngine::acquire(const std::shared_ptr<SlotJob> &shared)
 std::string SlotEngine::schedulingProfile(const SlotJob &job) const
 {
     // Reuse, adapters, images and speculative work have costs this small
-    // duration model cannot describe. Engine settings are immutable within
-    // a generation; reload constructs a new EngineDemand with cold history.
+    // duration model cannot describe. An enabled host cache can export a prior
+    // session even when this request disables reuse.
     if(job.cachePrompt||job.multimodal||!job.lora.adapters.empty()||m_speculative||m_prefillYield
-        ||!job.promptTokens||job.maxTokens<0)
+        ||!job.promptTokens||job.maxTokens<0||(m_sessionCache&&m_sessionCache->snapshot().capBytes>0))
         return "";
     const std::string sampler=job.sampler?job.sampler->schedulingProfile():"no-sampler";
     if(sampler.empty())
         return "";
-    return std::to_string(job.promptTokens->size())+":"+std::to_string(job.maxTokens)+":"+sampler;
+    return std::to_string(job.priority)+":"+std::to_string(job.promptTokens->size())
+        +":"+std::to_string(job.maxTokens)+":"+sampler;
 }
 
 bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared, int preparedCells)

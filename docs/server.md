@@ -1337,9 +1337,9 @@ The scheduler's accelerator `queue_position` is not a position in this per-model
 
 Each `scheduling` object is one coherent lifecycle observation: a request transfers from scheduler
 ownership to engine waiting without a gap or double count, then atomically leaves waiting and
-occupies a slot at acquisition. Work dequeued by the worker but still waiting for compute remains
-waiting. Running requests are not waiting; cancelled/terminal requests leave waiting demand, and
-occupied slots remain busy until released. Direct library work is observed only after submission
+occupies a slot at acquisition. Work waiting for compute, including a selected request that has not
+yet acquired a slot, remains waiting. Running requests are not waiting; cancelled/terminal requests
+leave waiting demand, and occupied slots remain busy until released. Direct library work is observed only after submission
 through `SlotEngine::submit`/`run`, including requests with no scheduler job ID.
 Both streaming and non-streaming requests share this accounting with other clients and library users.
 
@@ -1358,11 +1358,17 @@ and withdrawals do not supply normal service samples. History holds at most **32
 samples; a delayed-start prediction requires at least **3** comparable samples completed within
 **60 monotonic seconds**. Their arithmetic mean is `S` milliseconds.
 
-Comparison requires the same engine generation/configuration, exact prompt token count,
-output-token ceiling and resolved sampling settings (random seed excluded). Historical peak
+Comparison requires the same engine generation/configuration, effective request priority,
+exact prompt token count, output-token ceiling and resolved sampling settings (random seed excluded). Historical peak
 occupied slots must equal `min(capacity, busy_slots + execution_waiting + 1)`, so solo measurements
 do not predict saturated continuous batching. An incompatible request profile invalidates history
-and in-flight samples. Cache-prompt reuse, LoRA, multimodal input, speculative decoding, prefill
+and in-flight samples. Equal-priority execution requests have FIFO admission; mixed priorities
+invalidate history because their priority/fairness batching costs are not modelled.
+An enabled shared host session cache also has no supported delayed-start profile, even
+with `cache_prompt: false`, because exporting displaced records adds variable preparation
+work. Changing its RAM cap invalidates history and in-flight samples, including an
+enable/disable cycle between polls; setting the same cap preserves them.
+Cache-prompt reuse, LoRA, multimodal input, speculative decoding, prefill
 yielding, grammars, reasoning-budget sampling and sampling profiles over 8192 bytes currently have
 no supported delayed-start cost profile. Prompt content and actual output lengths can still vary.
 

@@ -38,6 +38,8 @@ public:
     void beginExclusive();
     void endExclusive();
     void stop();
+    /// Live execution-setting changes invalidate history and in-flight samples.
+    void invalidate();
     /// An unmodelled compute-lock wait invalidates history and active samples.
     void computeBlocked(bool blocked);
 

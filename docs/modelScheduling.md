@@ -37,7 +37,7 @@ availability `t` with `t + S` for each queued request. The hypothetical
 request's estimate is the earliest remaining availability, rounded **up**
 to an integer millisecond. The residual floor keeps overdue occupied slots
 from implying certain immediate admission. The simulation includes jobs
-removed from the engine deque into its local `starting` collection.
+selected from the engine deque but not yet assigned a slot.
 
 When simulation is needed, polling simulates at most **256** execution-waiting
 requests; longer queues return unknown. Nonfinite or out-of-range results also return unknown.
@@ -45,19 +45,26 @@ Counters remain authoritative regardless of estimator eligibility or bounds.
 
 ## Comparability and invalidation
 
-A profile requires identical prompt token count, output-token ceiling and
+A profile requires identical effective request priority, prompt token count, output-token ceiling and
 resolved sampling settings (excluding random seed). Prompt content and actual
 output length remain variable; this is a recent mean for a cost class, not
 a token-level prediction. An incompatible profile clears history and
 invalidates in-flight samples. Work starting alongside a different or already
 invalidated profile cannot supply a normal service sample even if that other
-work finishes first. Cache-prompt requests, LoRA, multimodal input,
+work finishes first. Equal-priority execution requests retain FIFO admission;
+mixed priorities invalidate history because their priority/fairness batching
+costs are not modelled. An enabled shared host session cache is unsupported even
+with `cache_prompt: false`: exporting a displaced record adds variable preparation
+work. Changing its RAM cap invalidates history and in-flight samples, including
+an enable/disable cycle between observations; setting the same cap preserves them.
+Cache-prompt requests, LoRA, multimodal input,
 speculative decoding, prefill yielding, grammars and reasoning-budget sampling
 currently have no supported delayed-start cost profile. Oversized sampling
 profiles (over 8192 bytes) are unsupported.
 
-Engine model, variant, context, backend, slot count, checkpoint settings and
-other execution settings are immutable for its lifetime. Reload/replacement
+Engine-local model, variant, context, backend, slot count, checkpoint settings and
+other execution settings are immutable for its lifetime; the shared host-cache cap
+is handled separately above. Reload/replacement
 creates cold history owned by the replacement generation. Earlier accepted
 scheduler stages remain model-owned; old engine waiting/active work and
 history do not attach to the replacement.

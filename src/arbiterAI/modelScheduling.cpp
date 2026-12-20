@@ -109,7 +109,8 @@ SchedulingSnapshot EngineDemand::snapshot() const
         const double age=std::chrono::duration<double, std::milli>(now-request->m_started).count();
         available.push(std::max({1.0, mean/4.0, mean-std::max(0.0, age)}));
     }
-    // Admission is FIFO, including requests dequeued into SlotEngine's starting vector.
+    // Comparable jobs have equal priority and service cost, so queue reordering
+    // cannot change these availability times. Selected, not-yet-started jobs remain included.
     for(const SchedulingRequest *request:m_execution)
     {
         (void)request;
@@ -128,6 +129,12 @@ void EngineDemand::invalidateLocked()
 {
     ++m_epoch;
     m_history.clear();
+}
+
+void EngineDemand::invalidate()
+{
+    std::lock_guard<std::mutex> lock(m_model->mutex);
+    invalidateLocked();
 }
 
 void EngineDemand::profileLocked(const std::string &profile)

@@ -1879,7 +1879,12 @@ int ModelRuntime::getReadyRamBudget() const
 void ModelRuntime::setSessionCacheRamCap(size_t bytes)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    const bool changed=m_sessionCache->snapshot().capBytes!=bytes;
     m_sessionCache->setCap(bytes);
+    if(changed)
+        for(const auto &entry:m_models)
+            if(entry.second.engine)
+                entry.second.engine->invalidateSchedulingHistory();
 }
 
 SessionCache::Snapshot ModelRuntime::getSessionCacheSnapshot() const
