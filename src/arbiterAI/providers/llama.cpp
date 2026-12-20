@@ -886,10 +886,10 @@ ErrorCode Llama::validateThinkingRequest(const CompletionRequest &request, const
     const ErrorCode loaded=runtime.loadModel(request.model);
     if(loaded!=ErrorCode::Success)
         return loaded;
-    const std::optional<int> budget=completionReasoningBudget(request,
-        runtime.getActiveOptions(request.model).reasoningBudget);
     std::string prompt;
-    return renderPrompt(request, modelInfo, budget, prompt, nullptr);
+    // Probe capability independently of the generation budget. The actual
+    // completion snapshots that budget once for its prompt and sampler.
+    return renderPrompt(request, modelInfo, std::nullopt, prompt, nullptr);
 }
 
 ErrorCode Llama::renderPrompt(const CompletionRequest &originalRequest, const ModelInfo &modelInfo,

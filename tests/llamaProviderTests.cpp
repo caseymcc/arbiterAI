@@ -23,6 +23,7 @@
 #include <ggml-backend.h>
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/ringbuffer_sink.h>
+#include <spdlog/sinks/base_sink.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <thread>
@@ -356,7 +357,7 @@ protected:
         ASSERT_TRUE(parsed.is_object()&&parsed.contains("error"))<<response->body;
         const nlohmann::json &error=parsed.at("error");
         EXPECT_EQ(error.value("type", ""), "invalid_request_error");
-        EXPECT_EQ(error.value("param", ""), param);
+        EXPECT_EQ(error.at("param"), nlohmann::json(param));
         EXPECT_FALSE(error.value("message", "").empty());
     }
 
@@ -454,6 +455,33 @@ TEST_F(LlamaThinkingControlHttpTest, RejectsExplicitOverridesForUnsupportedProvi
             nlohmann::json body=request(streaming);
             body["chat_template_kwargs"]={{"enable_thinking", enabled}};
             expectInvalid(body, "chat_template_kwargs.enable_thinking");
+        }
+    }
+    EXPECT_EQ(provider->completionCalls, 0);
+    EXPECT_EQ(provider->streamCalls, 0);
+}
+
+TEST_F(LlamaThinkingControlHttpTest, RejectsUnsupportedModesBeforeVariantLoad)
+{
+    for(const std::string &format:{"cloud", "harmony", "think_tags"})
+    {
+        ModelInfo model=ModelManager::instance().getModelInfo(modelName).value();
+        model.provider=format=="cloud"?"openai":"llama";
+        model.apiFormat=format=="cloud"?"":format;
+        ASSERT_TRUE(ModelManager::instance().removeModel(modelName));
+        ModelManager::instance().addModel(model);
+        for(bool enabled:{false, true})
+        {
+            for(bool streaming:{false, true})
+            {
+                SCOPED_TRACE(format+" enabled="+std::to_string(enabled)+" stream="+std::to_string(streaming));
+                ModelRuntime::reset();
+                nlohmann::json body=request(streaming);
+                body["model"]=modelName+":Q8_0";
+                body["chat_template_kwargs"]={{"enable_thinking", enabled}};
+                expectInvalid(body, "chat_template_kwargs.enable_thinking");
+                EXPECT_FALSE(ModelRuntime::instance().getModelState(modelName).has_value());
+            }
         }
     }
     EXPECT_EQ(provider->completionCalls, 0);
@@ -2509,6 +2537,228 @@ protected:
         return -llama_tokenize(vocab, text.c_str(), text.size(), nullptr, 0, false, true);
     }
 };
+
+class LlamaThinkingHttpIntegrationTest : public LlamaReasoningBudgetTest {
+protected:
+    void SetUp() override
+    {
+        LlamaReasoningBudgetTest::SetUp();
+        server::registerRoutes(httpServer);
+        port=httpServer.bind_to_any_port("127.0.0.1");
+        ASSERT_GT(port, 0);
+        httpThread=std::thread([this]() { httpServer.listen_after_bind(); });
+        httpServer.wait_until_ready();
+    }
+
+    void TearDown() override
+    {
+        httpServer.stop();
+        if(httpThread.joinable())
+            httpThread.join();
+        LlamaReasoningBudgetTest::TearDown();
+    }
+
+    httplib::Result post(const std::string &name, bool streaming, std::optional<bool> enabled,
+        int limit=2048)
+    {
+        CompletionRequest question=request(name);
+        question.max_tokens=limit;
+        question.enable_thinking=enabled;
+        nlohmann::json body=question;
+        body["stream"]=streaming;
+        body["stream_options"]={{"include_usage", true}};
+        httplib::Client client("127.0.0.1", port);
+        client.set_read_timeout(120);
+        return client.Post("/v1/chat/completions", body.dump(), "application/json");
+    }
+
+    void expectUnsupported(const httplib::Result &response)
+    {
+        ASSERT_TRUE(response)<<response.error();
+        EXPECT_EQ(response->status, 400)<<response->body;
+        EXPECT_EQ(response->get_header_value("Content-Type"), "application/json");
+        const nlohmann::json body=nlohmann::json::parse(response->body, nullptr, false);
+        ASSERT_TRUE(body.is_object()&&body.contains("error"))<<response->body;
+        EXPECT_EQ(body["error"].value("type", ""), "invalid_request_error");
+        EXPECT_EQ(body["error"].at("param"), nlohmann::json("chat_template_kwargs.enable_thinking"));
+        EXPECT_NE(body["error"].value("message", "").find("enable_thinking"), std::string::npos);
+        EXPECT_EQ(response->body.find("data: "), std::string::npos);
+    }
+
+    server::RequestLimitsServer httpServer;
+    std::thread httpThread;
+    int port=0;
+};
+
+// Delay the real load's final log, before preparation can validate the template.
+// This exercises the route's old two-second deadline without a production test hook.
+class ThinkingLoadDelay : public spdlog::sinks::base_sink<std::mutex> {
+public:
+    std::atomic<int> delays{0};
+protected:
+    void sink_it_(const spdlog::details::log_msg &message) override
+    {
+        const std::string text(message.payload.data(), message.payload.size());
+        if(text.find("Loaded model '"+THINK_MODEL_NAME+"' variant")!=std::string::npos)
+        {
+            ++delays;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2300));
+        }
+    }
+    void flush_() override {}
+};
+
+TEST_F(LlamaThinkingHttpIntegrationTest, SlowUnknownTemplateReturns400BeforeJsonOrSse)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    ModelInfo unknown=ModelManager::instance().getModelInfo(THINK_MODEL_NAME).value();
+    unknown.runtimeOptions.chatTemplate="{% for message in messages %}{{ message.content }}{% endfor %}"
+        "{% if add_generation_prompt %}assistant: {% endif %}";
+    ASSERT_TRUE(ModelManager::instance().removeModel(THINK_MODEL_NAME));
+    ModelManager::instance().addModel(unknown);
+    const std::shared_ptr<ThinkingLoadDelay> delay=std::make_shared<ThinkingLoadDelay>();
+    spdlog::default_logger()->sinks().push_back(delay);
+    struct RemoveDelay {
+        std::shared_ptr<ThinkingLoadDelay> sink;
+        ~RemoveDelay()
+        {
+            InferenceScheduler::instance().shutdown();
+            std::vector<spdlog::sink_ptr> &sinks=spdlog::default_logger()->sinks();
+            sinks.erase(std::remove(sinks.begin(), sinks.end(), sink), sinks.end());
+        }
+    } removeDelay{delay};
+    for(bool scheduled:{false, true})
+    {
+        if(scheduled)
+            InferenceScheduler::instance().initialize({});
+        for(bool streaming:{false, true})
+        {
+            SCOPED_TRACE("scheduled="+std::to_string(scheduled)+" stream="+std::to_string(streaming));
+            if(ModelRuntime::instance().getLlamaModel(THINK_MODEL_NAME))
+                ASSERT_EQ(ModelRuntime::instance().unloadModel(THINK_MODEL_NAME), ErrorCode::Success);
+            const int previousDelays=delay->delays.load();
+            const std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
+            const httplib::Result response=post(THINK_MODEL_NAME, streaming, false, 0);
+            EXPECT_EQ(delay->delays.load(), previousDelays+1);
+            EXPECT_GE(std::chrono::steady_clock::now()-start, std::chrono::milliseconds(2300));
+            expectUnsupported(response);
+            const httplib::Result omitted=post(THINK_MODEL_NAME, streaming, std::nullopt, 0);
+            ASSERT_TRUE(omitted)<<omitted.error();
+            EXPECT_EQ(omitted->status, 200)<<omitted->body;
+        }
+    }
+}
+
+TEST_F(LlamaThinkingHttpIntegrationTest, KnownNonReasoningTemplateRejectsOverridesAndKeepsOmitted)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_EQ(load(NOTHINK_MODEL_NAME, std::nullopt), ErrorCode::Success);
+    for(bool scheduled:{false, true})
+    {
+        if(scheduled)
+            InferenceScheduler::instance().initialize({});
+        for(bool streaming:{false, true})
+        {
+            SCOPED_TRACE("scheduled="+std::to_string(scheduled)+" stream="+std::to_string(streaming));
+            for(bool enabled:{false, true})
+                expectUnsupported(post(NOTHINK_MODEL_NAME, streaming, enabled, 0));
+            const httplib::Result omitted=post(NOTHINK_MODEL_NAME, streaming, std::nullopt, 0);
+            ASSERT_TRUE(omitted)<<omitted.error();
+            EXPECT_EQ(omitted->status, 200)<<omitted->body;
+        }
+    }
+}
+
+TEST_F(LlamaThinkingHttpIntegrationTest, JsonAndSseHonorAlternatingOverridesWithoutChangingRuntime)
+{
+    if(!useModel("THINK_MODEL_PATH", THINK_MODEL_NAME))
+        GTEST_SKIP()<<"THINK_MODEL_PATH not set or file missing";
+    for(const std::optional<int> configured:{std::optional<int>(), std::optional<int>(0)})
+    {
+        SCOPED_TRACE("configured budget="+std::to_string(configured.value_or(-1)));
+        InferenceScheduler::instance().shutdown();
+        ASSERT_EQ(load(THINK_MODEL_NAME, configured), ErrorCode::Success);
+        const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME);
+        for(bool scheduled:{false, true})
+        {
+            if(scheduled)
+                InferenceScheduler::instance().initialize({});
+            for(bool streaming:{false, true})
+            {
+                for(const std::optional<bool> enabled:{std::optional<bool>(false), std::optional<bool>(true),
+                    std::optional<bool>()})
+                {
+                    SCOPED_TRACE("scheduled="+std::to_string(scheduled)+" stream="+std::to_string(streaming)
+                        +" override="+(enabled.has_value()?(*enabled?"true":"false"):"omitted"));
+                    std::unique_ptr<LogCapture> log;
+                    if(!scheduled&&streaming)
+                        log=std::make_unique<LogCapture>();
+                    const httplib::Result response=post(THINK_MODEL_NAME, streaming, enabled);
+                    ASSERT_TRUE(response)<<response.error();
+                    ASSERT_EQ(response->status, 200)<<response->body;
+                    std::string content, reasoning;
+                    int tokens=0;
+                    if(streaming)
+                    {
+                        EXPECT_NE(response->get_header_value("Content-Type").find("text/event-stream"), std::string::npos);
+                        EXPECT_NE(response->body.find("data: [DONE]"), std::string::npos);
+                        std::istringstream lines(response->body);
+                        std::string line;
+                        while(std::getline(lines, line))
+                        {
+                            if(line.rfind("data: ", 0)!=0||line=="data: [DONE]")
+                                continue;
+                            const nlohmann::json chunk=nlohmann::json::parse(line.substr(6));
+                            if(chunk.contains("usage")&&chunk["usage"].is_object())
+                                tokens=chunk["usage"].value("completion_tokens", 0);
+                            if(!chunk["choices"].empty())
+                            {
+                                const nlohmann::json &delta=chunk["choices"][0]["delta"];
+                                content+=delta.value("content", "");
+                                reasoning+=delta.value("reasoning_content", "");
+                            }
+                        }
+                    }
+                    else
+                    {
+                        const nlohmann::json body=nlohmann::json::parse(response->body);
+                        const nlohmann::json &message=body["choices"][0]["message"];
+                        content=message.value("content", "");
+                        reasoning=message.value("reasoning_content", "");
+                        tokens=body["usage"].value("completion_tokens", 0);
+                    }
+                    EXPECT_NE(content.find("391"), std::string::npos)<<content;
+                    EXPECT_EQ(content.find("think>"), std::string::npos)<<content;
+                    EXPECT_EQ(content.find("<|"), std::string::npos)<<content;
+                    const bool off=enabled.has_value()?!*enabled:configured==0;
+                    if(scheduled||!streaming||off)
+                        EXPECT_EQ(reasoning.empty(), off)<<reasoning;
+                    if(!scheduled&&streaming)
+                    {
+                        // The string callback exposes final content only. Its log counts
+                        // actual generated tokens, including reasoning and structural closure.
+                        const std::string captured=log->text();
+                        std::smatch count;
+                        ASSERT_TRUE(std::regex_search(captured, count, std::regex("gen=([0-9]+) tokens")))
+                            <<captured;
+                        tokens=std::stoi(count[1]);
+                    }
+                    if(off)
+                    {
+                        EXPECT_GT(tokens, 0);
+                        EXPECT_LT(tokens, 40);
+                    }
+                    else
+                        EXPECT_GT(tokens, 40);
+                    EXPECT_EQ(ModelRuntime::instance().getActiveOptions(THINK_MODEL_NAME).reasoningBudget, configured);
+                    EXPECT_EQ(ModelRuntime::instance().getSlotEngine(THINK_MODEL_NAME), engine);
+                }
+            }
+        }
+    }
+}
 
 TEST_F(LlamaReasoningBudgetTest, TheBlocksTagsComeFromTheTemplate)
 {

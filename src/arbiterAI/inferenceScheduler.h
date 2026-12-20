@@ -141,10 +141,14 @@ struct InferenceJob {
     /// Cancellation alone does not hide a subsequently published result.
     ErrorCode streamedResult(int &promptTokens, std::string &finishReason) const;
 
-    /// Condition variable signaled when job is complete (non-streaming).
+    /// Publishes preparation readiness and final completion to request waiters.
     std::mutex completionMutex;
     std::condition_variable completionCv;
     std::atomic<bool> complete{false};
+
+    /// Loaded-template validation and tokenization succeeded. Protected by
+    /// completionMutex; completionCv also wakes preparation waiters on failure.
+    bool prepared=false;
 
     /// Queue position (updated by scheduler for status reporting).
     std::atomic<int> queuePosition{0};

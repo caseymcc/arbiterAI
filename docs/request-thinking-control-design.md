@@ -1,8 +1,8 @@
 # Task 1120: request thinking control implementation decisions
 
-Step 1 records the baseline and the intended boundaries. Steps 2 and 3 implement
-typed parsing, request-local budgets and the C++ capability boundary. HTTP
-preparation readiness and the public documentation remain in steps 4 and 5.
+Step 1 records the baseline and the intended boundaries. Steps 2 through 4
+implement typed parsing, request-local budgets, capability boundaries and HTTP
+preparation readiness. Public documentation and full checks remain in step 5.
 
 ## Request state and budget
 
@@ -149,3 +149,50 @@ set. A separate GPU-locked
 run passed with the Qwen3.5 model/projector reference. None of these runs
 skipped a test. Logs and exact commands are recorded on task #1120 under
 `/mm/task/step3-final/`. The required full test binary remains for step 5.
+
+## Step 4 HTTP readiness
+
+The route uses the shared provider/format boundary before requested-variant
+loading. Explicit cloud, Harmony and think_tags overrides receive HTTP 400
+with the existing `invalid_request_error` envelope and nested parameter path.
+Omission, empty kwargs and unrelated kwargs retain their existing handling.
+
+`InferenceJob::prepared`, protected by its completion mutex, publishes successful
+loaded-template validation and tokenization before accelerator dispatch.
+`finishJob` already publishes terminal errors and wakes the same condition
+variable. Both JSON and SSE routes wait for preparation or completion before
+installing a chunked response. Their timed condition-variable wakeups only check
+client disconnects; elapsed time never authorizes an unprepared response.
+Model-lock responses retain their existing 409 envelope.
+
+The direct local fallback calls `Llama::validateThinkingRequest` before response
+headers. This capability probe renders independently of the configured budget;
+the actual generation still takes its single request-local budget snapshot.
+Preparation errors preserve provider details, and thinking-control diagnostics
+name `chat_template_kwargs.enable_thinking`.
+
+Owned loopback fixtures exercise actual routes, including a real model load
+delayed by 2300 milliseconds before an unknown template is rejected. All four
+direct/scheduled JSON/SSE combinations must return JSON HTTP 400, without a
+role delta, and omitted requests still work. A separate Qwen2.5 fixture tests
+the known non-reasoning case. The Qwen3 HTTP matrix alternates false, true and
+omitted requests under unlimited and zero defaults, verifies final 391 and
+no leaked tags, and checks actual generated-token counts and stable runtime
+options/engine identity. The direct string-stream fallback's token count comes
+from its inference log; its callback exposes final content only.
+
+The new rejection tests failed on the compiling unchanged route individually
+and in their enclosing suites. The Qwen3 matrix failed when a two-line route
+mutation dropped explicit true before dispatch: runtime zero then generated
+12 tokens with empty reasoning instead of the expected reasoning-on answer.
+The same mutated enclosing suite measured the other failing test; the delayed
+unknown-template test stayed green. The route was restored byte-for-byte.
+Task comments contain exact commands, baseline/mutation lines, assertions and
+measured other failures. Logs are under `/mm/task/step4-*`.
+
+Final step 4 verification passed `./build.sh`, 135 focused CPU/route tests and
+five GPU-locked real-model tests, with zero skips. The model run includes the
+three HTTP regressions plus the existing response-cache capability and
+open-generation-prefix tests. Normal Qwen3 off/on requests used 12/811 actual
+generated tokens; the open-prefix off fixture used 14 structural/final-answer
+tokens. The required full binary and public docs remain step 5.

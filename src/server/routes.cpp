@@ -740,6 +740,22 @@ void respondModelLocked(httplib::Response &res, const std::string &message)
     res.set_content(body.dump(), "application/json");
 }
 
+bool waitForChatPreparation(const httplib::Request &request, const std::shared_ptr<InferenceJob> &job)
+{
+    std::unique_lock<std::mutex> lock(job->completionMutex);
+    while(!job->prepared&&!job->complete.load())
+    {
+        job->completionCv.wait_for(lock, std::chrono::milliseconds(100));
+        if(request.is_connection_closed())
+        {
+            lock.unlock();
+            InferenceScheduler::instance().cancel(job->id);
+            return false;
+        }
+    }
+    return true;
+}
+
 std::string gpuBackendToString(GpuBackend backend)
 {
     switch(backend)
@@ -1065,6 +1081,37 @@ std::string errorCodeToString(ErrorCode code)
         case ErrorCode::ModelLocked:         return "model_locked";
         default:                             return "unknown_error";
     }
+}
+
+void respondCompletionError(httplib::Response &res, ErrorCode error, const std::string &detail,
+    const CompletionRequest &request)
+{
+    if(error==ErrorCode::ModelLocked)
+    {
+        respondModelLocked(res, detail);
+        return;
+    }
+    int status=500;
+    std::string type="server_error";
+    if(error==ErrorCode::UnknownModel||error==ErrorCode::ModelNotFound)
+    {
+        status=404;
+        type="invalid_request_error";
+    }
+    else if(error==ErrorCode::InvalidRequest)
+    {
+        status=400;
+        type="invalid_request_error";
+    }
+    else if(error==ErrorCode::ServerOverloaded||error==ErrorCode::ModelDownloading)
+        status=503;
+    const std::string code=errorCodeToString(error);
+    const std::string message="Completion failed: "+code+(detail.empty()?"":" — "+detail);
+    const std::string param=error==ErrorCode::InvalidRequest&&request.enable_thinking.has_value()
+        &&detail.find("enable_thinking")!=std::string::npos
+        ?"chat_template_kwargs.enable_thinking":"";
+    res.status=status;
+    res.set_content(errorJson(message, type, param, code).dump(), "application/json");
 }
 
 /// Parse a model identifier that may contain a ":variant" suffix.
@@ -1794,6 +1841,13 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
         else if(requestJson.contains("max_completion_tokens"))
             arbiterRequest.max_tokens=requestJson.at("max_completion_tokens").get<int>();
         const std::optional<ModelInfo> limitModel=ModelManager::instance().getModelInfo(baseName);
+        std::string thinkingModeError;
+        if(limitModel&&!validCompletionThinking(arbiterRequest, limitModel->provider,
+            limitModel->apiFormat, &thinkingModeError))
+        {
+            respondCompletionError(res, ErrorCode::InvalidRequest, thinkingModeError, arbiterRequest);
+            return;
+        }
         if(!validCompletionOutputLimit(arbiterRequest, limitModel?limitModel->provider:""))
         {
             const std::string field=requestJson.contains("max_tokens")?"max_tokens":"max_completion_tokens";
@@ -1977,6 +2031,20 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
     bool harmonyMode=isHarmonyFormat(arbiterRequest.model);
     bool useScheduler=isLocalModel(arbiterRequest.model)&&InferenceScheduler::instance().isRunning();
 
+    if(!useScheduler&&arbiterRequest.enable_thinking.has_value())
+    {
+        Llama provider;
+        const ModelInfo model=ModelManager::instance().getModelInfo(arbiterRequest.model).value();
+        const ErrorCode result=provider.validateThinkingRequest(arbiterRequest, model);
+        if(result!=ErrorCode::Success)
+        {
+            const std::string detail=provider.lastErrorDetail().empty()
+                ?ModelRuntime::instance().getLastLoadError().summary:provider.lastErrorDetail();
+            respondCompletionError(res, result, detail, arbiterRequest);
+            return;
+        }
+    }
+
     if(stream)
     {
         // Submit before the event stream commits to a 200, so a request a
@@ -1985,19 +2053,11 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
         if(useScheduler)
         {
             streamJob=InferenceScheduler::instance().submit(arbiterRequest, true);
-            // the load happens before the job leaves tokenizing: wait at most
-            // that long, so the stream's first token is not held back
-            const std::chrono::steady_clock::time_point until=std::chrono::steady_clock::now()+std::chrono::seconds(2);
-            while(!streamJob->complete.load()&&std::chrono::steady_clock::now()<until)
+            if(!waitForChatPreparation(req, streamJob))
+                return;
+            if(streamJob->complete.load()&&streamJob->result!=ErrorCode::Success)
             {
-                const InferenceStage stage=streamJob->stage.load();
-                if(stage!=InferenceStage::Queued&&stage!=InferenceStage::Tokenizing)
-                    break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            if(streamJob->complete.load()&&streamJob->result==ErrorCode::ModelLocked)
-            {
-                respondModelLocked(res, streamJob->errorDetail);
+                respondCompletionError(res, streamJob->result, streamJob->errorDetail, arbiterRequest);
                 return;
             }
         }
@@ -2245,49 +2305,12 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
         // tokenize errors — can still return a proper HTTP status.
         auto job=InferenceScheduler::instance().submit(arbiterRequest, false);
 
-        {
-            std::unique_lock<std::mutex> lock(job->completionMutex);
-            job->completionCv.wait_for(lock, std::chrono::seconds(2), [&job]()
-            {
-                return job->complete.load();
-            });
-        }
-
-        if(job->complete.load()&&job->result==ErrorCode::ModelLocked)
-        {
-            respondModelLocked(res, job->errorDetail);
+        if(!waitForChatPreparation(req, job))
             return;
-        }
 
         if(job->complete.load()&&job->result!=ErrorCode::Success)
         {
-            ErrorCode err=job->result;
-            int status=500;
-            std::string errType="server_error";
-            std::string errCode=errorCodeToString(err);
-
-            if(err==ErrorCode::UnknownModel||err==ErrorCode::ModelNotFound)
-            {
-                status=404;
-                errType="invalid_request_error";
-            }
-            else if(err==ErrorCode::InvalidRequest)
-            {
-                status=400;
-                errType="invalid_request_error";
-            }
-            else if(err==ErrorCode::ServerOverloaded||err==ErrorCode::ModelDownloading)
-            {
-                status=503;
-            }
-
-            std::string errMsg="Completion failed: "+errCode;
-            if(!job->errorDetail.empty())
-            {
-                errMsg+=" — "+job->errorDetail;
-            }
-            res.status=status;
-            res.set_content(errorJson(errMsg, errType, "", errCode).dump(), "application/json");
+            respondCompletionError(res, job->result, job->errorDetail, arbiterRequest);
             return;
         }
 

@@ -517,6 +517,11 @@ bool InferenceScheduler::tokenize(const std::shared_ptr<InferenceJob> &job)
 
     // Move to accelerator queue
     job->stage.store(InferenceStage::WaitingAccelerator);
+    {
+        std::lock_guard<std::mutex> lock(job->completionMutex);
+        job->prepared=true;
+    }
+    job->completionCv.notify_all();
     AcceleratorQueue &accel=selectAccelerator(*job);
 
     {
