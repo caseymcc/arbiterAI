@@ -250,6 +250,7 @@ and image-capable model metadata passes that check without a header probe.
 | `temperature` | `std::optional<double>` | Sampling temperature (local models: unset samples at the config's, the GGUF's or 0.8; 0 is greedy) |
 | `max_tokens` | `std::optional<int>` | Output limit; explicit 0 warms local llama.cpp prompts, negatives are invalid, unset uses the default |
 | `priority` | `std::optional<int32_t>` | Caller-assigned request rank, from -2147483648 to 2147483647; lower is earlier. Locally, absent means 0. Forwarded by the OpenAI-compatible provider only when explicitly supplied |
+| `enable_thinking` | `std::optional<bool>` | Request-local thinking control for supported local templates; JSON name is `chat_template_kwargs.enable_thinking`; unset preserves the configured reasoning budget |
 | `api_key` | `std::optional<std::string>` | API key override |
 | `provider` | `std::optional<std::string>` | Provider override |
 | `top_p` | `std::optional<double>` | Top-p sampling |
@@ -273,6 +274,42 @@ providers: `top_k`, `min_p`, `typical_p`, `top_n_sigma`, `min_keep`, `repeat_pen
 each of them from the request it is given. `checkSamplingFields` (`runtimeOptions.h`) checks them against the
 sampling group's ranges and valid values: the server answers 400, and the llama provider returns
 `ErrorCode::InvalidRequest` with the message.
+
+Set or clear the thinking override without changing the loaded model:
+
+```cpp
+arbiterAI::CompletionRequest request;
+request.model="my-local-qwen3";
+request.messages={{"user", "What is 17 * 23?"}};
+request.enable_thinking=false;   // Disable the reasoning phase for this request.
+arbiterAI::CompletionRequest reasoning=request;
+reasoning.enable_thinking=true;  // Permit reasoning, even if the runtime budget is zero.
+arbiterAI::CompletionRequest defaults=request;
+defaults.enable_thinking.reset(); // Use the configured budget.
+```
+
+JSON serialization emits `{"chat_template_kwargs":{"enable_thinking":false}}` for explicit false,
+the corresponding nested true for true, and no kwargs field when unset. `ChatClient::buildRequest`
+preserves the optional value. `parseCompletionEnableThinking` shares strict validation with the HTTP route:
+kwargs must be an object and the member must be a JSON boolean, with no coercion, including from `null`.
+It returns `ErrorCode::InvalidRequest` with parameter `chat_template_kwargs` for a bad container or
+`chat_template_kwargs.enable_thinking` for a bad member; `from_json` reports a JSON type error.
+Missing kwargs, `{}`, or an object without the member reset the optional even when deserializing into
+a reused request. Other keyword names retain their existing handling; no arbitrary kwargs forwarding
+or top-level alias is provided.
+
+Explicit values require provider `llama`, no explicit `api_format`, and a loaded template whose
+llama-common capability check verifies an `enable_thinking` switch and whose reasoning-on session
+provides a nonempty start tag and nonempty end tags. Qwen3's supported template meets this rule.
+Fallback/unknown templates and the known non-reasoning Qwen2.5 fixture reject explicit values:
+missing parser tags are not proof that an unfamiliar model cannot reason. Cloud/remote providers and
+explicit Harmony/`think_tags` formats return `ErrorCode::InvalidRequest` before dispatch, including
+through `ArbiterAI`, `ChatClient`, provider entry points and scheduler submission. Loaded-template
+checks also precede response-cache hits. Omitted requests keep existing behavior on those modes.
+HTTP maps these errors to 400 `invalid_request_error` with the nested member parameter, before JSON
+or SSE response headers; scheduled streaming waits for explicit preparation readiness or a terminal
+error, without treating elapsed time as successful preparation. The fallback streaming path performs
+the same capability preflight. See [the HTTP contract](server.md#post-v1chatcompletions).
 
 `priority` covers the whole text request, including its own prefill, for ordinary and streaming calls
 through `ArbiterAI`, `ChatClient` and the local scheduler. For example:
@@ -667,8 +704,28 @@ The forced tokens are sampled like any other, so they are in the KV cache, the r
 template's parser reads the closed block as `reasoning_content`. Templates without a reasoning block and
 `api_format: harmony` models (no `ChatSession`) ignore it for every value.
 
-The value comes from `LoadedModel::activeOptions`, read once when each request starts (the scheduler keeps it on
-the job from tokenization on). `ArbiterAI::loadModel(model, variant, context, &options)` replaces the saved
+`completionReasoningBudget` resolves the effective value from `LoadedModel::activeOptions` and
+`CompletionRequest::enable_thinking` before rendering/tokenization:
+
+| Override | Configured unset/negative (unlimited) | Configured zero | Configured positive N |
+|----------|-------------------------------------|-----------------|-----------------------|
+| Unset | Preserve unlimited | Zero | N |
+| `false` | Zero | Zero | Zero |
+| `true` | Preserve unlimited | Unset (unlimited) | N |
+
+Direct completion/streaming and scheduled text/multimodal tokenization use the same rule. The scheduler
+snapshots the resolved value in `InferenceJob::reasoningBudget`; rendering and sampling consume that same
+value, so interleaved jobs cannot acquire another request's override. Explicit false uses both the
+template's thinking-off input and the zero-budget sampler, retaining the open-generation-prefix handling
+above. JSON/SSE answer content has no exposed control tags or nonempty reasoning. True permits reasoning
+without promising it for every answer.
+
+Applying an override never mutates model-wide runtime options or reloads a model; normal initial loading
+and explicitly requested variant loading remain possible. Request serialization makes response-cache
+keys distinguish unset, true and false. KV reuse continues to compare the actual rendered prompt tokens
+and generation prefix; the flag alone does not authorize reuse.
+
+`ArbiterAI::loadModel(model, variant, context, &options)` replaces the saved
 options override. Live fields (`reasoningBudget` and `sampling`) apply from the next request without a
 reload, including unset fields returning to config defaults. Load-time changes reload the resident model;
 busy or locked models refuse reloads. Failed reloads attempt restoration and preserve the last accepted

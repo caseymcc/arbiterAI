@@ -2,7 +2,7 @@
 
 Step 1 records the baseline and the intended boundaries. Steps 2 through 4
 implement typed parsing, request-local budgets, capability boundaries and HTTP
-preparation readiness. Public documentation and full checks remain in step 5.
+preparation readiness. Step 5 documents the public contract and records full checks.
 
 ## Request state and budget
 
@@ -196,3 +196,38 @@ three HTTP regressions plus the existing response-cache capability and
 open-generation-prefix tests. Normal Qwen3 off/on requests used 12/811 actual
 generated tokens; the open-prefix off fixture used 14 structural/final-answer
 tokens. The required full binary and public docs remain step 5.
+
+## Step 5: public contract and full verification
+
+`docs/server.md` and `docs/developer.md` document the nested JSON extension,
+optional C++ field, strict validation, complete budget precedence, conservative
+support/error policy, preparation readiness, request isolation and cache/KV
+behavior. No production code or tests changed in step 5; the individual assertion
+failures and enclosing-suite falsification runs for all retained regressions
+are recorded in the preceding task findings.
+
+Final build command `./build.sh` passed (existing GNU-stack linker warnings).
+The 135-test affected CPU/real-route selection recorded in the step 5 task
+finding passed with no failures or skips.
+
+References were obtained again through `mm ref get qwen-gguf-reasoning-test`
+and `mm ref get qwen35-0.8b-vision-test`. Full verification command:
+
+```bash
+mm run --lock gpu -- env \
+  THINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/Qwen3-0.6B-Q8_0.gguf \
+  NOTHINK_MODEL_PATH=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf \
+  QWEN35_VL_PATH=/refs/qwen35-0.8b-vision-test/Qwen3.5-0.8B-Q8_0.gguf \
+  ./build/linux_x64_debug/arbiterai_tests
+```
+
+Result: 1,084 tests from 143 suites ran in 632,741 ms; 1,008 passed, 76 skipped,
+zero failed, exit 0. All task-specific reasoning, HTTP JSON/SSE, request-local
+budget, cache, open-prefix and multimodal regressions ran and passed. The skips
+require other model/adapter/draft fixtures, opt-in performance benchmarks,
+live Hugging Face access or an external server; they are not claimed as inference
+evidence. The full skip list and logs are attached to the final task finding
+(`step5-full.log`, `step5-full.stderr`); no unrelated failures occurred.
+
+Staged and unstaged diffs were inspected, `git diff --check` passed, and only
+documentation changed in this final step. No test mutation remains.

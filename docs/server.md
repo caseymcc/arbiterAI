@@ -597,6 +597,57 @@ Create a chat completion. Supports both streaming and non-streaming modes.
 }
 ```
 
+**Per-request thinking** (local template inference, ordinary and streaming):
+
+```json
+{
+  "model": "my-local-qwen3",
+  "messages": [{"role": "user", "content": "What is 17 * 23?"}],
+  "chat_template_kwargs": {"enable_thinking": false}
+}
+```
+
+`chat_template_kwargs.enable_thinking` is an optional boolean extension. It controls prompt rendering
+and the reasoning-budget sampler before generation; hiding `reasoning_content` is not the mechanism.
+
+| Request value | Effective reasoning budget |
+|---------------|----------------------------|
+| Omitted | The model's configured `runtime_options.reasoning_budget`, including its unlimited default |
+| `false` | Zero, regardless of the configured budget |
+| `true` | Configured zero becomes unlimited; a positive cap is preserved; an unlimited default stays unlimited |
+
+`false` disables the reasoning phase and returns the final answer in `message.content` or SSE
+`delta.content`, without nonempty reasoning content or exposed reasoning/control tags. If a template
+already opens a reasoning block, the sampler may generate structural closing tokens; those count as
+completion tokens but are not answer content or a reasoning phase. `true` permits reasoning; it does not
+guarantee a reasoning block on every answer. `max_tokens` must still allow room for the answer.
+
+Explicit overrides require the local `llama` provider, the normal template/parser path (no explicit
+`api_format`), and a loaded template with both a verified `enable_thinking` switch and usable reasoning
+sampler tags. Qwen3's supported template is an example. Unknown templates, fallback ChatML, and templates
+without this capability, including the known non-reasoning Qwen2.5 template, reject both explicit values.
+Missing parser tags alone never establish that an unfamiliar model cannot reason. Cloud/remote providers
+and explicit `api_format: "harmony"` or `"think_tags"` also reject overrides. Omission preserves their
+existing behavior. The same rule covers local multimodal requests.
+
+Unsupported overrides return HTTP 400 with `type: "invalid_request_error"` and
+`param: "chat_template_kwargs.enable_thinking"`. Provider/format checks precede requested-variant loading;
+template checks may load the model, but finish before generation or a streaming 200/SSE headers, even
+when preparation takes longer than two seconds.
+
+When present, `chat_template_kwargs` must be an object and `enable_thinking` must be a JSON boolean.
+Strings, numbers, arrays, objects and `null` are invalid member values. Invalid containers use
+`param: "chat_template_kwargs"`; invalid members use `param: "chat_template_kwargs.enable_thinking"`.
+These type checks return the same 400 envelope before variant loading, dispatch or SSE setup.
+Missing kwargs, `{}`, or kwargs without `enable_thinking` leave the override unset. Other keyword names
+retain their existing handling; this extension does not forward arbitrary template kwargs or add a
+top-level `enable_thinking` alias.
+
+The resolved budget belongs to the request, including queued/streaming work. Alternating false, true
+and omitted requests does not change active runtime options or reload the model to apply the control.
+Response-cache keys distinguish all three states; KV reuse compares the rendered prompt and generation
+prefix, so a changed thinking prompt cannot reuse incompatible prompt state.
+
 **Request priority** (ordinary and streaming):
 
 `priority` is an optional JSON integer in [-2147483648, 2147483647]. Lower signed values receive earlier
