@@ -1,10 +1,12 @@
 #include "arbiterAI/slotEngine.h"
 #include "arbiterAI/llamaSpeculative.h"
+#include "arbiterAI/llamaSampler.h"
 
 #include <gtest/gtest.h>
 #include <llama.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -23,7 +25,8 @@ protected:
     SessionCache m_cache{512*1024*1024};
     SessionCache::Scope m_scope=SessionCache::newGeneration();
 
-    void load(const char *variable, const std::string &speculation="none", int slots=4, bool automatic=false)
+    void load(const char *variable, const std::string &speculation="none", int slots=4, bool automatic=false,
+        bool requireSpeculation=true, int contextCells=2048)
     {
         const char *path=std::getenv(variable);
         if(!path||!std::filesystem::is_regular_file(path))
@@ -35,7 +38,7 @@ protected:
         m_model.reset(llama_model_load_from_file(path, modelParams));
         ASSERT_NE(m_model, nullptr);
         llama_context_params params=llama_context_default_params();
-        params.n_ctx=2048;
+        params.n_ctx=contextCells;
         params.n_seq_max=slots;
         params.n_rs_seq=speculation=="mtp"?4:0;
         params.n_batch=256;
@@ -45,6 +48,7 @@ protected:
         params.offload_kqv=false;
         params.op_offload=false;
         params.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        params.swa_full=false;
         llama_context *context=llama_init_from_model(m_model.get(), params);
         ASSERT_NE(context, nullptr);
         RuntimeOptions options;
@@ -63,8 +67,10 @@ protected:
         auto speculative=LlamaSpeculative::create(options, m_model.get(), context,
             speculation=="draft"?m_model.get():nullptr, error);
         ASSERT_TRUE(error.empty())<<error;
-        if(speculation!="none")
+        if(speculation!="none"&&requireSpeculation)
             ASSERT_NE(speculative, nullptr);
+        if(!requireSpeculation)
+            ASSERT_EQ(speculative, nullptr);
         CheckpointConfig checkpoints;
         checkpoints.minStep=16;
         m_engine=std::make_unique<SlotEngine>(m_model.get(), context, m_inference,
@@ -569,6 +575,492 @@ protected:
         EXPECT_EQ(m_cache.snapshot().hits, 0u);
         EXPECT_EQ(m_cache.snapshot().misses, 0u);
     }
+
+    std::unique_ptr<LlamaSampler> sampler(const std::vector<int32_t> &tokens)
+    {
+        CompletionRequest request;
+        request.temperature=0.0f;
+        auto result=std::make_unique<LlamaSampler>(m_model.get(), request, RuntimeOptions());
+        EXPECT_TRUE(result->valid())<<result->error();
+        for(int32_t token:tokens)
+            result->accept(token, false);
+        return result;
+    }
+
+    int firstToken(const std::vector<int32_t> &tokens, bool reuse, int &cached)
+    {
+        auto sampling=sampler(tokens);
+        SlotJob job;
+        job.promptTokens=&tokens;
+        job.cachePrompt=reuse;
+        job.maxTokens=1;
+        job.sampler=sampling.get();
+        int emitted=-1;
+        job.onToken=[&](int32_t token) { emitted=token; return true; };
+        EXPECT_EQ(m_engine->run(job), ErrorCode::Success)<<job.errorDetail;
+        EXPECT_TRUE(job.stopped);
+        cached=job.cachedCells;
+        return emitted;
+    }
+
+    void automaticHybridDivergence(const std::string &speculation, bool anchors=true)
+    {
+        const bool supported=speculation=="none"||speculation=="mtp";
+        load("MTP_MODEL_PATH", speculation, 1, true, supported);
+        if(!m_engine)
+            return;
+        if(!anchors)
+            exclusive([&]() { m_engine->m_checkpointing=false; });
+        auto a=prompt(), b=a, follow=a;
+        b.front()=b.back();
+        const int shared=static_cast<int>(a.size())-12;
+        follow[shared]++;
+        ASSERT_EQ(runPrompt(a), 0);
+        const auto checkpoints=m_engine->checkpointCells(0);
+        if(anchors)
+            ASSERT_FALSE(checkpoints.empty());
+        else
+            ASSERT_TRUE(checkpoints.empty());
+        ASSERT_EQ(runPrompt(b), 0);
+        int expected=0;
+        for(int cells:checkpoints)
+        {
+            if(cells<=shared)
+                expected=cells;
+        }
+        if(anchors)
+            ASSERT_GT(expected, 0);
+        else
+        {
+            auto pin=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0,
+                follow.data(), follow.size(), [this](const SessionCache::Entry &entry, size_t cells)
+                { return m_engine->sessionReuseLength(entry, cells); });
+            EXPECT_FALSE(pin)<<"a final recurrent state cannot reach this divergence";
+        }
+        int reused=-1, cold=-1;
+        const int restoredToken=firstToken(follow, true, reused);
+        EXPECT_EQ(reused, expected);
+        EXPECT_EQ(m_cache.snapshot().hits, anchors?1u:0u);
+        EXPECT_EQ(m_engine->kvRecord(0), follow)<<"emitted token has no decoded KV cell";
+        EXPECT_EQ(firstToken(follow, false, cold), restoredToken);
+        EXPECT_EQ(cold, 0);
+        EXPECT_LE(m_cache.snapshot().peakOwnedBytes, m_cache.snapshot().capBytes);
+        EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
+    }
+
+    void fiveConversationsWithActiveNeighbors(const std::string &variable, const std::string &speculation)
+    {
+        if(speculation=="mtp")
+            m_cache.setCap(size_t(2)*1024*1024*1024);
+        load(variable.c_str(), speculation, 4, true);
+        if(!m_engine)
+            return;
+        auto a=prompt();
+        std::array<std::vector<int32_t>, 4> resident={a, a, a, a};
+        // E displaces A through a partial continuation on sequence 0; B,C,D
+        // occupy 1,2,3. These are five independently resumable conversations.
+        resident[0][48]++;
+        for(int i=1; i<4; ++i)
+            resident[i][0]=a.back()+i;
+        const int source=completePrompt(a);
+        ASSERT_EQ(source, 0);
+        ASSERT_GT(runPrompt(resident[0]), 0);
+        for(int i=1; i<4; ++i)
+            ASSERT_EQ(runPrompt(resident[i]), 0);
+        ASSERT_GT(m_cache.snapshot().entries, 0u);
+        a.push_back(a.back());
+        {
+            auto pin=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0, a.data(), a.size(),
+                [this](const SessionCache::Entry &entry, size_t cells)
+                { return m_engine->sessionReuseLength(entry, cells); });
+            ASSERT_TRUE(pin);
+            ASSERT_EQ(pin.cells(), a.size()-1)<<"fixture allowance must retain the full A session";
+            RecordProperty("a_snapshot_bytes", std::to_string(pin.entry()->ownedBytes()));
+        }
+        std::array<std::vector<int32_t>, 3> active={resident[0], resident[2], resident[3]};
+        std::array<int, 3> ids={0, 2, 3};
+        std::array<std::unique_ptr<LlamaSampler>, 3> samplers;
+        std::array<std::shared_ptr<SlotJob>, 3> jobs;
+        std::array<std::future<ErrorCode>, 3> results;
+        std::array<int, 3> pieces={0, 0, 0}, before={0, 0, 0}, positions={0, 0, 0};
+        std::array<std::vector<int32_t>, 3> emitted;
+        std::array<std::vector<int>, 3> checkpointCells;
+        std::array<int, 3> draftPositions={0, 0, 0};
+        std::array<std::vector<uint8_t>, 3> targetStates, draftStates, drafterStates;
+        std::array<std::vector<SlotEngine::Checkpoint>, 3> checkpoints;
+        auto targetState=[&](int id)
+        {
+            std::vector<uint8_t> state(llama_state_seq_get_size_ext(m_engine->m_ctx, id,
+                LLAMA_STATE_SEQ_FLAGS_NONE));
+            EXPECT_EQ(llama_state_seq_get_data_ext(m_engine->m_ctx, state.data(), state.size(), id,
+                LLAMA_STATE_SEQ_FLAGS_NONE), state.size());
+            return state;
+        };
+        auto draftState=[&](int id, std::vector<uint8_t> &context, std::vector<uint8_t> &drafter)
+        {
+            if(!m_engine->m_speculative)
+                return;
+            size_t contextBytes=0, drafterBytes=0;
+            ASSERT_TRUE(m_engine->m_speculative->sessionSizes(id, contextBytes, drafterBytes));
+            context.resize(contextBytes);
+            drafter.resize(drafterBytes);
+            ASSERT_TRUE(m_engine->m_speculative->saveSession(id,
+                context.data(), contextBytes, drafter.data(), drafterBytes));
+        };
+        auto incoming=std::make_shared<SlotJob>();
+        auto completed=std::make_shared<std::promise<ErrorCode>>();
+        auto restored=completed->get_future();
+        incoming->promptTokens=&a;
+        incoming->cachePrompt=true;
+        incoming->onFinish=[completed](ErrorCode code) { completed->set_value(code); };
+        bool queued=false, observed=false;
+        int destination=-1;
+        incoming->onStart=[&]()
+        {
+            observed=true;
+            for(int i=0; i<3; ++i)
+            {
+                auto &neighbor=m_engine->m_slots[ids[i]];
+                EXPECT_NE(neighbor.state, SlotEngine::SlotState::Idle);
+                EXPECT_EQ(neighbor.job, jobs[i]);
+                EXPECT_EQ(neighbor.nPast, positions[i]);
+                EXPECT_EQ(llama_memory_seq_pos_max(llama_get_memory(m_engine->m_ctx), ids[i]), positions[i]-1);
+                EXPECT_EQ(targetState(ids[i]), targetStates[i]);
+                std::vector<uint8_t> draft, drafter;
+                draftState(ids[i], draft, drafter);
+                EXPECT_EQ(draft, draftStates[i]);
+                EXPECT_EQ(drafter, drafterStates[i]);
+                std::vector<int> cells;
+                for(const auto &checkpoint:neighbor.checkpoints)
+                    cells.push_back(checkpoint.cells);
+                EXPECT_EQ(cells, checkpointCells[i]);
+                ASSERT_EQ(neighbor.checkpoints.size(), checkpoints[i].size());
+                for(size_t j=0; j<neighbor.checkpoints.size(); ++j)
+                {
+                    EXPECT_EQ(neighbor.checkpoints[j].context, checkpoints[i][j].context);
+                    EXPECT_EQ(neighbor.checkpoints[j].draftContext, checkpoints[i][j].draftContext);
+                    EXPECT_EQ(neighbor.checkpoints[j].drafter, checkpoints[i][j].drafter);
+                }
+                if(m_engine->m_speculative&&m_engine->m_speculative->m_draftCtx)
+                    EXPECT_EQ(llama_memory_seq_pos_max(
+                        llama_get_memory(m_engine->m_speculative->m_draftCtx), ids[i]), draftPositions[i]);
+                before[i]=pieces[i];
+            }
+            for(const auto &slot:m_engine->m_slots)
+            {
+                if(slot.job==incoming)
+                    destination=slot.id;
+            }
+            EXPECT_EQ(destination, 1);
+            EXPECT_NE(destination, source);
+        };
+        for(int i=0; i<3; ++i)
+        {
+            active[i].push_back(active[i].back());
+            samplers[i]=sampler(active[i]);
+            auto done=std::make_shared<std::promise<ErrorCode>>();
+            results[i]=done->get_future();
+            jobs[i]=std::make_shared<SlotJob>();
+            jobs[i]->promptTokens=&active[i];
+            jobs[i]->cachePrompt=true;
+            jobs[i]->maxTokens=12;
+            jobs[i]->sampler=samplers[i].get();
+            jobs[i]->onFinish=[done](ErrorCode code) { done->set_value(code); };
+            jobs[i]->onToken=[&, i](int32_t token)
+            {
+                ++pieces[i];
+                emitted[i].push_back(token);
+                if(!queued&&pieces[0]>0&&pieces[1]>0&&pieces[2]>0)
+                {
+                    queued=true;
+                    EXPECT_EQ(m_engine->submit(incoming), ErrorCode::Success);
+                }
+                return false;
+            };
+        }
+        // The queue's abort poll runs before assignment and decode. Capture
+        // neighboring state at that boundary, then check it in onStart.
+        incoming->shouldAbort=[&]()
+        {
+            for(int i=0; i<3; ++i)
+            {
+                const auto &neighbor=m_engine->m_slots[ids[i]];
+                positions[i]=neighbor.nPast;
+                targetStates[i]=targetState(ids[i]);
+                draftState(ids[i], draftStates[i], drafterStates[i]);
+                checkpoints[i]=neighbor.checkpoints;
+                checkpointCells[i].clear();
+                for(const auto &checkpoint:neighbor.checkpoints)
+                    checkpointCells[i].push_back(checkpoint.cells);
+                if(m_engine->m_speculative&&m_engine->m_speculative->m_draftCtx)
+                    draftPositions[i]=llama_memory_seq_pos_max(
+                        llama_get_memory(m_engine->m_speculative->m_draftCtx), ids[i]);
+            }
+            return false;
+        };
+        // All three jobs enter the same assignment pass.
+        {
+            std::lock_guard<std::timed_mutex> lock(m_inference);
+            for(const auto &job:jobs)
+                ASSERT_EQ(m_engine->submit(job), ErrorCode::Success);
+        }
+        for(auto &result:results)
+        {
+            const auto status=result.wait_for(std::chrono::seconds(60));
+            if(status!=std::future_status::ready)
+                m_engine->stop();
+            ASSERT_EQ(status, std::future_status::ready);
+            EXPECT_EQ(result.get(), ErrorCode::Success);
+        }
+        ASSERT_TRUE(queued);
+        const auto status=restored.wait_for(std::chrono::seconds(60));
+        if(status!=std::future_status::ready)
+            m_engine->stop();
+        ASSERT_EQ(status, std::future_status::ready);
+        EXPECT_EQ(restored.get(), ErrorCode::Success);
+        EXPECT_TRUE(observed);
+        EXPECT_EQ(incoming->cachedCells, static_cast<int>(a.size())-1);
+        EXPECT_EQ(m_cache.snapshot().hits, 1u);
+        EXPECT_EQ(m_engine->kvRecord(destination), a);
+        for(int i=0; i<3; ++i)
+        {
+            EXPECT_GT(pieces[i], before[i])<<"neighbor must keep generating after A's restore";
+            EXPECT_EQ(pieces[i], 12);
+            const auto record=m_engine->kvRecord(ids[i]);
+            ASSERT_GE(record.size(), active[i].size());
+            EXPECT_TRUE(std::equal(active[i].begin(), active[i].end(), record.begin()));
+        }
+        int cold=-1, reused=-1;
+        const int token=firstToken(a, true, reused);
+        EXPECT_GT(reused, 0);
+        EXPECT_EQ(firstToken(a, false, cold), token);
+        EXPECT_EQ(cold, 0);
+        for(int i=0; i<3; ++i)
+        {
+            ASSERT_FALSE(emitted[i].empty());
+            EXPECT_EQ(firstToken(active[i], false, cold), emitted[i].front())
+                <<"neighbor "<<i<<" first token must match its independent cold reference";
+            EXPECT_EQ(cold, 0);
+        }
+        EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
+        EXPECT_LE(m_cache.snapshot().peakOwnedBytes, m_cache.snapshot().capBytes);
+        RecordProperty("cache_peak_owned_bytes", std::to_string(m_cache.snapshot().peakOwnedBytes));
+    }
+
+    void automaticFailureRecovery()
+    {
+        load("MTP_MODEL_PATH", "mtp", 1, true);
+        if(!m_engine)
+            return;
+        const auto a=prompt();
+        auto b=a;
+        b.front()=b.back();
+        for(int failure=0; failure<3; ++failure)
+        {
+            SCOPED_TRACE(failure);
+            m_cache.setCap(0);
+            exclusive([&]() { m_engine->discardSession(m_engine->m_slots[0]); });
+            m_cache.setCap(512*1024*1024);
+            ASSERT_EQ(runPrompt(a), 0);
+            ASSERT_EQ(runPrompt(b), 0);
+            auto follow=a;
+            if(failure==2)
+                follow[follow.size()-12]++;
+            else
+                follow.push_back(follow.back());
+            {
+                auto pin=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0,
+                    follow.data(), follow.size(), [this](const SessionCache::Entry &entry, size_t cells)
+                    { return m_engine->sessionReuseLength(entry, cells); });
+                ASSERT_TRUE(pin);
+                auto &entry=const_cast<SessionCache::Entry &>(*pin.entry());
+                if(failure==0)
+                    --entry.target.size;
+                else if(failure==1)
+                    --entry.draft.size;
+                else
+                {
+                    ASSERT_GT(entry.layout().anchors, 0u);
+                    for(size_t i=0; i<entry.layout().anchors; ++i)
+                        entry.anchors()[i].target.size=0;
+                }
+            }
+            const auto before=m_cache.snapshot();
+            int reused=-1, cold=-1;
+            const int token=firstToken(follow, true, reused);
+            EXPECT_EQ(reused, 0);
+            EXPECT_EQ(m_cache.snapshot().restoreFailures, before.restoreFailures+1);
+            EXPECT_EQ(m_cache.snapshot().hits, before.hits);
+            EXPECT_EQ(m_engine->kvRecord(0), follow);
+            exclusive([&]()
+            {
+                EXPECT_TRUE(m_engine->m_speculative->sessionSynchronized(0));
+                EXPECT_TRUE(m_engine->m_slots[0].draftInSync);
+                EXPECT_EQ(m_engine->m_slots[0].recordPromptCells, static_cast<int>(follow.size()));
+            });
+            EXPECT_EQ(firstToken(follow, false, cold), token);
+            EXPECT_EQ(cold, 0);
+            EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
+        }
+    }
+
+    void completedPublication()
+    {
+        load("NOTHINK_MODEL_PATH", "none", 1, true);
+        if(!m_engine)
+            return;
+        auto a=prompt(), b=a;
+        b.front()=b.back();
+        auto sampling=sampler(a);
+        SlotJob job;
+        job.promptTokens=&a;
+        job.cachePrompt=true;
+        job.maxTokens=16;
+        job.sampler=sampling.get();
+        std::vector<int32_t> emitted;
+        job.onToken=[&](int32_t token)
+        {
+            emitted.push_back(token);
+            return emitted.size()==4;
+        };
+        ASSERT_EQ(m_engine->run(job), ErrorCode::Success);
+        ASSERT_EQ(emitted.size(), 4u);
+        EXPECT_TRUE(job.stopped);
+        auto expected=a;
+        expected.insert(expected.end(), emitted.begin(), emitted.end()-1);
+        EXPECT_EQ(m_engine->kvRecord(0), expected);
+        ASSERT_EQ(runPrompt(b), 0);
+        auto follow=expected;
+        follow.push_back(emitted.back());
+        EXPECT_EQ(runPrompt(follow), static_cast<int>(expected.size()));
+        EXPECT_EQ(m_cache.snapshot().hits, 1u);
+        // An active job has no completed record. Its previously completed
+        // state can be retained, but cancellation must not publish its work.
+        m_cache.setCap(0);
+        m_cache.setCap(512*1024*1024);
+        bool cancel=false;
+        auto cancelledSampling=sampler(b);
+        SlotJob cancelled;
+        cancelled.promptTokens=&b;
+        cancelled.cachePrompt=true;
+        cancelled.maxTokens=16;
+        cancelled.sampler=cancelledSampling.get();
+        cancelled.shouldAbort=[&]() { return cancel; };
+        cancelled.onToken=[&](int32_t)
+        {
+            EXPECT_TRUE(m_engine->m_slots[0].record.empty());
+            EXPECT_FALSE(m_engine->saveSession(m_engine->m_slots[0], m_cache, m_engine->m_sessionScope));
+            cancel=true;
+            return false;
+        };
+        ASSERT_EQ(m_engine->run(cancelled), ErrorCode::Cancelled);
+        EXPECT_TRUE(m_engine->kvRecord(0).empty());
+        const size_t entries=m_cache.snapshot().entries;
+        EXPECT_EQ(runPrompt(a, false), 0);
+        EXPECT_EQ(m_cache.snapshot().entries, entries)<<"cancelled state cannot be admitted on reuse";
+        auto tooLong=a;
+        tooLong.resize(2049, a.back());
+        SlotJob failed;
+        failed.promptTokens=&tooLong;
+        failed.cachePrompt=true;
+        EXPECT_EQ(m_engine->run(failed), ErrorCode::GenerationError);
+        EXPECT_EQ(m_engine->kvRecord(0), a)<<"rejected prompt leaves completed state intact";
+        exclusive([&]()
+        {
+            // A decode failure after a request starts must not publish its
+            // partially decoded cells, even when the prior request succeeded.
+            auto failing=std::make_shared<SlotJob>();
+            failing->promptTokens=&b;
+            failing->cachePrompt=true;
+            ASSERT_TRUE(m_engine->start(m_engine->m_slots[0], failing));
+            m_engine->finish(m_engine->m_slots[0], ErrorCode::GenerationError);
+            EXPECT_TRUE(m_engine->m_slots[0].record.empty());
+            EXPECT_FALSE(m_engine->saveSession(m_engine->m_slots[0], m_cache, m_engine->m_sessionScope));
+        });
+        EXPECT_EQ(runPrompt(a), static_cast<int>(a.size())-1);
+    }
+
+    void adapterCompatibility()
+    {
+        const char *path=std::getenv("MOE_LORA_PATH");
+        if(!path||!std::filesystem::is_regular_file(path))
+            GTEST_SKIP()<<"MOE_LORA_PATH not set or file missing";
+        load("MOE_MODEL_PATH", "none", 1, true);
+        if(!m_engine)
+            return;
+        std::unique_ptr<llama_adapter_lora, decltype(&llama_adapter_lora_free)> adapter{
+            llama_adapter_lora_init(m_model.get(), path), llama_adapter_lora_free};
+        ASSERT_NE(adapter, nullptr);
+        auto a=prompt(), b=a;
+        b.front()=b.back();
+        auto run=[&](const std::vector<int32_t> &tokens, float scale, bool reuse)
+        {
+            auto sampling=sampler(tokens);
+            SlotJob job;
+            job.promptTokens=&tokens;
+            job.cachePrompt=reuse;
+            job.lora.adapters={adapter.get()};
+            job.lora.scales={scale};
+            job.maxTokens=1;
+            job.sampler=sampling.get();
+            int token=-1;
+            job.onToken=[&](int32_t value) { token=value; return true; };
+            EXPECT_EQ(m_engine->run(job), ErrorCode::Success);
+            return std::make_pair(job.cachedCells, token);
+        };
+        EXPECT_EQ(run(a, 0.5f, true).first, 0);
+        EXPECT_EQ(run(b, 0.5f, true).first, 0);
+        const size_t hits=m_cache.snapshot().hits;
+        const auto changed=run(a, 1.0f, true);
+        EXPECT_EQ(changed.first, 0)<<"same adapter identity with a new scale is incompatible";
+        EXPECT_EQ(m_cache.snapshot().hits, hits);
+        EXPECT_EQ(changed.second, run(a, 1.0f, false).second);
+        const auto restored=run(a, 0.5f, true);
+        EXPECT_EQ(restored.first, static_cast<int>(a.size())-1);
+        EXPECT_EQ(m_cache.snapshot().hits, hits+1);
+        EXPECT_EQ(restored.second, run(a, 0.5f, false).second);
+        // Stop/invalidate while the adapter's generation-local identity lives.
+        m_engine->stop();
+        EXPECT_EQ(m_cache.snapshot().retainedBytes, 0u);
+    }
+
+    void slidingWindowDivergence()
+    {
+        load("TINYGEMMA3_PATH", "none", 1, true, true, 8192);
+        if(!m_engine)
+            return;
+        ASSERT_GT(m_engine->m_swaReuse, 0)<<"fixture must use a limited SWA cache";
+        exclusive([&]() { m_engine->m_checkpointConfig.minStep=1024; });
+        auto a=prompt();
+        const auto part=a;
+        while(a.size()<static_cast<size_t>(m_engine->m_swaReuse+256))
+            a.insert(a.end(), part.begin(), part.end());
+        ASSERT_LT(a.size(), 8192u);
+        auto b=a, follow=a;
+        b.front()=b.back();
+        const int shared=m_engine->m_swaReuse-100;
+        follow[shared]++;
+        ASSERT_EQ(runPrompt(a), 0);
+        ASSERT_EQ(runPrompt(b), 0);
+        size_t expected=0;
+        {
+            auto pin=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0,
+                follow.data(), follow.size(), [this](const SessionCache::Entry &entry, size_t cells)
+                { return m_engine->sessionReuseLength(entry, cells); });
+            ASSERT_TRUE(pin);
+            EXPECT_GT(pin.entry()->posMin, 0)<<"the final window must have dropped earlier cells";
+            expected=pin.cells();
+            EXPECT_GT(expected, 0u);
+            EXPECT_LT(expected, static_cast<size_t>(shared));
+        }
+        int reused=-1, cold=-1;
+        const int token=firstToken(follow, true, reused);
+        EXPECT_EQ(reused, static_cast<int>(expected));
+        EXPECT_EQ(m_cache.snapshot().hits, 1u);
+        EXPECT_EQ(firstToken(follow, false, cold), token);
+        EXPECT_EQ(cold, 0);
+        EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
+    }
 };
 
 TEST_F(SlotSessionStateTest, AttentionRestoresCompletedStateToAnotherSequence)
@@ -657,6 +1149,72 @@ TEST_F(SlotSessionStateTest, AutomaticEmbeddingsAdmitBeforeExclusiveClear)
 TEST_F(SlotSessionStateTest, ZeroCapHybridRepeatStillReusesResidentAnchor)
 {
     zeroCapResidentAnchor();
+}
+
+class SlotSessionParallelTest : public SlotSessionStateTest {};
+class SlotSessionRollbackTest : public SlotSessionStateTest {};
+class SlotSessionRecoveryTest : public SlotSessionStateTest {};
+class SlotSessionPublicationTest : public SlotSessionStateTest {};
+class SlotSessionAdapterTest : public SlotSessionStateTest {};
+
+TEST_F(SlotSessionParallelTest, FiveConversationsRestoreAcrossSequencesWhileThreeNeighborsGenerate)
+{
+    fiveConversationsWithActiveNeighbors("NOTHINK_MODEL_PATH", "none");
+}
+
+TEST_F(SlotSessionParallelTest, SeparateDraftNeighborsSurviveAutomaticCrossSequenceRestore)
+{
+    fiveConversationsWithActiveNeighbors("NOTHINK_MODEL_PATH", "draft");
+}
+
+TEST_F(SlotSessionParallelTest, MtpNeighborsSurviveAutomaticCrossSequenceRestore)
+{
+    fiveConversationsWithActiveNeighbors("MTP_MODEL_PATH", "mtp");
+}
+
+TEST_F(SlotSessionRollbackTest, AutomaticHybridDivergenceMatchesColdFirstToken)
+{
+    automaticHybridDivergence("none");
+}
+
+TEST_F(SlotSessionRollbackTest, HybridUnsupportedSeparateDraftFallsBackToTargetOnlyHostRestore)
+{
+    automaticHybridDivergence("draft");
+}
+
+TEST_F(SlotSessionRollbackTest, AutomaticMtpHybridDivergenceMatchesColdFirstToken)
+{
+    automaticHybridDivergence("mtp");
+}
+
+TEST_F(SlotSessionRollbackTest, HybridUnsupportedNgramFallsBackToTargetOnlyHostRestore)
+{
+    automaticHybridDivergence("ngram_simple");
+}
+
+TEST_F(SlotSessionRollbackTest, HybridFinalSnapshotWithoutReachableAnchorFallsBackCold)
+{
+    automaticHybridDivergence("none", false);
+}
+
+TEST_F(SlotSessionRecoveryTest, AutomaticTargetDraftAndAnchorFailuresRecoverColdWithoutFalseHits)
+{
+    automaticFailureRecovery();
+}
+
+TEST_F(SlotSessionPublicationTest, OnlyCompletedDecodedTextIsPublishedAndAdmitted)
+{
+    completedPublication();
+}
+
+TEST_F(SlotSessionAdapterTest, AutomaticHostReuseRequiresMatchingAdapterIdentityAndScale)
+{
+    adapterCompatibility();
+}
+
+TEST_F(SlotSessionRollbackTest, SlidingWindowDivergenceRestoresAnEarlierWindowAndMatchesCold)
+{
+    slidingWindowDivergence();
 }
 
 } // namespace arbiterAI

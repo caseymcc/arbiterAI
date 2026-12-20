@@ -572,6 +572,45 @@ TEST_F(LlamaVisionTest, CachePromptNeverReusesAnotherImagesCells)
     EXPECT_NE(same.text().find("(1 of 1 images)"), std::string::npos)<<same.text();
 }
 
+TEST_F(LlamaVisionTest, SessionCacheExcludesImagesWhileResidentImageReuseStillWorks)
+{
+    if(!useTinyGemma())
+        GTEST_SKIP()<<"TINYGEMMA3_PATH not set or file missing";
+    ModelRuntime &runtime=ModelRuntime::instance();
+    runtime.setSessionCacheRamCap(128*1024*1024);
+    RuntimeOptions options;
+    options.nParallel=1;
+    options.nGpuLayers=0;
+    options.nThreads=4;
+    options.nThreadsBatch=4;
+    options.specTypes=std::vector<std::string>{"none"};
+    ASSERT_EQ(runtime.loadModel(Model, "test", 1024, options), ErrorCode::Success);
+    CompletionRequest image=request(testImage("8_cat"));
+    image.max_tokens=1;
+    image.cache_prompt=true;
+    auto first=schedule(image);
+    ASSERT_EQ(first->result, ErrorCode::Success)<<first->errorDetail;
+    EXPECT_EQ(first->cachedPromptTokens, 0);
+    auto resident=schedule(image);
+    ASSERT_EQ(resident->result, ErrorCode::Success)<<resident->errorDetail;
+    EXPECT_GT(resident->cachedPromptTokens, 0);
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().entries, 0u);
+    // A text-only request replaces the sole image sequence. Neither its
+    // resident truncation nor replacement may admit an image-derived record.
+    CompletionRequest text=image;
+    text.messages={{"user", "Once upon a time there was a lighthouse."}};
+    auto displaced=schedule(text);
+    ASSERT_EQ(displaced->result, ErrorCode::Success)<<displaced->errorDetail;
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().entries, 0u);
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().retainedBytes, 0u);
+    auto again=schedule(image);
+    ASSERT_EQ(again->result, ErrorCode::Success)<<again->errorDetail;
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().hits, 0u);
+    // The outgoing successful text is eligible, unlike the preceding images.
+    EXPECT_GT(runtime.getSessionCacheSnapshot().entries, 0u);
+    EXPECT_GT(runtime.getSessionCacheSnapshot().retainedBytes, 0u);
+}
+
 // n_parallel 4: another image goes to a slot of its own, so the first
 // image's cells are still there when it comes back
 TEST_F(LlamaVisionTest, OnFourSlotsAnImageComesBackToTheSlotThatHoldsIt)

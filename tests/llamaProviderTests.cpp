@@ -5225,6 +5225,75 @@ TEST_F(LlamaRuntimeSessionCacheTest, LibraryShutdownReleasesSessionsAndStopsHeld
     EXPECT_EQ(run(rt.getSlotEngine(NOTHINK_MODEL_NAME), a), 0);
 }
 
+TEST_F(LlamaRuntimeSessionCacheTest, LibraryAndHttpReportOnlyActuallyRestoredPromptCells)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ModelRuntime &runtime=ModelRuntime::instance();
+    runtime.setSessionCacheRamCap(CacheCap);
+    ASSERT_NO_FATAL_FAILURE(loadEngine());
+    CompletionRequest a=request(NOTHINK_MODEL_NAME), b=a;
+    a.cache_prompt.reset();
+    b.cache_prompt.reset();
+    a.max_tokens=1;
+    b.max_tokens=1;
+    a.messages={{"system", "Remember the red orange yellow green blue violet list."},
+        {"user", "Name one colour."}};
+    b.messages={{"system", "You are a calculator. Use only numbers."}, {"user", "What is two plus two?"}};
+    // Leave cache_prompt unset: both entry points must use its normal default.
+    CompletionResponse reply;
+    ASSERT_EQ(ArbiterAI::instance().completion(a, reply), ErrorCode::Success);
+    const int promptTokens=reply.usage.prompt_tokens;
+    ASSERT_GT(promptTokens, 1);
+    ASSERT_EQ(ArbiterAI::instance().completion(b, reply), ErrorCode::Success);
+    const size_t hits=runtime.getSessionCacheSnapshot().hits;
+    ASSERT_EQ(ArbiterAI::instance().completion(a, reply), ErrorCode::Success);
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().hits, hits+1);
+    const auto history=TelemetryCollector::instance().getHistory(std::chrono::minutes(5));
+    ASSERT_FALSE(history.empty());
+    EXPECT_EQ(history.back().cachedPromptTokens, promptTokens-1);
+    ASSERT_EQ(ArbiterAI::instance().completion(b, reply), ErrorCode::Success);
+    const size_t beforeHttp=runtime.getSessionCacheSnapshot().hits;
+    struct HttpHarness {
+        server::RequestLimitsServer server;
+        std::thread thread;
+        ~HttpHarness()
+        {
+            server.stop();
+            if(thread.joinable())
+                thread.join();
+            InferenceScheduler::instance().shutdown();
+        }
+    } harness;
+    InferenceScheduler::instance().initialize({});
+    server::registerRoutes(harness.server);
+    const int port=harness.server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    harness.thread=std::thread([&harness]() { harness.server.listen_after_bind(); });
+    harness.server.wait_until_ready();
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(60);
+    nlohmann::json body={{"model", NOTHINK_MODEL_NAME}, {"messages", a.messages}, {"max_tokens", 1},
+        {"temperature", 0}};
+    const auto restored=client.Post("/v1/chat/completions", body.dump(), "application/json");
+    ASSERT_TRUE(restored)<<restored.error();
+    ASSERT_EQ(restored->status, 200)<<restored->body;
+    const auto restoredJson=nlohmann::json::parse(restored->body);
+    ASSERT_TRUE(restoredJson.contains("timings"))<<restored->body;
+    EXPECT_EQ(restoredJson["timings"]["cache_n"], promptTokens-1);
+    EXPECT_EQ(restoredJson["timings"]["prompt_n"], 1);
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().hits, beforeHttp+1);
+    body["cache_prompt"]=false;
+    const auto cold=client.Post("/v1/chat/completions", body.dump(), "application/json");
+    ASSERT_TRUE(cold)<<cold.error();
+    ASSERT_EQ(cold->status, 200)<<cold->body;
+    const auto coldJson=nlohmann::json::parse(cold->body);
+    ASSERT_TRUE(coldJson.contains("timings"))<<cold->body;
+    EXPECT_EQ(coldJson["timings"]["cache_n"], 0);
+    EXPECT_EQ(coldJson["timings"]["prompt_n"], promptTokens);
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().hits, beforeHttp+1);
+}
+
 // GET /api/models/loaded and /api/stats show LoadedModel::slots
 TEST_F(LlamaParallelSlotsTest, TheLoadedModelShowsItsSlots)
 {
