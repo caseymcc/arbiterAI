@@ -171,6 +171,10 @@ allocations. Host snapshots' embedded rollback anchors are already included in
 host accounting, and are not counted again as host allocations. No combined
 cache-RAM figure, per-object usage or expiry countdown is presented.
 
+The card's integrated core, API, real-model and dashboard checks, per-test
+falsification evidence and matched screenshot conditions are indexed in
+[Checkpoints & Caches validation](checkpoints-caches-test-evidence.md).
+
 The seven model-free `ServerSessionCacheTest.*` cases are compiled into the
 ordinary `arbiterai_tests` binary and included in the explicit host-session CI
 selector. The two subprocess startup cases run on POSIX; they are not registered
