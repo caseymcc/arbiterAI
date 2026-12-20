@@ -7,8 +7,10 @@ unnecessary for this measured outcome.
 
 The later [step 5 validation](cold-prefill-diagnostics-results.md) contains a
 fixed-50 target miss against fresh baselines collected after the diagnostic
-block. That observation is retained; final delivery awaits its disposition.
-The original reference result is not a guarantee for every later trial.
+block. The [step 6 interleaved replication](cold-prefill-replication-results.md)
+also contains fixed-50 misses. Those observations are retained; final delivery
+awaits a scope disposition. The original reference result is not a guarantee
+for every later trial.
 
 `ColdPrefillBenchmarkTest.ThreeGeneratorsAndOneColdTextPrefill` is an opt-in
 SlotEngine library harness. It does not launch a server or impose a universal
@@ -154,6 +156,35 @@ reference. It must not be presented as identical experimental preparation.
 The [step 5 results](cold-prefill-diagnostics-results.md) include a fixed-50
 trial-2 target miss (2.218–2.219x); retain it when reporting the configuration's
 limits. Do not select a different baseline pairing or discard that trial.
+
+For interleaved replication, collect a new baseline immediately before each
+fixed-50/fixed-25 pair in the submission order. Keep the same declared settings
+and Release build for all nine processes:
+
+```bash
+for trial in 1 2 3; do
+    for mode in baseline 50 25; do
+        if [ "$mode" = baseline ]; then
+            export COLD_PREFILL_FILTER=ColdPrefillBenchmarkTest.ThreeGeneratorsAndOneColdTextPrefill
+            output="$MM_TASK_DIR/step6/baselines"
+        else
+            export COLD_PREFILL_FILTER=ColdPrefillBenchmarkTest.ReturningShortTurnThenLoneColdPrefill
+            output="$MM_TASK_DIR/step6/diagnostics"
+        fi
+        bash scripts/runColdPrefill.sh "$mode" "$trial" "$output"
+    done
+done
+python3 scripts/summarizeColdPrefillDiagnostics.py \
+    --reference "$MM_TASK_DIR"/reference/*.json \
+    --diagnostics "$MM_TASK_DIR"/step6/diagnostics/*.json \
+    --diagnostic-baselines "$MM_TASK_DIR"/step6/baselines/*.json \
+    > "$MM_TASK_DIR/step6/summary.md"
+```
+
+Each invocation still releases its locks; other jobs can run between paired
+processes. Retain lock waits and wall-clock order alongside the raw reports.
+Pair by the predetermined trial number, retain every valid observation, and
+keep earlier passes and misses when interpreting the replication.
 
 Unset `COLD_PREFILL_FILTER` before replaying the sustained reference. Diagnostics
 carry `scenario=returning-and-lone`; the reference summarizer rejects that scenario.

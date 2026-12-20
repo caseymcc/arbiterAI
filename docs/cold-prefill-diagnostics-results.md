@@ -155,6 +155,8 @@ reject returning/lone reports; the original nine-report summary reproduces
 byte for byte. The diagnostic summarizer reports the target miss explicitly.
 
 Step 5 reports the evidence without changing scheduling or thresholds.
-Final guidance/repository-wide verification in step 6 remains open, pending
-disposition of the new miss. The original unrecorded 4–5x agent report remains
-unverified; none of these results supplies an arbitrary-hardware guarantee.
+[Step 6 interleaved replication](cold-prefill-replication-results.md) also
+misses at fixed 50 (2.004x and 5.804x for every generator in trials 2/3).
+Its scope disposition remains open; final guidance/repository-wide verification
+is now step 7. The original unrecorded 4–5x agent report remains unverified;
+none of these results supplies an arbitrary-hardware guarantee.

@@ -4,7 +4,9 @@ Later validation: [step 5](cold-prefill-diagnostics-results.md) retained a fixed
 target miss (2.218–2.219x in diagnostic trial 2 against fresh baselines collected
 after the diagnostic block). The original results below remain accurate;
 their configuration-only decision is not a claim that every later comparison
-passes. Final delivery awaits disposition of that additional evidence.
+passes. [Step 6 interleaved replication](cold-prefill-replication-results.md)
+also misses at fixed 50 (2.004x and 5.804x for every generator in trials 2/3).
+Final delivery awaits disposition of that additional evidence.
 
 Measured on 2026-12-20. Existing `prefill_yield=50` met the declared reference
 of <=2x baseline for every generator in all three paired trials. The nine
