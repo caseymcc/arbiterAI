@@ -1759,6 +1759,16 @@ void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
 
     try
     {
+        std::string thinkingErrorParam;
+        if(parseCompletionEnableThinking(requestJson, arbiterRequest.enable_thinking, thinkingErrorParam)!=ErrorCode::Success)
+        {
+            res.status=400;
+            const std::string detail=thinkingErrorParam+" must be a JSON "
+                +(thinkingErrorParam=="chat_template_kwargs"?"object":"boolean");
+            res.set_content(errorJson(detail, "invalid_request_error", thinkingErrorParam, "invalid_request").dump(),
+                "application/json");
+            return;
+        }
         if(parseCompletionPriority(requestJson, arbiterRequest.priority)!=ErrorCode::Success)
         {
             res.status=400;

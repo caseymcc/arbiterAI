@@ -311,6 +311,74 @@ TEST(CompletionRequestJson, PriorityRejectsNonInt32JsonBeforeNarrowing)
     }
 }
 
+TEST(CompletionRequestJson, ThinkingOverrideRoundTripsOnlyAsNestedBoolean)
+{
+    CompletionRequest request;
+    request.model="m";
+    for(const std::optional<bool> override:{std::optional<bool>(), std::optional<bool>(false), std::optional<bool>(true)})
+    {
+        SCOPED_TRACE(override.has_value()?(override.value()?"true":"false"):"omitted");
+        request.enable_thinking=override;
+        const nlohmann::json encoded=request;
+        EXPECT_FALSE(encoded.contains("enable_thinking"));
+        if(override.has_value())
+        {
+            ASSERT_TRUE(encoded.contains("chat_template_kwargs"))<<encoded.dump();
+            EXPECT_EQ(encoded.at("chat_template_kwargs"), (nlohmann::json{{"enable_thinking", override.value()}}));
+        }
+        else
+            EXPECT_FALSE(encoded.contains("chat_template_kwargs"));
+        EXPECT_EQ(nlohmann::json::parse(encoded.dump()).get<CompletionRequest>().enable_thinking, override);
+    }
+}
+
+TEST(CompletionRequestJson, ThinkingOverrideClearsReusedDestinationWhenAbsent)
+{
+    for(const nlohmann::json &kwargs:std::vector<nlohmann::json>{
+        nullptr, nlohmann::json::object(), {{"unrelated_keyword", true}}})
+    {
+        for(bool previous:{false, true})
+        {
+            SCOPED_TRACE(kwargs.dump()+" previous="+std::to_string(previous));
+            CompletionRequest request;
+            request.enable_thinking=previous;
+            nlohmann::json encoded={{"model", "m"}, {"messages", nlohmann::json::array()},
+                {"enable_thinking", true}};
+            if(!kwargs.is_null())
+                encoded["chat_template_kwargs"]=kwargs;
+            encoded.get_to(request);
+            EXPECT_FALSE(request.enable_thinking.has_value());
+            EXPECT_FALSE(nlohmann::json(request).contains("chat_template_kwargs"));
+        }
+    }
+}
+
+TEST(CompletionRequestJson, ThinkingOverrideRejectsMalformedContainerAndMember)
+{
+    for(bool container:{false, true})
+    {
+        for(const nlohmann::json &value:std::vector<nlohmann::json>{
+            nullptr, 0, 1, 1.5, "false", nlohmann::json::array(), nlohmann::json::object(), false})
+        {
+            if((container && value.is_object()) || (!container && value.is_boolean()))
+                continue;
+            SCOPED_TRACE("container="+std::to_string(container)+" value="+value.dump());
+            nlohmann::json encoded={{"model", "m"}, {"messages", nlohmann::json::array()}};
+            encoded["chat_template_kwargs"]=container?value:nlohmann::json{{"enable_thinking", value}};
+            try
+            {
+                encoded.get<CompletionRequest>();
+                ADD_FAILURE()<<"expected strict thinking validation to reject "<<encoded.dump();
+            }
+            catch(const nlohmann::json::type_error &error)
+            {
+                const std::string param=container?"chat_template_kwargs":"chat_template_kwargs.enable_thinking";
+                EXPECT_NE(std::string(error.what()).find(param), std::string::npos);
+            }
+        }
+    }
+}
+
 TEST(CompletionRequestJson, SamplingFieldsRoundTrip)
 {
     CompletionRequest request;

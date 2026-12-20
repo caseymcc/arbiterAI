@@ -154,6 +154,31 @@ TEST_F(ChatClientTest, CompletionRequestWithTools)
     EXPECT_EQ(request.tools->at(0).name, "get_weather");
 }
 
+TEST(ChatClientThinkingTest, PreservesOverrideInCompletionAndStreamingRequests)
+{
+    ChatConfig config;
+    config.model="owned-local";
+    ModelInfo model;
+    model.model=config.model;
+    model.provider="llama";
+    std::shared_ptr<test::CompletionTestProvider> provider=std::make_shared<test::CompletionTestProvider>();
+    ChatClient client(config, provider, model);
+    CompletionRequest request;
+    request.messages={{"user", "What is 17 * 23?"}};
+    for(const std::optional<bool> override:{std::optional<bool>(false), std::optional<bool>(true), std::optional<bool>()})
+    {
+        SCOPED_TRACE(override.has_value()?(override.value()?"true":"false"):"omitted");
+        request.enable_thinking=override;
+        CompletionResponse response;
+        ASSERT_EQ(client.completion(request, response), ErrorCode::Success);
+        EXPECT_EQ(provider->lastRequest.enable_thinking, override);
+        ASSERT_EQ(client.streamingCompletion(request, [](const std::string &, bool) {}), ErrorCode::Success);
+        EXPECT_EQ(provider->lastRequest.enable_thinking, override);
+    }
+    EXPECT_EQ(provider->completionCalls, 3);
+    EXPECT_EQ(provider->streamCalls, 3);
+}
+
 TEST(ChatClientWarmTest, ZeroOverridePreservesHistoryAndBypassesSessionCache)
 {
     ChatConfig config;

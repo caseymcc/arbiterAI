@@ -582,6 +582,7 @@ struct CompletionRequest
     std::optional<double> temperature;
     std::optional<int> max_tokens;                     ///< Output limit; unset uses default, zero warms local llama prompts, negatives invalid.
     std::optional<int32_t> priority;                   ///< Lower values run earlier locally; absent means 0. Forwarded only when explicitly set.
+    std::optional<bool> enable_thinking;               ///< Local template/sampler override; wire name: chat_template_kwargs.enable_thinking.
     std::optional<std::string> api_key;
     std::optional<std::string> provider;
     std::optional<double> top_p;
@@ -629,6 +630,31 @@ struct CompletionRequest
     std::optional<int> speculative_n_max;                       ///< "speculative.n_max": the most tokens a draft holds (local models that speculate; at most the load-time n_max)
     std::optional<int> speculative_n_min;                       ///< "speculative.n_min": a shorter draft is not checked
 };
+
+inline ErrorCode parseCompletionEnableThinking(const nlohmann::json &j,
+    std::optional<bool> &enableThinking, std::string &errorParam)
+{
+    enableThinking.reset();
+    errorParam.clear();
+    if(!j.contains("chat_template_kwargs"))
+        return ErrorCode::Success;
+    const nlohmann::json &kwargs=j.at("chat_template_kwargs");
+    if(!kwargs.is_object())
+    {
+        errorParam="chat_template_kwargs";
+        return ErrorCode::InvalidRequest;
+    }
+    if(!kwargs.contains("enable_thinking"))
+        return ErrorCode::Success;
+    const nlohmann::json &value=kwargs.at("enable_thinking");
+    if(!value.is_boolean())
+    {
+        errorParam="chat_template_kwargs.enable_thinking";
+        return ErrorCode::InvalidRequest;
+    }
+    enableThinking=value.get<bool>();
+    return ErrorCode::Success;
+}
 
 /// Check the wire representation before converting: JSON floats and unsigned
 /// integers outside int32 must never be coerced or narrowed into a priority.
@@ -742,6 +768,8 @@ inline void to_json(nlohmann::json &j, const CompletionRequest &r)
     if (r.temperature.has_value()) j["temperature"] = r.temperature.value();
     if (r.max_tokens.has_value()) j["max_tokens"] = r.max_tokens.value();
     if(r.priority.has_value()) j["priority"]=r.priority.value();
+    if(r.enable_thinking.has_value())
+        j["chat_template_kwargs"]={{"enable_thinking", r.enable_thinking.value()}};
     if (r.api_key.has_value()) j["api_key"] = r.api_key.value();
     if (r.provider.has_value()) j["provider"] = r.provider.value();
     if (r.top_p.has_value()) j["top_p"] = r.top_p.value();
@@ -762,6 +790,10 @@ inline void to_json(nlohmann::json &j, const CompletionRequest &r)
 
 inline void from_json(const nlohmann::json &j, CompletionRequest &r)
 {
+    std::string thinkingErrorParam;
+    if(parseCompletionEnableThinking(j, r.enable_thinking, thinkingErrorParam)!=ErrorCode::Success)
+        throw nlohmann::json::type_error::create(302,
+            thinkingErrorParam+" must be a JSON "+(thinkingErrorParam=="chat_template_kwargs"?"object":"boolean"), &j);
     if(parseCompletionPriority(j, r.priority)!=ErrorCode::Success)
         throw nlohmann::json::type_error::create(302,
             "priority must be an integer in [-2147483648, 2147483647]", &j);
