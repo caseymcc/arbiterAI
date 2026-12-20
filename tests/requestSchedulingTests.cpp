@@ -18,6 +18,7 @@ struct Request {
     std::optional<int32_t> priority;
     uint64_t lastDecode=0;
     bool runnable=true;
+    uint64_t arrival=0;
 };
 
 Request serveRequest(std::deque<Request> &queue, detail::WaitingRequestCycle &cycle)
@@ -36,6 +37,15 @@ std::vector<Request>::iterator activeRequest(std::vector<Request> &requests)
     return detail::selectActiveRequest(requests.begin(), requests.end(),
         [](const Request &request) { return request.runnable; },
         [](const Request &request) { return request.lastDecode; });
+}
+
+std::vector<Request>::iterator activeAnchor(std::vector<Request> &requests, const detail::ActiveRequestCycle &cycle)
+{
+    return detail::selectActiveAnchor(requests.begin(), requests.end(), cycle,
+        [](const Request &request) { return request.runnable; },
+        [](const Request &request) { return request.priority.value_or(0); },
+        [](const Request &request) { return request.lastDecode; },
+        [](const Request &request) { return request.arrival; });
 }
 
 }
@@ -227,13 +237,157 @@ TEST(RequestSchedulingTest, WaitingPauseKeepsArrivalsAndCycleUntilServiceIsAvail
     EXPECT_EQ(serveRequest(requests, cycle).id, 4);
 }
 
-// Active urgency remains a recorded baseline for step 4.
-TEST(RequestSchedulingTest, DISABLED_ActiveUrgency)
+TEST(RequestSchedulingTest, ActiveUrgency)
 {
     std::vector<Request> requests{{1, 10, 1}, {2, 0, 2}};
+    detail::ActiveRequestCycle cycle;
 
-    ASSERT_NE(activeRequest(requests), requests.end());
-    EXPECT_EQ(activeRequest(requests)->id, 2);
+    ASSERT_NE(activeAnchor(requests, cycle), requests.end());
+    EXPECT_EQ(activeAnchor(requests, cycle)->id, 2);
+    requests.push_back({3, std::numeric_limits<int32_t>::min(), 9});
+    requests.push_back({4, std::numeric_limits<int32_t>::max(), 0});
+    EXPECT_EQ(activeAnchor(requests, cycle)->id, 3);
+}
+
+TEST(RequestSchedulingTest, ActiveTurnsUseServiceThenAdmissionOrder)
+{
+    detail::ActiveRequestCycle cycle;
+    std::vector<Request> requests{{90, -1, 0, false, 1}, {7, 0, 3, true, 4},
+        {45, std::nullopt, 3, true, 2}, {2, 0, 8, true, 3}, {1, 10, 1, true, 5}};
+    EXPECT_EQ(activeAnchor(requests, cycle)->id, 45);
+    requests[2].lastDecode=9;
+    EXPECT_EQ(activeAnchor(requests, cycle)->id, 7);
+    requests[1].runnable=false;
+    EXPECT_EQ(activeAnchor(requests, cycle)->id, 2);
+    for(int i=0; i<3; ++i)
+        cycle.complete(true);
+    EXPECT_FALSE(cycle.priorityTurn());
+    EXPECT_EQ(activeAnchor(requests, cycle)->id, 1);
+    for(Request &request:requests)
+        request.runnable=false;
+    EXPECT_EQ(activeAnchor(requests, cycle), requests.end());
+}
+
+TEST(RequestSchedulingTest, ActiveBoundsSurviveSustainedUrgentArrivals)
+{
+    for(int slots=2; slots<=12; ++slots)
+    {
+        SCOPED_TRACE(slots);
+        detail::ActiveRequestCycle cycle;
+        std::vector<Request> requests;
+        for(int i=0; i<slots; ++i)
+            requests.push_back({i, i==0?0:10, cycle.admitted(), true, static_cast<uint64_t>(i+1)});
+        std::vector<int> lastServed(slots, 0);
+        for(int turn=1; turn<=slots*16; ++turn)
+        {
+            // Replace the urgent request with a newly admitted one every turn.
+            // Its fairness position must follow the background waiters.
+            requests[0].lastDecode=cycle.admitted();
+            requests[0].arrival=slots+turn;
+            std::vector<Request>::iterator selected=activeAnchor(requests, cycle);
+            ASSERT_NE(selected, requests.end());
+            if(turn%4!=0)
+                EXPECT_EQ(selected->id, 0);
+            else if(turn==4)
+                EXPECT_EQ(selected->id, 1);
+            EXPECT_LE(turn-lastServed[selected->id], 4*slots);
+            lastServed[selected->id]=turn;
+            selected->lastDecode=cycle.complete(true);
+            for(int i=1; i<slots; ++i)
+                EXPECT_LT(turn-lastServed[i], 4*slots);
+        }
+    }
+}
+
+TEST(RequestSchedulingTest, MixedBatchCapsAggregatePrefillAndFiltersPriorityPeers)
+{
+    for(int capacity:{1, 17, 511, 512, 513, 1024})
+    {
+        SCOPED_TRACE(capacity);
+        detail::ActiveBatchBudget budget(capacity, 512, 0, true);
+        EXPECT_EQ(budget.prefill(false, 10), 0);
+        const int first=std::min(7, budget.prefill(true, 0));
+        ASSERT_GT(first, 0);
+        budget.consume(first, true, true);
+        const int second=budget.prefill(false, -1);
+        budget.consume(second, true, false);
+        EXPECT_EQ(first+second, std::min(512, capacity));
+        EXPECT_EQ(budget.prefill(false, 0), 0);
+        EXPECT_EQ(budget.available(false), capacity-std::min(512, capacity));
+
+        detail::ActiveBatchBudget fairness(capacity, 512, -10, false);
+        EXPECT_EQ(fairness.prefill(true, -10), std::min(512, capacity));
+        const int anchor=1;
+        fairness.consume(anchor, true, true);
+        EXPECT_EQ(fairness.prefill(false, 10), std::min(512, capacity)-anchor);
+    }
+}
+
+TEST(RequestSchedulingTest, MixedBatchReservesAnchorAgainstPeersAndDrafts)
+{
+    for(int capacity=1; capacity<=9; ++capacity)
+    {
+        SCOPED_TRACE(capacity);
+        for(bool prefill:{false, true})
+        {
+            detail::ActiveBatchBudget budget(capacity, 512, 0, false);
+            const int peers=budget.available(false);
+            EXPECT_EQ(peers, capacity-1);
+            budget.consume(peers, false, false);
+            EXPECT_EQ(budget.available(false), 0);
+            EXPECT_EQ(budget.available(true), 1);
+            EXPECT_EQ(budget.prefill(true, 0), 1);
+            budget.consume(1, prefill, true);
+            EXPECT_EQ(budget.available(true), 0);
+            EXPECT_EQ(budget.available(false), 0);
+        }
+    }
+}
+
+TEST(RequestSchedulingTest, MixedPriorityDetectionEntersExitsAndReenters)
+{
+    for(int prefillYield:{0, 50})
+    {
+        SCOPED_TRACE(prefillYield);
+        std::vector<Request> requests{{1, std::nullopt}, {2, 0}, {3, 10, 0, false}};
+        const auto mixed=[&]()
+        {
+            return detail::mixedActivePriorities(requests.begin(), requests.end(),
+                [](const Request &request) { return request.runnable; },
+                [](const Request &request) { return request.priority.value_or(0); });
+        };
+        double debt=13.0;
+        int legacyCalls=0;
+        const auto share=[&]()
+        {
+            return detail::activePrefillShare(mixed(), debt, [&]()
+            {
+                ++legacyCalls;
+                return prefillYield==0?-1:0;
+            });
+        };
+        const auto check=[&](bool expectedMixed)
+        {
+            EXPECT_EQ(mixed(), expectedMixed);
+            const int before=legacyCalls;
+            EXPECT_EQ(share(), expectedMixed||prefillYield==0?-1:0);
+            EXPECT_EQ(legacyCalls-before, expectedMixed?0:1);
+            if(expectedMixed)
+                EXPECT_EQ(debt, 0.0);
+        };
+        check(false);
+        requests[1].priority=10;
+        check(true);
+        requests[0].runnable=false;
+        check(false);
+        requests[0].runnable=true;
+        debt=20.0;
+        check(true);
+        requests[0].priority=10;
+        check(false);
+        requests[0].priority=std::numeric_limits<int32_t>::min();
+        check(true);
+    }
 }
 
 } // namespace arbiterAI

@@ -2,6 +2,7 @@
 #define _ARBITERAI_REQUESTSCHEDULING_H_
 
 #include <algorithm>
+#include <cstdint>
 #include <iterator>
 #include <mutex>
 #include <utility>
@@ -61,6 +62,110 @@ Iterator selectActiveRequest(Iterator begin, Iterator end, Runnable runnable, La
     }
     return selected;
 }
+
+class ActiveRequestCycle {
+public:
+    bool priorityTurn() const { return m_choices!=3; }
+    uint64_t admitted() { return ++m_clock; }
+    uint64_t complete(bool mixed)
+    {
+        if(mixed)
+            m_choices=(m_choices+1)%4;
+        return ++m_clock;
+    }
+
+private:
+    unsigned m_choices=0;
+    uint64_t m_clock=0;
+};
+
+template<typename Iterator, typename Runnable, typename Priority>
+bool mixedActivePriorities(Iterator begin, Iterator end, Runnable runnable, Priority priority)
+{
+    Iterator first=end;
+    for(Iterator it=begin; it!=end; ++it)
+    {
+        if(!runnable(*it))
+            continue;
+        if(first==end)
+            first=it;
+        else if(priority(*it)!=priority(*first))
+            return true;
+    }
+    return false;
+}
+
+template<typename LegacyShare>
+int activePrefillShare(bool mixed, double &yieldedMs, LegacyShare legacyShare)
+{
+    if(mixed)
+    {
+        yieldedMs=0.0;
+        return -1;
+    }
+    return legacyShare();
+}
+
+template<typename Iterator, typename Runnable, typename Priority, typename LastService, typename Arrival>
+Iterator selectActiveAnchor(Iterator begin, Iterator end, const ActiveRequestCycle &cycle,
+    Runnable runnable, Priority priority, LastService lastService, Arrival arrival)
+{
+    Iterator selected=end;
+    for(Iterator it=begin; it!=end; ++it)
+    {
+        if(!runnable(*it))
+            continue;
+        if(selected==end)
+        {
+            selected=it;
+            continue;
+        }
+        if(cycle.priorityTurn()&&priority(*it)!=priority(*selected))
+        {
+            if(priority(*it)<priority(*selected))
+                selected=it;
+            continue;
+        }
+        if(lastService(*it)<lastService(*selected)
+            ||(lastService(*it)==lastService(*selected)&&arrival(*it)<arrival(*selected)))
+            selected=it;
+    }
+    return selected;
+}
+
+// One shared prefill allowance, with one useful token held for the anchor.
+class ActiveBatchBudget {
+public:
+    ActiveBatchBudget(int capacity, int prefillCap, int32_t priority, bool priorityTurn)
+        :m_remaining(capacity), m_prefill(std::min(capacity, prefillCap)),
+        m_priority(priority), m_priorityTurn(priorityTurn) {}
+
+    int available(bool anchor) const
+    {
+        return std::max(0, m_remaining-(!anchor&&m_anchorPending?1:0));
+    }
+    int prefill(bool anchor, int32_t priority) const
+    {
+        if(m_priorityTurn&&priority>m_priority)
+            return 0;
+        return std::min(available(anchor), m_prefill);
+    }
+    void consume(int count, bool prefill, bool anchor)
+    {
+        m_remaining-=count;
+        if(prefill)
+            m_prefill-=count;
+        if(anchor&&count>0)
+            m_anchorPending=false;
+    }
+
+private:
+    int m_remaining;
+    int m_prefill;
+    int32_t m_priority;
+    bool m_priorityTurn;
+    bool m_anchorPending=true;
+};
 
 inline int prefillTokenBudget(int budget, int reservedGenerating, int share)
 {

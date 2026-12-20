@@ -2,6 +2,7 @@
 #define _ARBITERAI_SLOTENGINE_H_
 
 #include "arbiterAI/arbiterAI.h"
+#include "arbiterAI/requestScheduling.h"
 
 #include <atomic>
 #include <chrono>
@@ -138,7 +139,8 @@ struct SlotJob {
 /// step gathers the prefill chunks and one token of every generating
 /// slot into one llama_batch_ext within n_batch, decodes it, and samples each
 /// slot from its own output.  A batch holds only slots with the same LoRA
-/// set: a step takes the set of the slot that waited longest for a decode.
+/// set: mixed-priority text requests choose a priority/fairness anchor;
+/// otherwise a step takes the set of the slot that waited longest for a decode.
 /// An image chunk is evaluated alone, into its slot's sequence.  Each slot
 /// keeps the record of the tokens its KV cells hold, and the LoRA set they
 /// were decoded with, for cache_prompt.  With speculative decoding a generating
@@ -287,6 +289,7 @@ private:
         int generated=0;
         std::vector<int32_t> generatedInKv;
         uint64_t lastDecode=0;              // the step that last decoded the slot
+        uint64_t lastUsefulService=0;
 
         // speculative decoding, for a text prompt
         bool speculating=false;
@@ -360,8 +363,7 @@ private:
     /// tokens each yielding prompt may add (0: it is the others' turn), -1 when none yields.
     int yieldShare(const LoraSet &lora);
 
-    /// One decode of the active slots that share the LoRA set of the one
-    /// that waited longest.
+    /// One decode of the active slots compatible with the selected anchor.
     void step();
 
     /// Sets \p lora on the context unless it is the one set.
@@ -420,6 +422,7 @@ private:
     uint64_t m_jobSerial=0;
     LoraSet m_lora;    // the set on the context
     uint64_t m_steps=0;
+    detail::ActiveRequestCycle m_activeCycle;
     std::timed_mutex &m_gpuLock;
     std::vector<Slot> m_slots; // the engine's thread's alone
 
