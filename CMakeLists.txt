@@ -427,6 +427,7 @@ endif()
         tests/processEndTests.cpp
         tests/contentPartsTests.cpp
         tests/sessionCacheTests.cpp
+        tests/cacheReusePolicyTests.cpp
         tests/serverSessionCacheTests.cpp
         tests/imagePartsTests.cpp
         tests/chatRequestTests.cpp

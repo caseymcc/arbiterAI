@@ -31,6 +31,10 @@ namespace arbiterAI
 class LlamaSampler;
 class LlamaSpeculative;
 class MultimodalPrompt;
+namespace detail
+{
+class ReuseSelection;
+}
 
 /// One slot of a loaded model, as GET /api/models/loaded shows it.
 struct SlotStatus {
@@ -370,6 +374,7 @@ private:
     bool eligibleDestination(const Slot &slot, const Slot &replacement,
         std::chrono::steady_clock::time_point now) const;
     Slot &replacementSlot(std::chrono::steady_clock::time_point now);
+    detail::ReuseSelection reuseSelection(const SlotJob &job) const;
     bool assign(const std::shared_ptr<SlotJob> &job);
 
     /// Prefer a usable named resident, then continuation/empty/LRU among

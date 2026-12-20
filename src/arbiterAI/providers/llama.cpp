@@ -2,6 +2,7 @@
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/llamaSampler.h"
 #include "arbiterAI/slotEngine.h"
+#include "arbiterAI/cacheReusePolicy.h"
 #include "arbiterAI/chatFormat.h"
 #include "arbiterAI/thinkTags.h"
 #include "arbiterAI/modelManager.h"
@@ -761,16 +762,7 @@ std::string Llama::formatHarmonyPrompt(const CompletionRequest &request,
 int kvPrefixReuseLength(const std::vector<int32_t> &cachedTokens,
     const std::vector<int32_t> &promptTokens)
 {
-    // Keep at least one prompt token to decode so the final position has
-    // fresh logits for sampling
-    int maxReuse=std::min(static_cast<int>(cachedTokens.size()),
-        static_cast<int>(promptTokens.size())-1);
-    int reused=0;
-    while(reused<maxReuse&&cachedTokens[reused]==promptTokens[reused])
-    {
-        reused++;
-    }
-    return reused;
+    return detail::textPrefixReuse(cachedTokens, promptTokens);
 }
 
 ErrorCode Llama::runInference(SlotEngine &engine,

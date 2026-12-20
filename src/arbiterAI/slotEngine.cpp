@@ -1,4 +1,5 @@
 #include "arbiterAI/slotEngine.h"
+#include "arbiterAI/cacheReusePolicy.h"
 #include "arbiterAI/computeGate.h"
 #include "arbiterAI/llamaSampler.h"
 #include "arbiterAI/llamaSpeculative.h"
@@ -430,23 +431,15 @@ int SlotEngine::reuseLength(const Slot &slot, const SlotJob &job) const
 
 int SlotEngine::residentReuseLength(const Slot &slot, const SlotJob &job) const
 {
-    int cells=reuseLength(slot, job);
+    const int cells=reuseLength(slot, job);
     const bool multimodal=job.multimodal&&job.multimodal->valid();
-    if(m_speculative&&!multimodal&&(!slot.draftInSync||!m_speculative->valid(slot.id)))
-        return 0;
-    const bool rewindDrafter=m_speculative&&!multimodal&&m_speculative->requiresBoundaryState()
-        &&cells<static_cast<int>(slot.record.size());
-    if(cells<=0||(!rewindDrafter&&(!m_limitedRollback||multimodal||rollbackReaches(slot.id, cells))))
-        return cells;
-    if(!m_checkpointing)
-        return 0;
-    const int threshold=std::max(0, m_swaReuse>0?cells-m_swaReuse+2:cells);
-    for(auto it=slot.checkpoints.rbegin(); it!=slot.checkpoints.rend(); ++it)
-    {
-        if(it->cells<=cells&&it->posMax<=cells&&(it->posMin<threshold||it->posMin==0))
-            return it->cells;
-    }
-    return 0;
+    const detail::ResumePolicy policy{m_limitedRollback, m_swaReuse, m_checkpointing,
+        m_speculative!=nullptr, m_speculative&&m_speculative->requiresBoundaryState()};
+    const detail::ResumeState state{cells, slot.record.size(),
+        m_limitedRollback&&!multimodal&&cells>0?llama_memory_seq_pos_min(llama_get_memory(m_ctx), slot.id):0,
+        slot.draftInSync, !m_speculative||multimodal||m_speculative->valid(slot.id), multimodal};
+    return detail::resumableCells(policy, state, slot.checkpoints.size(),
+        [&slot](size_t i) -> const Checkpoint & { return slot.checkpoints[i]; });
 }
 
 int SlotEngine::keepResident(Slot &slot, const SlotJob &job, int cells)
@@ -565,6 +558,21 @@ SlotEngine::Slot &SlotEngine::replacementSlot(std::chrono::steady_clock::time_po
             unprotected=&slot;
     }
     return unprotected?*unprotected:*oldest;
+}
+
+detail::ReuseSelection SlotEngine::reuseSelection(const SlotJob &job) const
+{
+    const int promptCells=static_cast<int>(job.multimodal&&job.multimodal->valid()
+        ?job.multimodal->kvRecord().size():job.promptTokens->size());
+    detail::ReuseSelection selection(promptCells);
+    for(const Slot &slot:m_slots)
+    {
+        if(slot.state!=SlotState::Idle)
+            continue;
+        selection.consider(slot.id, true, slot.record.size(), slot.recordPromptCells,
+            reuseLength(slot, job), residentReuseLength(slot, job), slot.lastUsed);
+    }
+    return selection;
 }
 
 bool SlotEngine::assign(const std::shared_ptr<SlotJob> &job)
@@ -960,18 +968,16 @@ void SlotEngine::clearCells()
 bool SlotEngine::rollbackReaches(int slot, int cells) const
 {
     const llama_pos posMin=llama_memory_seq_pos_min(llama_get_memory(m_ctx), slot);
-    const int threshold=std::max(0, m_swaReuse>0?cells-m_swaReuse+2:cells);
-    return posMin<threshold||posMin==0;
+    return detail::rollbackReachable(posMin, cells, m_swaReuse);
 }
 
 int SlotEngine::restoreCheckpoint(Slot &slot, int cells)
 {
-    const int threshold=std::max(0, m_swaReuse>0?cells-m_swaReuse+2:cells);
-    for(auto it=slot.checkpoints.rbegin(); it!=slot.checkpoints.rend(); ++it)
+    const int index=detail::reusableCheckpoint(slot.checkpoints.size(),
+        [&slot](size_t i) -> const Checkpoint & { return slot.checkpoints[i]; }, cells, m_swaReuse);
+    if(index>=0)
     {
-        const Checkpoint &checkpoint=*it;
-        if(checkpoint.cells>cells||checkpoint.posMax>cells||(checkpoint.posMin>=threshold&&checkpoint.posMin!=0))
-            continue;
+        const Checkpoint &checkpoint=slot.checkpoints[index];
         const int keep=std::min(cells, checkpoint.cells);
         if(keep<=0)
             return 0;
@@ -1173,18 +1179,10 @@ int SlotEngine::sessionReuseLength(const SessionCache::Entry &entry, size_t veri
         static_cast<size_t>(slotContext)}));
     if(cells<=0)
         return 0;
-    const int threshold=std::max(0, swaReuse>0?cells-swaReuse+2:cells);
-    const bool rewindDrafter=requiresBoundaryState&&static_cast<size_t>(cells)<entry.layout().tokens;
-    if(!rewindDrafter&&(!limitedRollback||entry.posMin<threshold||entry.posMin==0))
-        return cells;
-    for(size_t i=entry.layout().anchors; i>0; --i)
-    {
-        const SessionCache::Anchor &anchor=entry.anchors()[i-1];
-        if(anchor.cells>static_cast<size_t>(cells)||anchor.posMax>cells||(anchor.posMin>=threshold&&anchor.posMin!=0))
-            continue;
-        return static_cast<int>(anchor.cells);
-    }
-    return 0;
+    const detail::ResumePolicy policy{limitedRollback, swaReuse, true, requiresBoundaryState, requiresBoundaryState};
+    const detail::ResumeState state{cells, entry.layout().tokens, entry.posMin};
+    return detail::resumableCells(policy, state, entry.layout().anchors,
+        [&entry](size_t i) -> const SessionCache::Anchor & { return entry.anchors()[i]; });
 }
 
 void SlotEngine::discardSession(Slot &slot)
@@ -1269,19 +1267,17 @@ int SlotEngine::restoreSession(Slot &slot, const SessionCache::Entry &entry, siz
     try
     {
         bool restored=target(entry.target, false)&&draft(entry.draft, entry.drafter, false);
-        const int threshold=std::max(0, m_swaReuse>0?keep-m_swaReuse+2:keep);
         const bool rewindDrafter=m_speculative&&m_speculative->requiresBoundaryState()
             &&static_cast<size_t>(keep)<entry.layout().tokens;
-        if(restored&&(rewindDrafter||(m_limitedRollback&&entry.posMin>=threshold&&entry.posMin!=0)))
+        if(restored&&(rewindDrafter||(m_limitedRollback&&!detail::rollbackReachable(entry.posMin, keep, m_swaReuse))))
         {
             restored=false;
-            for(size_t i=entry.layout().anchors; i>0; --i)
+            const int index=detail::reusableCheckpoint(entry.layout().anchors,
+                [&entry](size_t i) -> const SessionCache::Anchor & { return entry.anchors()[i]; }, keep, m_swaReuse);
+            if(index>=0)
             {
-                const SessionCache::Anchor &anchor=entry.anchors()[i-1];
-                if(anchor.cells>static_cast<size_t>(keep)||anchor.posMax>keep||(anchor.posMin>=threshold&&anchor.posMin!=0))
-                    continue;
+                const SessionCache::Anchor &anchor=entry.anchors()[index];
                 restored=target(anchor.target, true)&&draft(anchor.draft, anchor.drafter, true);
-                break;
             }
         }
         if(!restored||!removeCells(slot.id, keep, -1)||!positionMatches(keep-1)
