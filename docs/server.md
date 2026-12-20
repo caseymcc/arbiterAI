@@ -1605,7 +1605,7 @@ stays as it was. `GET /api/models/loaded` shows it as `locked`.
 | `image_min_tokens`, `image_max_tokens` | integer ≥ 1 | the mmproj's | Vision models with dynamic resolution: the fewest and most tokens an image is encoded to (`--image-min-tokens`/`--image-max-tokens`). Qwen-VL wants 1024 or more for grounding and OCR. |
 | `swa_full` | boolean | llama.cpp's default | Full-size sliding-window attention cache (`--swa-full`). |
 | `n_parallel` | integer ≥ 1 | 1 | Slots: how many requests the model serves at once (`-np`). See *Parallel slots* below. |
-| `prefill_yield` | integer 0 to 90 | 0 (off) | With `n_parallel` > 1 and equal active priorities, the percentage of the time that requests with far less left to do get while a long prompt is processed. Mixed-priority text fairness takes precedence, including at 0. See *Parallel slots* below. |
+| `prefill_yield` | integer 0 to 90 | 0 (off) | Load-time collective share of accounted step time for compatible generators/shorter prompts beside an eligible long text prefill, with equal active priorities. Cooperative budgeting, not a wall-clock reservation. Mixed-priority text fairness takes precedence, including at 0. See *Parallel slots* and *Cold text prefills* below. |
 | `ctx_checkpoints` | integer ≥ 0 | 32 | Context checkpoints per slot (`--ctx-checkpoints`) for models whose memory cannot drop the end of a sequence: hybrid and recurrent ones (Qwen3.5 and later, Mamba, LFM2) and SWA ones without `swa_full`. With `cache_prompt` the prefill saves the state the memory cannot roll back, `n_ubatch` + 4 and 4 tokens before the prompt's end and every `checkpoint_min_step` tokens before that, in RAM (one recurrent state each, tens of MiB on a 35B model); a request that shares only part of the slot's cells resumes from the newest checkpoint inside the shared prefix instead of decoding its whole prompt again. 0: off. |
 | `checkpoint_min_step` | integer ≥ 1 | 8192 | The fewest prompt tokens between two checkpoints in the middle of a prompt (`--checkpoint-min-step`). |
 | `prompt_cache_affinity_protection_seconds` | integer ≥ 0 | 300 | Load-time soft retention preference after successful keyed local inference. `0` keeps named lookup with no extra protection. Applies to fresh engines and Ready promotion; see [prompt cache affinity](#prompt-cache-affinity). |
@@ -1628,14 +1628,62 @@ GPU), so `min_vram_mb` counts the model alone.
 **Context.** A load that gives no `context` uses the model config's `default_context` when it has one; otherwise the largest context that fits the free VRAM, capped by the model's training context.
 
 **Parallel slots.** A local model loaded with `n_parallel: N` serves N requests at once, each on a slot of its own (a sequence of one llama.cpp context), from the server and the library alike; more requests wait in its queue for a free slot. The slots share each decode step: the prompt chunks of the slots in prefill and one token of every generating slot go into one batch of at most `n_batch` tokens, and each slot samples and streams its own reply. Requests to different models still take turns on the GPU, step by step.
+
 - `context` (`context_size`) stays the context of **one** request: the KV cache holds `context × n_parallel` tokens (llama.cpp's `n_ctx`), and `context_size` in the responses is the per-slot context. The fit check counts every slot: each slot past the first adds its KV at the config's `base_context` to `min_vram_mb`, and the largest context offered is the one every slot can hold.
 - A request never takes more than its context, with `kv_unified` too: a prompt larger than it fails at once, and a reply that fills it ends with an error on its own slot while the other slots go on.
-- With equal active priorities, a long prompt can fill every step, and the other slots then get one token (or one draft) per step until it is done. `prefill_yield: N` makes it take turns: while a slot is generating, or has a prompt at most a quarter as long, a prompt with 2048 or more tokens left is decoded 512 tokens at a time, and the other slots run on their own for N% of the time in between. A smaller cap on every step would not do: a step that mixes a prompt with generation costs about the same however few prompt tokens it has. It applies only for as long as such a request shares the model: a long prompt on its own, and every shorter prompt, runs at full speed. Mixed-priority text contention uses the policy below instead.
+- With equal active priorities, a long prompt can fill every step, and the other slots then get one token (or one draft) per step until it is done. With `prefill_yield` above zero, a text prefill with at least 2048 uncached cells remaining yields when a compatible slot is generating or another compatible prefill has at most a quarter as much work left. Eligible prefills split a nominal collective 512-token piece budget, bounded by batch capacity, and alternate with the other compatible work. Classification uses remaining work, not conversation length. This applies with spare slots too; it does not require full occupancy. Mixed-priority text contention uses the policy below instead.
 - A client that disconnects frees its slot at the next step, retaining its confirmed prefix as described under `cache_prompt`; a waiting request selected by the priority/fairness cycle can take that slot. Cancelling a queued request changes no occupied or idle slot record. A cancellation or context-full error on one slot leaves healthy neighbouring slots progressing.
 - `cache_prompt` keeps a record of each slot's confirmed cells. A usable [named entry](#prompt-cache-affinity) takes preference. Otherwise, selection considers unprotected idle destinations first, reclaiming the oldest protected idle slot if necessary. Within that policy, with the host cache off, a request goes to a compatible idle continuation slot, else an empty slot, else the oldest idle slot. With the [host cache](#shared-host-session-cache) enabled, the longest actually restorable resident/host prefix wins; a host entry restores into an eligible empty or oldest idle slot. A busy preferred slot never blocks another idle slot. An image is evaluated into its slot's sequence, and its record includes the image's SHA-256, so another image never reuses its cells.
 - Idle status eventually shows the retained record-cell count after completion. The completion callback sees the published record, but `/api/models/loaded` and `/api/stats` may still show the previous step's slot status until the engine publishes its next snapshot.
 - With `n_parallel` 1 (the default) a request that reuses nothing clears the resident KV memory, so its reply does not depend on the one before; with several slots a slot is cleared alone, and a long reply at `temperature: 0` may differ slightly from the one-slot reply (the cells land elsewhere in the cache).
 - Measured on Qwen2.5-1.5B-Instruct Q4_K_M (Radeon 8060S, Vulkan), 8 concurrent requests of 128 tokens: 159 tokens/s in total with `n_parallel` 1, 358 with 4.
+
+**Cold text prefills.** To give ongoing local generators a larger collective share beside an unavoidable
+cold text prompt, choose the existing load-time setting `prefill_yield: 50`, accepting a longer cold
+start. For example, the load request's `runtime_options` can include:
+
+```json
+{"n_parallel": 4, "prefill_yield": 50}
+```
+
+The default remains 0, which disables this yielding heuristic. Values 1–90 select a fixed percentage;
+50 budgets half of the accounted step time for the other compatible work collectively, not half per request.
+Shares above 50 remain supported and allocate more accounted time to that group, with a further
+prefill trade-off. This is a model load option shared by embedded and HTTP callers through SlotEngine;
+apply a change on the next load, not as a sampling field or per-request priority.
+
+Budgeting is cooperative between completed steps. An eligible prefill piece adds timing debt
+proportional to `prefill_yield / (100 - prefill_yield)`; steps serving the other group repay it.
+The accounting covers batch assembly, decode and synchronization, ending before sampling/delivery.
+It does not reserve an instantaneous percentage of wall time, interrupt an in-flight backend operation,
+or bound delivery gaps. Eligibility is reevaluated between steps. When no eligible prefill remains
+(including the final tail below 2048 cells or retirement of its last compatible competitor), debt resets;
+a lone prefill proceeds without yield waits. The configured percentage itself stays fixed throughout.
+There is no adaptive option. Image evaluation, different adapter sets and different model engines
+have no latency guarantee from this text setting.
+
+Task #1110's four-slot Qwen3.5-0.8B Q8_0/Vulkan observations used three 4096-token generators and a
+zero-cache 120000-token cold request, with speculation and checkpoints off. The initial fixed-50
+bursts were 1.892–1.955× their corresponding no-cold baselines, versus 3.918–3.971× at fixed 25.
+Later fixed-50 trials missed the ≤2× per-generator target, reaching 2.219×, 2.004× and 5.804×.
+All jobs requested quiet, but this shared host ignored that lock. The target remains **unproven**;
+the user waived performance testing for acceptance here. Missing quiet does not establish a cause.
+The initial sustained observations also show the cold-start cost of 50 versus 25: mean TTFT +53.4%,
+completion +53.0%, wall-prefill throughput −34.8%. These observations are not a prediction or guarantee
+for another workload. A proposed adaptive boost to 50 would have the same share during full contention;
+the evidence does not justify adding it or establish that it would fix the misses.
+
+The [opt-in benchmark and exact replay commands](cold-prefill-benchmark.md) retain per-stream
+timestamps, gaps, returning-turn/cache diagnostics and contention entry/exit/lone progress.
+See the [reference observations](cold-prefill-reference-results.md),
+[later diagnostics](cold-prefill-diagnostics-results.md),
+[replication](cold-prefill-replication-results.md) and
+[acceptance disposition](cold-prefill-disposition.md) for settings, all trials, costs and limitations.
+Model-backed [lifecycle coverage](cold-prefill-lifecycle-test-evidence.md) exercises completion,
+cancellation, unload and Ready-to-Loaded recreation with speculation off/on; it establishes functional
+behavior rather than a performance threshold. Long-context timing remains opt-in.
+The [final verification record](cold-prefill-final-verification.md) tracks the build, functional gates
+and any pending checks.
 
 **Speculative decoding.** `runtime_options.speculative` lets a proposer guess the next tokens of a reply, and
 the model checks the guesses in one batch, as llama-server's `--spec-*` (llama.cpp's `common_speculative`). The

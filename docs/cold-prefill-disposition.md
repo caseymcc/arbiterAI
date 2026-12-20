@@ -62,3 +62,6 @@ repository build and full test binary, exercise available model-backed
 paths and catalog/schema coverage, and report named skips and limitations.
 This documentation-only disposition adds or changes no tests; there is no
 new behavior assertion to falsify and no build change.
+
+The [step 7 verification record](cold-prefill-final-verification.md) tracks
+the server guidance, completed checks and outstanding final gates.
