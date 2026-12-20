@@ -51,6 +51,24 @@ struct SlotCheckpointStatus {
     size_t payloadBytes=0;
 };
 
+/// Successful events during one engine incarnation, not uses of saved objects.
+struct SlotReuseEventStatus {
+    uint64_t count=0;
+    /// Monotonic timestamp; readers calculate age without republishing idle slots.
+    /// Absent with count zero means never used, not an unknown timestamp.
+    std::optional<std::chrono::steady_clock::time_point> lastSuccess;
+};
+
+struct SlotReuseStatus {
+    /// Validated resident prefix starts, including resident checkpoint restores.
+    SlotReuseEventStatus resident;
+    /// Confirmed host restores, at the shared host-cache hit boundary.
+    SlotReuseEventStatus hostSession;
+    /// Subset of resident events that restored a resident rollback checkpoint.
+    /// Host snapshots' embedded rollback anchors do not count here.
+    SlotReuseEventStatus checkpoint;
+};
+
 /// One slot of a loaded model, as GET /api/models/loaded shows it.
 struct SlotStatus {
     int id=0;
@@ -62,6 +80,8 @@ struct SlotStatus {
     int tokens=0;
     /// Absent when telemetry was not published; present even if disabled or empty.
     std::optional<SlotCheckpointStatus> checkpoints;
+    /// Absent means unavailable telemetry; present zeros mean never used.
+    std::optional<SlotReuseStatus> reuse;
 };
 
 /// The LoRA adapters a decode applies, at their scales; empty: none.
@@ -374,6 +394,7 @@ private:
         std::vector<Checkpoint> checkpoints;
         std::vector<int> checkpointAt;      // the prompt positions this job's prefill saves one at, ascending
         uint64_t jobSerial=0;
+        SlotReuseStatus reuse;
 
         std::chrono::steady_clock::time_point startTime;
         std::chrono::steady_clock::time_point generationStart;
@@ -394,9 +415,13 @@ private:
     /// How many cells of \p slot's record \p job keeps with cache_prompt
     /// (kvPrefixReuseLength, multimodalReuseLength with images); 0 without.
     int reuseLength(const Slot &slot, const SlotJob &job) const;
+    enum class ReuseSource { Resident, ResidentCheckpoint, HostSession };
+    void recordReuse(Slot &slot, ReuseSource source);
+
     /// Metadata eligibility first; keepResident performs and validates rollback.
     int residentReuseLength(const Slot &slot, const SlotJob &job, int sharedCells=-1) const;
-    int keepResident(Slot &slot, const SlotJob &job, int cells);
+    /// Classifies validated preparation; start records the admitted resident event.
+    int keepResident(Slot &slot, const SlotJob &job, int cells, ReuseSource *source=nullptr);
     uint64_t newestResidentOrder(std::string_view key) const;
     void setAffinity(Slot &slot, SessionCache::Affinity affinity);
     Slot *preferredResident(const SlotJob &job);
@@ -414,7 +439,8 @@ private:
     /// Places \p job on \p slot: keeps the KV prefix cache_prompt allows and
     /// clears the rest of the slot's sequence.  A prompt larger than a slot's
     /// context ends the job (GenerationError) instead: false.
-    bool start(Slot &slot, const std::shared_ptr<SlotJob> &job, int preparedCells=-1);
+    bool start(Slot &slot, const std::shared_ptr<SlotJob> &job, int preparedCells=-1,
+        ReuseSource source=ReuseSource::Resident);
     bool acquire(const std::shared_ptr<SlotJob> &job);
     std::string schedulingProfile(const SlotJob &job) const;
 
@@ -508,6 +534,10 @@ private:
     int m_slotContext; // the cells one slot may hold: one request's context
     int m_prefillYield;
     int m_affinityProtectionSeconds;
+    std::function<std::chrono::steady_clock::time_point()> m_reuseNow=[]()
+    {
+        return std::chrono::steady_clock::now();
+    };
     std::function<std::chrono::steady_clock::time_point()> m_affinityNow=[]()
     {
         return std::chrono::steady_clock::now();

@@ -348,6 +348,315 @@ protected:
             { return m_engine->sessionReuseLength(entry, cells); });
     }
 
+    SlotReuseStatus reuseStatus(int id=0)
+    {
+        const auto slots=publishedSlots();
+        EXPECT_LT(static_cast<size_t>(id), slots.size());
+        if(static_cast<size_t>(id)>=slots.size()||!slots[id].reuse)
+        {
+            ADD_FAILURE()<<"reuse telemetry unavailable";
+            return {};
+        }
+        return *slots[id].reuse;
+    }
+
+    int directPrompt(const std::vector<int32_t> &tokens)
+    {
+        auto done=std::make_shared<std::promise<ErrorCode>>();
+        auto result=done->get_future();
+        auto job=std::make_shared<SlotJob>();
+        job->promptTokens=&tokens;
+        job->cachePrompt=true;
+        job->maxTokens=0;
+        job->onFinish=[done](ErrorCode code) { done->set_value(code); };
+        exclusive([&]()
+        {
+            job->scheduling=m_engine->m_demand->accept(m_engine->schedulingProfile(*job));
+            ASSERT_TRUE(m_engine->start(m_engine->m_slots[0], job));
+        });
+        const auto status=result.wait_for(std::chrono::seconds(30));
+        if(status!=std::future_status::ready)
+            m_engine->stop();
+        EXPECT_EQ(status, std::future_status::ready);
+        if(status==std::future_status::ready)
+            EXPECT_EQ(result.get(), ErrorCode::Success);
+        return job->cachedCells;
+    }
+
+    void residentReuseHistory()
+    {
+        EXPECT_FALSE(SlotStatus().reuse.has_value());
+        m_cache.setCap(0);
+        load("NOTHINK_MODEL_PATH", "none", 1, true);
+        if(!m_engine)
+            return;
+        auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(100));
+        exclusive([&]() { m_engine->m_reuseNow=[&]() { return now; }; });
+        const auto never=reuseStatus();
+        EXPECT_EQ(never.resident.count, 0u);
+        EXPECT_FALSE(never.resident.lastSuccess);
+        EXPECT_FALSE(never.hostSession.lastSuccess);
+        EXPECT_FALSE(never.checkpoint.lastSuccess);
+        auto tokens=prompt();
+        ASSERT_EQ(completePrompt(tokens), 0);
+        ASSERT_GT(directPrompt(tokens), 0);
+        auto direct=reuseStatus();
+        EXPECT_EQ(direct.resident.count, 1u);
+        EXPECT_EQ(direct.resident.lastSuccess, now);
+        EXPECT_EQ(direct.checkpoint.count, 0u);
+        EXPECT_EQ(direct.hostSession.count, 0u);
+        now+=std::chrono::seconds(7);
+        // Enable the host-selection path: this prepares a resident prefix in
+        // assign(), whereas directPrompt() prepares it inside start().
+        m_cache.setCap(512*1024*1024);
+        ASSERT_GT(runPrompt(tokens), 0);
+        auto prepared=reuseStatus();
+        EXPECT_EQ(prepared.resident.count, 2u);
+        EXPECT_EQ(prepared.resident.lastSuccess, now);
+        const auto last=prepared.resident.lastSuccess;
+        exclusive([&]()
+        {
+            const auto observation=m_engine->cacheObservation();
+            const auto host=m_cache.snapshot();
+            for(int i=0; i<32; ++i)
+            {
+                const auto copy=m_engine->slotStatus();
+                ASSERT_TRUE(copy[0].reuse);
+                EXPECT_EQ(copy[0].reuse->resident.count, 2u);
+                EXPECT_EQ(copy[0].reuse->resident.lastSuccess, last);
+                EXPECT_EQ(m_engine->cacheObservation(), observation);
+            }
+            EXPECT_EQ(m_cache.snapshot().hits, host.hits);
+            EXPECT_EQ(m_cache.snapshot().misses, host.misses);
+            EXPECT_EQ(m_cache.snapshot().retainedBytes, host.retainedBytes);
+            now+=std::chrono::seconds(13);
+        });
+        const auto idle=reuseStatus();
+        EXPECT_EQ(idle.resident.lastSuccess, last);
+        ASSERT_TRUE(last);
+        EXPECT_EQ(std::chrono::duration_cast<std::chrono::seconds>(now-*last).count(), 13);
+        EXPECT_EQ(direct.resident.count, 1u); // earlier copies remain independent
+        exclusive([&]()
+        {
+            auto cancelled=std::make_shared<SlotJob>();
+            cancelled->promptTokens=&tokens;
+            cancelled->cachePrompt=true;
+            cancelled->shouldAbort=[]() { return true; };
+            cancelled->scheduling=m_engine->m_demand->accept(m_engine->schedulingProfile(*cancelled));
+            EXPECT_FALSE(m_engine->assign(cancelled));
+        });
+        EXPECT_EQ(reuseStatus().resident.count, 2u);
+        EXPECT_EQ(reuseStatus().resident.lastSuccess, last);
+        const auto host=m_cache.snapshot();
+        exclusive([&]()
+        {
+            m_engine->discardSession(m_engine->m_slots[0]);
+            m_engine->invalidateRecords();
+        });
+        EXPECT_EQ(reuseStatus().resident.count, 2u);
+        EXPECT_EQ(reuseStatus().resident.lastSuccess, last);
+        m_engine->stop();
+        ASSERT_TRUE(m_engine->slotStatus()[0].reuse);
+        EXPECT_EQ(m_engine->slotStatus()[0].reuse->resident.count, 2u);
+        EXPECT_EQ(m_cache.snapshot().hits, host.hits);
+        EXPECT_EQ(m_cache.snapshot().peakOwnedBytes, host.peakOwnedBytes);
+        m_engine.reset();
+        load("NOTHINK_MODEL_PATH", "none", 1, true);
+        ASSERT_NE(m_engine, nullptr);
+        EXPECT_EQ(reuseStatus().resident.count, 0u);
+        EXPECT_FALSE(reuseStatus().resident.lastSuccess);
+        EXPECT_EQ(m_cache.snapshot().peakOwnedBytes, host.peakOwnedBytes);
+    }
+
+    void checkpointReuseHistory()
+    {
+        m_cache.setCap(0);
+        load("MTP_MODEL_PATH", "mtp", 1, true);
+        if(!m_engine)
+            return;
+        auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(200));
+        exclusive([&]() { m_engine->m_reuseNow=[&]() { return now; }; });
+        auto tokens=prompt();
+        ASSERT_EQ(completePrompt(tokens), 0);
+        ASSERT_FALSE(m_engine->checkpointCells(0).empty());
+        ASSERT_GT(directPrompt(tokens), 0);
+        const auto direct=reuseStatus();
+        EXPECT_EQ(direct.resident.count, 1u);
+        EXPECT_EQ(direct.checkpoint.count, 1u);
+        EXPECT_EQ(direct.resident.lastSuccess, now);
+        EXPECT_EQ(direct.checkpoint.lastSuccess, now);
+        now+=std::chrono::seconds(9);
+        // An affinity match prepares resident state before start(), even with
+        // host snapshots disabled.
+        exclusive([&]()
+        {
+            m_engine->m_slots[0].affinity.key="resident";
+            m_engine->m_slots[0].affinity.order=1;
+        });
+        SlotJob job;
+        job.promptTokens=&tokens;
+        job.promptCacheKey="resident";
+        job.cachePrompt=true;
+        job.maxTokens=0;
+        ASSERT_EQ(m_engine->run(job), ErrorCode::Success);
+        ASSERT_GT(job.cachedCells, 0);
+        const auto prepared=reuseStatus();
+        EXPECT_EQ(prepared.resident.count, 2u);
+        EXPECT_EQ(prepared.checkpoint.count, 2u);
+        EXPECT_EQ(prepared.checkpoint.lastSuccess, now);
+        EXPECT_EQ(prepared.hostSession.count, 0u);
+        EXPECT_FALSE(prepared.hostSession.lastSuccess);
+        EXPECT_EQ(m_cache.snapshot().capBytes, 0u);
+        EXPECT_EQ(m_cache.snapshot().hits, 0u);
+        EXPECT_EQ(m_cache.snapshot().entries, 0u);
+        exclusive([&]() { m_engine->invalidateRecords(); });
+        EXPECT_EQ(reuseStatus().checkpoint.count, 2u);
+        EXPECT_EQ(publishedSlots()[0].checkpoints->count, 0u);
+    }
+
+    void hostReuseHistory()
+    {
+        load("MTP_MODEL_PATH", "mtp", 1, true);
+        if(!m_engine)
+            return;
+        auto now=std::chrono::steady_clock::time_point(std::chrono::seconds(300));
+        exclusive([&]() { m_engine->m_reuseNow=[&]() { return now; }; });
+        const auto a=prompt();
+        auto b=a;
+        b.front()=b.back();
+        ASSERT_EQ(runPrompt(a), 0);
+        ASSERT_EQ(runPrompt(b), 0);
+        auto follow=a;
+        follow[follow.size()-12]++;
+        ASSERT_GT(runPrompt(follow), 0); // host snapshot uses an embedded anchor
+        auto restored=reuseStatus();
+        EXPECT_EQ(restored.hostSession.count, 1u);
+        EXPECT_EQ(restored.hostSession.lastSuccess, now);
+        EXPECT_EQ(restored.resident.count, 0u);
+        EXPECT_EQ(restored.checkpoint.count, 0u);
+        EXPECT_FALSE(restored.checkpoint.lastSuccess);
+        EXPECT_EQ(m_cache.snapshot().hits, 1u);
+        ASSERT_GT(publishedSlots()[0].checkpoints->count, 0u);
+        // Failed target, draft and embedded-anchor restores must remain misses
+        // of success telemetry, even when assign retries and prefills cold.
+        for(int failure=0; failure<3; ++failure)
+        {
+            SCOPED_TRACE(failure);
+            m_cache.setCap(0);
+            exclusive([&]() { m_engine->discardSession(m_engine->m_slots[0]); });
+            m_cache.setCap(512*1024*1024);
+            ASSERT_EQ(runPrompt(a), 0);
+            ASSERT_EQ(runPrompt(b), 0);
+            {
+                auto pin=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0, follow.data(), follow.size(),
+                    [this](const SessionCache::Entry &entry, size_t cells)
+                    { return m_engine->sessionReuseLength(entry, cells); });
+                ASSERT_TRUE(pin);
+                auto &entry=const_cast<SessionCache::Entry &>(*pin.entry());
+                if(failure==0)
+                    --entry.target.size;
+                else if(failure==1)
+                    --entry.draft.size;
+                else
+                    for(size_t i=0; i<entry.layout().anchors; ++i)
+                        entry.anchors()[i].target.size=0;
+            }
+            const auto before=m_cache.snapshot();
+            now+=std::chrono::seconds(5);
+            EXPECT_EQ(runPrompt(follow), 0);
+            EXPECT_EQ(m_cache.snapshot().restoreFailures, before.restoreFailures+1);
+            EXPECT_EQ(m_cache.snapshot().hits, before.hits);
+            const auto failed=reuseStatus();
+            EXPECT_EQ(failed.hostSession.count, 1u);
+            EXPECT_EQ(failed.hostSession.lastSuccess, restored.hostSession.lastSuccess);
+            EXPECT_EQ(failed.resident.count, 0u);
+            EXPECT_EQ(failed.checkpoint.count, 0u);
+        }
+    }
+
+    void rejectedCheckpointReuse()
+    {
+        m_cache.setCap(0);
+        load("MTP_MODEL_PATH", "mtp", 1, true);
+        if(!m_engine)
+            return;
+        const auto tokens=prompt();
+        ASSERT_EQ(completePrompt(tokens), 0);
+        ASSERT_GT(directPrompt(tokens), 0);
+        const auto used=reuseStatus();
+        EXPECT_EQ(used.resident.count, 1u);
+        EXPECT_EQ(used.checkpoint.count, 1u);
+        for(int failure=0; failure<4; ++failure)
+        {
+            SCOPED_TRACE(failure);
+            bool draftInvalidated=false;
+            exclusive([&]() { m_engine->discardSession(m_engine->m_slots[0]); });
+            ASSERT_EQ(runPrompt(tokens), 0);
+            exclusive([&]()
+            {
+                auto &slot=m_engine->m_slots[0];
+                ASSERT_GE(slot.checkpoints.size(), 2u);
+                auto checkpoint=slot.checkpoints.back();
+                if(failure==0)
+                    checkpoint.context.pop_back();
+                else if(failure==1)
+                    checkpoint.draftContext.pop_back();
+                else if(failure==2)
+                    ++checkpoint.cells; // valid payload, incorrect target position
+                slot.checkpoints={std::move(checkpoint)};
+                const int cells=slot.checkpoints.back().cells;
+                // The latter candidates restore successfully but must still be
+                // rejected by keepResident's final position/synchronization checks.
+                const int restored=m_engine->restoreCheckpoint(slot, cells);
+                if(failure<2)
+                    EXPECT_EQ(restored, 0);
+                else
+                    EXPECT_EQ(restored, cells);
+                if(failure==3)
+                {
+                    // Removal succeeds, but final synchronization must reject
+                    // a draft whose state was invalidated during that removal.
+                    m_engine->m_speculative->m_removeFailureForTest=[&](int seq, int, int)
+                    {
+                        if(!draftInvalidated)
+                        {
+                            draftInvalidated=true;
+                            m_engine->m_speculative->m_valid.at(seq)=false;
+                        }
+                        return false;
+                    };
+                }
+            });
+            EXPECT_EQ(directPrompt(tokens), 0);
+            exclusive([&]() { m_engine->m_speculative->m_removeFailureForTest={}; });
+            if(failure==3)
+                EXPECT_TRUE(draftInvalidated);
+            const auto failed=reuseStatus();
+            EXPECT_EQ(failed.resident.count, 1u);
+            EXPECT_EQ(failed.checkpoint.count, 1u);
+            EXPECT_EQ(failed.resident.lastSuccess, used.resident.lastSuccess);
+            EXPECT_EQ(failed.checkpoint.lastSuccess, used.checkpoint.lastSuccess);
+            EXPECT_EQ(failed.hostSession.count, 0u);
+            EXPECT_EQ(m_cache.snapshot().hits, 0u);
+        }
+    }
+
+    void hostRetryHistory()
+    {
+        automaticFallback();
+        if(!m_engine)
+            return;
+        const auto restored=reuseStatus();
+        EXPECT_EQ(restored.hostSession.count, 1u);
+        EXPECT_TRUE(restored.hostSession.lastSuccess);
+        EXPECT_EQ(restored.resident.count, 1u);
+        EXPECT_TRUE(restored.resident.lastSuccess);
+        EXPECT_EQ(restored.checkpoint.count, 0u);
+        EXPECT_FALSE(restored.checkpoint.lastSuccess);
+        EXPECT_EQ(m_cache.snapshot().restoreFailures, 1u);
+        EXPECT_EQ(m_cache.snapshot().hits, restored.hostSession.count);
+    }
+
     void proveTransfer(const std::string &speculation)
     {
         std::vector<int32_t> tokens=prompt();
@@ -1534,6 +1843,32 @@ protected:
 };
 
 class SlotCheckpointStatusTest : public SlotSessionStateTest {};
+class SlotReuseStatusTest : public SlotSessionStateTest {};
+
+TEST_F(SlotReuseStatusTest, ResidentStartsPreserveHistoryAndPublishReadOnlyTimestamps)
+{
+    residentReuseHistory();
+}
+
+TEST_F(SlotReuseStatusTest, ZeroHostCapCountsDirectAndPreparedResidentCheckpointStarts)
+{
+    checkpointReuseHistory();
+}
+
+TEST_F(SlotReuseStatusTest, HostHitsExcludeEmbeddedAnchorsAndFailedRestoreRetries)
+{
+    hostReuseHistory();
+}
+
+TEST_F(SlotReuseStatusTest, RejectsTargetDraftAndPostRestoreValidationFailures)
+{
+    rejectedCheckpointReuse();
+}
+
+TEST_F(SlotReuseStatusTest, RetriesFailedHostCandidateWithoutCountingIt)
+{
+    hostRetryHistory();
+}
 
 TEST_F(SlotCheckpointStatusTest, DistinguishesUnavailableInapplicableAndDisabled)
 {

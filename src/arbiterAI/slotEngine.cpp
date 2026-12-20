@@ -439,6 +439,7 @@ void SlotEngine::publishStatus()
         for(const Checkpoint &checkpoint:slot.checkpoints)
             checkpoints.payloadBytes+=checkpoint.bytes();
         status.checkpoints=checkpoints;
+        status.reuse=slot.reuse;
         detail::CacheSlotObservation observed;
         observed.id=slot.id;
         observed.state=slot.state==SlotState::Prefill?detail::CacheSlotObservation::State::Prefill:
@@ -530,7 +531,25 @@ int SlotEngine::residentReuseLength(const Slot &slot, const SlotJob &job, int ce
         [&slot](size_t i) -> const Checkpoint & { return slot.checkpoints[i]; });
 }
 
-int SlotEngine::keepResident(Slot &slot, const SlotJob &job, int cells)
+void SlotEngine::recordReuse(Slot &slot, ReuseSource source)
+{
+    const auto now=m_reuseNow();
+    auto record=[now](SlotReuseEventStatus &event)
+    {
+        ++event.count;
+        event.lastSuccess=now;
+    };
+    if(source==ReuseSource::HostSession)
+        record(slot.reuse.hostSession);
+    else
+    {
+        record(slot.reuse.resident);
+        if(source==ReuseSource::ResidentCheckpoint)
+            record(slot.reuse.checkpoint);
+    }
+}
+
+int SlotEngine::keepResident(Slot &slot, const SlotJob &job, int cells, ReuseSource *source)
 {
     if(cells<=0)
         return 0;
@@ -538,12 +557,14 @@ int SlotEngine::keepResident(Slot &slot, const SlotJob &job, int cells)
     const bool rewindDrafter=m_speculative&&!multimodal&&m_speculative->requiresBoundaryState()
         &&cells<static_cast<int>(slot.record.size());
     bool kept=false;
+    bool checkpoint=false;
     if(!rewindDrafter&&(!m_limitedRollback||multimodal||rollbackReaches(slot.id, cells)))
         kept=removeCells(slot.id, cells, -1);
     else
     {
         cells=restoreCheckpoint(slot, cells);
         kept=cells>0;
+        checkpoint=kept;
         if(kept)
             spdlog::info("[llama] cache_prompt: restored the context checkpoint at {} cells on slot {}", cells, slot.id);
     }
@@ -554,6 +575,8 @@ int SlotEngine::keepResident(Slot &slot, const SlotJob &job, int cells)
         discardSession(slot);
         return 0;
     }
+    if(source)
+        *source=checkpoint?ReuseSource::ResidentCheckpoint:ReuseSource::Resident;
     return cells;
 }
 
@@ -672,9 +695,10 @@ bool SlotEngine::assign(const std::shared_ptr<SlotJob> &job)
     {
         if(m_sessionCache&&m_sessionCache->snapshot().capBytes>0)
             saveSession(*preferred, *m_sessionCache, m_sessionScope);
-        const int kept=keepResident(*preferred, *job, residentReuseLength(*preferred, *job));
+        ReuseSource source=ReuseSource::Resident;
+        const int kept=keepResident(*preferred, *job, residentReuseLength(*preferred, *job), &source);
         if(kept>0)
-            return start(*preferred, job, kept);
+            return start(*preferred, job, kept, source);
     }
     const bool multimodal=job->multimodal&&job->multimodal->valid();
     if(!m_sessionCache||m_sessionCache->snapshot().capBytes==0||!job->cachePrompt||multimodal
@@ -717,9 +741,10 @@ bool SlotEngine::assign(const std::shared_ptr<SlotJob> &job)
         {
             Slot &resident=m_slots[decision.slot];
             saveSession(resident, *m_sessionCache, m_sessionScope);
-            const int kept=keepResident(resident, *job, static_cast<int>(decision.cells));
+            ReuseSource source=ReuseSource::Resident;
+            const int kept=keepResident(resident, *job, static_cast<int>(decision.cells), &source);
             if(kept>0)
-                return start(resident, job, kept);
+                return start(resident, job, kept, source);
             continue;
         }
         Slot &destination=m_slots[decision.slot];
@@ -730,8 +755,9 @@ bool SlotEngine::assign(const std::shared_ptr<SlotJob> &job)
         if(kept>0)
         {
             incoming.restored();
+            recordReuse(destination, ReuseSource::HostSession);
             spdlog::info("[llama] cache_prompt: restored host session at {} cells on slot {}", kept, destination.id);
-            return start(destination, job, kept);
+            return start(destination, job, kept, ReuseSource::HostSession);
         }
         incoming.failed();
     }
@@ -770,7 +796,7 @@ std::string SlotEngine::schedulingProfile(const SlotJob &job) const
         +":"+std::to_string(job.maxTokens)+":"+sampler;
 }
 
-bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared, int preparedCells)
+bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared, int preparedCells, ReuseSource source)
 {
     if(!acquire(shared))
         return false;
@@ -794,7 +820,7 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared, int p
     {
         if(m_sessionCache&&m_sessionCache->snapshot().capBytes>0)
             saveSession(slot, *m_sessionCache, m_sessionScope);
-        reused=keepResident(slot, job, residentReuseLength(slot, job, sharedCells));
+        reused=keepResident(slot, job, residentReuseLength(slot, job, sharedCells), &source);
     }
     const bool kept=reused>0;
     if(kept)
@@ -890,6 +916,8 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared, int p
     job.draftTokens=0;
     job.acceptedTokens=0;
     job.errorDetail.clear();
+    if(kept&&source!=ReuseSource::HostSession)
+        recordReuse(slot, source);
     return true;
 }
 
@@ -1248,10 +1276,12 @@ void SlotEngine::discardSession(Slot &slot)
     std::lock_guard<std::mutex> lock(m_recordMutex);
     const int id=slot.id;
     const auto lastUsed=slot.lastUsed;
+    const SlotReuseStatus reuse=slot.reuse;
     setAffinity(slot, {});
     slot=Slot();
     slot.id=id;
     slot.lastUsed=lastUsed;
+    slot.reuse=reuse;
     slot.draftInSync=false;
 }
 

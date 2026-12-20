@@ -40,6 +40,38 @@ bounds are in [session-cache-core.md](session-cache-core.md) and
 [session-cache-plumbing.md](session-cache-plumbing.md); runtime API/lifecycle are
 in [session-cache-runtime.md](session-cache-runtime.md).
 
+## Live slot reuse events
+
+`SlotEngine::slotStatus()` publishes bounded, copied reuse metadata for each
+current slot. `SlotReuseStatus::resident` counts starts using a validated resident
+prompt prefix, including starts that restore a resident checkpoint.
+`checkpoint` is that subset: target restoration, draft restoration/removal and
+the final target-position/draft-synchronization checks must all succeed before
+the start counts. Preparing or inspecting a candidate alone does not count.
+Neither counter includes host-session restores. A later generation failure does
+not undo an already successful reuse event.
+
+`hostSession` counts at the existing confirmed host-cache hit boundary
+(`incoming.restored()`), after the full restore and validation succeed. A host
+snapshot may use and transfer embedded rollback anchors; this is still one host
+restore, not a resident checkpoint restore. Failed candidates and failed retries
+do not count. A confirmed host restore still counts if the request subsequently
+cancels, matching the shared host hit counter; resident measures require an
+admitted start. These overlapping resident/checkpoint measures must not be
+added into a combined reuse total.
+
+Each measure records a monotonic last-success timestamp. A published zero count
+with no timestamp means **Never used**; absent reuse telemetry means
+**Unavailable**, not zero. Readers calculate elapsed age from the timestamp, so
+an idle slot's age advances without mutating the engine or refreshing saved
+objects. The timestamp is internal monotonic time, not a wall-clock date.
+The counters and timestamps belong to the slot in its current engine
+incarnation. Discarding/invalidation clears retained prompt/checkpoint state but
+preserves this history; recreation starts new counters. This differs from the
+shared host history, which survives engine unload and shutdown until runtime
+reset or process exit. A zero host cap disables host snapshots only; validated
+resident prompt and checkpoint reuse still count.
+
 The seven model-free `ServerSessionCacheTest.*` cases are compiled into the
 ordinary `arbiterai_tests` binary and included in the explicit host-session CI
 selector. The two subprocess startup cases run on POSIX; they are not registered
