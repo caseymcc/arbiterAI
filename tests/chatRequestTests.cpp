@@ -13,7 +13,10 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace arbiterAI
@@ -120,6 +123,96 @@ TEST_F(ChatRequestTest, ValidPriorityReachesProviderInBothModes)
 }
 
 #ifdef ARBITERAI_ENABLE_LLAMA
+TEST_F(ChatRequestTest, OverflowingPriorityRefusesBeforeVariantLoadQueueOrSse)
+{
+    ModelRuntime::reset();
+    InferenceScheduler &scheduler=InferenceScheduler::instance();
+    scheduler.initialize({});
+    httplib::Server server;
+    server.new_task_queue=[]() { return new httplib::ThreadPool(2); };
+    server.set_read_timeout(2, 0);
+    server.set_write_timeout(2, 0);
+    server.Post("/v1/chat/completions", handleChatCompletions);
+    const int port=server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    std::atomic<bool> exited{false};
+    std::thread listener([&]()
+    {
+        server.listen_after_bind();
+        exited=true;
+    });
+    struct Restore {
+        httplib::Server &server;
+        std::thread &listener;
+        std::atomic<bool> &exited;
+        ~Restore()
+        {
+            while(!server.is_running() && !exited)
+                std::this_thread::yield();
+            server.stop();
+            listener.join();
+            InferenceScheduler::instance().shutdown();
+            ModelRuntime::reset();
+        }
+    } restore{server, listener, exited};
+    const std::chrono::steady_clock::time_point deadline=
+        std::chrono::steady_clock::now()+std::chrono::seconds(3);
+    while(!server.is_running() && !exited && std::chrono::steady_clock::now()<deadline)
+        std::this_thread::yield();
+    ASSERT_TRUE(server.is_running());
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(2, 0);
+    client.set_read_timeout(3, 0);
+    client.set_write_timeout(2, 0);
+    CompletionRequest sentinel;
+    sentinel.model="unregistered-priority-sentinel";
+    std::shared_ptr<InferenceJob> before=scheduler.submit(sentinel, false);
+    for(bool streaming:{false, true})
+    {
+        for(const std::string &literal:{std::string(400, '9'), "-"+std::string(400, '9'), std::string("1e400")})
+        {
+            for(const std::string &key:{std::string("priority"), std::string(R"(prior\u0069ty)")})
+            {
+                SCOPED_TRACE(key+"/"+literal+"/stream="+std::to_string(streaming));
+                const std::string body=std::string(R"({"model":"text-model:Q8_0","stream":)")+
+                    (streaming?"true":"false")+R"(,"messages":[{"role":"user","content":"Hello"}],")"+
+                    key+"\":"+literal+"}";
+                httplib::Result response=client.Post("/v1/chat/completions", body, "application/json");
+                ASSERT_TRUE(response);
+                EXPECT_EQ(response->status, 400)<<response->body;
+                EXPECT_EQ(response->get_header_value("Content-Type"), "application/json");
+                EXPECT_FALSE(response->has_header("Transfer-Encoding"));
+                nlohmann::json error=nlohmann::json::parse(response->body, nullptr, false);
+                EXPECT_TRUE(error.is_object())<<response->body;
+                if(error.is_object())
+                {
+                    EXPECT_EQ(error["error"]["type"], "invalid_request_error");
+                    EXPECT_EQ(error["error"]["code"], "invalid_request");
+                    EXPECT_EQ(error["error"]["param"], "priority");
+                    EXPECT_NE(error["error"]["message"].get<std::string>().find("priority"), std::string::npos);
+                }
+                EXPECT_FALSE(ModelRuntime::instance().getModelState("text-model").has_value());
+            }
+        }
+        // An overflow in another field must not inherit an earlier priority key.
+        const std::string body=std::string(R"({"model":"text-model:Q8_0","priority":0,"stream":)")+
+            (streaming?"true":"false")+R"(,"metadata":{"priority":0,"number":)"+std::string(400, '9')+"}}";
+        httplib::Result response=client.Post("/v1/chat/completions", body, "application/json");
+        ASSERT_TRUE(response);
+        EXPECT_EQ(response->status, 400);
+        nlohmann::json error=nlohmann::json::parse(response->body, nullptr, false);
+        EXPECT_TRUE(error.is_object())<<response->body;
+        if(error.is_object())
+        {
+            EXPECT_TRUE(error["error"]["param"].is_null());
+            EXPECT_EQ(error["error"]["code"], "parse_error");
+        }
+        EXPECT_FALSE(ModelRuntime::instance().getModelState("text-model").has_value());
+    }
+    std::shared_ptr<InferenceJob> after=scheduler.submit(sentinel, false);
+    EXPECT_EQ(after->id, before->id+1);
+}
+
 TEST_F(ChatRequestTest, InvalidPriorityRefusesBeforeVariantLoadQueueOrSse)
 {
     ModelRuntime::reset();

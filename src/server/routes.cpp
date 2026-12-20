@@ -1723,15 +1723,34 @@ void registerRoutes(RequestLimitsServer &server, const OriginPolicy &originPolic
 void handleChatCompletions(const httplib::Request &req, httplib::Response &res)
 {
     nlohmann::json requestJson;
+    bool parsingPriority=false;
 
     try
     {
-        requestJson=nlohmann::json::parse(req.body);
+        // Numeric overflow throws before a value reaches normal field validation.
+        requestJson=nlohmann::json::parse(req.body,
+            [&parsingPriority](int depth, nlohmann::json::parse_event_t event, nlohmann::json &value)
+            {
+                if(depth==1 && event==nlohmann::json::parse_event_t::key)
+                    parsingPriority=value=="priority";
+                return true;
+            });
     }
     catch(const nlohmann::json::parse_error &e)
     {
         res.status=400;
         res.set_content(errorJson("Failed to parse JSON body", "invalid_request_error", "", "parse_error").dump(), "application/json");
+        return;
+    }
+    catch(const nlohmann::json::out_of_range &)
+    {
+        res.status=400;
+        if(parsingPriority)
+            res.set_content(errorJson("priority must be an integer in [-2147483648, 2147483647]",
+                "invalid_request_error", "priority", "invalid_request").dump(), "application/json");
+        else
+            res.set_content(errorJson("Failed to parse JSON body", "invalid_request_error", "", "parse_error").dump(),
+                "application/json");
         return;
     }
 
