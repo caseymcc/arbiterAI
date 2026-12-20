@@ -249,6 +249,7 @@ and image-capable model metadata passes that check without a header probe.
 | `messages` | `std::vector<Message>` | Conversation messages |
 | `temperature` | `std::optional<double>` | Sampling temperature (local models: unset samples at the config's, the GGUF's or 0.8; 0 is greedy) |
 | `max_tokens` | `std::optional<int>` | Output limit; explicit 0 warms local llama.cpp prompts, negatives are invalid, unset uses the default |
+| `priority` | `std::optional<int32_t>` | Caller-assigned request rank, from -2147483648 to 2147483647; lower is earlier. Locally, absent means 0. Forwarded by the OpenAI-compatible provider only when explicitly supplied |
 | `api_key` | `std::optional<std::string>` | API key override |
 | `provider` | `std::optional<std::string>` | Provider override |
 | `top_p` | `std::optional<double>` | Top-p sampling |
@@ -272,6 +273,33 @@ providers: `top_k`, `min_p`, `typical_p`, `top_n_sigma`, `min_keep`, `repeat_pen
 each of them from the request it is given. `checkSamplingFields` (`runtimeOptions.h`) checks them against the
 sampling group's ranges and valid values: the server answers 400, and the llama provider returns
 `ErrorCode::InvalidRequest` with the message.
+
+`priority` covers the whole text request, including its own prefill, for ordinary and streaming calls
+through `ArbiterAI`, `ChatClient` and the local scheduler. For example:
+
+```cpp
+arbiterAI::CompletionRequest interactive;
+interactive.model="my-local-model";
+interactive.messages={{"user", "Explain this result."}};
+// Leave priority absent, or set interactive.priority=0.
+arbiterAI::CompletionRequest background=interactive;
+background.priority=10;
+arbiterAI::CompletionRequest urgent=interactive;
+urgent.priority=-5;
+```
+
+Priority gaps are ranks, not weights: -5 precedes 0, which precedes 10. JSON must contain an integer
+in the signed int32 range; even `0.0`, `null`, booleans and numeric strings are invalid. JSON conversion
+preserves explicit 0 and absence separately, including when reading into a previously populated request.
+`parseCompletionPriority` returns `ErrorCode::InvalidRequest` for invalid input; `from_json` reports it
+as a JSON type error. The HTTP endpoint returns a priority-specific 400 before variant loading,
+scheduling or SSE headers.
+
+The OpenAI-compatible provider forwards an explicitly supplied `priority`, including 0, in both modes;
+absence stays absent in its outgoing body. Support depends on the backend: it may reject the field.
+Forwarding to vLLM does not enable its priority scheduler; configure scheduling on that server as needed.
+Remote fairness is the remote server's responsibility. Other providers have no priority guarantee.
+See [local scheduling](#local-request-priority-and-fairness) for the cooperative service bounds.
 
 ### `CompletionResponse`
 
@@ -681,20 +709,22 @@ with the context (`LoadedModel::engine`; `getSlotEngine(model)`), and it owns th
 `llama_n_seq_max` sequences (`n_parallel`, `buildContextParams` makes `n_ctx` the per-request context times
 that) are its slots.
 
-- **Jobs.** A `SlotJob` carries the prompt (tokens, or a `MultimodalPrompt`), `cache_prompt`, its `LoraSet`, `max_tokens`, the
+- **Jobs.** A `SlotJob` carries the prompt (tokens, or a `MultimodalPrompt`), effective `priority`, `cache_prompt`, its `LoraSet`, `max_tokens`, the
   sampler, `onToken` (each sampled token, before it is decoded; true ends the reply), `shouldAbort`, `onStart`
   and `onFinish`. `Llama::prepareGeneration` builds a `LlamaGeneration`, the `SlotJob` that owns one request's
   `LlamaSampler`, reply writer (the template's `ChatSession`, harmony or raw text) and token handling;
   `complete(Success)` flushes the writer. `submit()` queues a job and ends it through `onFinish`, exactly once;
   `run()` (used by `Llama::runInferenceWithTokens`) submits and waits, with the library path's 5-minute start
   limit (`ServerOverloaded`) and the streaming `waitCallback` every 500 ms while it waits.
-- **The thread.** Each iteration it drops queued jobs whose `shouldAbort` is set, gives each queued job a slot
+- **The thread.** Each iteration it drops queued jobs whose `shouldAbort` is set, selects waiting jobs by the
+  priority/fairness cycle below, and gives each selected job a slot
   (`chooseSlot`: the idle slot whose KV record the prompt continues, else an empty one, else the least recently
   used), and, holding the GPU lock (`ModelRuntime`'s inference mutex, so models take turns on the GPU) runs one
   `step()`:
   1. a slot whose job's `shouldAbort` is set ends `Cancelled` (a disconnect frees its slot at once);
-  2. the step's LoRA set: that of the busy slot whose last decode is oldest (`Slot::lastDecode`; a new job's
-     is 0), set on the context with `llama_set_adapters_lora` when it differs from the one set (`applyLora`);
+  2. the step's LoRA set: under mixed-priority text contention, that of the selected useful-service anchor
+     below; otherwise that of the busy slot whose last decode is oldest (`Slot::lastDecode`; a new job's
+     is 0). It is set on the context with `llama_set_adapters_lora` when it differs from the one set (`applyLora`);
      only slots with that set take part in the rest of the step, so sets take turns step by step;
   3. an image chunk a slot's prefill has reached is evaluated alone, into the slot's `seq_id`
      (`mtmd_helper_eval_chunk_single`);
@@ -750,6 +780,47 @@ that) are its slots.
 
 The recovery policy, per-test falsification recipes, real-model results and unavailable coverage are recorded
 in [Confirmed slot KV retention evidence](kv-retention-test-evidence.md).
+
+#### Local request priority and fairness
+
+Tokenizer selection and each model's slot admission have independent repeating cycles: three selections
+by (lowest effective priority, arrival order at that stage), then one of the oldest valid waiting job
+regardless of priority. Absent priority and explicit 0 tie; equal ranks are FIFO. Each successful service
+or admission advances its cycle, including each admission when several slots become free. Cancelled or
+invalid jobs and failed admissions do not consume selections. New arrivals do not reset a cycle; an idle
+queue may reset it. Selection happens before the existing cache-aware idle-slot choice, preserving
+adapter/KV compatibility. No resource waits idle to maintain a ratio.
+
+The oldest valid waiter gets a turn within four actual selections. A valid job with `W` older waiting
+jobs is selected within `4*(W+1)` selections while the stage offers service. Queue positions exposed in
+`/api/scheduler/jobs` describe a current queue snapshot, not a promised future dispatch rank.
+
+Within one model, runnable active text requests with different effective priorities use a separate
+three-priority-turns/one-fairness-turn cycle. A priority turn selects by (lowest priority, least recent
+useful service, slot-admission order); a fairness turn uses (least recent useful service, slot-admission
+order) regardless of rank. New admissions start behind requests already awaiting fairness. Only productive
+turns count, and useful service stamps include compatible peers served in the same batch. Completion,
+cancellation, unload and slot reuse clear the request's service state.
+
+The selected request anchors the batch: its LoRA set is chosen first, and capacity is reserved for at
+least one of its prefill tokens or a decode opportunity before peers or speculative drafts. Different
+adapter sets take separate compatible turns. A mixed-priority turn adds at most `min(512, n_batch)` text
+prefill tokens **across the entire batch**. Priority turns exclude lower-priority prefill peers; compatible
+batching and speculation may use remaining capacity without displacing the anchor or exceeding that cap.
+With `S` slots, every continuously runnable active text request gets useful service within `4*S`
+productive model turns under sustained mixed-priority contention.
+
+This policy takes precedence over the time-debt `prefill_yield` heuristic, including at `prefill_yield=0`.
+When active priorities become equal, existing batching, `yieldingPrompts` and configured `prefill_yield`
+behavior resume; the mixed-priority cap is not imposed on equal-priority traffic. The cycle and 512-token
+cap are fixed defaults, not fairness configuration knobs.
+
+Scheduling is cooperative between work units: ongoing tokenization and GPU operations are not interrupted.
+An urgent arrival waits for a free slot when all are occupied; there is no eviction or reserved capacity.
+Bounds count service opportunities while runnable, excluding loading, pauses, slot waiting and another
+model using the GPU. Three-to-one describes selections, not GPU time, token throughput, weighted priority
+gaps, a 75/25 latency guarantee or a wall-clock SLA. There is no cross-model priority arbitration or
+embedding/audio/image priority guarantee.
 
 #### LoRA adapters
 
@@ -1023,7 +1094,8 @@ leave tokens to process even after a successful warm. HTTP `timings.cache_n` mea
 `prompt_n` the remainder; neither a full-prompt cache hit nor a zero-work generation start is promised.
 
 Submission timing is caller controlled. Warming consumes the normal queue and inference capacity and
-uses the existing scheduler and prefill-yield policy, without background priority or admission guarantees.
+uses the normal scheduling policy. Set `priority=10` explicitly for background warming; absence remains
+effective 0, and warming is never classified as background automatically. Priority does not reserve admission.
 A completed warm releases its slot; it does not pin or reserve it. Retention is best effort in current
 resident slots: displacement, unload and restart can discard state, after which generation correctly
 falls back to cold prefill. There is no durable checkpoint or disk-persistence guarantee. The initial

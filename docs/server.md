@@ -595,6 +595,37 @@ Create a chat completion. Supports both streaming and non-streaming modes.
 }
 ```
 
+**Request priority** (ordinary and streaming):
+
+`priority` is an optional JSON integer in [-2147483648, 2147483647]. Lower signed values receive earlier
+handling locally; absence is effective 0. Use absence or explicit 0 for interactive work, 10 for background
+work, or a negative value such as -5 for a higher rank. The rank covers the whole text request, including
+its own prefill; the server does not infer urgency from whether a request is prefilling or generating.
+Numeric gaps are ranks, not weights.
+
+```json
+{"model":"my-local-model","messages":[{"role":"user","content":"Explain this result."}]}
+```
+```json
+{"model":"my-local-model","priority":0,"stream":true,"messages":[{"role":"user","content":"Explain this result."}]}
+```
+```json
+{"model":"my-local-model","priority":10,"messages":[{"role":"user","content":"Summarize this archive."}]}
+```
+```json
+{"model":"my-local-model","priority":-5,"messages":[{"role":"user","content":"Handle this urgent request."}]}
+```
+
+Fractions, floating-point spellings such as `0.0` or `1e1`, booleans, strings, `null` and out-of-range
+integers return HTTP 400 with `type: invalid_request_error` and `param: priority`. This check precedes
+model-variant loading, scheduling and SSE headers in both modes.
+
+For the OpenAI-compatible provider, the outgoing request contains `priority` only when explicitly supplied,
+including explicit 0; absence stays absent. Backend support varies and a server may reject this extension.
+Forwarding to vLLM does not enable its priority scheduling; that must be configured on the remote server.
+Remote scheduling and fairness belong to that backend, with no universal cloud priority guarantee.
+The local policy is described under [Request priority and fairness](#request-priority-and-fairness).
+
 **Non-streaming response** (`stream: false` or omitted):
 
 ```json
@@ -728,8 +759,9 @@ Tail re-decode or checkpoint rollback can require processing some tokens again, 
 zero-work generation start are not guaranteed. `cache_prompt: false` forces fresh prefill for that request.
 
 The caller chooses when to submit a warm request, for example while preparing other work or to re-warm
-an idle conversation. It uses the normal queue, scheduler, prefill-yield policy and inference capacity;
-it has no background priority or admission guarantee. Completion does not pin or reserve a slot.
+an idle conversation. It uses normal scheduling and inference capacity. Set `"priority": 10` explicitly
+for background warming; absence remains effective 0 and warming is never classified as background
+automatically. Priority does not reserve admission. Completion does not pin or reserve a slot.
 Replacement, unloading or restart can discard the state, and later generation then performs correct
 cold prefill. No durable checkpoint or disk persistence is promised.
 
@@ -876,8 +908,9 @@ curl -X POST http://localhost:8080/v1/chat/completions -H 'Content-Type: applica
        "messages": [{"role": "user", "content": "Once upon a time"}]}'
 ```
 
-Requests with different adapter sets never share a decode batch: on a model with parallel slots, each step
-decodes the slots whose set is that of the slot that waited longest, so the sets take turns. `cache_prompt`
+Requests with different adapter sets never share a decode batch. Under mixed-priority text contention,
+the priority/fairness anchor chooses its adapter set; otherwise the slot whose last decode is oldest
+chooses the set, so sets take turns. `cache_prompt`
 reuses a slot's cells only for a request with the set that made them. Reused cells can still move the greedy
 text of a request with an adapter a few tokens in (its last prompt token is decoded alone), as with any KV reuse.
 
@@ -1243,7 +1276,7 @@ stays as it was. `GET /api/models/loaded` shows it as `locked`.
 | `image_min_tokens`, `image_max_tokens` | integer ≥ 1 | the mmproj's | Vision models with dynamic resolution: the fewest and most tokens an image is encoded to (`--image-min-tokens`/`--image-max-tokens`). Qwen-VL wants 1024 or more for grounding and OCR. |
 | `swa_full` | boolean | llama.cpp's default | Full-size sliding-window attention cache (`--swa-full`). |
 | `n_parallel` | integer ≥ 1 | 1 | Slots: how many requests the model serves at once (`-np`). See *Parallel slots* below. |
-| `prefill_yield` | integer 0 to 90 | 0 (off) | With `n_parallel` > 1, the percentage of the time that requests with far less left to do get while a long prompt is processed. See *Parallel slots* below. |
+| `prefill_yield` | integer 0 to 90 | 0 (off) | With `n_parallel` > 1 and equal active priorities, the percentage of the time that requests with far less left to do get while a long prompt is processed. Mixed-priority text fairness takes precedence, including at 0. See *Parallel slots* below. |
 | `ctx_checkpoints` | integer ≥ 0 | 32 | Context checkpoints per slot (`--ctx-checkpoints`) for models whose memory cannot drop the end of a sequence: hybrid and recurrent ones (Qwen3.5 and later, Mamba, LFM2) and SWA ones without `swa_full`. With `cache_prompt` the prefill saves the state the memory cannot roll back, `n_ubatch` + 4 and 4 tokens before the prompt's end and every `checkpoint_min_step` tokens before that, in RAM (one recurrent state each, tens of MiB on a 35B model); a request that shares only part of the slot's cells resumes from the newest checkpoint inside the shared prefix instead of decoding its whole prompt again. 0: off. |
 | `checkpoint_min_step` | integer ≥ 1 | 8192 | The fewest prompt tokens between two checkpoints in the middle of a prompt (`--checkpoint-min-step`). |
 | `kv_unified` | boolean | llama.cpp's default (off) | With `n_parallel` > 1, one KV buffer the slots share (`-kvu`) instead of a fixed share per slot. |
@@ -1267,8 +1300,8 @@ GPU), so `min_vram_mb` counts the model alone.
 **Parallel slots.** A local model loaded with `n_parallel: N` serves N requests at once, each on a slot of its own (a sequence of one llama.cpp context), from the server and the library alike; more requests wait in its queue for a free slot. The slots share each decode step: the prompt chunks of the slots in prefill and one token of every generating slot go into one batch of at most `n_batch` tokens, and each slot samples and streams its own reply. Requests to different models still take turns on the GPU, step by step.
 - `context` (`context_size`) stays the context of **one** request: the KV cache holds `context × n_parallel` tokens (llama.cpp's `n_ctx`), and `context_size` in the responses is the per-slot context. The fit check counts every slot: each slot past the first adds its KV at the config's `base_context` to `min_vram_mb`, and the largest context offered is the one every slot can hold.
 - A request never takes more than its context, with `kv_unified` too: a prompt larger than it fails at once, and a reply that fills it ends with an error on its own slot while the other slots go on.
-- A long prompt can fill every step, and the other slots then get one token (or one draft) per step until it is done. `prefill_yield: N` makes it take turns: while a slot is generating, or has a prompt at most a quarter as long, a prompt with 2048 or more tokens left is decoded 512 tokens at a time, and the other slots run on their own for N% of the time in between. A smaller cap on every step would not do: a step that mixes a prompt with generation costs about the same however few prompt tokens it has. It applies only for as long as such a request shares the model: a long prompt on its own, and every shorter prompt, runs at full speed.
-- A client that disconnects frees its slot at the next step, retaining its confirmed prefix as described under `cache_prompt`; the next queued request can take that slot. Cancelling a queued request changes no occupied or idle slot record. A cancellation or context-full error on one slot leaves healthy neighbouring slots progressing.
+- With equal active priorities, a long prompt can fill every step, and the other slots then get one token (or one draft) per step until it is done. `prefill_yield: N` makes it take turns: while a slot is generating, or has a prompt at most a quarter as long, a prompt with 2048 or more tokens left is decoded 512 tokens at a time, and the other slots run on their own for N% of the time in between. A smaller cap on every step would not do: a step that mixes a prompt with generation costs about the same however few prompt tokens it has. It applies only for as long as such a request shares the model: a long prompt on its own, and every shorter prompt, runs at full speed. Mixed-priority text contention uses the policy below instead.
+- A client that disconnects frees its slot at the next step, retaining its confirmed prefix as described under `cache_prompt`; a waiting request selected by the priority/fairness cycle can take that slot. Cancelling a queued request changes no occupied or idle slot record. A cancellation or context-full error on one slot leaves healthy neighbouring slots progressing.
 - `cache_prompt` keeps a record of each slot's confirmed cells. A request goes to the idle slot whose record its prompt continues (subject to adapter, image and rollback compatibility), else to an empty slot, else to the slot used longest ago; the log names it: `cache_prompt: reusing 51 of 66 prompt tokens from KV cache on slot 0`. An image is evaluated into its slot's sequence, and its record is the image's SHA-256, so another image never reuses its cells.
 - Idle status eventually shows the retained record-cell count after completion. The completion callback sees the published record, but `/api/models/loaded` and `/api/stats` may still show the previous step's slot status until the engine publishes its next snapshot.
 - With `n_parallel` 1 (the default) a request that reuses nothing clears the whole cache, so its reply does not depend on the one before; with several slots a slot is cleared alone, and a long reply at `temperature: 0` may differ slightly from the one-slot reply (the cells land elsewhere in the cache).
@@ -1415,6 +1448,46 @@ curl -X POST http://localhost:8080/api/models/qwen3-8b/load \
 **`details.recoverable`** is `true` when the caller can take an automated action (re-download, reduce context, switch variant) to resolve the failure. When `false`, human intervention or a server update is required.
 
 **Response (507):** Insufficient storage — the model file won't fit within the configured storage limit. Includes `available_bytes`, `required_bytes`, and `storage_limit_bytes` for programmatic decision-making.
+
+#### Request priority and fairness
+
+Local tokenizer selection and each model's slot admission use independent repeating cycles: three choices
+by (lowest effective priority, arrival order at that stage), then one of the oldest valid waiting job
+regardless of priority. Equal ranks are FIFO, including absent priority versus explicit 0. Successful
+service/admission consumes one choice, including each admission when several slots free together;
+cancelled/invalid jobs and failed admissions consume none. New arrivals do not reset the cycle; idle queues
+may reset. Job selection precedes cache-aware idle-slot selection and never bypasses adapter/KV
+compatibility. Resources are not left idle to preserve a ratio.
+
+The oldest valid waiting job gets a turn within four actual selections. A valid job with `W` older waiting
+jobs is selected within `4*(W+1)` selections while that stage offers service.
+
+Within a model, runnable active text requests with different effective priorities use a separate
+three-priority-turns/one-fairness-turn cycle. Priority turns choose (lowest priority, least recent useful
+service, slot-admission order). Fairness turns choose (least recent useful service, slot-admission order)
+regardless of rank. New admissions start behind requests already awaiting fairness. Only productive turns
+count, and compatible peers served in a batch also receive useful-service stamps. Completion, cancellation,
+unload and slot reuse clear the request's service state.
+
+The selected request anchors the batch: choose its LoRA set first and reserve useful capacity for at least
+one prefill token or a decode opportunity before peers or speculative drafts. Different LoRA sets take
+separate compatible turns. While this policy is active, a turn adds at most `min(512, n_batch)` text prefill
+tokens **across the whole batch**; priority turns exclude lower-priority prefill peers. Compatible batching
+and speculation preserve that cap and anchor service. With `S` slots, each continuously runnable active
+text request receives useful service within `4*S` productive model turns under sustained mixed-priority
+contention.
+
+Mixed-priority fairness takes precedence over the time-debt `prefill_yield` heuristic even at
+`prefill_yield: 0`. When active priorities become equal, existing batching and configured `prefill_yield`
+behavior resume, without the mixed-priority aggregate cap. The cycle and 512-token cap are fixed defaults,
+not additional configuration knobs.
+
+Scheduling is cooperative between work units: an ongoing tokenization or GPU operation is never
+interrupted. Urgent arrivals wait for a free slot when all are occupied; priority does not evict requests
+or reserve slots. Bounds count service opportunities while runnable, excluding pauses, loading, waiting
+for a slot and another model using the GPU. Three-to-one concerns selections, not GPU time, token
+throughput, priority-gap weighting, a 75/25 latency guarantee or a wall-clock SLA. There is no cross-model
+priority arbitration or embedding/audio/image priority guarantee.
 
 #### `POST /api/models/:name/unload`
 
@@ -1935,7 +2008,7 @@ running.
 | `streaming` | Whether the request is a streaming completion |
 | `prompt_tokens` | Prompt token count (available once tokenized) |
 | `completion_tokens` | Tokens generated so far (streaming jobs only) |
-| `queue_position` | Position in the accelerator queue (`0` = running) |
+| `queue_position` | Current accelerator waiting-queue snapshot; `0` while running or before a waiting position is assigned. Not a promised future dispatch rank: priority/fairness and new arrivals can change which request runs next |
 | `elapsed_ms` | Time since the job was submitted |
 
 #### `GET /api/stats/swaps`
