@@ -656,7 +656,7 @@ The local policy is described under [Request priority and fairness](#request-pri
 
 A local model's response also carries llama-server's `timings` (`cache_n`, `prompt_n`, `prompt_ms`, `prompt_per_second`,
 `predicted_n`, `predicted_ms`, `predicted_per_second`), streaming in the chunk with the `finish_reason`. `cache_n` is the
-prompt tokens `cache_prompt` reused from the slot's KV cache, `prompt_n` those processed, and `prompt_per_second`
+prompt cells `cache_prompt` actually reused from resident or restored sequence state, `prompt_n` those processed, and `prompt_per_second`
 counts only those; `usage.prompt_tokens` is the whole prompt. In `/api/stats`, each request's `prompt_tokens_per_second`
 likewise counts the processed tokens (`cached_prompt_tokens` gives the rest), and the average prompt speed leaves out
 the requests that reused cached tokens. When it
@@ -867,10 +867,77 @@ outside the range is left out.
 | `dynatemp_range`, `dynatemp_exponent` | 0, 1 | Dynamic temperature: varies by up to the range with the entropy; 0 is off. | llama |
 | `samplers` | `["penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature"]` | The chain, in order; a sampler left out does not run. Names outside this list are refused with 400. A seeded random pick always ends the chain, so an order without `temperature` samples at temperature 1, not greedily. | llama |
 
-**`cache_prompt`** (local models; llama-server's field and default): `true` unless the request gives `false`. The
-part of the prompt that a slot's KV cache already holds, such as the earlier turns of a conversation, is not
-processed again; `timings.cache_n` counts those tokens. With `false` the whole prompt is processed, for replies
-that must not depend on what ran before.
+**`cache_prompt`** (local models; llama-server's field and default): `true` unless the request gives `false`.
+An actually restorable common prefix from an idle resident slot or the opt-in
+[host session cache](#shared-host-session-cache) avoids prefill; `timings.cache_n`
+counts actual reused cells. At least one prompt token is decoded for fresh logits.
+With `false` the whole prompt is processed, bypassing both reuse paths. Assignment
+may still admit a previously completed outgoing text session.
+
+<a id="shared-host-session-cache"></a>
+**Shared host session cache.** Add an explicit allowance to the server's startup
+configuration to retain displaced completed text sessions:
+
+```json
+{
+  "host": "127.0.0.1",
+  "port": 8080,
+  "session_cache_ram_mb": 512
+}
+```
+
+`session_cache_ram_mb` is a nonnegative JSON integer in **MiB (1,048,576 bytes)**;
+absence or `0` means **off**. Negative values, booleans, floating-point values
+(including `0.0`), strings, null and byte-conversion overflow are rejected before
+initialization/listening, including in `--self-test`. Restart to change the server
+allowance. It is one shared cap across loaded local engines, allocated on demand,
+independent of `ram_budget_mb` for Ready-model weights (whose zero means automatic).
+The embedded library's byte setter can change the cap live.
+
+No session identifier or additional slot is required. Keep sending the full message
+history with `cache_prompt` omitted or true: with sufficient allowance,
+A → unrelated B → continue A can restore A after B reused its slot. Assignment
+compares compatible idle resident and host candidates by reachable prefix length,
+verifies tokens after hash lookup, and prefers resident state on ties.
+Only the uncached suffix is prefilled. `timings.cache_n`, `timings.prompt_n` and
+cached-prompt telemetry describe actual reused/fresh cells, including restoration.
+
+Before replacement or partial resident truncation, the cache can save successful
+completed text state, including decoded generated tokens, full target/draft/MTP
+state and existing rollback anchors. The last emitted but undecoded token is
+prefilled on the next turn. Failed/cancelled/unfinished work is excluded.
+Image-derived sessions remain eligible for resident reuse only. Embeddings save
+eligible completed text sessions before their exclusive sequence clear.
+LoRA identities and scales must match. Hybrid/recurrent/limited-window prefixes
+require reachable saved state or an existing rollback anchor; a matching token
+record alone is insufficient.
+
+Admission and successful host use update LRU order. The cap includes snapshots,
+draft/drafter and rollback buffers, tokens, adapters, metadata and chunk index.
+Preflight reservations cover full payloads and serializer/restore workspace before
+allocation; an incoming entry is pinned against eviction without a full payload
+copy. Oversized or budget-rejected entries are skipped. Temporary restored
+records/checkpoints become ordinary resident buffers on publication. A live library
+cap reduction evicts unpinned entries immediately; already-charged pins/reservations
+may temporarily exceed the new cap until released, without new admissions increasing
+the excess. Allocator overhead, fixed control objects, resident engine/model/device
+storage and context-bounded llama.cpp metadata/backend transfer scratch are outside
+this cap; it does not bound process RSS. See the
+[full accounting contract](developer.md#shared-host-session-cache).
+
+Save failures leave ordinary inference available. A failed target/draft/anchor
+restore clears only its idle destination and reuse bookkeeping, then tries another
+candidate or cold prefill. Active neighbors keep their state. Entries belong to
+one engine/context generation: unload, eviction, Ready, reload, backend reset and
+shutdown invalidate them; Ready promotion and process restart start empty.
+There is no disk persistence, automatic allowance selection, new message-boundary
+checkpoint policy or mid-response sampler/RNG recovery.
+
+Inspect [`GET /api/stats`](#get-apistats)'s `session_cache` for actual retained/peak
+bytes, host hits/misses, evictions and failures. The
+[benchmark](session-cache-benchmark.md) measured a 16K continuation on one attention
+model; snapshots with draft/recurrent anchors can be much larger. Size the allowance
+from observations for your workload; no universal bytes/token or latency is promised.
 
 Cancellation (including a client disconnect) keeps the slot's confirmed prefix while its backend state
 remains valid: previously reused cells, successfully decoded prompt cells and committed generated tokens.
@@ -1304,7 +1371,7 @@ GPU), so `min_vram_mb` counts the model alone.
 - A request never takes more than its context, with `kv_unified` too: a prompt larger than it fails at once, and a reply that fills it ends with an error on its own slot while the other slots go on.
 - With equal active priorities, a long prompt can fill every step, and the other slots then get one token (or one draft) per step until it is done. `prefill_yield: N` makes it take turns: while a slot is generating, or has a prompt at most a quarter as long, a prompt with 2048 or more tokens left is decoded 512 tokens at a time, and the other slots run on their own for N% of the time in between. A smaller cap on every step would not do: a step that mixes a prompt with generation costs about the same however few prompt tokens it has. It applies only for as long as such a request shares the model: a long prompt on its own, and every shorter prompt, runs at full speed. Mixed-priority text contention uses the policy below instead.
 - A client that disconnects frees its slot at the next step, retaining its confirmed prefix as described under `cache_prompt`; a waiting request selected by the priority/fairness cycle can take that slot. Cancelling a queued request changes no occupied or idle slot record. A cancellation or context-full error on one slot leaves healthy neighbouring slots progressing.
-- `cache_prompt` keeps a record of each slot's confirmed cells. A request goes to the idle slot whose record its prompt continues (subject to adapter, image and rollback compatibility), else to an empty slot, else to the slot used longest ago; the log names it: `cache_prompt: reusing 51 of 66 prompt tokens from KV cache on slot 0`. An image is evaluated into its slot's sequence, and its record is the image's SHA-256, so another image never reuses its cells.
+- `cache_prompt` keeps a record of each slot's confirmed cells. With the host cache off, a request goes to a compatible idle continuation slot, else an empty slot, else the oldest idle slot. With the [host cache](#shared-host-session-cache) enabled, the longest actually restorable resident/host prefix wins; a host entry restores into an empty or oldest idle slot. An image is evaluated into its slot's sequence, and its record includes the image's SHA-256, so another image never reuses its cells.
 - Idle status eventually shows the retained record-cell count after completion. The completion callback sees the published record, but `/api/models/loaded` and `/api/stats` may still show the previous step's slot status until the engine publishes its next snapshot.
 - With `n_parallel` 1 (the default) a request that reuses nothing clears the whole cache, so its reply does not depend on the one before; with several slots a slot is cleared alone, and a long reply at `temperature: 0` may differ slightly from the one-slot reply (the cells land elsewhere in the cache).
 - Measured on Qwen2.5-1.5B-Instruct Q4_K_M (Radeon 8060S, Vulkan), 8 concurrent requests of 128 tokens: 159 tokens/s in total with `n_parallel` 1, 358 with 4.

@@ -540,7 +540,7 @@ The provider system abstracts LLM backends using a strategy pattern.
 
 ### Local Provider
 
-[`Llama`](../src/arbiterAI/providers/llama.h) delegates to [`LlamaInterface`](../src/arbiterAI/providers/llamaInterface.h) for local model inference via llama.cpp. Currently disabled in the build. See the [Local Model Management Task](tasks/local_model_management.md) for the planned refactor into `ModelRuntime` with multi-model and multi-GPU support.
+[`Llama`](../src/arbiterAI/providers/llama.h) runs local llama.cpp inference through `ModelRuntime` and its per-context `SlotEngine`, shared by embedded and HTTP callers.
 
 #### llama.cpp build
 
@@ -716,10 +716,9 @@ that) are its slots.
   `complete(Success)` flushes the writer. `submit()` queues a job and ends it through `onFinish`, exactly once;
   `run()` (used by `Llama::runInferenceWithTokens`) submits and waits, with the library path's 5-minute start
   limit (`ServerOverloaded`) and the streaming `waitCallback` every 500 ms while it waits.
-- **The thread.** Each iteration it drops queued jobs whose `shouldAbort` is set, selects waiting jobs by the
-  priority/fairness cycle below, and gives each selected job a slot
-  (`chooseSlot`: the idle slot whose KV record the prompt continues, else an empty one, else the least recently
-  used), and, holding the GPU lock (`ModelRuntime`'s inference mutex, so models take turns on the GPU) runs one
+- **The thread.** Each iteration it drops queued jobs whose `shouldAbort` is set and, holding
+  `ModelRuntime`'s shared inference mutex, selects waiting jobs by the priority/fairness cycle
+  below, assigns them to idle slots using the resident/host cache policy, and runs one
   `step()`:
   1. a slot whose job's `shouldAbort` is set ends `Cancelled` (a disconnect frees its slot at once);
   2. the step's LoRA set: under mixed-priority text contention, that of the selected useful-service anchor
@@ -823,6 +822,114 @@ Bounds count service opportunities while runnable, excluding loading, pauses, sl
 model using the GPU. Three-to-one describes selections, not GPU time, token throughput, weighted priority
 gaps, a 75/25 latency guarantee or a wall-clock SLA. There is no cross-model priority arbitration or
 embedding/audio/image priority guarantee.
+
+#### Shared host session cache
+
+[`SessionCache`](../src/arbiterAI/sessionCache.h) retains displaced, successfully completed
+text sessions for local llama.cpp inference. It is **opt-in, default 0/off**.
+The embedding application supplies one explicit allowance shared by all engines
+owned by `ModelRuntime::instance()`:
+
+```cpp
+#include "arbiterAI/modelRuntime.h"
+
+arbiterAI::ModelRuntime &runtime=arbiterAI::ModelRuntime::instance();
+runtime.setSessionCacheRamCap(size_t{512}*1024*1024); // bytes; no eager RAM allocation
+arbiterAI::SessionCache::Snapshot cache=runtime.getSessionCacheSnapshot();
+// runtime.setSessionCacheRamCap(0); // disable and evict unpinned entries
+```
+
+The setter and snapshot are thread-safe. Changes apply to already-loaded and future
+engines. The allowance is independent of `setReadyRamBudget` (Ready-model weights,
+whose zero means automatic); no RAM allowance is selected automatically. Server
+callers configure [`session_cache_ram_mb`](server.md#shared-host-session-cache).
+This cache is separate from `CacheManager`'s TTL completion-response cache.
+
+With `cache_prompt` unset or true, both embedded and HTTP requests automatically
+compare compatible idle resident sequences and host entries by the longest
+**actually restorable** prefix. A resident wins a tie. With caching off, resident
+continuation/empty/oldest selection still operates. Host lookup verifies token
+identity, including incomplete 64-token chunks; chunk hashes only accelerate lookup.
+Every reuse leaves at least one prompt token to decode for fresh logits. No extra
+execution slots or client session IDs are needed: callers send the conversation's
+rendered history as usual. `cache_prompt:false` bypasses resident and host reuse;
+its assignment may still admit the outgoing eligible session.
+
+Admission happens before replacement, partial resident truncation, and embeddings'
+exclusive all-sequence clear. Only successful completed text records are eligible;
+they include generated tokens actually decoded into KV, excluding the last emitted
+token if it was not decoded. Failed, cancelled and unfinished jobs cannot publish
+completed records. Multimodal requests retain resident image reuse but image-derived
+records never enter this host cache.
+
+Entries bundle full host target attention/recurrent/SWA state, full draft state,
+MTP carry-over state where applicable, completed token record, prior prompt boundary,
+ordered LoRA identities/scales and useful existing rollback checkpoints. N-gram
+proposer state is rebuilt from the next prompt; shared prediction tables remain
+advisory and target-verified. Full snapshots use pinned llama.cpp b12977's host sequence
+API without `PARTIAL_ONLY` or `ON_DEVICE`; rollback checkpoints retain their distinct
+partial format. A final recurrent state is usable for an earlier prefix only if its
+rollback range or an existing anchor reaches it. This feature creates no new stable
+message-boundary checkpoints.
+
+Restoration operates only on the selected idle target/draft sequence IDs under the
+engine thread's inference mutex. Other active sequences and their checkpoints remain
+valid. Incompatible LoRA identities/scales, missing anchors, insufficient allowance
+and serialization errors fall back safely. A failed target/draft/checkpoint restore
+clears that destination and all its reuse bookkeeping before retrying another
+candidate or prefilling cold. Only successful restoration counts as a hit;
+`SlotJob::cachedCells`, cached-prompt telemetry and HTTP `timings.cache_n` report
+actual reused cells.
+
+**Byte and temporary-allocation contract.** LRU recency advances on admission and
+successful host use. The cap charges exact owned C++ allocation sizes: entry
+metadata, full target/draft/drafter payloads, rollback descriptors/blobs, tokens,
+adapter arrays and chunk index. Arrays have no spare capacity and the intrusive
+LRU needs no separately allocated node/index. Oversized entries are skipped.
+Reservation precedes full payload allocation; serialization writes directly into
+the reserved payload and restoration pins it without copying a full snapshot.
+Adapter lookup arrays, MTP serialization/verification rows (at most two), and
+materialized restore token/adapter/checkpoint buffers reserve workspace first.
+Those buffers become ordinary resident slot storage when restoration publishes.
+
+`retainedBytes + reservedBytes` stays within the cap unless a live cap reduction
+leaves already-charged pins/reservations above the new limit. Unpinned entries are
+evicted immediately; no new admission increases that excess, pending commits that
+cannot fit are discarded, and charges disappear as their holders release them.
+Invalidated pinned entries remain charged until released. This cap bounds
+cache-owned storage, not process RSS: allocator bookkeeping/alignment, fixed
+cache/control/generation objects, resident engine state, model/device allocations,
+and llama.cpp's context-bounded sequence metadata/backend transfer scratch are
+outside it. See [allocation details](session-cache-plumbing.md#allocation-bound).
+
+**Diagnostics and lifetime.** `getSessionCacheSnapshot()` copies these fields:
+
+| Field | Meaning |
+|---|---|
+| `capBytes`, `retainedBytes`, `reservedBytes` | Explicit allowance, retained payloads (including retired pins), and in-flight allocation/workspace charges |
+| `peakOwnedBytes`, `entries` | High-water retained + reserved bytes; currently searchable entries |
+| `hits`, `misses` | Confirmed host restorations; lookups with no eligible candidate (off bypasses lookup) |
+| `evictions` | Capacity/LRU removals, excluding invalidation and failed entries |
+| `saveFailures`, `restoreFailures` | Save/restore errors; ordinary budget rejection is not a save error |
+
+Counters and peak cover the shared runtime cache lifetime. Reading them or changing
+the cap does not reset them; unload, Ready and shutdown invalidate entries without
+resetting counters or the configured allowance. Each engine/context has a unique
+generation. Stop joins its worker and invalidates entries/reservations before freeing
+contexts or adapters. Unload, eviction, reload, Ready transition, backend reset and
+shutdown release old-generation state; Ready promotion starts a fresh generation.
+`ArbiterAI::shutdown()` stops the scheduler before runtime shutdown; applications must
+stop submitting work before shutdown. Testing `ModelRuntime::reset()` replaces the
+cache with an empty zero-cap instance, clearing counters too. A new process starts
+empty and off. No snapshots persist to disk or survive model/context replacement.
+
+Tests, assertion-level falsification recipes, fixture skips and the observed 16K-token
+Vulkan benchmark are indexed in the [feature review](session-cache-review.md).
+The benchmark measured 16,391 reused cells with a 512 MiB allowance; full snapshots
+and recurrent/draft anchors can be substantial, so choose an allowance from measured
+bytes for the intended models. No universal bytes/token or restore-latency promise
+is implied. [Benchmark replay and metric boundaries](session-cache-benchmark.md)
+include save cost, peak cache-owned bytes and host-quietness limitations.
 
 #### LoRA adapters
 
