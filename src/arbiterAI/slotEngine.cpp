@@ -221,6 +221,7 @@ void SlotEngine::stop()
             return;
         m_stopping=true;
         m_demand->stop();
+        m_cacheObservations.invalidate(true);
     }
     m_cv.notify_all();
     if(!m_thread.joinable()||m_thread.get_id()==std::this_thread::get_id())
@@ -341,6 +342,7 @@ void SlotEngine::workerLoop()
         }
         if(task)
         {
+            m_cacheObservations.invalidate();
             task();
             publishStatus();
             continue;
@@ -360,8 +362,13 @@ void SlotEngine::workerLoop()
                     finishQueued(job, ErrorCode::Cancelled);
                     return false;
                 }
+                m_cacheObservations.invalidate();
                 if(!assign(job))
+                {
+                    publishStatus();
                     return false;
+                }
+                publishStatus();
                 if(job->onStart)
                     job->onStart();
                 return true;
@@ -405,6 +412,11 @@ std::vector<SlotStatus> SlotEngine::slotStatus() const
 
 void SlotEngine::publishStatus()
 {
+    detail::CacheObservation observation;
+    observation.slotContext=m_slotContext;
+    observation.resume={m_limitedRollback, m_swaReuse, m_checkpointing,
+        m_speculative!=nullptr, m_speculative&&m_speculative->requiresBoundaryState()};
+    observation.slots.reserve(m_slots.size());
     std::lock_guard<std::mutex> lock(m_recordMutex);
     m_status.resize(m_slots.size());
     for(size_t i=0; i<m_slots.size(); ++i)
@@ -415,7 +427,54 @@ void SlotEngine::publishStatus()
         status.state=slot.state==SlotState::Prefill?"prefill":slot.state==SlotState::Generating?"generating":"idle";
         status.jobId=slot.job?slot.job->jobId:0;
         status.tokens=slot.state==SlotState::Idle?static_cast<int>(slot.record.size()):slot.nPast;
+        detail::CacheSlotObservation observed;
+        observed.id=slot.id;
+        observed.state=slot.state==SlotState::Prefill?detail::CacheSlotObservation::State::Prefill:
+            slot.state==SlotState::Generating?detail::CacheSlotObservation::State::Generating:
+            detail::CacheSlotObservation::State::Idle;
+        observed.jobId=status.jobId;
+        observed.tokens=status.tokens;
+        observed.lastUsed=slot.lastUsed;
+        if(slot.state==SlotState::Idle&&!m_stopping)
+        {
+            observed.record=m_slots[i].publishedRecord.share(slot.record);
+            observed.promptCells=slot.recordPromptCells;
+            observed.text=slot.recordText;
+            observed.draftInSync=slot.draftInSync;
+            observed.draftValid=!m_speculative||m_speculative->valid(slot.id);
+            observed.posMin=llama_memory_seq_pos_min(llama_get_memory(m_ctx), slot.id);
+            observed.posMax=llama_memory_seq_pos_max(llama_get_memory(m_ctx), slot.id);
+            for(size_t j=0; j<slot.recordLora.adapters.size(); ++j)
+                observed.adapters.push_back({reinterpret_cast<uintptr_t>(slot.recordLora.adapters[j]),
+                    slot.recordLora.scales[j]});
+            for(const Checkpoint &checkpoint:slot.checkpoints)
+                observed.checkpoints.push_back({checkpoint.cells, checkpoint.posMin, checkpoint.posMax});
+        }
+        observation.slots.push_back(std::move(observed));
     }
+    m_cacheObservations.publish(std::move(observation));
+}
+
+std::shared_ptr<const detail::CacheObservation> SlotEngine::cacheObservation() const
+{
+    return m_cacheObservations.read();
+}
+
+SessionCache::Observation SlotEngine::observeSession(const detail::CacheObservation &observation,
+    const std::vector<int32_t> &prompt, const std::vector<SessionCache::Adapter> &adapters) const
+{
+    const std::shared_ptr<const detail::CacheObservation> current=m_cacheObservations.read();
+    if(!current||current->incarnation!=observation.incarnation||current->version!=observation.version
+        ||current->transitioning||current->stopped)
+        return {};
+    if(!m_sessionCache)
+        return {0, 0, true, 0, 0};
+    return m_sessionCache->observe(m_sessionScope, adapters.data(), adapters.size(), prompt.data(), prompt.size(),
+        [&observation](const SessionCache::Entry &entry, size_t cells)
+        {
+            return sessionReuseLength(entry, cells, observation.slotContext, observation.resume.limitedRollback,
+                observation.resume.swaReuse, observation.resume.requiresBoundaryState);
+        });
 }
 
 int SlotEngine::reuseLength(const Slot &slot, const SlotJob &job) const
@@ -783,6 +842,7 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared, int p
     {
         std::lock_guard<std::mutex> lock(m_recordMutex);
         slot.record.clear();
+        slot.publishedRecord.invalidate();
         slot.recordPromptCells=0;
         slot.recordLora=LoraSet();
         setAffinity(slot, {});
@@ -1292,6 +1352,7 @@ int SlotEngine::restoreSession(Slot &slot, const SessionCache::Entry &entry, siz
         // read directly from the pinned cache entry into llama.cpp's memory.
         std::lock_guard<std::mutex> lock(m_recordMutex);
         slot.record.assign(entry.tokens(), entry.tokens()+keep);
+        slot.publishedRecord.invalidate();
         slot.recordPromptCells=static_cast<int>(std::min(entry.promptCells, static_cast<size_t>(keep)));
         slot.recordLora.adapters.reserve(entry.layout().adapters);
         slot.recordLora.scales.reserve(entry.layout().adapters);
@@ -1799,6 +1860,7 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
     {
         std::lock_guard<std::mutex> lock(m_recordMutex);
         slot.record.swap(record);
+        slot.publishedRecord.invalidate();
         slot.recordPromptCells=promptCells;
         slot.recordLora=slot.record.empty()?LoraSet():job.lora;
         const int cells=static_cast<int>(slot.record.size());
@@ -1814,6 +1876,7 @@ void SlotEngine::finish(Slot &slot, ErrorCode result)
 
     std::shared_ptr<SlotJob> ended=std::move(slot.job);
     ended->scheduling->finish(result==ErrorCode::Success);
+    publishStatus();
     std::function<void(ErrorCode)> onFinish=std::move(ended->onFinish);
     if(onFinish)
         onFinish(result);
@@ -1859,6 +1922,7 @@ void SlotEngine::invalidateRecords()
     for(Slot &slot:m_slots)
     {
         slot.record.clear();
+        slot.publishedRecord.invalidate();
         slot.recordPromptCells=0;
         slot.recordLora=LoraSet();
         slot.recordText=false;

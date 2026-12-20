@@ -6,6 +6,7 @@
 #include "arbiterAI/slotBatch.h"
 #include "arbiterAI/sessionCache.h"
 #include "arbiterAI/modelScheduling.h"
+#include "arbiterAI/cacheObservation.h"
 
 #include <atomic>
 #include <chrono>
@@ -215,6 +216,14 @@ public:
     SchedulingSnapshot schedulingSnapshot() const { return m_demand->snapshot(); }
     void invalidateSchedulingHistory() { m_demand->invalidate(); }
 
+    /// Coherent, immutable engine-thread metadata. No live context access,
+    /// reservation, record copying, counters or recency changes on the reader.
+    std::shared_ptr<const detail::CacheObservation> cacheObservation() const;
+    /// Metadata-only host candidate for this engine's generation and captured
+    /// resume policy. Callers validate both observation versions before use.
+    SessionCache::Observation observeSession(const detail::CacheObservation &observation,
+        const std::vector<int32_t> &prompt, const std::vector<SessionCache::Adapter> &adapters) const;
+
     /// Whether the engine keeps context checkpoints: its model's memory
     /// cannot drop the end of a sequence and the config asks for some.
     bool checkpointing() const { return m_checkpointing; }
@@ -311,6 +320,7 @@ private:
         SlotState state=SlotState::Idle;
         std::shared_ptr<SlotJob> job;
         std::vector<int32_t> record;        // the tokens the slot's KV cells hold; written under m_recordMutex
+        detail::PublishedTokenRecord publishedRecord;
         std::vector<int32_t> promptRecord;  // the record the prompt leaves behind it
         int recordPromptCells=0;            // how much of record is the last prompt
         bool recordText=false;             // successful text only; images never enter the host cache
@@ -500,6 +510,10 @@ private:
     std::mutex m_mutex; // guards the queue, the tasks and m_stopping
     mutable std::mutex m_recordMutex; // guards the slots' records and m_status against their readers
     std::vector<SlotStatus> m_status;
+    // Writer: GPU -> record -> publication; stop: queue -> publication.
+    // Runtime readers: runtime -> publication, release publication before host
+    // cache inspection. Publication/cache callbacks never take runtime locks.
+    detail::CacheObservationPublisher m_cacheObservations;
     std::condition_variable m_cv;
     std::deque<std::shared_ptr<SlotJob>> m_queue;
     std::deque<std::function<void()>> m_tasks;

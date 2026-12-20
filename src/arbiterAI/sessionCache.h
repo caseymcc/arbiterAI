@@ -73,6 +73,7 @@ public:
         size_t affinityBytes=0;
     };
     struct Snapshot {
+        uint64_t revision=1; // searchable metadata, cap or ordering changed
         size_t capBytes=0;
         size_t retainedBytes=0; // includes pinned entries retired from lookup
         size_t reservedBytes=0; // allocations in progress, including invalidated reservations
@@ -83,6 +84,13 @@ public:
         size_t evictions=0;     // capacity/LRU removals, excluding invalidation/failure
         size_t saveFailures=0;
         size_t restoreFailures=0;
+    };
+    struct Observation {
+        uint64_t revision=0;
+        size_t capBytes=0;
+        bool valid=false; // the requested engine generation is still valid
+        uint64_t entryId=0; // cache-local identity, separate from a destination slot
+        size_t cells=0;
     };
     static constexpr size_t ChunkTokens=64;
     using Hash=uint64_t (*)(const int32_t *, size_t);
@@ -135,6 +143,7 @@ public:
         Entry *m_next=nullptr;
         size_t m_pins=0;
         bool m_searchable=false;
+        uint64_t m_identity=0;
     };
 
     class Reservation {
@@ -227,6 +236,11 @@ public:
         std::string_view preferredKey={}, uint64_t minimumOrder=0);
     /// Only searchable surviving copies participate; never creates a binding.
     uint64_t newestAffinityOrder(const Scope &scope, std::string_view key) const;
+    /// Shares findBest's matching/eligibility rules, without pins, allocations,
+    /// counters, LRU changes or payload copies. No Entry escapes the cache mutex.
+    Observation observe(const Scope &scope, const Adapter *adapters, size_t adapterCount,
+        const int32_t *prompt, size_t promptTokens, const Eligibility &eligible) const;
+
     void invalidate(const Scope &scope);
     /// Evicts unpinned entries immediately. Existing pins/reservations remain
     /// charged until released; admissions cannot increase an excess after shrink.

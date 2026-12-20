@@ -75,6 +75,7 @@ struct SessionCache::Impl {
     Hash hash;
     Entry *first=nullptr;
     Entry *last=nullptr;
+    uint64_t nextIdentity=0;
 
     explicit Impl(size_t cap, Hash hashFunction):hash(hashFunction?hashFunction:tokenHash)
     {
@@ -102,6 +103,7 @@ struct SessionCache::Impl {
     }
     void append(Entry *entry)
     {
+        ++stats.revision;
         entry->m_previous=last;
         entry->m_next=nullptr;
         if(last)
@@ -120,6 +122,7 @@ struct SessionCache::Impl {
     {
         if(entry->m_searchable)
         {
+            ++stats.revision;
             entry->m_searchable=false;
             --stats.entries;
         }
@@ -216,6 +219,51 @@ struct SessionCache::Impl {
             ++common;
         return common;
     }
+    Entry *find(const Scope &scope, const Adapter *adapters, size_t adapterCount,
+        const int32_t *prompt, size_t promptTokens, const Eligibility &eligible, size_t &bestCells,
+        std::string_view preferredKey={}, uint64_t minimumOrder=0) const
+    {
+        Entry *best=nullptr;
+        bestCells=0;
+    if(stats.capBytes>0&&scope&&scope->m_valid&&prompt&&promptTokens>1&&eligible)
+    {
+        uint64_t preferredOrder=minimumOrder;
+        if(!preferredKey.empty())
+        {
+            for(Entry *entry=first; entry; entry=entry->m_next)
+            {
+                if(entry->m_searchable&&entry->m_scope==scope&&entry->affinityKey()==preferredKey)
+                    preferredOrder=std::max(preferredOrder, entry->affinityOrder());
+            }
+        }
+        bool bestNamed=false;
+        for(Entry *entry=last; entry; entry=entry->m_previous)
+        {
+            if(!entry->m_searchable||entry->m_scope!=scope||entry->m_layout.adapters!=adapterCount)
+                continue;
+            if(adapterCount&&(!adapters||!std::equal(adapters, adapters+adapterCount, entry->adapters())))
+                continue;
+            const bool named=!preferredKey.empty()&&entry->affinityKey()==preferredKey
+                &&entry->affinityOrder()!=0&&entry->affinityOrder()==preferredOrder;
+            if(bestNamed&&!named)
+                continue;
+            const size_t threshold=named&&!bestNamed?0:bestCells;
+            const size_t common=commonPrefix(*entry, prompt,
+                std::min(promptTokens-1, entry->m_layout.tokens), threshold);
+            if(common<=threshold)
+                continue;
+            const size_t cells=eligible(*entry, common);
+            if(cells>threshold&&cells<=common)
+            {
+                best=entry;
+                bestCells=cells;
+                bestNamed=named;
+            }
+        }
+    }
+        return best;
+    }
+
 };
 
 SessionCache::SessionCache(size_t capBytes, Hash hash):m_impl(std::make_shared<Impl>(capBytes, hash)) {}
@@ -394,6 +442,7 @@ bool SessionCache::Reservation::commit()
             m_impl->stats.reservedBytes-=entry->m_ownedBytes;
             m_impl->stats.retainedBytes+=entry->m_ownedBytes;
             entry->m_searchable=true;
+            entry->m_identity=++m_impl->nextIdentity;
             ++m_impl->stats.entries;
             m_impl->append(entry);
             return true;
@@ -408,44 +457,9 @@ SessionCache::Pin SessionCache::findBest(const Scope &scope, const Adapter *adap
     std::string_view preferredKey, uint64_t minimumOrder)
 {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
-    Entry *best=nullptr;
     size_t bestCells=0;
-    if(m_impl->stats.capBytes>0&&scope&&scope->m_valid&&prompt&&promptTokens>1&&eligible)
-    {
-        uint64_t preferredOrder=minimumOrder;
-        if(!preferredKey.empty())
-        {
-            for(Entry *entry=m_impl->first; entry; entry=entry->m_next)
-            {
-                if(entry->m_searchable&&entry->m_scope==scope&&entry->affinityKey()==preferredKey)
-                    preferredOrder=std::max(preferredOrder, entry->affinityOrder());
-            }
-        }
-        bool bestNamed=false;
-        for(Entry *entry=m_impl->last; entry; entry=entry->m_previous)
-        {
-            if(!entry->m_searchable||entry->m_scope!=scope||entry->m_layout.adapters!=adapterCount)
-                continue;
-            if(adapterCount&&(!adapters||!std::equal(adapters, adapters+adapterCount, entry->adapters())))
-                continue;
-            const bool named=!preferredKey.empty()&&entry->affinityKey()==preferredKey
-                &&entry->affinityOrder()!=0&&entry->affinityOrder()==preferredOrder;
-            if(bestNamed&&!named)
-                continue;
-            const size_t threshold=named&&!bestNamed?0:bestCells;
-            const size_t common=m_impl->commonPrefix(*entry, prompt,
-                std::min(promptTokens-1, entry->m_layout.tokens), threshold);
-            if(common<=threshold)
-                continue;
-            const size_t cells=eligible(*entry, common);
-            if(cells>threshold&&cells<=common)
-            {
-                best=entry;
-                bestCells=cells;
-                bestNamed=named;
-            }
-        }
-    }
+    Entry *best=m_impl->find(scope, adapters, adapterCount, prompt, promptTokens, eligible, bestCells,
+        preferredKey, minimumOrder);
     if(!best)
     {
         ++m_impl->stats.misses;
@@ -480,6 +494,17 @@ uint64_t SessionCache::newestAffinityOrder(const Scope &scope, std::string_view 
         }
     }
     return order;
+}
+
+SessionCache::Observation SessionCache::observe(const Scope &scope, const Adapter *adapters, size_t adapterCount,
+    const int32_t *prompt, size_t promptTokens, const Eligibility &eligible) const
+{
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    size_t cells=0;
+    const Entry *entry=m_impl->find(scope, adapters, adapterCount, prompt, promptTokens, eligible, cells);
+    return {m_impl->stats.revision, m_impl->stats.capBytes, scope&&scope->m_valid,
+        entry?entry->m_identity:0, cells};
+
 }
 
 SessionCache::Pin::Pin(std::shared_ptr<Impl> impl, Entry *entry, size_t cells)
@@ -548,6 +573,7 @@ void SessionCache::invalidate(const Scope &scope)
         return;
     std::lock_guard<std::mutex> lock(m_impl->mutex);
     scope->m_valid=false;
+    ++m_impl->stats.revision;
     for(Entry *entry=m_impl->first; entry;)
     {
         Entry *next=entry->m_next;
@@ -559,6 +585,8 @@ void SessionCache::invalidate(const Scope &scope)
 void SessionCache::setCap(size_t bytes)
 {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
+    if(m_impl->stats.capBytes!=bytes)
+        ++m_impl->stats.revision;
     m_impl->stats.capBytes=bytes;
     m_impl->makeRoom(0);
 }

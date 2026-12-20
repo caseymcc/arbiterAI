@@ -314,6 +314,85 @@ TEST_F(SessionCacheTest, AffinityOwnerFollowsSurvivingCopiesFailuresEvictionAndG
     EXPECT_EQ(cache.snapshot().reservedBytes, 0u);
 }
 
+TEST_F(SessionCacheTest, ReadOnlyObservationMatchesEligibilityWithoutPinsOrCounters)
+{
+    Cache cache(1<<20, collisionHash);
+    const std::vector<Cache::Adapter> adapters={{17, 0.5f}};
+    ASSERT_TRUE(put(cache, tokens(100), scope, adapters));
+    ASSERT_TRUE(put(cache, tokens(70), scope, adapters));
+    const std::vector<int32_t> prompt=tokens(110);
+    const Cache::Eligibility eligible=[](const Cache::Entry &entry, size_t common)
+    {
+        return entry.layout().tokens==100?size_t(10):common;
+    };
+    auto observe=[&](const Cache::Scope &generation, const std::vector<Cache::Adapter> &lora,
+        const std::vector<int32_t> &text)
+    {
+        return cache.observe(generation, lora.data(), lora.size(), text.data(), text.size(), eligible);
+    };
+    const Cache::Snapshot before=cache.snapshot();
+    const Cache::Observation match=observe(scope, adapters, prompt);
+    EXPECT_TRUE(match.valid);
+    EXPECT_EQ(match.cells, 70u);
+    EXPECT_NE(match.entryId, 0u);
+    EXPECT_EQ(observe(scope, adapters, tokens(70)).cells, 69u);
+    EXPECT_EQ(observe(scope, {{17, 1.0f}}, prompt).cells, 0u);
+    EXPECT_EQ(observe(Cache::newGeneration(), adapters, prompt).cells, 0u);
+    EXPECT_EQ(observe(scope, adapters, {0}).cells, 0u);
+    const Cache::Snapshot after=cache.snapshot();
+    EXPECT_EQ(after.misses, before.misses);
+    EXPECT_EQ(after.hits, before.hits);
+    EXPECT_EQ(after.reservedBytes, before.reservedBytes);
+    EXPECT_EQ(after.peakOwnedBytes, before.peakOwnedBytes);
+    EXPECT_EQ(after.revision, before.revision);
+    EXPECT_EQ(find(cache, prompt, scope, adapters, eligible).cells(), match.cells);
+    // Observation holds no pin, even while its scalar result remains alive.
+    cache.setCap(0);
+    EXPECT_EQ(cache.snapshot().retainedBytes, 0u);
+    EXPECT_EQ(observe(scope, adapters, prompt).cells, 0u);
+    cache.invalidate(scope);
+    EXPECT_FALSE(observe(scope, adapters, prompt).valid);
+}
+
+TEST_F(SessionCacheTest, ObservationRevisionTracksChangesAndPollingPreservesLru)
+{
+    const size_t bytes=Cache::ownedBytes({8, 0, 0, 32});
+    Cache cache(bytes*2);
+    const auto observe=[&](int base)
+    {
+        const std::vector<int32_t> prompt=tokens(9, base);
+        return cache.observe(scope, nullptr, 0, prompt.data(), prompt.size(), allCells);
+    };
+    ASSERT_TRUE(put(cache, tokens(8)));
+    const Cache::Observation first=observe(0);
+    ASSERT_TRUE(put(cache, tokens(8, 100)));
+    const Cache::Observation second=observe(100);
+    EXPECT_GT(second.revision, first.revision);
+    EXPECT_NE(second.entryId, first.entryId);
+    for(int i=0; i<100; ++i)
+    {
+        EXPECT_EQ(observe(0).entryId, first.entryId);
+        EXPECT_EQ(observe(900).cells, 0u);
+    }
+    EXPECT_EQ(observe(0).revision, second.revision);
+    ASSERT_TRUE(put(cache, tokens(8, 200)));
+    EXPECT_EQ(observe(0).cells, 0u); // polling did not make the oldest entry recent
+    EXPECT_EQ(observe(100).cells, 8u);
+    EXPECT_GT(observe(100).revision, second.revision);
+    const uint64_t beforeRestore=observe(100).revision;
+    { Cache::Pin pin=find(cache, tokens(9, 100)); ASSERT_TRUE(pin); pin.restored(); }
+    EXPECT_GT(observe(100).revision, beforeRestore);
+    const uint64_t beforeCap=observe(100).revision;
+    cache.setCap(bytes);
+    EXPECT_GT(observe(100).revision, beforeCap);
+    EXPECT_EQ(observe(100).capBytes, bytes);
+    const uint64_t beforeInvalidation=observe(100).revision;
+    cache.invalidate(scope);
+    EXPECT_GT(observe(100).revision, beforeInvalidation);
+    EXPECT_FALSE(observe(100).valid);
+    EXPECT_EQ(cache.snapshot().misses, 0u);
+}
+
 TEST_F(SessionCacheTest, ReservationsPinsAndCapReductionStayCharged)
 {
     const Cache::Layout layout{8, 0, 0, 32};
