@@ -365,7 +365,7 @@ private:
     /// (kvPrefixReuseLength, multimodalReuseLength with images); 0 without.
     int reuseLength(const Slot &slot, const SlotJob &job) const;
     /// Metadata eligibility first; keepResident performs and validates rollback.
-    int residentReuseLength(const Slot &slot, const SlotJob &job) const;
+    int residentReuseLength(const Slot &slot, const SlotJob &job, int sharedCells=-1) const;
     int keepResident(Slot &slot, const SlotJob &job, int cells);
     uint64_t newestResidentOrder(std::string_view key) const;
     void setAffinity(Slot &slot, SessionCache::Affinity affinity);

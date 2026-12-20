@@ -429,9 +429,10 @@ int SlotEngine::reuseLength(const Slot &slot, const SlotJob &job) const
     return kvPrefixReuseLength(slot.record, *job.promptTokens);
 }
 
-int SlotEngine::residentReuseLength(const Slot &slot, const SlotJob &job) const
+int SlotEngine::residentReuseLength(const Slot &slot, const SlotJob &job, int cells) const
 {
-    const int cells=reuseLength(slot, job);
+    if(cells<0)
+        cells=reuseLength(slot, job);
     const bool multimodal=job.multimodal&&job.multimodal->valid();
     const detail::ResumePolicy policy{m_limitedRollback, m_swaReuse, m_checkpointing,
         m_speculative!=nullptr, m_speculative&&m_speculative->requiresBoundaryState()};
@@ -569,8 +570,9 @@ detail::ReuseSelection SlotEngine::reuseSelection(const SlotJob &job) const
     {
         if(slot.state!=SlotState::Idle)
             continue;
+        const int sharedCells=reuseLength(slot, job);
         selection.consider(slot.id, true, slot.record.size(), slot.recordPromptCells,
-            reuseLength(slot, job), residentReuseLength(slot, job), slot.lastUsed);
+            sharedCells, residentReuseLength(slot, job, sharedCells), slot.lastUsed);
     }
     return selection;
 }
@@ -740,7 +742,7 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared, int p
     {
         if(m_sessionCache&&m_sessionCache->snapshot().capBytes>0)
             saveSession(slot, *m_sessionCache, m_sessionScope);
-        reused=keepResident(slot, job, residentReuseLength(slot, job));
+        reused=keepResident(slot, job, residentReuseLength(slot, job, sharedCells));
     }
     const bool kept=reused>0;
     if(kept)
