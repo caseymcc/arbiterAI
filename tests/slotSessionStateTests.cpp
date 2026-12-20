@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1840,6 +1841,230 @@ protected:
         EXPECT_EQ(m_cache.snapshot().restoreFailures, 0u);
         EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
     }
+    void portableBoundaryCapture(const char *variable, const std::string &speculation)
+    {
+        load(variable, speculation, 4, true);
+        if(!m_engine)
+            return;
+        m_engine->m_checkpointing=false;
+        std::vector<int32_t> tokens=prompt();
+        const size_t boundary=33;
+        auto sampling=sampler(tokens);
+        SlotJob job;
+        job.promptTokens=&tokens;
+        job.cachePrompt=true;
+        job.maxTokens=1;
+        job.sampler=sampling.get();
+        job.promptCheckpoints.endpoints={{0, boundary, true, false}, {0, boundary, false, true},
+            {1, tokens.size(), false, true}};
+        SessionCache::Pin captured;
+        int source=-1;
+        job.onToken=[&](int32_t)
+        {
+            for(const auto &slot:m_engine->m_slots)
+                if(slot.state==SlotEngine::SlotState::Generating)
+                    source=slot.id;
+            captured=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0, tokens.data(), tokens.size(),
+                [boundary](const SessionCache::Entry &entry, size_t common)
+                { return entry.layout().tokens==boundary&&common>=boundary?boundary:0; });
+            EXPECT_TRUE(captured)<<"complete portable boundary must exist while the source is still active";
+            EXPECT_EQ(m_cache.snapshot().entries, 1u)<<"coincident automatic/explicit endpoints coalesce";
+            return true;
+        };
+        ASSERT_EQ(m_engine->run(job), ErrorCode::Success);
+        ASSERT_TRUE(captured);
+        EXPECT_EQ(job.promptCells, static_cast<int>(tokens.size()));
+        EXPECT_EQ(job.cachedCells, 0);
+        ASSERT_GE(source, 0);
+        const auto &entry=*captured.entry();
+        EXPECT_EQ(entry.layout().tokens, boundary);
+        EXPECT_EQ(entry.promptCells, boundary);
+        EXPECT_EQ(entry.posMax, static_cast<int>(boundary)-1);
+        EXPECT_GT(entry.target.size, 8u);
+        EXPECT_EQ(entry.layout().anchors, 0u);
+        EXPECT_EQ(entry.captureReason, SessionCache::CaptureReason::InitialSystemAndMessageEnd);
+        EXPECT_TRUE(std::equal(tokens.begin(), tokens.begin()+boundary, entry.tokens()));
+        if(speculation=="draft"||speculation=="mtp")
+            EXPECT_GT(entry.draft.size, 8u);
+        if(speculation=="mtp")
+            EXPECT_GT(entry.drafter.size, 0u);
+        RecordProperty("boundary_tokens", static_cast<int>(boundary));
+        RecordProperty("snapshot_owned_bytes", std::to_string(entry.ownedBytes()));
+        RecordProperty("snapshot_target_bytes", std::to_string(entry.target.size));
+        RecordProperty("snapshot_draft_bytes", std::to_string(entry.draft.size));
+        RecordProperty("snapshot_drafter_bytes", std::to_string(entry.drafter.size));
+        exclusive([&]()
+        {
+            auto decode=[&](int seq, const std::vector<int32_t> &input, int begin, int end)
+            {
+                std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch(
+                    llama_batch_ext_init(m_engine->m_ctx), llama_batch_ext_free);
+                ASSERT_NE(batch, nullptr);
+                for(int i=begin; i<end; ++i)
+                {
+                    const int index=llama_batch_ext_add_token(batch.get(), seq, input[i]);
+                    ASSERT_GE(index, 0);
+                    const llama_pos pos=i;
+                    ASSERT_TRUE(llama_batch_ext_set_pos(batch.get(), index, &pos));
+                    ASSERT_TRUE(llama_batch_ext_set_output_logits(batch.get(), index, i==end-1));
+                }
+                const int result=llama_process(m_engine->m_ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                ASSERT_EQ(result, 0);
+            };
+            auto state=[&](int seq)
+            {
+                std::vector<uint8_t> bytes(llama_state_seq_get_size_ext(m_engine->m_ctx, seq, LLAMA_STATE_SEQ_FLAGS_NONE));
+                EXPECT_EQ(llama_state_seq_get_data_ext(m_engine->m_ctx, bytes.data(), bytes.size(), seq,
+                    LLAMA_STATE_SEQ_FLAGS_NONE), bytes.size());
+                return bytes;
+            };
+            m_engine->discardSession(m_engine->m_slots[source]);
+            const int destination=(source+1)%4;
+            const int cold=(source+2)%4;
+            const int neighbor=(source+3)%4;
+            std::vector<int32_t> replacement(tokens.rbegin(), tokens.rend());
+            ASSERT_NO_FATAL_FAILURE(decode(source, replacement, 0, 13));
+            ASSERT_NO_FATAL_FAILURE(decode(neighbor, tokens, 0, 15));
+            const auto sourceState=state(source), neighborState=state(neighbor);
+            ASSERT_EQ(m_engine->restoreSession(m_engine->m_slots[destination], entry, boundary, m_cache),
+                static_cast<int>(boundary));
+            EXPECT_EQ(llama_memory_seq_pos_max(llama_get_memory(m_engine->m_ctx), destination),
+                static_cast<int>(boundary)-1);
+            if(m_engine->m_speculative)
+            {
+                EXPECT_TRUE(m_engine->m_speculative->sessionSynchronized(destination));
+                std::vector<uint8_t> draft(entry.draft.size), drafter(entry.drafter.size);
+                ASSERT_TRUE(m_engine->m_speculative->saveSession(destination, draft.data(), draft.size(),
+                    drafter.data(), drafter.size()));
+                EXPECT_TRUE(std::equal(drafter.begin(), drafter.end(), entry.state()+entry.drafter.offset));
+            }
+            std::vector<int32_t> changed=tokens;
+            changed[boundary+2]=tokens[boundary+7];
+            ASSERT_NO_FATAL_FAILURE(decode(destination, changed, static_cast<int>(boundary), static_cast<int>(changed.size())));
+            const int vocabSize=llama_vocab_n_tokens(llama_model_get_vocab(m_model.get()));
+            const float *warm=llama_get_logits_ith(m_engine->m_ctx, -1);
+            ASSERT_NE(warm, nullptr);
+            const std::vector<float> expected(warm, warm+vocabSize);
+            ASSERT_NO_FATAL_FAILURE(decode(cold, changed, 0, static_cast<int>(boundary)));
+            ASSERT_NO_FATAL_FAILURE(decode(cold, changed, static_cast<int>(boundary), static_cast<int>(changed.size())));
+            const float *actual=llama_get_logits_ith(m_engine->m_ctx, -1);
+            ASSERT_NE(actual, nullptr);
+            float maxError=0;
+            for(int i=0; i<vocabSize; ++i)
+            {
+                ASSERT_TRUE(std::isfinite(expected[i]));
+                ASSERT_TRUE(std::isfinite(actual[i]));
+                maxError=std::max(maxError, std::abs(expected[i]-actual[i]));
+            }
+            RecordProperty("max_logit_error", std::to_string(maxError));
+            EXPECT_LT(maxError, 0.002f)<<"matched-boundary cold/restored target logits";
+            EXPECT_EQ(state(source), sourceState);
+            EXPECT_EQ(state(neighbor), neighborState);
+        });
+        EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
+    }
+
+    void portableDisabledPolicy(bool reuse, bool enabled)
+    {
+        load("NOTHINK_MODEL_PATH", "none", 4, true);
+        if(!m_engine)
+            return;
+        m_engine->m_checkpointing=false;
+        if(!enabled)
+            m_cache.setCap(0);
+        std::vector<int32_t> tokens=prompt();
+        int splits=0;
+        m_engine->m_serviceObserver=[&](bool, bool, const std::vector<SlotEngine::ServiceObservation> &observations)
+        {
+            for(const auto &observation:observations)
+                if(observation.prefilling&&observation.cells==33)
+                    ++splits;
+        };
+        SlotJob job;
+        job.promptTokens=&tokens;
+        job.cachePrompt=reuse;
+        job.promptCheckpoints.endpoints={{0, 33, true, true}};
+        ASSERT_EQ(m_engine->run(job), ErrorCode::Success);
+        EXPECT_EQ(splits, 0)<<"disabled portable policy must not force a prefill split";
+        EXPECT_EQ(job.promptCells, static_cast<int>(tokens.size()));
+        EXPECT_EQ(job.cachedCells, 0);
+        EXPECT_EQ(m_cache.snapshot().entries, 0u);
+        EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
+    }
+
+    void portableDeduplication()
+    {
+        load("NOTHINK_MODEL_PATH", "none", 4, true);
+        if(!m_engine)
+            return;
+        m_engine->m_checkpointing=false;
+        std::vector<int32_t> tokens=prompt();
+        SlotJob job;
+        job.promptTokens=&tokens;
+        job.cachePrompt=true;
+        job.promptCheckpoints.endpoints={{0, 33, true, true}};
+        ASSERT_EQ(m_engine->run(job), ErrorCode::Success);
+        auto pin=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0, tokens.data(), tokens.size(),
+            [](const SessionCache::Entry &entry, size_t common)
+            { return entry.layout().tokens==33&&common>=33?33:0; });
+        ASSERT_TRUE(pin);
+        exclusive([&]()
+        {
+            auto &slot=m_engine->m_slots[0];
+            m_engine->discardSession(slot);
+            ASSERT_EQ(m_engine->restoreSession(slot, *pin.entry(), 33, m_cache), 33);
+            slot.job=std::make_shared<SlotJob>(job);
+            slot.state=SlotEngine::SlotState::Prefill;
+            slot.nPast=0;
+            slot.promptRecord=tokens;
+            m_engine->planPortableCheckpoints(slot);
+            EXPECT_TRUE(slot.portableAt.empty())<<"existing compatible tokens must avoid another split";
+            slot.nPast=33;
+            slot.confirmed.reset(33);
+            m_engine->savePortableCheckpoint(slot, job.promptCheckpoints.endpoints.front());
+            m_engine->savePortableCheckpoint(slot, job.promptCheckpoints.endpoints.front());
+            EXPECT_EQ(m_cache.snapshot().entries, 1u)<<"do not serialize an already cached boundary again";
+            slot.promptRecord[0]=tokens[0]+1;
+            m_engine->planPortableCheckpoints(slot); // nPast still 33 excludes an earlier endpoint.
+            slot.nPast=0;
+            m_engine->planPortableCheckpoints(slot);
+            EXPECT_EQ(slot.portableAt.size(), 1u)<<"actual token divergence must reject deduplication";
+            slot.clearWork();
+            slot.job.reset();
+        });
+    }
+
+    void portableMultipleBoundaries()
+    {
+        load("MTP_MODEL_PATH", "none", 4, true);
+        if(!m_engine)
+            return;
+        m_engine->m_checkpointing=false;
+        std::vector<int32_t> tokens=prompt();
+        SlotJob job;
+        job.promptTokens=&tokens;
+        job.cachePrompt=true;
+        job.promptCheckpoints.endpoints={{0, 17, true, false}, {1, 65, false, true}, {2, 97, false, true}};
+        ASSERT_EQ(m_engine->run(job), ErrorCode::Success);
+        ASSERT_EQ(m_cache.snapshot().entries, 3u);
+        for(size_t boundary:{17u, 65u, 97u})
+        {
+            auto pin=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0, tokens.data(), tokens.size(),
+                [boundary](const SessionCache::Entry &entry, size_t common)
+                { return entry.layout().tokens==boundary&&common>=boundary?boundary:0; });
+            ASSERT_TRUE(pin)<<boundary;
+            EXPECT_EQ(pin.entry()->captureReason, boundary==17?SessionCache::CaptureReason::InitialSystem
+                :SessionCache::CaptureReason::MessageEnd);
+            exclusive([&]()
+            {
+                m_engine->discardSession(m_engine->m_slots[0]);
+                ASSERT_EQ(m_engine->restoreSession(m_engine->m_slots[1], *pin.entry(), boundary, m_cache),
+                    static_cast<int>(boundary));
+                EXPECT_EQ(llama_memory_seq_pos_max(llama_get_memory(m_engine->m_ctx), 1),
+                    static_cast<int>(boundary)-1);
+            });
+        }
+    }
 };
 
 class SlotCheckpointStatusTest : public SlotSessionStateTest {};
@@ -1878,6 +2103,53 @@ TEST_F(SlotCheckpointStatusTest, DistinguishesUnavailableInapplicableAndDisabled
 TEST_F(SlotCheckpointStatusTest, PublishesPayloadAcrossSaveReplacePruneTransferAndClear)
 {
     checkpointPayloadLifecycle();
+}
+
+class SlotSessionBoundaryTest : public SlotSessionStateTest {};
+
+TEST_F(SlotSessionBoundaryTest, AttentionCapturesCompleteStateWhileSourceIsActive)
+{
+    portableBoundaryCapture("NOTHINK_MODEL_PATH", "none");
+}
+
+TEST_F(SlotSessionBoundaryTest, HybridCapturesExactRecurrentBoundaryWithoutPartialCheckpoints)
+{
+    portableBoundaryCapture("MTP_MODEL_PATH", "none");
+}
+
+TEST_F(SlotSessionBoundaryTest, SeparateDraftCapturesSynchronizedCompleteBoundary)
+{
+    portableBoundaryCapture("NOTHINK_MODEL_PATH", "draft");
+}
+
+TEST_F(SlotSessionBoundaryTest, MtpCapturesSynchronizedDraftAndCarryOverBoundary)
+{
+    portableBoundaryCapture("MTP_MODEL_PATH", "mtp");
+}
+
+TEST_F(SlotSessionBoundaryTest, NgramCapturesCompleteTargetBoundary)
+{
+    portableBoundaryCapture("NOTHINK_MODEL_PATH", "ngram_simple");
+}
+
+TEST_F(SlotSessionBoundaryTest, OptOutDoesNotSplitOrPublishBoundaries)
+{
+    portableDisabledPolicy(false, true);
+}
+
+TEST_F(SlotSessionBoundaryTest, ZeroCapDoesNotSplitOrPublishBoundaries)
+{
+    portableDisabledPolicy(true, false);
+}
+
+TEST_F(SlotSessionBoundaryTest, ExistingCompatibleBoundarySkipsSplittingAndReserialization)
+{
+    portableDeduplication();
+}
+
+TEST_F(SlotSessionBoundaryTest, HybridCapturesEachAutomaticAndExplicitBoundary)
+{
+    portableMultipleBoundaries();
 }
 
 TEST_F(SlotSessionStateTest, AttentionRestoresCompletedStateToAnotherSequence)

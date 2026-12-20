@@ -905,8 +905,12 @@ bool SlotEngine::start(Slot &slot, const std::shared_ptr<SlotJob> &shared, int p
     slot.lastUsed=slot.startTime;
     slot.jobSerial=++m_jobSerial;
     slot.checkpointAt.clear();
+    slot.portableAt.clear();
     if(job.cachePrompt&&!multimodal)
+    {
         planCheckpoints(slot, static_cast<int>(prompt.size()));
+        planPortableCheckpoints(slot);
+    }
 
     job.promptCells=static_cast<int>(prompt.size());
     job.cachedCells=reused;
@@ -995,6 +999,8 @@ int SlotEngine::addPrefill(Slot &slot, int budget)
     // a checkpoint holds the state after exactly its cells
     if(!multimodal&&!slot.checkpointAt.empty())
         budget=std::min(budget, slot.checkpointAt.front()-slot.nPast);
+    if(!multimodal&&!slot.portableAt.empty())
+        budget=std::min(budget, static_cast<int>(slot.portableAt.front().offset)-slot.nPast);
 
     int added=0;
     while(added<budget&&slot.chunkPos<nTokens)
@@ -1157,10 +1163,85 @@ bool SlotEngine::saveSession(Slot &slot, SessionCache &cache, const SessionCache
         ||(m_speculative&&!slot.draftInSync)||slot.recordLora.adapters.size()!=slot.recordLora.scales.size()
         ||llama_memory_seq_pos_max(llama_get_memory(m_ctx), slot.id)!=static_cast<int>(slot.record.size())-1)
         return false;
+    return saveSequence(slot, cache, scope, slot.record.data(), slot.record.size(), slot.recordPromptCells,
+        slot.recordLora, SessionCache::CaptureReason::CompletedSession, true);
+}
+
+bool SlotEngine::hasPortableCheckpoint(const Slot &slot, size_t cells) const
+{
+    return m_sessionCache&&m_sessionCache->containsExact(m_sessionScope, slot.promptRecord.data(), cells,
+        [&slot](const SessionCache::Entry &entry)
+        {
+            const LoraSet &lora=slot.job->lora;
+            if(entry.layout().adapters!=lora.adapters.size())
+                return false;
+            for(size_t i=0; i<lora.adapters.size(); ++i)
+            {
+                const SessionCache::Adapter adapter{reinterpret_cast<uintptr_t>(lora.adapters[i]), lora.scales[i]};
+                if(!(entry.adapters()[i]==adapter))
+                    return false;
+            }
+            return true;
+        });
+}
+
+void SlotEngine::planPortableCheckpoints(Slot &slot)
+{
+    if(!m_sessionCache||m_sessionCache->snapshot().capBytes==0
+        ||slot.job->promptCheckpoints.endpoints.size()>kMaxMessageCheckpoints+1
+        ||slot.job->lora.adapters.size()!=slot.job->lora.scales.size())
+        return;
+    for(const PromptCheckpoint &endpoint:slot.job->promptCheckpoints.endpoints)
+    {
+        if(endpoint.offset>static_cast<size_t>(slot.nPast)&&endpoint.offset<slot.promptRecord.size()
+            &&(endpoint.initialSystem||endpoint.explicitHint)&&!hasPortableCheckpoint(slot, endpoint.offset))
+            slot.portableAt.push_back(endpoint);
+    }
+    std::sort(slot.portableAt.begin(), slot.portableAt.end(),
+        [](const PromptCheckpoint &a, const PromptCheckpoint &b) { return a.offset<b.offset; });
+    for(size_t i=1; i<slot.portableAt.size();)
+    {
+        PromptCheckpoint &previous=slot.portableAt[i-1];
+        const PromptCheckpoint &current=slot.portableAt[i];
+        if(previous.offset!=current.offset)
+        {
+            ++i;
+            continue;
+        }
+        previous.initialSystem|=current.initialSystem;
+        previous.explicitHint|=current.explicitHint;
+        slot.portableAt.erase(slot.portableAt.begin()+i);
+    }
+}
+
+void SlotEngine::savePortableCheckpoint(Slot &slot, const PromptCheckpoint &endpoint)
+{
+    if(!m_sessionCache||!slot.job->cachePrompt||slot.state!=SlotState::Prefill
+        ||(slot.job->multimodal&&slot.job->multimodal->valid())||!slot.confirmed.valid
+        ||slot.nPast!=slot.confirmed.promptCells||endpoint.offset!=static_cast<size_t>(slot.nPast)
+        ||endpoint.offset==0||endpoint.offset>=slot.promptRecord.size()
+        ||(slot.speculating&&(!slot.draftInSync||!m_speculative->sessionSynchronized(slot.id)))
+        ||m_stopping||(slot.job->shouldAbort&&slot.job->shouldAbort())||hasPortableCheckpoint(slot, endpoint.offset))
+        return;
+    const SessionCache::CaptureReason reason=endpoint.initialSystem
+        ?(endpoint.explicitHint?SessionCache::CaptureReason::InitialSystemAndMessageEnd:SessionCache::CaptureReason::InitialSystem)
+        :SessionCache::CaptureReason::MessageEnd;
+    saveSequence(slot, *m_sessionCache, m_sessionScope, slot.promptRecord.data(), endpoint.offset,
+        endpoint.offset, slot.job->lora, reason, false);
+}
+
+bool SlotEngine::saveSequence(Slot &slot, SessionCache &cache, const SessionCache::Scope &scope,
+    const int32_t *tokens, size_t count, size_t promptCells, const LoraSet &lora,
+    SessionCache::CaptureReason reason, bool includeAnchors)
+{
+    if(count==0||lora.adapters.size()!=lora.scales.size()
+        ||llama_memory_seq_pos_max(llama_get_memory(m_ctx), slot.id)!=static_cast<int>(count)-1)
+        return false;
+    const auto saveStart=std::chrono::steady_clock::now();
     SessionCache::Layout layout;
-    layout.tokens=slot.record.size();
-    layout.adapters=slot.recordLora.adapters.size();
-    layout.anchors=slot.checkpoints.size();
+    layout.tokens=count;
+    layout.adapters=lora.adapters.size();
+    layout.anchors=includeAnchors?slot.checkpoints.size():0;
     const size_t targetBytes=llama_state_seq_get_size_ext(m_ctx, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
     size_t draftBytes=0, drafterBytes=0;
     if(targetBytes==0||(m_speculative&&!m_speculative->sessionSizes(slot.id, draftBytes, drafterBytes)))
@@ -1175,8 +1256,9 @@ bool SlotEngine::saveSession(Slot &slot, SessionCache &cache, const SessionCache
     };
     if(!addBytes(draftBytes)||!addBytes(drafterBytes))
         return false;
-    for(const Checkpoint &checkpoint:slot.checkpoints)
+    for(size_t i=0; i<layout.anchors; ++i)
     {
+        const Checkpoint &checkpoint=slot.checkpoints[i];
         if(!addBytes(checkpoint.context.size())||!addBytes(checkpoint.draftContext.size())
             ||!addBytes(checkpoint.drafter.size()))
             return false;
@@ -1191,12 +1273,13 @@ bool SlotEngine::saveSession(Slot &slot, SessionCache &cache, const SessionCache
     if(!reservation)
         return false;
     SessionCache::Entry &entry=*reservation.entry();
-    entry.promptCells=slot.recordPromptCells;
+    entry.promptCells=promptCells;
+    entry.captureReason=reason;
     entry.posMin=llama_memory_seq_pos_min(llama_get_memory(m_ctx), slot.id);
     entry.posMax=llama_memory_seq_pos_max(llama_get_memory(m_ctx), slot.id);
-    std::copy(slot.record.begin(), slot.record.end(), entry.tokens());
+    std::copy(tokens, tokens+count, entry.tokens());
     for(size_t i=0; i<layout.adapters; ++i)
-        entry.adapters()[i]={reinterpret_cast<uintptr_t>(slot.recordLora.adapters[i]), slot.recordLora.scales[i]};
+        entry.adapters()[i]={reinterpret_cast<uintptr_t>(lora.adapters[i]), lora.scales[i]};
     size_t offset=0;
     auto blob=[&offset](size_t bytes)
     {
@@ -1246,7 +1329,15 @@ bool SlotEngine::saveSession(Slot &slot, SessionCache &cache, const SessionCache
         anchor.draft=copy(checkpoint.draftContext);
         anchor.drafter=copy(checkpoint.drafter);
     }
-    return reservation.commit();
+    if(reason!=SessionCache::CaptureReason::CompletedSession
+        &&(m_stopping||(slot.job->shouldAbort&&slot.job->shouldAbort())))
+        return false;
+    const size_t bytes=entry.ownedBytes();
+    const bool saved=reservation.commit();
+    if(saved)
+        spdlog::debug("[llama] session cache: saved slot {} endpoint {} reason {} ({} bytes, {:.3f} ms)",
+            slot.id, count, static_cast<int>(reason), bytes, msSince(saveStart));
+    return saved;
 }
 
 int SlotEngine::sessionReuseLength(const SessionCache::Entry &entry, size_t verifiedCells) const
@@ -1698,7 +1789,14 @@ void SlotEngine::step()
         if(slot->state==SlotState::Idle)
             continue;
         if(slot->state==SlotState::Prefill)
+        {
             slot->confirmed.confirmPrompt();
+            if(!slot->portableAt.empty()&&slot->portableAt.front().offset==static_cast<size_t>(slot->nPast))
+            {
+                savePortableCheckpoint(*slot, slot->portableAt.front());
+                slot->portableAt.erase(slot->portableAt.begin());
+            }
+        }
         if(slot->state==SlotState::Generating&&!slot->draft.empty())
         {
             verifyDraft(*slot);
@@ -1923,6 +2021,7 @@ void SlotEngine::Slot::clearWork()
     draftIndices.clear();
     draftAttempted=false;
     checkpointAt.clear();
+    portableAt.clear();
     hasPending=false;
     pending=-1;
     outputIndex=-1;

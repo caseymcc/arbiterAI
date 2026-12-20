@@ -72,6 +72,12 @@ public:
         size_t stateBytes=0;
         size_t affinityBytes=0;
     };
+    enum class CaptureReason : uint8_t {
+        CompletedSession=0,
+        InitialSystem=1,
+        MessageEnd=2,
+        InitialSystemAndMessageEnd=3
+    };
     struct Snapshot {
         uint64_t revision=1; // searchable metadata, cap or ordering changed
         size_t capBytes=0;
@@ -126,6 +132,7 @@ public:
         Blob target;
         Blob draft;
         Blob drafter;
+        CaptureReason captureReason=CaptureReason::CompletedSession;
 
     private:
         friend class SessionCache;
@@ -232,6 +239,10 @@ public:
     /// Bounded summaries on existing entries, without a key registry.
     void residentChanged(const Scope &scope, std::string_view key, uint64_t newestOrder);
     Workspace workspace(size_t bytes);
+    /// Admission probe only: exact tokens plus caller-verified state identity.
+    /// The predicate has the same locking restrictions as Eligibility.
+    bool containsExact(const Scope &scope, const int32_t *tokens, size_t count,
+        const std::function<bool(const Entry &)> &compatible) const;
     /// A usable newest named publication wins before prefix length.
     /// minimumOrder includes surviving resident owners.
     Pin findBest(const Scope &scope, const Adapter *adapters, size_t adapterCount,

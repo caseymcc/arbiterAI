@@ -395,6 +395,7 @@ private:
         // context checkpoints, oldest first; written under m_recordMutex
         std::vector<Checkpoint> checkpoints;
         std::vector<int> checkpointAt;      // the prompt positions this job's prefill saves one at, ascending
+        std::vector<PromptCheckpoint> portableAt; // verified full-state boundaries, independent of rollback
         uint64_t jobSerial=0;
         SlotReuseStatus reuse;
 
@@ -471,6 +472,12 @@ private:
 
     /// Engine-thread-only host-state plumbing; callers hold the inference mutex.
     bool saveSession(Slot &slot, SessionCache &cache, const SessionCache::Scope &scope);
+    bool saveSequence(Slot &slot, SessionCache &cache, const SessionCache::Scope &scope,
+        const int32_t *tokens, size_t count, size_t promptCells, const LoraSet &lora,
+        SessionCache::CaptureReason reason, bool includeAnchors);
+    bool hasPortableCheckpoint(const Slot &slot, size_t cells) const;
+    void planPortableCheckpoints(Slot &slot);
+    void savePortableCheckpoint(Slot &slot, const PromptCheckpoint &endpoint);
     int sessionReuseLength(const SessionCache::Entry &entry, size_t verifiedCells) const;
     static int sessionReuseLength(const SessionCache::Entry &entry, size_t verifiedCells,
         int slotContext, bool limitedRollback, int swaReuse, bool requiresBoundaryState=false);

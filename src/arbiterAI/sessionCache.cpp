@@ -460,6 +460,21 @@ bool SessionCache::Reservation::commit()
     return false;
 }
 
+bool SessionCache::containsExact(const Scope &scope, const int32_t *tokens, size_t count,
+    const std::function<bool(const Entry &)> &compatible) const
+{
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    if(!scope||!scope->m_valid||!tokens||!count||!compatible||m_impl->stats.capBytes==0)
+        return false;
+    for(const Entry *entry=m_impl->last; entry; entry=entry->m_previous)
+    {
+        if(entry->m_searchable&&entry->m_scope==scope&&entry->m_layout.tokens==count
+            &&compatible(*entry)&&std::equal(tokens, tokens+count, entry->tokens()))
+            return true;
+    }
+    return false;
+}
+
 SessionCache::Pin SessionCache::findBest(const Scope &scope, const Adapter *adapters, size_t adapterCount,
     const int32_t *prompt, size_t promptTokens, const Eligibility &eligible,
     std::string_view preferredKey, uint64_t minimumOrder)
