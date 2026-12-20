@@ -1270,6 +1270,7 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     LlamaGeneration::State *state=generation->m_state.get();
 
     generation->promptTokens=&promptTokens;
+    generation->priority=request.priority.value_or(0);
     generation->multimodal=multimodal&&multimodal->valid()?multimodal:nullptr;
     generation->cachePrompt=request.cache_prompt.value_or(true);
     generation->lora=loraSet(loras, loraScales);

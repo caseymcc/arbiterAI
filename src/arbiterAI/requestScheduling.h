@@ -2,6 +2,8 @@
 #define _ARBITERAI_REQUESTSCHEDULING_H_
 
 #include <algorithm>
+#include <iterator>
+#include <mutex>
 #include <utility>
 
 namespace arbiterAI
@@ -9,13 +11,43 @@ namespace arbiterAI
 namespace detail
 {
 
-// Internal scheduling decisions shared by the workers and model-free tests.
-template<typename Queue>
-typename Queue::value_type takeWaitingRequest(Queue &queue)
+// Each worker owns a cycle; queue order is arrival at that stage.
+class WaitingRequestCycle {
+public:
+    bool priorityTurn() const { return m_choices!=3; }
+    void complete(bool served)
+    {
+        if(served)
+            m_choices=(m_choices+1)%4;
+    }
+
+private:
+    unsigned m_choices=0;
+};
+
+template<typename Queue, typename Priority, typename Ready, typename Service>
+bool serveWaitingRequest(Queue &queue, std::mutex &mutex, WaitingRequestCycle &cycle,
+    Priority priority, Ready ready, Service service)
 {
-    typename Queue::value_type request=std::move(queue.front());
-    queue.pop_front();
-    return request;
+    typename Queue::value_type request;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if(queue.empty()||!ready())
+            return false;
+        typename Queue::iterator selected=queue.begin();
+        if(cycle.priorityTurn())
+        {
+            for(typename Queue::iterator it=std::next(selected); it!=queue.end(); ++it)
+            {
+                if(priority(*it)<priority(*selected))
+                    selected=it;
+            }
+        }
+        request=std::move(*selected);
+        queue.erase(selected);
+    }
+    cycle.complete(service(request));
+    return true;
 }
 
 template<typename Iterator, typename Runnable, typename LastService>

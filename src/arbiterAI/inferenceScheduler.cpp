@@ -261,21 +261,36 @@ std::shared_ptr<InferenceJob> InferenceScheduler::submit(const CompletionRequest
 
 void InferenceScheduler::cancel(uint64_t jobId)
 {
-    std::lock_guard<std::mutex> lock(m_jobsMutex);
-    auto it=m_activeJobs.find(jobId);
-    if(it!=m_activeJobs.end())
+    std::shared_ptr<InferenceJob> job;
     {
-        auto job=it->second.lock();
-        if(job)
+        std::lock_guard<std::mutex> lock(m_jobsMutex);
+        auto it=m_activeJobs.find(jobId);
+        if(it==m_activeJobs.end())
+            return;
+        job=it->second.lock();
+        if(!job)
+            return;
+        job->cancelled.store(true);
+        job->stage.store(InferenceStage::Cancelled);
+        if(job->channel)
         {
-            job->cancelled.store(true);
-            job->stage.store(InferenceStage::Cancelled);
-            if(job->channel)
-            {
-                job->channel->cancel();
-            }
+            job->channel->cancel();
         }
     }
+
+    // Queued jobs remain in the queue while compute is paused.
+    bool queued=false;
+    {
+        std::lock_guard<std::mutex> lock(m_tokenizerMutex);
+        auto it=std::find(m_tokenizerQueue.begin(), m_tokenizerQueue.end(), job);
+        if(it!=m_tokenizerQueue.end())
+        {
+            m_tokenizerQueue.erase(it);
+            queued=true;
+        }
+    }
+    if(queued)
+        finishJob(job, ErrorCode::Cancelled);
 }
 
 void InferenceScheduler::finishJob(const std::shared_ptr<InferenceJob> &job, ErrorCode result)
@@ -375,7 +390,7 @@ std::vector<JobSnapshot> InferenceScheduler::getActiveJobs() const
     return result;
 }
 
-/// The handed jobs still waiting for a slot are 1, 2, ... in order.
+/// Current queue snapshot, not the priority/fairness cycle's future dispatch order.
 static void updateQueuePositions(AcceleratorQueue &queue)
 {
     int pos=1;
@@ -393,11 +408,10 @@ static void updateQueuePositions(AcceleratorQueue &queue)
 void InferenceScheduler::tokenizerLoop()
 {
     spdlog::info("[scheduler:tokenizer] thread started");
+    detail::WaitingRequestCycle cycle;
 
     while(m_running.load())
     {
-        std::shared_ptr<InferenceJob> job;
-
         {
             std::unique_lock<std::mutex> lock(m_tokenizerMutex);
             m_tokenizerCv.wait(lock, [this]()
@@ -407,101 +421,105 @@ void InferenceScheduler::tokenizerLoop()
 
             if(!m_running.load()) break;
             if(m_tokenizerQueue.empty()) continue;
-
-            job=detail::takeWaitingRequest(m_tokenizerQueue);
         }
 
-        if(job->cancelled.load())
-        {
-            finishJob(job, ErrorCode::Cancelled);
+        if(!ComputeGate::instance().waitOpen([this]() { return !m_running.load(); }))
             continue;
-        }
 
-        if(!ComputeGate::instance().waitOpen([this, &job]() { return job->cancelled.load()||!m_running.load(); }))
-        {
-            finishJob(job, ErrorCode::Cancelled);
-            continue;
-        }
-
-        job->stage.store(InferenceStage::Tokenizing);
-        job->tokenizeStartTime=std::chrono::steady_clock::now();
-
-        spdlog::debug("[scheduler:tokenizer] tokenizing job {} (model='{}')",
-            job->id, job->request.model);
-
-        // Ensure model is loaded
-        ModelRuntime &runtime=ModelRuntime::instance();
-        ErrorCode loadResult=runtime.loadModel(job->request.model);
-        if(loadResult!=ErrorCode::Success)
-        {
-            job->errorDetail=runtime.getLastLoadError().summary;
-            finishJob(job, loadResult);
-            continue;
-        }
-
-        llama_model *llamaModel=runtime.getLlamaModel(job->request.model);
-        if(!llamaModel)
-        {
-            finishJob(job, ErrorCode::ModelNotLoaded);
-            continue;
-        }
-
-        // Get model info for template/format
-        std::optional<ModelInfo> modelInfo=runtime.getLoadedModelInfo(job->request.model);
-        if(!modelInfo)
-        {
-            finishJob(job, ErrorCode::ModelNotFound);
-            continue;
-        }
-
-        // Tokenize — this only reads llama_model/vocab (thread-safe, no context needed)
-        Llama llamaProvider;
-        job->reasoningBudget=runtime.getActiveOptions(job->request.model).reasoningBudget;
-        ErrorCode tokenizeResult=ErrorCode::Success;
-        if(hasImageContent(job->request.messages))
-        {
-            tokenizeResult=llamaProvider.tokenizeMultimodalPrompt(
-                llamaModel, runtime.getMtmdContext(job->request.model), job->request, *modelInfo,
-                job->reasoningBudget, job->multimodal, job->formattedPrompt, &job->chatSession);
-            if(tokenizeResult==ErrorCode::Success)
-                job->tokens=job->multimodal.textTokens();
-        }
-        else
-        {
-            tokenizeResult=llamaProvider.tokenizePrompt(
-                llamaModel, job->request, *modelInfo, job->reasoningBudget, job->tokens, job->formattedPrompt,
-                &job->chatSession);
-        }
-
-        if(tokenizeResult!=ErrorCode::Success)
-        {
-            job->errorDetail=llamaProvider.lastErrorDetail();
-            finishJob(job, tokenizeResult);
-            continue;
-        }
-
-        spdlog::debug("[scheduler:tokenizer] job {} tokenized: {} tokens",
-            job->id, job->tokens.size());
-
-        if(job->cancelled.load())
-        {
-            finishJob(job, ErrorCode::Cancelled);
-            continue;
-        }
-
-        // Move to accelerator queue
-        job->stage.store(InferenceStage::WaitingAccelerator);
-        AcceleratorQueue &accel=selectAccelerator(*job);
-
-        {
-            std::lock_guard<std::mutex> lock(accel.mutex);
-            accel.jobs.push_back(job);
-            updateQueuePositions(accel);
-        }
-        accel.cv.notify_one();
+        detail::serveWaitingRequest(m_tokenizerQueue, m_tokenizerMutex, cycle,
+            [](const std::shared_ptr<InferenceJob> &job) { return job->request.priority.value_or(0); },
+            [this]() { return m_running.load(); },
+            [this](const std::shared_ptr<InferenceJob> &job) { return tokenize(job); });
     }
 
     spdlog::info("[scheduler:tokenizer] thread exiting");
+}
+
+bool InferenceScheduler::tokenize(const std::shared_ptr<InferenceJob> &job)
+{
+    if(job->cancelled.load())
+    {
+        finishJob(job, ErrorCode::Cancelled);
+        return false;
+    }
+
+    job->stage.store(InferenceStage::Tokenizing);
+    job->tokenizeStartTime=std::chrono::steady_clock::now();
+
+    spdlog::debug("[scheduler:tokenizer] tokenizing job {} (model='{}')",
+        job->id, job->request.model);
+
+    // Ensure model is loaded
+    ModelRuntime &runtime=ModelRuntime::instance();
+    ErrorCode loadResult=runtime.loadModel(job->request.model);
+    if(loadResult!=ErrorCode::Success)
+    {
+        job->errorDetail=runtime.getLastLoadError().summary;
+        finishJob(job, loadResult);
+        return false;
+    }
+
+    llama_model *llamaModel=runtime.getLlamaModel(job->request.model);
+    if(!llamaModel)
+    {
+        finishJob(job, ErrorCode::ModelNotLoaded);
+        return false;
+    }
+
+    // Get model info for template/format
+    std::optional<ModelInfo> modelInfo=runtime.getLoadedModelInfo(job->request.model);
+    if(!modelInfo)
+    {
+        finishJob(job, ErrorCode::ModelNotFound);
+        return false;
+    }
+
+    // Tokenize — this only reads llama_model/vocab (thread-safe, no context needed)
+    Llama llamaProvider;
+    job->reasoningBudget=runtime.getActiveOptions(job->request.model).reasoningBudget;
+    ErrorCode tokenizeResult=ErrorCode::Success;
+    if(hasImageContent(job->request.messages))
+    {
+        tokenizeResult=llamaProvider.tokenizeMultimodalPrompt(
+            llamaModel, runtime.getMtmdContext(job->request.model), job->request, *modelInfo,
+            job->reasoningBudget, job->multimodal, job->formattedPrompt, &job->chatSession);
+        if(tokenizeResult==ErrorCode::Success)
+            job->tokens=job->multimodal.textTokens();
+    }
+    else
+    {
+        tokenizeResult=llamaProvider.tokenizePrompt(
+            llamaModel, job->request, *modelInfo, job->reasoningBudget, job->tokens, job->formattedPrompt,
+            &job->chatSession);
+    }
+
+    if(tokenizeResult!=ErrorCode::Success)
+    {
+        job->errorDetail=llamaProvider.lastErrorDetail();
+        finishJob(job, tokenizeResult);
+        return false;
+    }
+
+    spdlog::debug("[scheduler:tokenizer] job {} tokenized: {} tokens",
+        job->id, job->tokens.size());
+
+    if(job->cancelled.load())
+    {
+        finishJob(job, ErrorCode::Cancelled);
+        return false;
+    }
+
+    // Move to accelerator queue
+    job->stage.store(InferenceStage::WaitingAccelerator);
+    AcceleratorQueue &accel=selectAccelerator(*job);
+
+    {
+        std::lock_guard<std::mutex> lock(accel.mutex);
+        accel.jobs.push_back(job);
+        updateQueuePositions(accel);
+    }
+    accel.cv.notify_one();
+    return true;
 }
 
 // ── Accelerator Thread ────────────────────────────────────────

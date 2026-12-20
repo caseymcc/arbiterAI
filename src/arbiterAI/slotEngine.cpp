@@ -246,9 +246,9 @@ void SlotEngine::finishQueued(const std::shared_ptr<SlotJob> &job, ErrorCode res
 
 void SlotEngine::workerLoop()
 {
+    detail::WaitingRequestCycle admissionCycle;
     for(;;)
     {
-        std::vector<std::shared_ptr<SlotJob>> starting;
         std::vector<std::shared_ptr<SlotJob>> aborted;
         std::function<void()> task;
         {
@@ -281,15 +281,6 @@ void SlotEngine::workerLoop()
                     m_tasks.pop_front();
                 }
             }
-            else
-            {
-                size_t freeSlots=std::count_if(m_slots.begin(), m_slots.end(),
-                    [](const Slot &slot) { return slot.state==SlotState::Idle; });
-                while(starting.size()<freeSlots&&!m_queue.empty())
-                {
-                    starting.push_back(detail::takeWaitingRequest(m_queue));
-                }
-            }
         }
 
         for(const std::shared_ptr<SlotJob> &job:aborted)
@@ -299,8 +290,6 @@ void SlotEngine::workerLoop()
         if(!ComputeGate::instance().waitOpen([this]() { return m_stopping.load(); }))
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            for(std::shared_ptr<SlotJob> &job:starting)
-                m_queue.push_front(std::move(job));
             if(task)
                 m_tasks.push_front(std::move(task));
             continue;
@@ -313,11 +302,27 @@ void SlotEngine::workerLoop()
             publishStatus();
             continue;
         }
-        for(const std::shared_ptr<SlotJob> &job:starting)
-        {
-            if(start(chooseSlot(*job), job)&&job->onStart)
-                job->onStart();
-        }
+        while(detail::serveWaitingRequest(m_queue, m_mutex, admissionCycle,
+            [](const std::shared_ptr<SlotJob> &job) { return job->priority; },
+            [this]()
+            {
+                return !m_stopping.load()&&m_tasks.empty()
+                    &&std::any_of(m_slots.begin(), m_slots.end(),
+                        [](const Slot &slot) { return slot.state==SlotState::Idle; });
+            },
+            [this](const std::shared_ptr<SlotJob> &job)
+            {
+                if(job->shouldAbort&&job->shouldAbort())
+                {
+                    finishQueued(job, ErrorCode::Cancelled);
+                    return false;
+                }
+                if(!start(chooseSlot(*job), job))
+                    return false;
+                if(job->onStart)
+                    job->onStart();
+                return true;
+            })) {}
         if(busy())
             step();
         publishStatus();

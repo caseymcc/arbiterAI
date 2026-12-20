@@ -85,6 +85,8 @@ struct CheckpointConfig {
 struct SlotJob {
     /// The scheduler's job id, shown in the slot's status; 0 for none.
     uint64_t jobId=0;
+    /// Lower ranks go first; absence in CompletionRequest is effective priority 0.
+    int32_t priority=0;
     /// The prompt's tokens; with \p multimodal it is prefilled from its chunks instead.
     const std::vector<int32_t> *promptTokens=nullptr;
     const MultimodalPrompt *multimodal=nullptr;

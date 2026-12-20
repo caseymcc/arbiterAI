@@ -1,4 +1,5 @@
 #include "arbiterAI/inferenceScheduler.h"
+#include "arbiterAI/computeGate.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/modelRuntime.h"
 
@@ -330,6 +331,42 @@ TEST_F(InferenceSchedulerTest, CancelledJobSignalsCompletion)
     // always reach a terminal state and wake any waiter.
     ASSERT_TRUE(waitForComplete(job, std::chrono::seconds(10)));
     EXPECT_NE(job->result, ErrorCode::Success);
+    EXPECT_TRUE(InferenceScheduler::instance().getActiveJobs().empty());
+}
+
+TEST_F(InferenceSchedulerTest, PausedTokenizerKeepsJobsCancellableAndShutdownDrainsQueue)
+{
+    ComputeGate::instance().close("waiting priority test");
+    struct ResumeCompute {
+        ~ResumeCompute() { ComputeGate::instance().open(); }
+    } resume;
+    CompletionRequest request;
+    request.model="no-such-model";
+    request.messages={{"user", "hello"}};
+    request.priority=10;
+    std::shared_ptr<InferenceJob> ordinary=InferenceScheduler::instance().submit(request, false);
+    request.priority=0;
+    std::shared_ptr<InferenceJob> streaming=InferenceScheduler::instance().submit(request, true);
+    request.priority=-10;
+    std::shared_ptr<InferenceJob> remaining=InferenceScheduler::instance().submit(request, true);
+    EXPECT_EQ(InferenceScheduler::instance().getTotalQueueDepth(), 3);
+
+    InferenceScheduler::instance().cancel(ordinary->id);
+    InferenceScheduler::instance().cancel(streaming->id);
+    EXPECT_TRUE(waitForComplete(ordinary, std::chrono::seconds(2)));
+    EXPECT_TRUE(waitForComplete(streaming, std::chrono::seconds(2)));
+    EXPECT_EQ(ordinary->result, ErrorCode::Cancelled);
+    EXPECT_EQ(streaming->result, ErrorCode::Cancelled);
+    EXPECT_TRUE(streaming->channel->isDone());
+    EXPECT_EQ(InferenceScheduler::instance().getTotalQueueDepth(), 1);
+    EXPECT_EQ(remaining->stage.load(), InferenceStage::Queued);
+    EXPECT_FALSE(remaining->complete.load());
+
+    InferenceScheduler::instance().shutdown();
+    EXPECT_TRUE(remaining->complete.load());
+    EXPECT_EQ(remaining->result, ErrorCode::Cancelled);
+    EXPECT_TRUE(remaining->channel->isDone());
+    EXPECT_EQ(InferenceScheduler::instance().getTotalQueueDepth(), 0);
     EXPECT_TRUE(InferenceScheduler::instance().getActiveJobs().empty());
 }
 

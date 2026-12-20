@@ -243,6 +243,9 @@ private:
     /// Tokenizer thread function.
     void tokenizerLoop();
 
+    /// True only when a valid tokenized job reaches its accelerator queue.
+    bool tokenize(const std::shared_ptr<InferenceJob> &job);
+
     /// Accelerator worker thread function.
     void acceleratorLoop(AcceleratorQueue &queue);
 
