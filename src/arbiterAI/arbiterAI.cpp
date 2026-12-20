@@ -17,6 +17,7 @@
 
 #ifdef ARBITERAI_ENABLE_LLAMA
 #include "arbiterAI/modelRuntime.h"
+#include "arbiterAI/inferenceScheduler.h"
 #include "arbiterAI/providers/llama.h"
 #endif
 
@@ -954,6 +955,10 @@ std::vector<InferenceStats> ArbiterAI::getInferenceHistory(std::chrono::minutes 
 ErrorCode ArbiterAI::shutdown()
 {
     StorageManager::instance().shutdown();
+#ifdef ARBITERAI_ENABLE_LLAMA
+    InferenceScheduler::instance().shutdown();
+    ModelRuntime::instance().shutdown();
+#endif
     providers.clear();
     initialized = false;
     return ErrorCode::Success;

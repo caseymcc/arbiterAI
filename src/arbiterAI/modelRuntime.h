@@ -151,10 +151,14 @@ class ModelRuntime {
 public:
     static ModelRuntime &instance();
     static void reset(); // For testing
+    /// Stop downloads/engines and release loaded resources and session generations.
+    /// Call after stopping new submissions; waits for in-progress model loads.
+    /// RAM allowances and cache counters survive; reset() also restores defaults.
+    void shutdown();
 
     /// Load a model, replaying its last accepted request after unload or eviction.
-    /// The request is kept independently of allocations, in memory until reset,
-    /// config deletion or deletion of a recorded variant file. Each fresh load
+    /// The request is kept independently of allocations, in memory until shutdown,
+    /// reset, config deletion or deletion of a recorded variant file. Each fresh load
     /// merges CURRENT config defaults with the saved override, preserving auto
     /// variant/device selection and default context intent (not allocated values).
     /// @param model  Model name from ModelManager.
@@ -314,6 +318,14 @@ public:
 
     /// Get the current RAM budget for "Ready" tier models.
     int getReadyRamBudget() const;
+
+    /// Shared host session-snapshot allowance in bytes, default 0 (off).
+    /// Applies immediately to existing and future engines; independent of Ready weights.
+    void setSessionCacheRamCap(size_t bytes);
+
+    /// Thread-safe runtime-wide cache snapshot. Counters last until reset();
+    /// unloading individual engines releases their entries without resetting counters.
+    SessionCache::Snapshot getSessionCacheSnapshot() const;
 
     /// Set the default backend priority used when a model config does not
     /// specify its own backend_priority.  E.g. ["vulkan"] to force Vulkan
@@ -547,6 +559,7 @@ private:
     mutable std::mutex m_activeInferenceMutex; // protects m_activeInference
     std::string m_modelsDir="/models/";
     int m_readyRamBudgetMb=0;
+    std::shared_ptr<SessionCache> m_sessionCache=std::make_shared<SessionCache>();
     std::vector<std::string> m_defaultBackendPriority;
     std::map<std::string, int> m_activeInference; // models currently running inference → their running requests
     bool m_llamaInitialized=false;

@@ -1316,6 +1316,29 @@ TEST_F(ModelRuntimeTest, DefaultReadyRamBudgetIsHalfSystemRam)
     EXPECT_EQ(rt.getReadyRamBudget(), expected);
 }
 
+TEST_F(ModelRuntimeTest, SessionCacheCapIsOptInIndependentAndResettable)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+    EXPECT_EQ(rt.getSessionCacheSnapshot().capBytes, 0u);
+    EXPECT_EQ(rt.getSessionCacheSnapshot().entries, 0u);
+    rt.setReadyRamBudget(123);
+    // The library API accepts bytes directly, without MB multiplication or narrowing.
+    rt.setSessionCacheRamCap(std::numeric_limits<size_t>::max());
+    EXPECT_EQ(rt.getSessionCacheSnapshot().capBytes, std::numeric_limits<size_t>::max());
+    EXPECT_EQ(rt.getReadyRamBudget(), 123);
+    rt.setReadyRamBudget(456);
+    EXPECT_EQ(rt.getSessionCacheSnapshot().capBytes, std::numeric_limits<size_t>::max());
+    rt.setSessionCacheRamCap(0);
+    EXPECT_EQ(rt.getSessionCacheSnapshot().capBytes, 0u);
+    rt.setSessionCacheRamCap(1024);
+    ModelRuntime::reset();
+    const SessionCache::Snapshot empty=rt.getSessionCacheSnapshot();
+    EXPECT_EQ(empty.capBytes, 0u);
+    EXPECT_EQ(empty.retainedBytes+empty.reservedBytes+empty.entries, 0u);
+    EXPECT_EQ(empty.hits+empty.misses+empty.evictions+empty.saveFailures+empty.restoreFailures, 0u);
+    EXPECT_EQ(empty.peakOwnedBytes, 0u);
+}
+
 // --- Promote from Ready to Loaded ---
 
 TEST_F(ModelRuntimeTest, LoadReadyModelPromotesToLoaded)

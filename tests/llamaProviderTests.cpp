@@ -5023,6 +5023,208 @@ TEST_F(LlamaParallelSlotsTest, AReloadedModelStartsFromEmptySlots)
     EXPECT_NE(again.text.find("4817"), std::string::npos)<<again.text;
 }
 
+class LlamaRuntimeSessionCacheTest : public LlamaReasoningBudgetTest {
+protected:
+    static constexpr size_t CacheCap=128*1024*1024;
+
+    void loadEngine(const std::string &name=NOTHINK_MODEL_NAME)
+    {
+        RuntimeOptions options;
+        options.nParallel=1;
+        options.nGpuLayers=0;
+        options.nThreads=4;
+        options.nThreadsBatch=4;
+        options.nBatch=256;
+        options.nUbatch=64;
+        options.noKvOffload=true;
+        options.flashAttn=false;
+        options.specTypes=std::vector<std::string>{"none"};
+        ASSERT_EQ(ArbiterAI::instance().loadModel(name, "test", 1024, &options), ErrorCode::Success);
+    }
+
+    std::vector<int32_t> tokens(const std::shared_ptr<SlotEngine> &engine)
+    {
+        const std::string text="red orange yellow green blue violet silver gold. ";
+        std::string prompt;
+        for(int i=0; i<12; ++i)
+            prompt+=text;
+        std::vector<int32_t> result(prompt.size()+8);
+        int count=llama_tokenize(llama_model_get_vocab(engine->model()), prompt.data(),
+            static_cast<int>(prompt.size()), result.data(), static_cast<int>(result.size()), true, true);
+        EXPECT_GT(count, 1);
+        result.resize(std::max(0, count));
+        return result;
+    }
+
+    int run(const std::shared_ptr<SlotEngine> &engine, const std::vector<int32_t> &prompt)
+    {
+        SlotJob job;
+        job.promptTokens=&prompt;
+        job.cachePrompt=true;
+        EXPECT_EQ(engine->run(job), ErrorCode::Success)<<job.errorDetail;
+        EXPECT_EQ(job.promptCells, static_cast<int>(prompt.size()));
+        return job.cachedCells;
+    }
+
+    void expectReleased()
+    {
+        const SessionCache::Snapshot state=ModelRuntime::instance().getSessionCacheSnapshot();
+        EXPECT_EQ(state.entries, 0u);
+        EXPECT_EQ(state.retainedBytes, 0u);
+        EXPECT_EQ(state.reservedBytes, 0u);
+    }
+};
+
+TEST_F(LlamaRuntimeSessionCacheTest, LiveCapReachesAnAlreadyLoadedEngine)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ASSERT_NO_FATAL_FAILURE(loadEngine());
+    ModelRuntime &rt=ModelRuntime::instance();
+    const std::shared_ptr<SlotEngine> engine=rt.getSlotEngine(NOTHINK_MODEL_NAME);
+    auto a=tokens(engine), b=a;
+    ASSERT_NE(a.front(), a.back());
+    b.front()=b.back();
+    ASSERT_EQ(run(engine, a), 0);
+    ASSERT_EQ(run(engine, b), 0);
+    EXPECT_EQ(run(engine, a), 0);
+    expectReleased();
+
+    rt.setSessionCacheRamCap(CacheCap);
+    ASSERT_EQ(run(engine, b), 0);
+    EXPECT_GT(rt.getSessionCacheSnapshot().retainedBytes, 0u);
+    EXPECT_EQ(run(engine, a), static_cast<int>(a.size())-1);
+    EXPECT_EQ(rt.getSessionCacheSnapshot().hits, 1u);
+    EXPECT_EQ(rt.getSlotEngine(NOTHINK_MODEL_NAME), engine);
+
+    rt.setSessionCacheRamCap(0);
+    expectReleased();
+    ASSERT_EQ(run(engine, b), 0);
+    EXPECT_EQ(run(engine, a), 0);
+    EXPECT_EQ(rt.getSessionCacheSnapshot().hits, 1u);
+    rt.setSessionCacheRamCap(1);
+    ASSERT_EQ(run(engine, b), 0);
+    EXPECT_EQ(run(engine, a), 0);
+    expectReleased();
+    EXPECT_EQ(rt.getSessionCacheSnapshot().saveFailures, 0u)<<"oversized is skipped, not a save error";
+}
+
+TEST_F(LlamaRuntimeSessionCacheTest, TwoLoadedEnginesShareOneAllowanceAndGenerationIsolation)
+{
+    const std::string second="session-cache-second";
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME)||!useModel("NOTHINK_MODEL_PATH", second))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ModelRuntime &rt=ModelRuntime::instance();
+    rt.setSessionCacheRamCap(CacheCap);
+    ASSERT_NO_FATAL_FAILURE(loadEngine());
+    ASSERT_NO_FATAL_FAILURE(loadEngine(second));
+    const std::shared_ptr<SlotEngine> firstEngine=rt.getSlotEngine(NOTHINK_MODEL_NAME);
+    const std::shared_ptr<SlotEngine> secondEngine=rt.getSlotEngine(second);
+    auto a=tokens(firstEngine), b=a;
+    b.front()=b.back();
+    ASSERT_EQ(run(firstEngine, a), 0);
+    ASSERT_EQ(run(firstEngine, b), 0);
+    const SessionCache::Snapshot first=rt.getSessionCacheSnapshot();
+    ASSERT_EQ(first.entries, 1u);
+    ASSERT_GT(first.retainedBytes, 0u);
+    // Exactly one snapshot plus bounded lookup workspace: the second engine's
+    // admission must evict the first engine's record under the same allowance.
+    rt.setSessionCacheRamCap(first.retainedBytes+4096);
+    ASSERT_EQ(run(secondEngine, a), 0)<<"another generation cannot use the first engine's A";
+    ASSERT_EQ(run(secondEngine, b), 0);
+    const SessionCache::Snapshot shared=rt.getSessionCacheSnapshot();
+    EXPECT_EQ(shared.entries, 1u);
+    EXPECT_LE(shared.retainedBytes+shared.reservedBytes, shared.capBytes);
+    EXPECT_GT(shared.evictions, first.evictions);
+    EXPECT_EQ(run(secondEngine, a), static_cast<int>(a.size())-1);
+    EXPECT_EQ(rt.getSessionCacheSnapshot().hits, 1u);
+    EXPECT_EQ(run(firstEngine, a), 0)<<"first engine's A was evicted across engines";
+    EXPECT_EQ(rt.getSessionCacheSnapshot().hits, 1u);
+    rt.setSessionCacheRamCap(0);
+    expectReleased();
+}
+
+TEST_F(LlamaRuntimeSessionCacheTest, ReadyUnloadAndResetReleaseOldGenerations)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ModelRuntime &rt=ModelRuntime::instance();
+    rt.setSessionCacheRamCap(CacheCap);
+    ASSERT_NO_FATAL_FAILURE(loadEngine());
+    std::shared_ptr<SlotEngine> old=rt.getSlotEngine(NOTHINK_MODEL_NAME);
+    auto a=tokens(old), b=a;
+    b.front()=b.back();
+    ASSERT_EQ(run(old, a), 0);
+    ASSERT_EQ(run(old, b), 0);
+    ASSERT_GT(rt.getSessionCacheSnapshot().entries, 0u);
+    ASSERT_EQ(rt.pinModel(NOTHINK_MODEL_NAME), ErrorCode::Success);
+    ASSERT_EQ(rt.unloadModel(NOTHINK_MODEL_NAME), ErrorCode::Success);
+    EXPECT_EQ(rt.getModelState(NOTHINK_MODEL_NAME)->state, ModelState::Ready);
+    expectReleased();
+    EXPECT_EQ(rt.getSessionCacheSnapshot().capBytes, CacheCap);
+
+    ASSERT_NO_FATAL_FAILURE(loadEngine());
+    const std::shared_ptr<SlotEngine> promoted=rt.getSlotEngine(NOTHINK_MODEL_NAME);
+    EXPECT_NE(promoted, old);
+    EXPECT_EQ(run(promoted, a), 0);
+    ASSERT_EQ(run(promoted, b), 0);
+    ASSERT_GT(rt.getSessionCacheSnapshot().entries, 0u)<<"Ready promotion must attach the shared cache";
+    EXPECT_EQ(run(promoted, a), static_cast<int>(a.size())-1);
+    const size_t hits=rt.getSessionCacheSnapshot().hits;
+    ASSERT_GT(hits, 0u);
+    ASSERT_EQ(rt.unpinModel(NOTHINK_MODEL_NAME), ErrorCode::Success);
+    ASSERT_EQ(rt.unloadModel(NOTHINK_MODEL_NAME), ErrorCode::Success);
+    expectReleased();
+    EXPECT_EQ(rt.getSessionCacheSnapshot().hits, hits)<<"ordinary unload preserves runtime counters";
+
+    ASSERT_NO_FATAL_FAILURE(loadEngine());
+    const std::shared_ptr<SlotEngine> reloaded=rt.getSlotEngine(NOTHINK_MODEL_NAME);
+    EXPECT_EQ(run(reloaded, a), 0);
+    ASSERT_EQ(run(reloaded, b), 0);
+    ASSERT_GT(rt.getSessionCacheSnapshot().retainedBytes, 0u);
+    ModelRuntime::reset();
+    expectReleased();
+    EXPECT_EQ(rt.getSessionCacheSnapshot().capBytes, 0u);
+    EXPECT_EQ(rt.getSessionCacheSnapshot().hits, 0u);
+    EXPECT_EQ(rt.getSessionCacheSnapshot().misses, 0u);
+    EXPECT_EQ(rt.getSessionCacheSnapshot().peakOwnedBytes, 0u);
+    SlotJob stopped;
+    stopped.promptTokens=&a;
+    EXPECT_EQ(old->run(stopped), ErrorCode::ModelNotLoaded);
+    EXPECT_EQ(promoted->run(stopped), ErrorCode::ModelNotLoaded);
+    EXPECT_EQ(reloaded->run(stopped), ErrorCode::ModelNotLoaded);
+}
+
+TEST_F(LlamaRuntimeSessionCacheTest, LibraryShutdownReleasesSessionsAndStopsHeldEngines)
+{
+    if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"NOTHINK_MODEL_PATH not set or file missing";
+    ModelRuntime &rt=ModelRuntime::instance();
+    rt.setSessionCacheRamCap(CacheCap);
+    ASSERT_NO_FATAL_FAILURE(loadEngine());
+    const std::shared_ptr<SlotEngine> engine=rt.getSlotEngine(NOTHINK_MODEL_NAME);
+    auto a=tokens(engine), b=a;
+    b.front()=b.back();
+    ASSERT_EQ(run(engine, a), 0);
+    ASSERT_EQ(run(engine, b), 0);
+    ASSERT_GT(rt.getSessionCacheSnapshot().retainedBytes, 0u);
+    InferenceScheduler::instance().initialize({});
+    ASSERT_TRUE(InferenceScheduler::instance().isRunning());
+    ASSERT_EQ(ArbiterAI::instance().shutdown(), ErrorCode::Success);
+    EXPECT_FALSE(InferenceScheduler::instance().isRunning());
+    expectReleased();
+    EXPECT_EQ(rt.getSessionCacheSnapshot().capBytes, CacheCap);
+    EXPECT_FALSE(rt.getModelState(NOTHINK_MODEL_NAME).has_value());
+    SlotJob stopped;
+    stopped.promptTokens=&a;
+    EXPECT_EQ(engine->run(stopped), ErrorCode::ModelNotLoaded);
+    // Reinitialization preserves the explicit allowance, but creates fresh engines.
+    ASSERT_EQ(ArbiterAI::instance().initialize({test::emptyLocalConfig()}), ErrorCode::Success);
+    ASSERT_TRUE(useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME));
+    ASSERT_NO_FATAL_FAILURE(loadEngine());
+    EXPECT_EQ(run(rt.getSlotEngine(NOTHINK_MODEL_NAME), a), 0);
+}
+
 // GET /api/models/loaded and /api/stats show LoadedModel::slots
 TEST_F(LlamaParallelSlotsTest, TheLoadedModelShowsItsSlots)
 {

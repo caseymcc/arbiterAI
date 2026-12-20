@@ -82,36 +82,43 @@ ModelRuntime &ModelRuntime::instance()
 void ModelRuntime::reset()
 {
     ModelRuntime &rt=instance();
-
-    rt.stopDownloadThreads();
-
+    rt.shutdown();
     std::lock_guard<std::mutex> lock(rt.m_mutex);
-
-    rt.m_downloadThreads.clear();
-    rt.m_queuedDownloads.clear();
-    rt.m_activeVariantDownloads.clear();
-    rt.m_activeDownloadCount=0;
-    rt.m_maxConcurrentDownloads=2;
-    rt.m_shuttingDown=false;
-
-    // Free all llama.cpp resources
-    for(auto &pair:rt.m_models)
-    {
-        rt.freeLlamaModel(pair.second);
-    }
-
-    rt.m_models.clear();
-    rt.m_loadRequests.clear();
-    rt.m_vramReturnsUntil={};
-    rt.m_activeInference.clear();
-    while(!rt.m_pendingSwaps.empty())
-    {
-        rt.m_pendingSwaps.pop();
-    }
+    rt.m_sessionCache=std::make_shared<SessionCache>();
 
     // Reset RAM budget to default (50% of system RAM)
     SystemInfo hw=HardwareDetector::instance().getSystemInfo();
     rt.m_readyRamBudgetMb=hw.totalRamMb/2;
+}
+
+void ModelRuntime::shutdown()
+{
+    stopDownloadThreads();
+
+    std::lock_guard<std::mutex> loadLock(m_loadMutex);
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    m_downloadThreads.clear();
+    m_queuedDownloads.clear();
+    m_activeVariantDownloads.clear();
+    m_activeDownloadCount=0;
+    m_maxConcurrentDownloads=2;
+    m_shuttingDown=false;
+
+    // Free all llama.cpp resources
+    for(auto &pair:m_models)
+    {
+        freeLlamaModel(pair.second);
+    }
+
+    m_models.clear();
+    m_loadRequests.clear();
+    m_vramReturnsUntil={};
+    m_activeInference.clear();
+    while(!m_pendingSwaps.empty())
+    {
+        m_pendingSwaps.pop();
+    }
 }
 
 ModelRuntime::ModelRuntime()
@@ -123,8 +130,9 @@ ModelRuntime::ModelRuntime()
 
 ModelRuntime::~ModelRuntime()
 {
-    // A std::thread still joinable at destruction calls std::terminate.
-    stopDownloadThreads();
+    // Stop engines and invalidate snapshots while contexts, adapters and the
+    // inference mutex still exist, rather than relying on member destruction order.
+    shutdown();
 }
 
 void ModelRuntime::stopDownloadThreads()
@@ -708,7 +716,7 @@ ErrorCode ModelRuntime::loadModelLocked(
                     it->second.llamaModel, llamaCtx, it->second.draftModel, speculativeError);
                 it->second.engine=std::make_shared<SlotEngine>(it->second.llamaModel, llamaCtx, m_inferenceMutex,
                     std::move(speculative), checkpointConfig(it->second.activeOptions),
-                    it->second.activeOptions.prefillYield.value_or(0));
+                    it->second.activeOptions.prefillYield.value_or(0), m_sessionCache);
             }
             it->second.state=ModelState::Loaded;
             it->second.lastUsed=std::chrono::steady_clock::now();
@@ -1852,6 +1860,18 @@ int ModelRuntime::getReadyRamBudget() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     return m_readyRamBudgetMb;
+}
+
+void ModelRuntime::setSessionCacheRamCap(size_t bytes)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_sessionCache->setCap(bytes);
+}
+
+SessionCache::Snapshot ModelRuntime::getSessionCacheSnapshot() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_sessionCache->snapshot();
 }
 
 void ModelRuntime::setDefaultBackendPriority(const std::vector<std::string> &priority)
@@ -3121,7 +3141,7 @@ ErrorCode ModelRuntime::loadLlamaModel(
         entry.llamaModel=llamaModel;
         entry.loraAdapters=std::move(loras);
         entry.engine=std::make_shared<SlotEngine>(llamaModel, llamaCtx, m_inferenceMutex, std::move(speculative),
-            checkpointConfig(options), options.prefillYield.value_or(0));
+            checkpointConfig(options), options.prefillYield.value_or(0), m_sessionCache);
         entry.mtmdCtx=mtmdCtx;
         entry.draftModel=draftModel;
         entry.chatFormat=std::move(chatFormat);
