@@ -27,9 +27,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", nargs="+", required=True, type=Path)
     parser.add_argument("--diagnostics", nargs="+", required=True, type=Path)
+    parser.add_argument("--diagnostic-baselines", nargs="+", type=Path, default=[])
     args = parser.parse_args()
     reference = [json.loads(p.read_text()) for p in args.reference]
     diagnostics = [json.loads(p.read_text()) for p in args.diagnostics]
+    fresh = [json.loads(p.read_text()) for p in args.diagnostic_baselines]
     comparable = (
         "model_description", "model_bytes", "llama_cpp", "cpp_assertions",
         "actual_total_context", "generator_prompt_cells", "cold_prompt_cells",
@@ -37,8 +39,9 @@ def main():
         "kv_unified", "flash_attention", "gpu_layers", "checkpoint_max_per_slot",
         "checkpoint_min_step", "swa_full", "speculation", "adapters",
         "temperature", "seed", "ignore_eos", "equal_priority",
+        "cache_prompt", "host_session_cache", "slots", "native_context", "per_slot_context",
     )
-    for item in reference + diagnostics:
+    for item in reference + diagnostics + fresh:
         if not item["valid"] or not item["reference_size"]:
             parser.error("invalid or reduced-dimension report")
         if any(item[k] != reference[0][k] for k in comparable):
@@ -47,6 +50,34 @@ def main():
         parser.error("reference must contain sustained trials only")
     if any(r.get("scenario") != "returning-and-lone" for r in diagnostics):
         parser.error("diagnostics must contain returning/lone trials only")
+    if fresh:
+        paired = {}
+        for r in fresh:
+            if r["mode"] != "baseline" or r.get("scenario") != "sustained" or r["trial"] in paired:
+                parser.error("diagnostic baselines must be unique sustained no-cold trials")
+            paired[r["trial"]] = r
+        print("Fresh diagnostic comparison: pair by predetermined trial number; "
+              "collection order is declared with the evidence.")
+        print("\n| Yield | Trial | G | Burst ms | Baseline ms | Ratio | Gap p50/p95/max ms |")
+        print("|---|---|---|---|---|---|---|")
+        ratios = {}
+        for r in sorted(diagnostics, key=lambda r: (-r["prefill_yield"], r["trial"])):
+            base = paired.get(r["trial"])
+            if base is None or base["revision"] != r["revision"]:
+                parser.error("missing same-revision diagnostic baseline")
+            for i, stream in enumerate(r["generators"]):
+                burst = stream["burst"]
+                other = base["generators"][i]["burst"]
+                if not burst["overlap_valid"] or burst["tokens"] != other["tokens"]:
+                    parser.error("invalid diagnostic burst")
+                ratio = burst["duration_ms"] / other["duration_ms"]
+                ratios.setdefault(r["prefill_yield"], []).append(ratio)
+                print(f'| {r["prefill_yield"]} | {r["trial"]} | {i} | '
+                      f'{burst["duration_ms"]:.3f} | {other["duration_ms"]:.3f} | {ratio:.6f} | '
+                      f'{burst["gap_p50_ms"]:.2f}/{burst["gap_p95_ms"]:.2f}/{burst["gap_max_ms"]:.2f} |')
+        for share, values in sorted(ratios.items(), reverse=True):
+            print(f"yield={share}: every generator <=2x: {all(v <= 2 for v in values)}; "
+                  f"range={min(values):.6f}–{max(values):.6f}")
     baselines = {r["trial"]: r for r in reference if r["mode"] == "baseline"}
     print("Milliseconds; nearest-rank gap percentiles; every supplied trial retained.")
     print("Entry/exit next = marker to next delivery; gap straddles that marker.")

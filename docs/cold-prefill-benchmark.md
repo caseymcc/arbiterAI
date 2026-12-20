@@ -5,6 +5,11 @@ for the declared workload: every generator stayed below 2x baseline in all three
 paired trials, with a longer cold start. The adaptive policy and new option are
 unnecessary for this measured outcome.
 
+The later [step 5 validation](cold-prefill-diagnostics-results.md) contains a
+fixed-50 target miss against fresh baselines collected after the diagnostic
+block. That observation is retained; final delivery awaits its disposition.
+The original reference result is not a guarantee for every later trial.
+
 `ColdPrefillBenchmarkTest.ThreeGeneratorsAndOneColdTextPrefill` is an opt-in
 SlotEngine library harness. It does not launch a server or impose a universal
 CI latency assertion. The baseline uses the same four-slot context allocation
@@ -127,6 +132,28 @@ python3 scripts/summarizeColdPrefillDiagnostics.py \
     --diagnostics "$MM_TASK_DIR"/step5/diagnostics/*.json \
     > "$MM_TASK_DIR/step5/diagnostics-summary.md"
 ```
+
+Step 5 also collected three same-build no-cold baselines **after** that entire
+six-trial diagnostic block, using the original selector and predetermined trial
+numbers. To replay that exact order, after the loop above:
+
+```bash
+export COLD_PREFILL_FILTER=ColdPrefillBenchmarkTest.ThreeGeneratorsAndOneColdTextPrefill
+for trial in 1 2 3; do
+    bash scripts/runColdPrefill.sh baseline "$trial" "$MM_TASK_DIR/step5/diagnostic-baselines"
+done
+python3 scripts/summarizeColdPrefillDiagnostics.py \
+    --reference "$MM_TASK_DIR"/reference/*.json \
+    --diagnostics "$MM_TASK_DIR"/step5/diagnostics/*.json \
+    --diagnostic-baselines "$MM_TASK_DIR"/step5/diagnostic-baselines/*.json \
+    > "$MM_TASK_DIR/step5/diagnostics-summary.md"
+```
+
+This blocked order is less tightly paired in time than the original interleaved
+reference. It must not be presented as identical experimental preparation.
+The [step 5 results](cold-prefill-diagnostics-results.md) include a fixed-50
+trial-2 target miss (2.218–2.219x); retain it when reporting the configuration's
+limits. Do not select a different baseline pairing or discard that trial.
 
 Unset `COLD_PREFILL_FILTER` before replaying the sustained reference. Diagnostics
 carry `scenario=returning-and-lone`; the reference summarizer rejects that scenario.
