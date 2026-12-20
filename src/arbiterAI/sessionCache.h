@@ -90,6 +90,16 @@ public:
         size_t evictions=0;     // capacity/LRU removals, excluding invalidation/failure
         size_t saveFailures=0;
         size_t restoreFailures=0;
+        size_t saves=0;         // committed entries, excludes deduplicated saves
+        size_t portableSaves=0;
+        size_t savedBytes=0;    // cumulative owned entry bytes committed
+        size_t restoredBytes=0; // payload bytes of confirmed snapshots (including saved anchors)
+        size_t saveAttempts=0;
+        size_t restoreAttempts=0;
+        size_t boundaryStops=0; // successful prefill endpoints visited
+        double saveMs=0;
+        double restoreMs=0;
+        double boundaryMs=0;    // planning/endpoint handling; includes nested saveMs
     };
     struct Observation {
         uint64_t revision=0;
@@ -133,6 +143,7 @@ public:
         Blob draft;
         Blob drafter;
         CaptureReason captureReason=CaptureReason::CompletedSession;
+        int sourceSlot=-1;
 
     private:
         friend class SessionCache;
@@ -263,6 +274,9 @@ public:
     /// charged until released; admissions cannot increase an excess after shrink.
     void setCap(size_t bytes);
     Snapshot snapshot() const;
+    enum class Operation { Save, Restore, Boundary };
+    /// Engine-worker elapsed time, including misses/failures and admission probes.
+    void recordOperation(Operation operation, double milliseconds, size_t boundaryStops=0);
 
 private:
     std::shared_ptr<Impl> m_impl;

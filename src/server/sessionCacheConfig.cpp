@@ -50,7 +50,17 @@ nlohmann::json sessionCacheToJson(const SessionCache::Snapshot &snapshot)
         {"misses", snapshot.misses},
         {"evictions", snapshot.evictions},
         {"save_failures", snapshot.saveFailures},
-        {"restore_failures", snapshot.restoreFailures}
+        {"restore_failures", snapshot.restoreFailures},
+        {"saves", snapshot.saves},
+        {"portable_saves", snapshot.portableSaves},
+        {"saved_bytes", snapshot.savedBytes},
+        {"restored_bytes", snapshot.restoredBytes},
+        {"save_attempts", snapshot.saveAttempts},
+        {"restore_attempts", snapshot.restoreAttempts},
+        {"boundary_stops", snapshot.boundaryStops},
+        {"save_ms", snapshot.saveMs},
+        {"restore_ms", snapshot.restoreMs},
+        {"boundary_ms", snapshot.boundaryMs}
     };
 }
 

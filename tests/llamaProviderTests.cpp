@@ -7239,6 +7239,116 @@ TEST_F(LlamaRuntimeSessionCacheTest, NonterminalSystemPrefixSurvivesHybridSource
     EXPECT_EQ(runtime.getSessionCacheSnapshot().hits, hits+1);
 }
 
+TEST_F(LlamaRuntimeSessionCacheTest, PortableBoundaryUsageAndDiagnosticsReachLibraryAndHttp)
+{
+    if(!useModel("MTP_MODEL_PATH", NOTHINK_MODEL_NAME))
+        GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing";
+    ModelRuntime &runtime=ModelRuntime::instance();
+    runtime.setSessionCacheRamCap(CacheCap);
+    RuntimeOptions options;
+    options.nParallel=1;
+    options.nGpuLayers=0;
+    options.nThreads=4;
+    options.nThreadsBatch=4;
+    options.nBatch=256;
+    options.nUbatch=64;
+    options.noKvOffload=true;
+    options.flashAttn=false;
+    options.ctxCheckpoints=0;
+    options.specTypes=std::vector<std::string>{"none"};
+    options.chatTemplate="{% for message in messages %}"
+        "{{ '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}"
+        "{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}";
+    ASSERT_EQ(ArbiterAI::instance().loadModel(NOTHINK_MODEL_NAME, "test", 1024, &options), ErrorCode::Success);
+    const auto engine=runtime.getSlotEngine(NOTHINK_MODEL_NAME);
+    ASSERT_NE(engine, nullptr);
+    CompletionRequest input=request(NOTHINK_MODEL_NAME);
+    input.max_tokens=0;
+    input.cache_prompt=true;
+    input.messages={{"system", "Follow these stable project instructions."},
+        {"user", "Use four spaces. Preserve public interfaces. Run the existing tests."},
+        {"user", "Describe the first task."}};
+    input.messages[1].cacheCheckpoint=true;
+    input.messages[2].cacheCheckpoint=true;
+    Llama provider;
+    std::vector<int32_t> tokens;
+    std::string rendered;
+    PromptCheckpointPlan plan;
+    const auto info=ModelManager::instance().getModelInfo(NOTHINK_MODEL_NAME);
+    ASSERT_TRUE(info.has_value());
+    ASSERT_EQ(provider.tokenizePrompt(engine->model(), input, *info, std::nullopt,
+        tokens, rendered, nullptr, &plan), ErrorCode::Success);
+    ASSERT_EQ(plan.endpoints.size(), 2u);
+    const int endpoint=static_cast<int>(plan.endpoints.back().offset);
+    CompletionResponse reply;
+    ASSERT_EQ(ArbiterAI::instance().completion(input, reply), ErrorCode::Success);
+    EXPECT_EQ(reply.usage.prompt_tokens, static_cast<int>(tokens.size()));
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().portableSaves, 2u);
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().boundaryStops, 2u);
+    CompletionRequest replacement=input;
+    replacement.messages={{"user", "Unrelated arithmetic: add two and three."}};
+    ASSERT_EQ(ArbiterAI::instance().completion(replacement, reply), ErrorCode::Success);
+    input.messages.back().content="Summarize a second task.";
+    LogCapture logs;
+    ASSERT_EQ(ArbiterAI::instance().completion(input, reply), ErrorCode::Success);
+    const auto history=TelemetryCollector::instance().getHistory(std::chrono::minutes(5));
+    ASSERT_FALSE(history.empty());
+    EXPECT_EQ(history.back().cachedPromptTokens, endpoint);
+    EXPECT_EQ(history.back().promptTokens, reply.usage.prompt_tokens);
+    EXPECT_GT(reply.usage.prompt_tokens, endpoint);
+    EXPECT_NE(logs.text().find("restored host message_end from slot 0 snapshot endpoint "
+        +std::to_string(endpoint)+" at "+std::to_string(endpoint)+" cells on slot 0"), std::string::npos)<<logs.text();
+    EXPECT_GT(runtime.getSessionCacheSnapshot().restoredBytes, 0u);
+    EXPECT_GT(runtime.getSessionCacheSnapshot().restoreMs, 0);
+    ASSERT_EQ(ArbiterAI::instance().completion(replacement, reply), ErrorCode::Success);
+    struct HttpHarness {
+        server::RequestLimitsServer server;
+        std::thread thread;
+        ~HttpHarness()
+        {
+            server.stop();
+            if(thread.joinable())
+                thread.join();
+            InferenceScheduler::instance().shutdown();
+        }
+    } harness;
+    InferenceScheduler::instance().initialize({});
+    server::registerRoutes(harness.server);
+    const int port=harness.server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    harness.thread=std::thread([&]() { harness.server.listen_after_bind(); });
+    harness.server.wait_until_ready();
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(60);
+    input.messages.back().content="Explain a third task with different details.";
+    nlohmann::json body={{"model", NOTHINK_MODEL_NAME}, {"messages", input.messages},
+        {"max_tokens", 0}, {"temperature", 0}, {"cache_prompt", true}};
+    const size_t before=runtime.getSessionCacheSnapshot().hits;
+    auto post=[&]()
+    {
+        auto response=client.Post("/v1/chat/completions", body.dump(), "application/json");
+        EXPECT_TRUE(response);
+        if(!response)
+            return nlohmann::json::object();
+        EXPECT_EQ(response->status, 200)<<response->body;
+        return nlohmann::json::parse(response->body);
+    };
+    const auto warm=post();
+    ASSERT_TRUE(warm.contains("timings"))<<warm.dump();
+    EXPECT_EQ(warm["timings"]["cache_n"], endpoint);
+    EXPECT_EQ(warm["timings"]["prompt_n"].get<int>()+endpoint, warm["usage"]["prompt_tokens"]);
+    EXPECT_EQ(warm["usage"]["prompt_tokens_details"]["cached_tokens"], endpoint);
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().hits, before+1);
+    body["cache_prompt"]=false;
+    const auto cold=post();
+    ASSERT_TRUE(cold.contains("timings"))<<cold.dump();
+    EXPECT_EQ(cold["timings"]["cache_n"], 0);
+    EXPECT_EQ(cold["timings"]["prompt_n"], cold["usage"]["prompt_tokens"]);
+    EXPECT_EQ(cold["usage"]["prompt_tokens"], warm["usage"]["prompt_tokens"]);
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().hits, before+1);
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().portableSaves, 2u);
+}
+
 TEST_F(LlamaRuntimeSessionCacheTest, LiveCapReachesAnAlreadyLoadedEngine)
 {
     if(!useModel("NOTHINK_MODEL_PATH", NOTHINK_MODEL_NAME))

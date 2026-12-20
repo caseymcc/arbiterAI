@@ -116,7 +116,7 @@ struct InferenceJob {
     std::string resultText;
     ChatParseResult reply;
     int promptTokens=0;
-    /// Of promptTokens, those cache_prompt reused from the slot's KV cache.
+    /// Of promptTokens, those cache_prompt actually reused from resident or host state.
     int cachedPromptTokens=0;
     double promptTimeMs=0.0;
     double generationTimeMs=0.0;

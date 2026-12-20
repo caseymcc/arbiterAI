@@ -27,6 +27,33 @@ double msSince(std::chrono::steady_clock::time_point start)
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count();
 }
 
+class CacheOperationTimer {
+public:
+    CacheOperationTimer(SessionCache *cache, SessionCache::Operation operation, size_t stops=0):
+        m_cache(cache), m_operation(operation), m_stops(stops) {}
+    ~CacheOperationTimer()
+    {
+        if(m_cache)
+            m_cache->recordOperation(m_operation, msSince(m_start), m_stops);
+    }
+private:
+    SessionCache *m_cache;
+    SessionCache::Operation m_operation;
+    size_t m_stops;
+    std::chrono::steady_clock::time_point m_start=std::chrono::steady_clock::now();
+};
+
+const char *captureSource(SessionCache::CaptureReason reason)
+{
+    switch(reason)
+    {
+    case SessionCache::CaptureReason::InitialSystem: return "initial_system";
+    case SessionCache::CaptureReason::MessageEnd: return "message_end";
+    case SessionCache::CaptureReason::InitialSystemAndMessageEnd: return "initial_system+message_end";
+    default: return "completed_session";
+    }
+}
+
 } // namespace
 
 std::vector<bool> yieldingPrompts(const std::vector<int> &remaining, bool generating)
@@ -756,10 +783,15 @@ bool SlotEngine::assign(const std::shared_ptr<SlotJob> &job)
         const int kept=restoreSession(destination, *incoming.entry(), incoming.cells(), *m_sessionCache);
         if(kept>0)
         {
-            incoming.restored();
-            recordReuse(destination, ReuseSource::HostSession);
-            spdlog::info("[llama] cache_prompt: restored host session at {} cells on slot {}", kept, destination.id);
-            return start(destination, job, kept, ReuseSource::HostSession);
+            const bool started=start(destination, job, kept, ReuseSource::HostSession);
+            if(started)
+            {
+                incoming.restored();
+                spdlog::info("[llama] cache_prompt: restored host {} from slot {} snapshot endpoint {} at {} cells on slot {} ({} payload bytes)",
+                    captureSource(incoming.entry()->captureReason), incoming.entry()->sourceSlot,
+                    incoming.entry()->layout().tokens, kept, destination.id, incoming.entry()->layout().stateBytes);
+            }
+            return started;
         }
         incoming.failed();
     }
@@ -1193,6 +1225,7 @@ void SlotEngine::planPortableCheckpoints(Slot &slot)
         ||slot.job->promptCheckpoints.endpoints.size()>kMaxMessageCheckpoints+1
         ||slot.job->lora.adapters.size()!=slot.job->lora.scales.size())
         return;
+    CacheOperationTimer timer(m_sessionCache.get(), SessionCache::Operation::Boundary);
     for(const PromptCheckpoint &endpoint:slot.job->promptCheckpoints.endpoints)
     {
         if(endpoint.offset>static_cast<size_t>(slot.nPast)&&endpoint.offset<slot.promptRecord.size()
@@ -1218,6 +1251,7 @@ void SlotEngine::planPortableCheckpoints(Slot &slot)
 
 void SlotEngine::savePortableCheckpoint(Slot &slot, const PromptCheckpoint &endpoint)
 {
+    CacheOperationTimer timer(m_sessionCache.get(), SessionCache::Operation::Boundary, 1);
     if(!m_sessionCache||!slot.job->cachePrompt||slot.state!=SlotState::Prefill
         ||(slot.job->multimodal&&slot.job->multimodal->valid())||!slot.confirmed.valid
         ||slot.nPast!=slot.confirmed.promptCells||endpoint.offset!=static_cast<size_t>(slot.nPast)
@@ -1236,6 +1270,7 @@ bool SlotEngine::saveSequence(Slot &slot, SessionCache &cache, const SessionCach
     const int32_t *tokens, size_t count, size_t promptCells, const LoraSet &lora,
     SessionCache::CaptureReason reason, bool includeAnchors)
 {
+    CacheOperationTimer timer(&cache, SessionCache::Operation::Save);
     if(count==0||lora.adapters.size()!=lora.scales.size()
         ||llama_memory_seq_pos_max(llama_get_memory(m_ctx), slot.id)!=static_cast<int>(count)-1)
         return false;
@@ -1306,6 +1341,7 @@ bool SlotEngine::saveSequence(Slot &slot, SessionCache &cache, const SessionCach
     SessionCache::Entry &entry=*reservation.entry();
     entry.promptCells=promptCells;
     entry.captureReason=reason;
+    entry.sourceSlot=slot.id;
     entry.posMin=posMin;
     entry.posMax=llama_memory_seq_pos_max(llama_get_memory(m_ctx), slot.id);
     std::copy(tokens, tokens+count, entry.tokens());
@@ -1365,8 +1401,8 @@ bool SlotEngine::saveSequence(Slot &slot, SessionCache &cache, const SessionCach
         return false;
     const bool saved=reservation.commit();
     if(saved)
-        spdlog::debug("[llama] session cache: saved slot {} endpoint {} reason {} ({} bytes, {:.3f} ms)",
-            slot.id, count, static_cast<int>(reason), bytes, msSince(saveStart));
+        spdlog::debug("[llama] session cache: saved slot {} endpoint {} reason {} ({} owned bytes, {} payload bytes, {:.3f} ms)",
+            slot.id, count, captureSource(reason), bytes, layout.stateBytes, msSince(saveStart));
     return saved;
 }
 
@@ -1408,6 +1444,7 @@ void SlotEngine::discardSession(Slot &slot)
 
 int SlotEngine::restoreSession(Slot &slot, const SessionCache::Entry &entry, size_t cells, SessionCache &cache)
 {
+    CacheOperationTimer timer(&cache, SessionCache::Operation::Restore);
     if(slot.state!=SlotState::Idle)
         return 0;
     discardSession(slot);

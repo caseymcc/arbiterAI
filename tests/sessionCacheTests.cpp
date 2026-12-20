@@ -488,6 +488,51 @@ TEST_F(SessionCacheTest, ReservationsPinsAndCapReductionStayCharged)
     EXPECT_FALSE(cache.reserve({}, layout));
 }
 
+TEST_F(SessionCacheTest, DiagnosticsCountOnlyPublishedSnapshotsAndConfirmedRestores)
+{
+    Cache cache(1<<20);
+    const auto record=tokens(8);
+    auto abandoned=prepare(cache, scope, record);
+    abandoned.fail();
+    EXPECT_EQ(cache.snapshot().saves, 0u);
+    auto pending=prepare(cache, scope, record);
+    ASSERT_TRUE(pending);
+    pending.entry()->captureReason=Cache::CaptureReason::InitialSystemAndMessageEnd;
+    const size_t bytes=pending.entry()->ownedBytes();
+    ASSERT_TRUE(pending.commit());
+    EXPECT_EQ(cache.snapshot().saves, 1u);
+    EXPECT_EQ(cache.snapshot().portableSaves, 1u);
+    EXPECT_EQ(cache.snapshot().savedBytes, bytes);
+    auto pin=find(cache, tokens(9));
+    ASSERT_TRUE(pin);
+    EXPECT_EQ(cache.snapshot().restoredBytes, 0u)<<"candidate matches are not restores";
+    pin.restored();
+    pin.restored();
+    EXPECT_EQ(cache.snapshot().hits, 1u);
+    EXPECT_EQ(cache.snapshot().restoredBytes, 32u)<<"one confirmed snapshot payload";
+    pin={};
+    auto failed=find(cache, tokens(9));
+    ASSERT_TRUE(failed);
+    failed.failed();
+    EXPECT_EQ(cache.snapshot().restoredBytes, 32u);
+    EXPECT_EQ(cache.snapshot().restoreFailures, 1u);
+    ASSERT_TRUE(put(cache, tokens(12)));
+    EXPECT_EQ(cache.snapshot().saves, 2u);
+    EXPECT_EQ(cache.snapshot().portableSaves, 1u)<<"ordinary sessions share the same counters";
+    cache.recordOperation(Cache::Operation::Save, 1.25);
+    cache.recordOperation(Cache::Operation::Restore, 2.5);
+    cache.recordOperation(Cache::Operation::Boundary, 3.75, 2);
+    cache.setCap(0);
+    const auto stats=cache.snapshot();
+    EXPECT_EQ(stats.saveAttempts, 1u);
+    EXPECT_EQ(stats.restoreAttempts, 1u);
+    EXPECT_EQ(stats.boundaryStops, 2u);
+    EXPECT_DOUBLE_EQ(stats.saveMs, 1.25);
+    EXPECT_DOUBLE_EQ(stats.restoreMs, 2.5);
+    EXPECT_DOUBLE_EQ(stats.boundaryMs, 3.75);
+    EXPECT_EQ(stats.saves, 2u)<<"eviction does not reset cumulative diagnostics";
+}
+
 TEST_F(SessionCacheTest, PrefixIndexVerifiesCollisionsMismatchesAndIncompleteTails)
 {
     for(Cache::Hash hash:{Cache::Hash(nullptr), collisionHash})

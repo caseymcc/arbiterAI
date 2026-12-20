@@ -452,6 +452,10 @@ bool SessionCache::Reservation::commit()
             entry->m_searchable=true;
             entry->m_identity=++m_impl->nextIdentity;
             ++m_impl->stats.entries;
+            ++m_impl->stats.saves;
+            if(entry->captureReason!=CaptureReason::CompletedSession)
+                ++m_impl->stats.portableSaves;
+            m_impl->stats.savedBytes+=entry->ownedBytes();
             m_impl->append(entry);
             return true;
         }
@@ -604,6 +608,7 @@ void SessionCache::Pin::restored()
     if(m_entry->m_searchable&&m_entry->m_scope->m_valid)
     {
         ++m_impl->stats.hits;
+        m_impl->stats.restoredBytes+=m_entry->layout().stateBytes;
         m_impl->unlink(m_entry);
         m_impl->append(m_entry);
     }
@@ -646,5 +651,24 @@ SessionCache::Snapshot SessionCache::snapshot() const
 {
     std::lock_guard<std::mutex> lock(m_impl->mutex);
     return m_impl->stats;
+}
+void SessionCache::recordOperation(Operation operation, double milliseconds, size_t boundaryStops)
+{
+    std::lock_guard<std::mutex> lock(m_impl->mutex);
+    if(operation==Operation::Save)
+    {
+        ++m_impl->stats.saveAttempts;
+        m_impl->stats.saveMs+=milliseconds;
+    }
+    else if(operation==Operation::Restore)
+    {
+        ++m_impl->stats.restoreAttempts;
+        m_impl->stats.restoreMs+=milliseconds;
+    }
+    else
+    {
+        m_impl->stats.boundaryStops+=boundaryStops;
+        m_impl->stats.boundaryMs+=milliseconds;
+    }
 }
 } // namespace arbiterAI

@@ -165,7 +165,7 @@ struct SlotJob {
 
     /// KV cells of the prompt (an image takes several).
     int promptCells=0;
-    /// Of those, the cells cache_prompt kept from the slot's KV cache: not decoded.
+    /// Of those, the cells cache_prompt actually reused from resident or host state.
     int cachedCells=0;
     /// onToken ended the generation; false: it reached maxTokens.
     bool stopped=false;

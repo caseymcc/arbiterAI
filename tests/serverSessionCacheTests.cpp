@@ -85,7 +85,7 @@ TEST(ServerSessionCacheTest, RejectsNegativeNonintegerAndOverflowCapsWithoutChan
     EXPECT_NE(error.find("session_cache_ram_mb"), std::string::npos);
 }
 
-TEST(ServerSessionCacheTest, SerializesEverySnapshotFieldAsAnExactInteger)
+TEST(ServerSessionCacheTest, SerializesSnapshotCountersAndOperationTimes)
 {
     SessionCache::Snapshot snapshot;
     snapshot.capBytes=101;
@@ -98,11 +98,24 @@ TEST(ServerSessionCacheTest, SerializesEverySnapshotFieldAsAnExactInteger)
     snapshot.evictions=108;
     snapshot.saveFailures=109;
     snapshot.restoreFailures=110;
+    snapshot.saves=111;
+    snapshot.portableSaves=112;
+    snapshot.savedBytes=113;
+    snapshot.restoredBytes=114;
+    snapshot.saveAttempts=115;
+    snapshot.restoreAttempts=116;
+    snapshot.boundaryStops=117;
+    snapshot.saveMs=1.25;
+    snapshot.restoreMs=2.5;
+    snapshot.boundaryMs=3.75;
     const nlohmann::json expected={
         {"cap_bytes", 101}, {"retained_bytes", 102}, {"reserved_bytes", 103},
         {"peak_owned_bytes", std::numeric_limits<size_t>::max()}, {"entries", 105},
         {"hits", 106}, {"misses", 107}, {"evictions", 108},
-        {"save_failures", 109}, {"restore_failures", 110}
+        {"save_failures", 109}, {"restore_failures", 110},
+        {"saves", 111}, {"portable_saves", 112}, {"saved_bytes", 113},
+        {"restored_bytes", 114}, {"save_attempts", 115}, {"restore_attempts", 116},
+        {"boundary_stops", 117}, {"save_ms", 1.25}, {"restore_ms", 2.5}, {"boundary_ms", 3.75}
     };
     EXPECT_EQ(sessionCacheToJson(snapshot), expected);
     EXPECT_EQ(nlohmann::json::parse(sessionCacheToJson(snapshot).dump()), expected);

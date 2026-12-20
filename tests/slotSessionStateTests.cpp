@@ -2551,6 +2551,89 @@ protected:
             });
         }
     }
+
+    void portableDiagnostics(const char *variable)
+    {
+        load(variable, "none", 4, true);
+        if(!m_engine)
+            return;
+        m_engine->m_checkpointing=false;
+        const auto tokens=prompt();
+        SlotJob warm;
+        warm.promptTokens=&tokens;
+        warm.cachePrompt=true;
+        warm.promptCheckpoints.endpoints={{0, 33, true, true}, {1, 65, false, true},
+            {2, tokens.size(), false, true}};
+        ASSERT_EQ(m_engine->run(warm), ErrorCode::Success);
+        const auto saved=m_cache.snapshot();
+        EXPECT_EQ(saved.saves, 2u);
+        EXPECT_EQ(saved.portableSaves, 2u);
+        EXPECT_EQ(saved.saveAttempts, 2u);
+        EXPECT_EQ(saved.boundaryStops, 2u)<<"terminal hint creates no boundary stop";
+        EXPECT_GT(saved.saveMs, 0);
+        EXPECT_GE(saved.boundaryMs, saved.saveMs)<<"endpoint handling includes serialization";
+        size_t payload=0;
+        exclusive([&]()
+        {
+            auto pin=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0, tokens.data(), tokens.size(),
+                [this](const SessionCache::Entry &entry, size_t cells)
+                { return m_engine->sessionReuseLength(entry, cells); });
+            ASSERT_TRUE(pin);
+            ASSERT_EQ(pin.cells(), 65u);
+            EXPECT_EQ(pin.entry()->sourceSlot, 0);
+            payload=pin.entry()->layout().stateBytes;
+            m_engine->discardSession(m_engine->m_slots[0]);
+        });
+        auto unrelated=tokens, follow=tokens;
+        unrelated.front()++;
+        follow[80]++;
+        ASSERT_EQ(runPrompt(unrelated, false), 0);
+        ASSERT_EQ(m_engine->kvRecord(0), unrelated);
+        SlotJob incoming;
+        incoming.promptTokens=&follow;
+        incoming.cachePrompt=true;
+        incoming.promptCheckpoints=warm.promptCheckpoints;
+        ASSERT_EQ(m_engine->run(incoming), ErrorCode::Success);
+        EXPECT_EQ(incoming.cachedCells, 65);
+        EXPECT_EQ(incoming.promptCells, static_cast<int>(follow.size()));
+        EXPECT_EQ(m_engine->kvRecord(1), follow);
+        const auto restored=m_cache.snapshot();
+        EXPECT_EQ(restored.hits, 1u);
+        EXPECT_EQ(restored.restoreAttempts, 1u);
+        EXPECT_GT(restored.restoreMs, 0);
+        EXPECT_EQ(restored.restoredBytes, payload);
+        EXPECT_EQ(restored.portableSaves, 2u)<<"cached endpoints neither split nor copy again";
+        EXPECT_EQ(restored.boundaryStops, saved.boundaryStops);
+        exclusive([&]()
+        {
+            auto &slot=m_engine->m_slots[1];
+            ASSERT_TRUE(m_engine->saveSession(slot, m_cache, m_engine->m_sessionScope));
+            const auto first=m_cache.snapshot();
+            ASSERT_TRUE(m_engine->saveSession(slot, m_cache, m_engine->m_sessionScope));
+            const auto duplicate=m_cache.snapshot();
+            EXPECT_EQ(duplicate.saves, first.saves);
+            EXPECT_EQ(duplicate.savedBytes, first.savedBytes);
+            EXPECT_EQ(duplicate.saveAttempts, first.saveAttempts+1);
+            EXPECT_GT(duplicate.saveMs, first.saveMs)<<"deduplication probe overhead is still measured";
+            m_engine->discardSession(slot);
+        });
+        const auto beforeCancel=m_cache.snapshot();
+        SlotJob cancelled;
+        cancelled.promptTokens=&tokens;
+        cancelled.cachePrompt=true;
+        cancelled.shouldAbort=[&]()
+        {
+            // Destination sequence 1 is empty until the host restore succeeds.
+            return llama_memory_seq_pos_max(llama_get_memory(m_engine->m_ctx), 1)>=0;
+        };
+        EXPECT_EQ(m_engine->run(cancelled), ErrorCode::Cancelled);
+        exclusive([]() {}); // completion notification precedes assignment cleanup
+        EXPECT_GT(m_cache.snapshot().restoreAttempts, beforeCancel.restoreAttempts);
+        EXPECT_GT(m_cache.snapshot().restoreMs, beforeCancel.restoreMs);
+        EXPECT_EQ(cancelled.cachedCells, 0)<<"cancelled before start never reports request reuse";
+        EXPECT_EQ(m_cache.snapshot().hits, beforeCancel.hits);
+        EXPECT_EQ(m_cache.snapshot().restoredBytes, beforeCancel.restoredBytes);
+    }
 };
 
 class SlotCheckpointStatusTest : public SlotSessionStateTest {};
@@ -2594,6 +2677,17 @@ TEST_F(SlotCheckpointStatusTest, PublishesPayloadAcrossSaveReplacePruneTransferA
 class SlotSessionSelectionTest : public SlotSessionStateTest {};
 class SlotSessionPortableParallelTest : public SlotSessionStateTest {};
 class SlotSessionBudgetFailureTest : public SlotSessionStateTest {};
+class SlotSessionDiagnosticsTest : public SlotSessionStateTest {};
+
+TEST_F(SlotSessionDiagnosticsTest, AttentionCountsCopiesBoundaryStopsDedupAndCancelledAdmission)
+{
+    portableDiagnostics("NOTHINK_MODEL_PATH");
+}
+
+TEST_F(SlotSessionDiagnosticsTest, HybridCountsCopiesBoundaryStopsDedupAndCancelledAdmission)
+{
+    portableDiagnostics("MTP_MODEL_PATH");
+}
 
 TEST_F(SlotSessionBudgetFailureTest, RepeatedCompatibleSessionAvoidsAnotherReservation)
 {
