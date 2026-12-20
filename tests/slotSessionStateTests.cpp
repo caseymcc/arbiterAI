@@ -1841,6 +1841,253 @@ protected:
         EXPECT_EQ(m_cache.snapshot().restoreFailures, 0u);
         EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
     }
+    void portableLongestHybridBoundary()
+    {
+        load("MTP_MODEL_PATH", "none", 4, true);
+        if(!m_engine)
+            return;
+        m_engine->m_checkpointing=false;
+        const auto tokens=prompt();
+        SlotJob warm;
+        warm.promptTokens=&tokens;
+        warm.cachePrompt=true;
+        warm.promptCheckpoints.endpoints={{0, 17, true, false}, {1, 65, false, true}, {2, 97, false, true}};
+        ASSERT_EQ(m_engine->run(warm), ErrorCode::Success);
+        ASSERT_EQ(m_cache.snapshot().entries, 3u);
+        // Overwrite every resident without admitting a completed session: only
+        // the three immutable exact-boundary entries can answer these requests.
+        auto replacement=tokens;
+        replacement.front()++;
+        exclusive([&]()
+        {
+            for(auto &slot:m_engine->m_slots)
+                m_engine->discardSession(slot);
+        });
+        ASSERT_EQ(runPrompt(replacement, false), 0);
+        const std::array<int, 8> lengths={110, 80, 40, 10, static_cast<int>(tokens.size()), 97, 65, 17};
+        const std::array<int, 8> expected={97, 65, 17, 0, 97, 65, 17, 0};
+        for(size_t i=0; i<lengths.size(); ++i)
+        {
+            SCOPED_TRACE(lengths[i]);
+            auto follow=tokens;
+            if(i<4)
+                follow[lengths[i]]++;
+            else
+                follow.resize(lengths[i]);
+            exclusive([&]()
+            {
+                for(auto &slot:m_engine->m_slots)
+                    m_engine->discardSession(slot);
+            });
+            const size_t hits=m_cache.snapshot().hits;
+            int cached=-1;
+            const int token=firstToken(follow, true, cached);
+            EXPECT_EQ(cached, expected[i])<<"select the longest saved boundary strictly before prompt end";
+            EXPECT_EQ(m_cache.snapshot().hits, hits+(expected[i]>0?1:0));
+            int cold=-1;
+            EXPECT_EQ(firstToken(follow, false, cold), token)<<"fresh final-token logits match cold sampling";
+            EXPECT_EQ(cold, 0);
+        }
+        EXPECT_EQ(m_cache.snapshot().restoreFailures, 0u);
+    }
+
+    void portableResidentCompetition(bool reachable)
+    {
+        load(reachable?"NOTHINK_MODEL_PATH":"MTP_MODEL_PATH", "none", 4, true);
+        if(!m_engine)
+            return;
+        m_engine->m_checkpointing=false;
+        const auto tokens=prompt();
+        SlotJob warm;
+        warm.promptTokens=&tokens;
+        warm.cachePrompt=true;
+        warm.promptCheckpoints.endpoints={{0, 33, true, false}};
+        ASSERT_EQ(m_engine->run(warm), ErrorCode::Success);
+        ASSERT_EQ(m_engine->kvRecord(0), tokens);
+        auto follow=tokens;
+        const int common=static_cast<int>(tokens.size())-12;
+        follow[common]++;
+        // A completed hybrid session cannot replace the earlier recurrent state.
+        exclusive([&]()
+        {
+            if(!reachable)
+                ASSERT_TRUE(m_engine->saveSession(m_engine->m_slots[0], m_cache, m_engine->m_sessionScope));
+            SlotJob probe;
+            probe.promptTokens=&follow;
+            probe.cachePrompt=true;
+            EXPECT_EQ(m_engine->reuseLength(m_engine->m_slots[0], probe), common);
+            EXPECT_EQ(m_engine->residentReuseLength(m_engine->m_slots[0], probe), reachable?common:0);
+            auto candidate=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0, follow.data(), follow.size(),
+                [this](const SessionCache::Entry &entry, size_t cells)
+                { return m_engine->sessionReuseLength(entry, cells); });
+            ASSERT_TRUE(candidate);
+            EXPECT_EQ(candidate.cells(), 33u)<<"a later hybrid state cannot rank at an unsaved earlier boundary";
+        });
+        const size_t hits=m_cache.snapshot().hits;
+        EXPECT_EQ(runPrompt(follow), reachable?common:33);
+        EXPECT_EQ(m_cache.snapshot().hits, hits+(reachable?0:1));
+        if(reachable)
+            EXPECT_EQ(m_engine->kvRecord(0), follow)<<"longer eligible resident wins over the shorter portable boundary";
+        else
+        {
+            EXPECT_EQ(m_engine->kvRecord(0), tokens)<<"unreachable resident must remain untouched";
+            EXPECT_EQ(m_engine->kvRecord(1), follow)<<"portable boundary restores to an available different slot";
+        }
+        EXPECT_EQ(m_cache.snapshot().restoreFailures, 0u);
+    }
+
+    void portableBusySource(const char *variable, const std::string &speculation)
+    {
+        load(variable, speculation, 4, true);
+        if(!m_engine)
+            return;
+        m_engine->m_checkpointing=false;
+        const auto tokens=prompt();
+        auto neighbor=tokens, follow=tokens;
+        neighbor.front()++;
+        follow[80]++;
+        const std::array<const std::vector<int32_t> *, 2> prompts={&tokens, &neighbor};
+        std::array<std::unique_ptr<LlamaSampler>, 2> samplers;
+        std::array<std::shared_ptr<SlotJob>, 2> active;
+        std::array<std::future<ErrorCode>, 2> results;
+        std::array<std::vector<int32_t>, 2> emitted;
+        std::array<std::vector<uint8_t>, 2> states, drafts, drafters;
+        std::array<int, 2> positions={0, 0}, before={0, 0};
+        auto targetState=[&](int seq)
+        {
+            std::vector<uint8_t> state(llama_state_seq_get_size_ext(m_engine->m_ctx, seq, LLAMA_STATE_SEQ_FLAGS_NONE));
+            EXPECT_EQ(llama_state_seq_get_data_ext(m_engine->m_ctx, state.data(), state.size(), seq,
+                LLAMA_STATE_SEQ_FLAGS_NONE), state.size());
+            return state;
+        };
+        auto draftState=[&](int seq, std::vector<uint8_t> &context, std::vector<uint8_t> &drafter)
+        {
+            if(!m_engine->m_speculative)
+                return;
+            size_t contextBytes=0, drafterBytes=0;
+            ASSERT_TRUE(m_engine->m_speculative->sessionSizes(seq, contextBytes, drafterBytes));
+            context.resize(contextBytes);
+            drafter.resize(drafterBytes);
+            ASSERT_TRUE(m_engine->m_speculative->saveSession(seq, context.data(), contextBytes,
+                drafter.data(), drafterBytes));
+        };
+        auto incoming=std::make_shared<SlotJob>();
+        std::promise<ErrorCode> done;
+        auto result=done.get_future();
+        auto incomingSampler=sampler(follow);
+        std::vector<int32_t> incomingTokens;
+        incoming->promptTokens=&follow;
+        incoming->cachePrompt=true;
+        incoming->sampler=incomingSampler.get();
+        incoming->maxTokens=6;
+        incoming->onToken=[&](int32_t token) { incomingTokens.push_back(token); return false; };
+        incoming->onFinish=[&](ErrorCode code) { done.set_value(code); };
+        bool queued=false, observed=false, snapshotTaken=false;
+        m_engine->m_beforeAssignForTest=[&](const SlotJob &job)
+        {
+            if(&job!=incoming.get())
+                return;
+            EXPECT_FALSE(snapshotTaken);
+            EXPECT_EQ(llama_memory_seq_pos_max(llama_get_memory(m_engine->m_ctx), 2), -1);
+            snapshotTaken=true;
+            for(int i=0; i<2; ++i)
+            {
+                positions[i]=m_engine->m_slots[i].nPast;
+                states[i]=targetState(i);
+                draftState(i, drafts[i], drafters[i]);
+            }
+        };
+        incoming->onStart=[&]()
+        {
+            observed=true;
+            EXPECT_TRUE(snapshotTaken);
+            EXPECT_EQ(incoming->cachedCells, 65)<<"active source must supply its longest portable boundary";
+            EXPECT_EQ(m_engine->m_slots[2].job, incoming);
+            for(int i=0; i<2; ++i)
+            {
+                EXPECT_EQ(m_engine->m_slots[i].job, active[i]);
+                EXPECT_NE(m_engine->m_slots[i].state, SlotEngine::SlotState::Idle);
+                EXPECT_EQ(m_engine->m_slots[i].nPast, positions[i]);
+                EXPECT_EQ(targetState(i), states[i]);
+                std::vector<uint8_t> draft, drafter;
+                draftState(i, draft, drafter);
+                EXPECT_EQ(draft, drafts[i]);
+                EXPECT_EQ(drafter, drafters[i]);
+                before[i]=static_cast<int>(emitted[i].size());
+            }
+            if(m_engine->m_speculative)
+                EXPECT_TRUE(m_engine->m_speculative->sessionSynchronized(2));
+        };
+        for(int i=0; i<2; ++i)
+        {
+            samplers[i]=sampler(*prompts[i]);
+            auto completed=std::make_shared<std::promise<ErrorCode>>();
+            results[i]=completed->get_future();
+            active[i]=std::make_shared<SlotJob>();
+            active[i]->promptTokens=prompts[i];
+            active[i]->cachePrompt=true;
+            active[i]->maxTokens=10;
+            active[i]->sampler=samplers[i].get();
+            if(i==0)
+                active[i]->promptCheckpoints.endpoints={{0, 33, true, false}, {1, 65, false, true}};
+            active[i]->onFinish=[completed](ErrorCode code) { completed->set_value(code); };
+            active[i]->onToken=[&, i](int32_t token)
+            {
+                emitted[i].push_back(token);
+                if(!queued&&!emitted[0].empty()&&!emitted[1].empty())
+                {
+                    queued=true;
+                    EXPECT_EQ(m_engine->submit(incoming), ErrorCode::Success);
+                }
+                return false;
+            };
+        }
+        {
+            std::lock_guard<std::timed_mutex> lock(m_inference);
+            for(const auto &job:active)
+                ASSERT_EQ(m_engine->submit(job), ErrorCode::Success);
+        }
+        for(auto &future:results)
+        {
+            const auto status=future.wait_for(std::chrono::seconds(60));
+            if(status!=std::future_status::ready)
+                m_engine->stop();
+            ASSERT_EQ(status, std::future_status::ready);
+            EXPECT_EQ(future.get(), ErrorCode::Success);
+        }
+        const auto status=result.wait_for(std::chrono::seconds(60));
+        if(status!=std::future_status::ready)
+            m_engine->stop();
+        ASSERT_EQ(status, std::future_status::ready);
+        EXPECT_EQ(result.get(), ErrorCode::Success);
+        ASSERT_TRUE(queued);
+        ASSERT_TRUE(observed);
+        EXPECT_EQ(incoming->cachedCells, 65);
+        const auto restoredRecord=m_engine->kvRecord(2);
+        ASSERT_GE(restoredRecord.size(), follow.size());
+        EXPECT_TRUE(std::equal(follow.begin(), follow.end(), restoredRecord.begin()));
+        EXPECT_EQ(m_cache.snapshot().hits, 1u);
+        ASSERT_EQ(incomingTokens.size(), 6u);
+        RecordProperty("incoming_drafted_tokens", incoming->draftTokens);
+        RecordProperty("incoming_accepted_tokens", incoming->acceptedTokens);
+        if(speculation=="draft"||speculation=="mtp")
+            EXPECT_GT(incoming->draftTokens, 0)<<"restored generation executes speculative verification";
+        int incomingCold=-1;
+        EXPECT_EQ(firstToken(follow, false, incomingCold), incomingTokens.front())<<"restored generation cold first token";
+        EXPECT_EQ(incomingCold, 0);
+        for(int i=0; i<2; ++i)
+        {
+            EXPECT_GT(static_cast<int>(emitted[i].size()), before[i])<<"active neighbor continues after restore";
+            EXPECT_EQ(emitted[i].size(), 10u);
+            int cached=-1;
+            EXPECT_EQ(firstToken(*prompts[i], false, cached), emitted[i].front())<<"neighbor cold first token";
+            EXPECT_EQ(cached, 0);
+        }
+        EXPECT_EQ(m_cache.snapshot().restoreFailures, 0u);
+        EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
+        exclusive([&]() { m_engine->m_beforeAssignForTest={}; });
+    }
+
     void portableBoundaryCapture(const char *variable, const std::string &speculation)
     {
         load(variable, speculation, 4, true);
@@ -2103,6 +2350,49 @@ TEST_F(SlotCheckpointStatusTest, DistinguishesUnavailableInapplicableAndDisabled
 TEST_F(SlotCheckpointStatusTest, PublishesPayloadAcrossSaveReplacePruneTransferAndClear)
 {
     checkpointPayloadLifecycle();
+}
+
+class SlotSessionSelectionTest : public SlotSessionStateTest {};
+class SlotSessionPortableParallelTest : public SlotSessionStateTest {};
+
+TEST_F(SlotSessionSelectionTest, HybridChoosesLongestSavedBoundaryAfterOverwriteAndBeforeFinalToken)
+{
+    portableLongestHybridBoundary();
+}
+
+TEST_F(SlotSessionSelectionTest, LongerResidentContinuationBeatsPortableBoundary)
+{
+    portableResidentCompetition(true);
+}
+
+TEST_F(SlotSessionSelectionTest, PortableBoundaryBeatsUnreachableHybridResidentAndLaterSession)
+{
+    portableResidentCompetition(false);
+}
+
+TEST_F(SlotSessionPortableParallelTest, AttentionRestoresWhileSourceAndNeighborGenerate)
+{
+    portableBusySource("NOTHINK_MODEL_PATH", "none");
+}
+
+TEST_F(SlotSessionPortableParallelTest, HybridRestoresWhileSourceAndNeighborGenerate)
+{
+    portableBusySource("MTP_MODEL_PATH", "none");
+}
+
+TEST_F(SlotSessionPortableParallelTest, SeparateDraftRestoresWhileSourceAndNeighborGenerate)
+{
+    portableBusySource("NOTHINK_MODEL_PATH", "draft");
+}
+
+TEST_F(SlotSessionPortableParallelTest, MtpRestoresWhileSourceAndNeighborGenerate)
+{
+    portableBusySource("MTP_MODEL_PATH", "mtp");
+}
+
+TEST_F(SlotSessionPortableParallelTest, NgramRestoresWhileSourceAndNeighborGenerate)
+{
+    portableBusySource("NOTHINK_MODEL_PATH", "ngram_simple");
 }
 
 class SlotSessionBoundaryTest : public SlotSessionStateTest {};

@@ -7165,8 +7165,8 @@ TEST_F(LlamaPortableMappingTest, HarmonyReportsUnsupportedHintsWithoutChangingTo
     EXPECT_EQ(rendered, unmarkedText);
 }
 
-// Step-1 acceptance regression: enable with the boundary-capture implementation.
-TEST_F(LlamaRuntimeSessionCacheTest, DISABLED_NonterminalSystemPrefixSurvivesHybridSourceOverwrite)
+// The exact nonterminal boundary must remain portable after its source is replaced.
+TEST_F(LlamaRuntimeSessionCacheTest, NonterminalSystemPrefixSurvivesHybridSourceOverwrite)
 {
     if(!useModel("MTP_MODEL_PATH", NOTHINK_MODEL_NAME))
         GTEST_SKIP()<<"MTP_MODEL_PATH not set or file missing";

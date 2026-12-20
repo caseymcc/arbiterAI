@@ -281,6 +281,8 @@ private:
     enum class BackendCall { Target, Draft, Image };
     // Tests can return an error, optionally after doing partial backend work.
     std::function<int32_t(BackendCall)> m_backendFailureForTest;
+    // Runs on the worker under the GPU lock, before assignment changes any sequence.
+    std::function<void(const SlotJob &)> m_beforeAssignForTest;
 
     // Record cells, not model positions: an image may advance these differently.
     struct KvProgress {

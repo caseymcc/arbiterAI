@@ -691,6 +691,8 @@ detail::ReuseSelection SlotEngine::reuseSelection(const SlotJob &job)
 
 bool SlotEngine::assign(const std::shared_ptr<SlotJob> &job)
 {
+    if(m_beforeAssignForTest)
+        m_beforeAssignForTest(*job);
     if(Slot *preferred=preferredResident(*job))
     {
         if(m_sessionCache&&m_sessionCache->snapshot().capBytes>0)
