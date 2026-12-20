@@ -850,3 +850,119 @@ and staged diffs were inspected before committing only tests and this evidence.
 Out-of-scope getter discrepancy1114 remains filed separately; no dependency
 or fix was added. Existing slot snapshot publication issue1068 is handled by
 waiting for idle publication in the new tests, without an engine change.
+
+## Step 7: public contract and final validation (2026-12-20)
+
+Updated `docs/server.md`, `docs/developer.md` and public request/facade/session
+comments with HTTP and C++ examples, per-request ChatClient warming, empty
+completion/stream protocol and usage, aliases/precedence, invalid-limit
+rejection, cache bypass, prompt identity and best-effort resident retention.
+The docs explain normal queue/capacity cost, released slots, lifecycle errors,
+cold fallback and caller-controlled submission without promising priority,
+durability or a zero-work generation start.
+
+No tests were added or changed in this step. An audit against task baseline
+`383c9b1a133f96e5d0eaf72c9a894d52b63676bc` found all22 task-added tests named
+in the preceding falsification evidence. No mutation is retained.
+
+Final `mm run --lock gpu -- ./build.sh` passed, exit0, compiling/linking all
+library, server, CLI, proxy, mock and test targets after the API-comment edits.
+The console output is retained in the task run transcript; the evidence
+archive also contains `step7-build-result.txt`. Existing ONNX Runtime assembly
+GNU-stack linker warnings remain.
+
+Both new C++ examples were extracted verbatim from the developer guide and
+compiled together using the existing `chatClientTests.cpp` compile-command
+flags, replacing its source/output arguments with
+`-fsyntax-only /mm/task/step7-doc-examples.cpp`:
+
+```bash
+mm run --lock gpu -- python3 /mm/task/step7-doc-compile.py
+```
+
+Exit0: both documented examples compile. The source, exact compiler argument
+JSON and runner are in the evidence archive. The HTTP example body also
+parses as JSON with explicit integer `max_tokens=0`. These are example checks,
+not new regression tests or substitutes for real inference.
+
+### Unfiltered full binary with the warming fixtures enabled
+
+Acquired the four step6 references anew using `mm ref get`:
+`qwen-gguf-reasoning-test`, `qwen35-0.8b-vision-test`,
+`stories15m-moe-restored` and `stories15m-moe-shakespeare-lora-restored`.
+The real GPTOSS file remains under the task directory with the step6 hash.
+The runner uses exactly the six model environment paths recorded in step6
+(ordinary, thinking, MTP/hybrid, MoE, LoRA and GPTOSS), removing
+`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY` and
+`OPENROUTER_API_KEY`. No live cloud calls or long-lived server were used.
+
+```bash
+mm run --lock gpu -- python3 /mm/task/step7-run.py full
+# Exact child command (no gtest filter):
+./build/linux_x64_debug/arbiterai_tests --gtest_output=xml:/mm/task/step7-full.xml
+```
+
+Result:992 tests across133 suites;954 passed,37 skipped,1 known unrelated
+failure,0 errors/disabled; exit1. XML audit against the exact step6 affected
+filter confirms178/178 affected tests passed,0 skips; all22 task-added tests
+passed,0 skips. This includes the real attention/hybrid checkpoint, GPTOSS
+template/Harmony, speculation off/on, adapter, cache/history, direct
+provider/batch/stream, scheduler, HTTP and lifecycle cases.
+
+The matrix reproduces the step6 options and counts:
+
+| Model / case | Warm prompt / cached / generated | Reuse prompt / cached / generated |
+|---|---|---|
+| Qwen2.5 Q4, speculation off and on | 128 / 0 / 0 | 128 / 127 / 16 |
+| Qwen3.5 Q8 hybrid, speculation off and on | 114 / 0 / 0 | 114 / 110 / 16 |
+| GPTOSS template, speculation off and on | 134 / 0 / 0 | 134 / 133 / 8 |
+| GPTOSS Harmony, speculation off and on | 143 / 0 / 0 | 143 / 142 / 16 |
+
+Ordinary and hybrid deterministic replies again equal their cold references.
+HTTP measured cold warm `cache_n=0,prompt_n=95,predicted_n=0`, same-prefix
+generation94/1/8, changed-prefix warm88/8/0, displaced generation4/92/8 and
+variant-reload generation0/96/8 (cache/processed/generated). No latency
+threshold or full-prompt-reuse assertion was introduced.
+
+The single failure is the existing
+`LlamaMoeOverrideTest.CpuMoeMovesEveryExpertTensorOffTheGpu`,
+`tests/llamaProviderTests.cpp:1088`: `baseline.find("Fit check of 'moe-test'")`
+expects `npos`18446744073709551615, actual0. Its real expert-placement
+assertions pass (GPU model buffers27.53 ->11.4MiB). This exact defect was
+already reproduced on main and tracked as issue1088. Added this run's
+evidence to1088, reference
+`r33656-task-step7-unrelated-moe-failure.log`; no unrelated fix, assertion
+change or suppression was made.
+
+The37 skips concern live-server/network opt-ins, separate vision/LFM3/draft
+fixtures, optional throughput/speculation benchmarks and VibeVoice. They
+supply no warming evidence. Every skipped runner name and actual reason is
+recorded in `step7-full-summary.json` and the XML/log in the evidence archive;
+none belongs to the required warming matrix.
+
+### Standard unfiltered full binary
+
+Also ran the normal fixture-free merge check separately, removing the six
+model-path variables and the four cloud API key variables, without filtering
+or altering any tests:
+
+```bash
+mm run --lock gpu -- python3 /mm/task/step7-default-run.py default-full
+# Exact child command:
+./build/linux_x64_debug/arbiterai_tests --gtest_output=xml:/mm/task/step7-default-full.xml
+```
+
+Exit0:992 tests across133 suites,836 passed,156 optional tests skipped,
+0 failures/errors/disabled (128.004s). The156 skipped names/reasons are
+recorded in `step7-default-full-summary.json` and its XML/log. Model-dependent
+tests, including the known MoE assertion and warming inference tests, skip
+normally in this environment. This run establishes the standard full-check
+result; it supplies no warming inference evidence. The model-enabled full
+run above executed the complete required warming matrix without skips and
+reports its one unrelated failure explicitly.
+
+All final runners, compiler example inputs/arguments, summaries, XML and logs
+are attached to task1107 as `step7-evidence.tar.gz`. The task's prior per-test
+baseline/mutation failures and restoration evidence remain in the preceding
+sections and step1–6 attachments. Out-of-scope issues1088 and1114 remain open;
+no new dependency or unrelated implementation was added.

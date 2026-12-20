@@ -39,7 +39,7 @@ struct ChatConfig
 {
     std::string model;                          ///< Model identifier (required)
     std::optional<double> temperature;          ///< Initial temperature setting
-    std::optional<int> maxTokens;               ///< Maximum tokens per completion
+    std::optional<int> maxTokens;               ///< Positive session output limit; warm via CompletionRequest::max_tokens=0.
     std::optional<std::string> systemPrompt;    ///< Optional system message
     std::optional<std::string> apiKey;          ///< API key override
     bool enableCache = false;                   ///< Enable session-level caching
@@ -135,7 +135,7 @@ public:
      * @return ErrorCode indicating success or failure
      *
      * If request.messages is empty, uses the current conversation history.
-     * The response is automatically added to history.
+     * Generating requests automatically add messages and the response to history.
      * A local llama request with max_tokens=0 warms history plus request messages,
      * bypasses response caching, and leaves history and the session limit unchanged.
      */
@@ -148,7 +148,8 @@ public:
      * @return ErrorCode indicating success or failure
      *
      * A local llama request with max_tokens=0 warms the full conversation without
-     * changing history or the session limit; success still signals callback completion.
+     * changing history or the session limit; success signals callback("", true)
+     * without generated chunks. Invalid limits return InvalidRequest before dispatch.
      */
     ErrorCode streamingCompletion(const CompletionRequest& request, StreamCallback callback);
 

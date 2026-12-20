@@ -141,7 +141,8 @@ Components supporting local (llama.cpp) models — see [Local Model Management T
 1. Initialize `ArbiterAI` with configuration paths
 2. Create a `ChatClient` via `createChatClient()`
 3. Optionally set tools, temperature, etc.
-4. Call `completion()` or `streamingCompletion()` — messages are automatically added to history
+4. Call `completion()` or `streamingCompletion()` — generating requests automatically add messages to history;
+   explicit local zero-token warming leaves history unchanged
 5. Query stats, history, or download status as needed
 6. A new chat restart requires creating a new `ChatClient` instance
 
@@ -231,7 +232,7 @@ and image-capable model metadata passes that check without a header probe.
 |-------|------|-------------|
 | `model` | `std::string` | Model identifier (required) |
 | `temperature` | `std::optional<double>` | Sampling temperature |
-| `maxTokens` | `std::optional<int>` | Max tokens per completion |
+| `maxTokens` | `std::optional<int>` | Positive session output limit; use a request override for warming |
 | `systemPrompt` | `std::optional<std::string>` | System message |
 | `apiKey` | `std::optional<std::string>` | API key override |
 | `enableCache` | `bool` | Enable session-level caching (default: `false`) |
@@ -247,7 +248,7 @@ and image-capable model metadata passes that check without a header probe.
 | `model` | `std::string` | Model identifier |
 | `messages` | `std::vector<Message>` | Conversation messages |
 | `temperature` | `std::optional<double>` | Sampling temperature (local models: unset samples at the config's, the GGUF's or 0.8; 0 is greedy) |
-| `max_tokens` | `std::optional<int>` | Maximum tokens |
+| `max_tokens` | `std::optional<int>` | Output limit; explicit 0 warms local llama.cpp prompts, negatives are invalid, unset uses the default |
 | `api_key` | `std::optional<std::string>` | API key override |
 | `provider` | `std::optional<std::string>` | Provider override |
 | `top_p` | `std::optional<double>` | Top-p sampling |
@@ -906,6 +907,96 @@ auto callback = [](const std::string &chunk, bool done) {
 
 client->streamingCompletion(request, callback);
 ```
+
+### Warm a Local Text Prompt
+
+Set `CompletionRequest::max_tokens=0` explicitly on a configured local llama.cpp text model. The ordinary
+completion, streaming and local batch paths render and look up/prefill the full prompt, retaining usable
+inference state in a resident slot before reporting success. They do not sample or generate content,
+reasoning, tool calls or speculative reply tokens. Template validation and context limits still apply;
+tools, reasoning settings and generation-prefix inputs are preserved, including for Harmony. Unset and
+positive limits keep their normal generation behavior.
+
+```cpp
+arbiterAI::CompletionRequest warm;
+warm.model="your-local-model";
+warm.messages={{"user", "Explain this function: ..."}};
+warm.max_tokens=0;
+
+arbiterAI::CompletionResponse warmed;
+arbiterAI::ErrorCode status=ai.completion(warm, warmed);
+if(status==arbiterAI::ErrorCode::Success)
+{
+    // warmed.text, reasoningContent and toolCalls are empty; finishReason is "length".
+    // usage counts the full rendered prompt and zero completion tokens.
+    arbiterAI::CompletionRequest generate=warm;
+    generate.max_tokens=128;
+    arbiterAI::CompletionResponse reply;
+    status=ai.completion(generate, reply);
+}
+```
+
+`ArbiterAI::streamingCompletion` emits no generated chunks for successful warming; its returned
+`ErrorCode` indicates completion. `ChatClient::streamingCompletion` additionally signals its usual
+`callback("", true)` on success. Local batch successes retain model, provider, usage and `"length"`
+finish metadata even though `text` is empty. Batch failures use the existing empty/default result
+convention; empty text alone is insufficient to identify failure.
+
+For `ChatClient`, use a per-request override while keeping the positive session default:
+
+```cpp
+arbiterAI::ChatConfig localConfig;
+localConfig.model="your-local-model";
+localConfig.maxTokens=128;
+auto localClient=ai.createChatClient(localConfig);
+
+arbiterAI::CompletionRequest next;
+next.messages={{"user", "Explain this function: ..."}};
+next.max_tokens=0;
+arbiterAI::CompletionResponse warmReply;
+arbiterAI::ErrorCode warmStatus=localClient->completion(next, warmReply);
+if(warmStatus==arbiterAI::ErrorCode::Success)
+{
+    // Do other preparation here, then submit the same new message once.
+    next.max_tokens.reset(); // Use the unchanged positive session default.
+    arbiterAI::CompletionResponse reply;
+    localClient->completion(next, reply);
+}
+```
+
+The warmed request includes current history plus the supplied messages and tools, using the same
+request-building rules as generation. Both completion modes leave history unchanged after warm
+success or failure, so resubmit new messages with the real request rather than adding them separately.
+`ChatConfig::maxTokens` remains a positive session default, and `setMaxTokens(0)` remains invalid.
+Successful blocking warming contributes actual prompt usage to session statistics.
+
+Negative explicit limits, and zero on unsupported providers, return `ErrorCode::InvalidRequest` before
+provider dispatch or response-cache lookup. Unsupported batch entries are rejected individually under
+the existing result convention. No zero request is forwarded to a cloud provider for interpretation.
+Other validation, cancellation, timeout and unload errors retain their ordinary lifecycle and never
+acknowledge successful warming.
+
+Facade, local batch and session warming bypass completion-response cache reads and writes, including
+old empty entries. `CacheManager` stores completed responses; warming instead establishes reusable
+model inference state. Loading a model, tokenizing a prompt or retrieving a response is insufficient.
+Ordinary generating requests retain their existing response-cache behavior.
+
+Reuse requires compatible resident state and a compatible rendered token prefix: keep the model variant,
+adapter set, message order, tools, template/reasoning settings and generation-prefix inputs consistent.
+Local `cache_prompt` defaults to enabled; `false` forces cold prefill for that request. A changed prefix
+may reuse its compatible shared portion. Tail re-decode and hybrid/recurrent checkpoint rollback can
+leave tokens to process even after a successful warm. HTTP `timings.cache_n` measures reused tokens and
+`prompt_n` the remainder; neither a full-prompt cache hit nor a zero-work generation start is promised.
+
+Submission timing is caller controlled. Warming consumes the normal queue and inference capacity and
+uses the existing scheduler and prefill-yield policy, without background priority or admission guarantees.
+A completed warm releases its slot; it does not pin or reserve it. Retention is best effort in current
+resident slots: displacement, unload and restart can discard state, after which generation correctly
+falls back to cold prefill. There is no durable checkpoint or disk-persistence guarantee. The initial
+contract covers text requests; it does not promise image/multimodal retention.
+
+See [the HTTP warming contract](server.md#31-openai-compatible-endpoints) for `max_completion_tokens`,
+stream metadata, optional usage, `[DONE]` and HTTP errors.
 
 ### Tool Calling
 

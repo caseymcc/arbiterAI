@@ -579,7 +579,7 @@ struct CompletionRequest
     std::string model;
     std::vector<Message> messages;
     std::optional<double> temperature;
-    std::optional<int> max_tokens;                     ///< Nonnegative output limit; explicit zero warms local llama prompts.
+    std::optional<int> max_tokens;                     ///< Output limit; unset uses default, zero warms local llama prompts, negatives invalid.
     std::optional<std::string> api_key;
     std::optional<std::string> provider;
     std::optional<double> top_p;
@@ -1173,6 +1173,10 @@ public:
      * @return ErrorCode indicating success or failure
      *
      * @note For multi-turn conversations, prefer using ChatClient
+     * @note Explicit max_tokens=0 warms local llama prompts without generated output
+     * or response-cache access. Success retains best-effort resident state and releases
+     * the slot; response.finishReason is "length". Unsupported zero/negative limits
+     * return InvalidRequest before dispatch.
      */
     ErrorCode completion(const CompletionRequest &request, CompletionResponse &response);
 
@@ -1181,6 +1185,7 @@ public:
      * @param request Completion parameters
      * @param callback Function to receive streaming chunks
      * @return ErrorCode indicating success or failure
+     * @note Successful local max_tokens=0 warming emits no generated chunks.
      */
     ErrorCode streamingCompletion(const CompletionRequest &request,
         std::function<void(const std::string &)> callback);
@@ -1200,6 +1205,8 @@ public:
      * @brief Process multiple completion requests in batch
      * @param requests Vector of completion requests
      * @return Vector of completion responses
+     * @note Local zero-token successes have empty text with model/provider/usage/length
+     * metadata and bypass response caching. Rejected entries use default empty results.
      */
     std::vector<CompletionResponse> batchCompletion(const std::vector<CompletionRequest> &requests);
 

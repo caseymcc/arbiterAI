@@ -679,6 +679,60 @@ request, its `usage.prompt_tokens_details.cached_tokens` equals `timings.cache_n
 finish chunk, including explicit zero reuse. The full-prompt counts and totals follow the local example
 above. Omitting `stream_options` or `include_usage`, or setting `include_usage: false`, emits no usage chunk.
 
+**Warm a local text prompt without generating:**
+
+Explicit `"max_tokens": 0` on a local llama.cpp text model renders the full prompt and completes its
+inference-state lookup/prefill, then returns without sampling. Tools, chat-template inputs, reasoning
+configuration and any assistant generation prefix still participate in rendering. This includes Harmony;
+zero does not expand into its usual positive generation budget. No content, reasoning, tool calls or
+speculative reply tokens are generated. Image/multimodal retention guarantees are outside this contract.
+
+```bash
+curl http://localhost:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "your-local-model",
+    "messages": [{"role": "user", "content": "Explain this function: ..."}],
+    "max_tokens": 0
+  }'
+```
+
+Use a configured local text model name. `"max_completion_tokens": 0` is an equivalent alias;
+`max_tokens` takes precedence when both fields are present. Omitted and positive limits retain normal
+generation behavior. Negative explicit limits and zero on unsupported providers return HTTP 400
+(`invalid_request_error`) before provider dispatch or successful SSE headers, including when an old
+completion-response cache entry exists.
+
+A successful non-streaming warm response uses the normal completion envelope, with an assistant
+message whose `content` is `""`, no reasoning or tool calls, and `finish_reason: "length"`.
+`usage.prompt_tokens` counts the entire rendered prompt, `completion_tokens` is 0, and `total_tokens`
+equals `prompt_tokens`. `timings.cache_n` counts reused prompt tokens; `timings.prompt_n` counts the
+remaining prompt tokens processed, and `predicted_n` is 0. Prompt cache details follow the rules above.
+These counts describe actual inference work; loading a model, tokenizing, or returning an old empty
+response does not establish warming.
+
+With `"stream": true`, the stream contains protocol metadata (including the assistant role), the final
+`"length"` status and local timings, then `[DONE]`. There are no generated content, reasoning or tool-call
+deltas. Add `"stream_options": {"include_usage": true}` for the usual final usage chunk with empty
+`choices` and zero completion tokens. The final success status follows successful prompt processing
+and resident-state retention. Prompt/template validation, context limits, cancellation, timeout and unload
+errors still follow the ordinary request lifecycle; failure does not acknowledge successful warming.
+
+Warming bypasses completion-response cache reads and writes. It instead leaves reusable inference
+state in the model's current resident slot, on a best-effort basis, and releases that slot for other
+requests. To benefit, submit a later generating request with the same model variant, adapters and
+rendered prompt prefix, leaving `cache_prompt` enabled (the local default). Message order, tools,
+template inputs, reasoning settings and generation-prefix inputs can change that prefix. A changed
+prompt can reuse its compatible shared portion; incompatible model or adapter state is not reused.
+Tail re-decode or checkpoint rollback can require processing some tokens again, so full reuse and a
+zero-work generation start are not guaranteed. `cache_prompt: false` forces fresh prefill for that request.
+
+The caller chooses when to submit a warm request, for example while preparing other work or to re-warm
+an idle conversation. It uses the normal queue, scheduler, prefill-yield policy and inference capacity;
+it has no background priority or admission guarantee. Completion does not pin or reserve a slot.
+Replacement, unloading or restart can discard the state, and later generation then performs correct
+cold prefill. No durable checkpoint or disk persistence is promised.
+
 **Image input (vision models):**
 
 `content` may be an array of content parts. Text parts are concatenated; image parts are passed to the
@@ -739,7 +793,8 @@ analysis channel the same way.
 
 **Notes:**
 
-- `max_tokens` and `max_completion_tokens` are both accepted (OpenAI compatibility).
+- `max_tokens` and `max_completion_tokens` are both accepted; `max_tokens` wins when both are supplied.
+  Explicit zero warms supported local text prompts as described above; negative limits are invalid.
 - `finish_reason` is `"length"` when the output stopped at `max_tokens` (local models, streaming and not), `"stop"` at the end of the answer or a `stop` sequence, and `"tool_calls"` when the model called tools.
 - Sampling on local models: see *Sampling fields* below.
 - Structured output on local models: see *Structured output* below.
@@ -840,7 +895,8 @@ template's parser reads the reply while it streams:
   (`finish_reason: "length"`, empty `content`); `runtime_options.reasoning_budget` caps the reasoning instead.
 - **`api_format`** in the model config is an override for a model whose template is missing or wrong:
   `"harmony"` keeps ArbiterAI's own harmony prompt and parser for gpt-oss (and gives such a model eight times
-  `max_tokens`, at least 16384, so reasoning does not eat the answer's budget); `"think_tags"` keeps the
+  a positive `max_tokens`, at least 16384, so reasoning does not eat the answer's budget; explicit zero
+  remains zero for warming); `"think_tags"` keeps the
   template's prompt but splits the reply on `<think>` tags, without tools or structured output. Without
   `api_format`, gpt-oss-20b gives the same `reasoning_content` and `tool_calls` through its own template.
 
