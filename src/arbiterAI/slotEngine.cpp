@@ -397,9 +397,11 @@ int SlotEngine::residentReuseLength(const Slot &slot, const SlotJob &job) const
 {
     int cells=reuseLength(slot, job);
     const bool multimodal=job.multimodal&&job.multimodal->valid();
-    if(m_speculative&&!multimodal&&!slot.draftInSync)
+    if(m_speculative&&!multimodal&&(!slot.draftInSync||!m_speculative->valid(slot.id)))
         return 0;
-    if(cells<=0||!m_limitedRollback||multimodal||rollbackReaches(slot.id, cells))
+    const bool rewindDrafter=m_speculative&&!multimodal&&m_speculative->requiresBoundaryState()
+        &&cells<static_cast<int>(slot.record.size());
+    if(cells<=0||(!rewindDrafter&&(!m_limitedRollback||multimodal||rollbackReaches(slot.id, cells))))
         return cells;
     if(!m_checkpointing)
         return 0;
@@ -417,8 +419,10 @@ int SlotEngine::keepResident(Slot &slot, const SlotJob &job, int cells)
     if(cells<=0)
         return 0;
     const bool multimodal=job.multimodal&&job.multimodal->valid();
+    const bool rewindDrafter=m_speculative&&!multimodal&&m_speculative->requiresBoundaryState()
+        &&cells<static_cast<int>(slot.record.size());
     bool kept=false;
-    if(!m_limitedRollback||multimodal||rollbackReaches(slot.id, cells))
+    if(!rewindDrafter&&(!m_limitedRollback||multimodal||rollbackReaches(slot.id, cells)))
         kept=removeCells(slot.id, cells, -1);
     else
     {
@@ -1000,18 +1004,20 @@ bool SlotEngine::saveSession(Slot &slot, SessionCache &cache, const SessionCache
 
 int SlotEngine::sessionReuseLength(const SessionCache::Entry &entry, size_t verifiedCells) const
 {
-    return sessionReuseLength(entry, verifiedCells, m_slotContext, m_limitedRollback, m_swaReuse);
+    return sessionReuseLength(entry, verifiedCells, m_slotContext, m_limitedRollback, m_swaReuse,
+        m_speculative&&m_speculative->requiresBoundaryState());
 }
 
 int SlotEngine::sessionReuseLength(const SessionCache::Entry &entry, size_t verifiedCells,
-    int slotContext, bool limitedRollback, int swaReuse)
+    int slotContext, bool limitedRollback, int swaReuse, bool requiresBoundaryState)
 {
     const int cells=static_cast<int>(std::min({verifiedCells, entry.layout().tokens,
         static_cast<size_t>(slotContext)}));
     if(cells<=0)
         return 0;
     const int threshold=std::max(0, swaReuse>0?cells-swaReuse+2:cells);
-    if(!limitedRollback||entry.posMin<threshold||entry.posMin==0)
+    const bool rewindDrafter=requiresBoundaryState&&static_cast<size_t>(cells)<entry.layout().tokens;
+    if(!rewindDrafter&&(!limitedRollback||entry.posMin<threshold||entry.posMin==0))
         return cells;
     for(size_t i=entry.layout().anchors; i>0; --i)
     {
@@ -1103,7 +1109,9 @@ int SlotEngine::restoreSession(Slot &slot, const SessionCache::Entry &entry, siz
     {
         bool restored=target(entry.target, false)&&draft(entry.draft, entry.drafter, false);
         const int threshold=std::max(0, m_swaReuse>0?keep-m_swaReuse+2:keep);
-        if(restored&&m_limitedRollback&&entry.posMin>=threshold&&entry.posMin!=0)
+        const bool rewindDrafter=m_speculative&&m_speculative->requiresBoundaryState()
+            &&static_cast<size_t>(keep)<entry.layout().tokens;
+        if(restored&&(rewindDrafter||(m_limitedRollback&&entry.posMin>=threshold&&entry.posMin!=0)))
         {
             restored=false;
             for(size_t i=entry.layout().anchors; i>0; --i)

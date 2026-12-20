@@ -731,8 +731,9 @@ that) are its slots.
   5. `llama_process(DECODE)`;
   6. each slot samples from its own output index of the batch.
 - **KV records.** Each slot keeps the record of the tokens its cells hold (an image's as ids from its hash) for
-  `cache_prompt`: `start()` keeps the prefix `kvPrefixReuseLength` / `multimodalReuseLength` allow and removes
-  the rest of the slot's sequence; if nothing is reusable, a single-slot engine clears the whole cache.
+  `cache_prompt`: assignment keeps the actually restorable prefix that `kvPrefixReuseLength` /
+  `multimodalReuseLength` allow and removes the rest of the slot's sequence; if nothing is reusable,
+  a single-slot engine clears its resident KV memory.
   Reuse leaves at least one prompt cell to decode for fresh logits. `cache_prompt:false` bypasses reuse.
   A record also keeps the `LoraSet` its cells were decoded with (`Slot::recordLora`), and `reuseLength` is 0
   for a job with another adapter set or scales.
@@ -858,9 +859,10 @@ its assignment may still admit the outgoing eligible session.
 Admission happens before replacement, partial resident truncation, and embeddings'
 exclusive all-sequence clear. Only successful completed text records are eligible;
 they include generated tokens actually decoded into KV, excluding the last emitted
-token if it was not decoded. Failed, cancelled and unfinished jobs cannot publish
-completed records. Multimodal requests retain resident image reuse but image-derived
-records never enter this host cache.
+token if it was not decoded. Confirmed prefixes retained after cancellation or a
+safe error remain eligible for resident reuse only; they cannot enter this host
+cache. Unfinished jobs cannot publish completed records. Multimodal requests retain
+resident image reuse but image-derived records never enter this host cache.
 
 Entries bundle full host target attention/recurrent/SWA state, full draft state,
 MTP carry-over state where applicable, completed token record, prior prompt boundary,

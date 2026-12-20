@@ -349,14 +349,13 @@ void LlamaSpeculative::resetBoundaryState(int seq)
 {
     if(!m_requiresDrafterState)
         return;
-    std::vector<uint8_t> state;
-    if(!common_speculative_get_state(m_speculative, seq, state)||state.empty())
+    if(!common_speculative_get_state(m_speculative, seq, m_emptyDrafter)||m_emptyDrafter.size()!=m_drafterBytes)
     {
         m_valid.at(seq)=false;
         return;
     }
-    std::fill(state.begin(), state.end(), 0);
-    common_speculative_set_state(m_speculative, seq, state);
+    std::fill(m_emptyDrafter.begin(), m_emptyDrafter.end(), 0);
+    common_speculative_set_state(m_speculative, seq, m_emptyDrafter);
 }
 
 bool LlamaSpeculative::saveState(int seq, std::vector<uint8_t> &context, std::vector<uint8_t> &drafter) const
@@ -419,9 +418,9 @@ bool LlamaSpeculative::sessionSizes(int seq, size_t &contextBytes, size_t &draft
 
 bool LlamaSpeculative::sessionSynchronized(int seq) const
 {
-    return !m_draftCtx
+    return valid(seq)&&(!m_draftCtx
         ||llama_memory_seq_pos_max(llama_get_memory(m_targetCtx), seq)
-            ==llama_memory_seq_pos_max(llama_get_memory(m_draftCtx), seq);
+            ==llama_memory_seq_pos_max(llama_get_memory(m_draftCtx), seq));
 }
 
 bool LlamaSpeculative::saveSession(int seq, uint8_t *context, size_t contextBytes,
@@ -447,18 +446,27 @@ bool LlamaSpeculative::saveSession(int seq, uint8_t *context, size_t contextByte
 bool LlamaSpeculative::loadPayload(int seq, const uint8_t *context, size_t contextBytes,
     const uint8_t *drafter, size_t drafterBytes, bool partial)
 {
-    if((m_draftCtx?contextBytes==0:contextBytes!=0)||drafterBytes!=m_drafterBytes)
+    if(!valid(seq)||(m_draftCtx?contextBytes==0:contextBytes!=0)||drafterBytes!=m_drafterBytes)
+    {
+        m_valid.at(seq)=false;
         return false;
+    }
     if(m_draftCtx&&llama_state_seq_set_data_ext(m_draftCtx, context, contextBytes, seq,
         partial?LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY:LLAMA_STATE_SEQ_FLAGS_NONE)!=contextBytes)
+    {
+        m_valid.at(seq)=false;
         return false;
+    }
     if(drafterBytes)
     {
         std::vector<uint8_t> state(drafter, drafter+drafterBytes);
         common_speculative_set_state(m_speculative, seq, state);
         std::vector<uint8_t> restored(drafterBytes);
         if(!common_speculative_get_state(m_speculative, seq, restored)||restored!=state)
+        {
+            m_valid.at(seq)=false;
             return false;
+        }
     }
     return true;
 }
@@ -466,7 +474,10 @@ bool LlamaSpeculative::loadPayload(int seq, const uint8_t *context, size_t conte
 bool LlamaSpeculative::loadSession(int seq, const uint8_t *context, size_t contextBytes,
     const uint8_t *drafter, size_t drafterBytes)
 {
-    return loadPayload(seq, context, contextBytes, drafter, drafterBytes, false)&&sessionSynchronized(seq);
+    if(loadPayload(seq, context, contextBytes, drafter, drafterBytes, false)&&sessionSynchronized(seq))
+        return true;
+    m_valid.at(seq)=false;
+    return false;
 }
 
 bool LlamaSpeculative::loadCheckpoint(int seq, const uint8_t *context, size_t contextBytes,

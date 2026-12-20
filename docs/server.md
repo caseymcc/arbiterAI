@@ -905,7 +905,8 @@ cached-prompt telemetry describe actual reused/fresh cells, including restoratio
 Before replacement or partial resident truncation, the cache can save successful
 completed text state, including decoded generated tokens, full target/draft/MTP
 state and existing rollback anchors. The last emitted but undecoded token is
-prefilled on the next turn. Failed/cancelled/unfinished work is excluded.
+prefilled on the next turn. Failed/cancelled/unfinished work is excluded from host
+admission, including confirmed prefixes that remain available for resident reuse.
 Image-derived sessions remain eligible for resident reuse only. Embeddings save
 eligible completed text sessions before their exclusive sequence clear.
 LoRA identities and scales must match. Hybrid/recurrent/limited-window prefixes
@@ -954,9 +955,11 @@ matching images, and compatible target/draft state. M-RoPE keeps only text befor
 Models with limited rollback, or a shortened MTP boundary, may resume from an earlier applicable checkpoint;
 otherwise they process the full prompt again. Reuse is therefore not guaranteed after cancellation or error.
 
-Records last only as long as their context: slot overwrite, embedding overwrite, unload/reload, backend reset
-or an ArbiterAI restart discards them. Restarting a master-mind client/worker can benefit only if ArbiterAI,
-the loaded context and its compatible slot record stayed alive. `timings.cache_n`, the existing reuse logs
+Resident records are overwritten by slot reuse and embeddings; with the host cache
+enabled, eligible completed text sessions can be saved before either operation.
+Unload/reload, backend reset or an ArbiterAI restart discards both forms of reuse.
+Restarting a master-mind client/worker can benefit only if ArbiterAI and the loaded
+context stayed alive with a compatible resident record or host entry. `timings.cache_n`, the existing reuse logs
 and inference telemetry show how much the next request actually reused.
 
 `stop` and `max_tokens` are the usual OpenAI fields. `seed` and `logit_bias` are not forwarded to cloud
@@ -1373,7 +1376,7 @@ GPU), so `min_vram_mb` counts the model alone.
 - A client that disconnects frees its slot at the next step, retaining its confirmed prefix as described under `cache_prompt`; a waiting request selected by the priority/fairness cycle can take that slot. Cancelling a queued request changes no occupied or idle slot record. A cancellation or context-full error on one slot leaves healthy neighbouring slots progressing.
 - `cache_prompt` keeps a record of each slot's confirmed cells. With the host cache off, a request goes to a compatible idle continuation slot, else an empty slot, else the oldest idle slot. With the [host cache](#shared-host-session-cache) enabled, the longest actually restorable resident/host prefix wins; a host entry restores into an empty or oldest idle slot. An image is evaluated into its slot's sequence, and its record includes the image's SHA-256, so another image never reuses its cells.
 - Idle status eventually shows the retained record-cell count after completion. The completion callback sees the published record, but `/api/models/loaded` and `/api/stats` may still show the previous step's slot status until the engine publishes its next snapshot.
-- With `n_parallel` 1 (the default) a request that reuses nothing clears the whole cache, so its reply does not depend on the one before; with several slots a slot is cleared alone, and a long reply at `temperature: 0` may differ slightly from the one-slot reply (the cells land elsewhere in the cache).
+- With `n_parallel` 1 (the default) a request that reuses nothing clears the resident KV memory, so its reply does not depend on the one before; with several slots a slot is cleared alone, and a long reply at `temperature: 0` may differ slightly from the one-slot reply (the cells land elsewhere in the cache).
 - Measured on Qwen2.5-1.5B-Instruct Q4_K_M (Radeon 8060S, Vulkan), 8 concurrent requests of 128 tokens: 159 tokens/s in total with `n_parallel` 1, 358 with 4.
 
 **Speculative decoding.** `runtime_options.speculative` lets a proposer guess the next tokens of a reply, and

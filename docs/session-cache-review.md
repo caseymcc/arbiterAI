@@ -33,6 +33,23 @@ Both test invocations held the GPU lock. No tests were added or changed, and no
 mutations or new latency measurements were made. The task evidence archive
 contains exact commands, XML, individual skips, build logs and the range diff.
 
+### Confirmed-resident-state integration rebase
+
+A subsequent merge requested rebasing onto `28a06ca`, which adds confirmed
+resident KV retention after cancellation/safe errors and speculative-state validity
+checks. The four inference-file conflicts and overlapping documentation retain
+those changes. Successful completed text remains the only host-admission source;
+confirmed cancelled/failed prefixes remain resident-only. Resident/host ranking
+and restoration now also honor draft validity and exact MTP rollback boundaries.
+The new regressions, updated publication test and replay evidence are recorded in
+[the retention integration report](session-cache-retention-rebase.md).
+Run #34056 built successfully; the three regression checks passed, the combined
+fixture-enabled matrix passed **184/184** without skips, and the ordinary gate
+passed **858**, skipped **220**, failed **0** (1,078 total). All three added/changed
+tests have isolated and owning-suite assertion failures recorded before the fixes
+or under the restored publication mutation. Earlier measurement evidence remains
+unchanged.
+
 ## Implementation map
 
 | Files | Behavior |

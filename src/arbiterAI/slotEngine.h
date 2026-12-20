@@ -392,7 +392,7 @@ private:
     bool saveSession(Slot &slot, SessionCache &cache, const SessionCache::Scope &scope);
     int sessionReuseLength(const SessionCache::Entry &entry, size_t verifiedCells) const;
     static int sessionReuseLength(const SessionCache::Entry &entry, size_t verifiedCells,
-        int slotContext, bool limitedRollback, int swaReuse);
+        int slotContext, bool limitedRollback, int swaReuse, bool requiresBoundaryState=false);
     /// Restores full state and an eligible rollback anchor, then publishes metadata.
     /// Failure clears only the idle destination, including all reuse bookkeeping.
     int restoreSession(Slot &slot, const SessionCache::Entry &entry, size_t cells, SessionCache &cache);

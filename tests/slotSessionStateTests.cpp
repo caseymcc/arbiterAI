@@ -405,6 +405,67 @@ protected:
         });
     }
 
+    void invalidDraftCannotBeCached()
+    {
+        load("NOTHINK_MODEL_PATH", "draft");
+        if(!m_engine)
+            return;
+        auto tokens=prompt();
+        const int source=completePrompt(tokens);
+        ASSERT_GE(source, 0);
+        tokens.push_back(tokens.back());
+        exclusive([&]()
+        {
+            auto &slot=m_engine->m_slots[source];
+            auto &spec=*m_engine->m_speculative;
+            // A refused removal marks draft state invalid even if its position
+            // still matches the target. Position equality cannot certify it.
+            spec.m_removeFailureForTest=[](int, int, int) { return true; };
+            EXPECT_FALSE(spec.removeCells(source, static_cast<int>(slot.record.size()), -1));
+            spec.m_removeFailureForTest={};
+            ASSERT_FALSE(spec.valid(source));
+            SlotJob follow;
+            follow.promptTokens=&tokens;
+            follow.cachePrompt=true;
+            EXPECT_EQ(m_engine->residentReuseLength(slot, follow), 0);
+            EXPECT_FALSE(m_engine->saveSession(slot, m_cache, m_scope));
+            EXPECT_EQ(m_cache.snapshot().entries, 0u);
+            spec.clearSequence(source);
+            EXPECT_TRUE(spec.valid(source));
+        });
+    }
+
+    void mtpBoundaryRequiresAnchor()
+    {
+        load("MTP_MODEL_PATH", "mtp");
+        if(!m_engine)
+            return;
+        auto tokens=prompt();
+        const int source=completePrompt(tokens);
+        ASSERT_GE(source, 0);
+        exclusive([&]()
+        {
+            auto &slot=m_engine->m_slots[source];
+            ASSERT_FALSE(slot.checkpoints.empty());
+            ASSERT_TRUE(m_engine->saveSession(slot, m_cache, m_scope));
+            auto pin=find(tokens);
+            ASSERT_TRUE(pin);
+            const int expected=slot.checkpoints.back().cells;
+            ASSERT_LT(expected, static_cast<int>(tokens.size())-1);
+            // Exercise the drafter boundary rule independently of whether the
+            // target's memory advertises a rollback restriction.
+            m_engine->m_limitedRollback=false;
+            SlotJob follow;
+            follow.promptTokens=&tokens;
+            follow.cachePrompt=true;
+            EXPECT_EQ(m_engine->residentReuseLength(slot, follow), expected);
+            EXPECT_EQ(m_engine->sessionReuseLength(*pin.entry(), tokens.size()-1), expected);
+            EXPECT_EQ(m_engine->restoreSession(m_engine->m_slots[(source+1)%4],
+                *pin.entry(), tokens.size()-1, m_cache), expected);
+            EXPECT_EQ(m_engine->keepResident(slot, follow, expected), expected);
+        });
+    }
+
     int runPrompt(const std::vector<int32_t> &tokens, bool reuse=true)
     {
         SlotJob job;
@@ -934,8 +995,8 @@ protected:
         follow.push_back(emitted.back());
         EXPECT_EQ(runPrompt(follow), static_cast<int>(expected.size()));
         EXPECT_EQ(m_cache.snapshot().hits, 1u);
-        // An active job has no completed record. Its previously completed
-        // state can be retained, but cancellation must not publish its work.
+        // An active job has no completed record. Cancellation can retain
+        // confirmed resident cells, but cannot make them host-cache eligible.
         m_cache.setCap(0);
         m_cache.setCap(512*1024*1024);
         bool cancel=false;
@@ -954,7 +1015,12 @@ protected:
             return false;
         };
         ASSERT_EQ(m_engine->run(cancelled), ErrorCode::Cancelled);
-        EXPECT_TRUE(m_engine->kvRecord(0).empty());
+        EXPECT_EQ(m_engine->kvRecord(0), b);
+        exclusive([&]()
+        {
+            EXPECT_FALSE(m_engine->m_slots[0].recordText);
+            EXPECT_FALSE(m_engine->saveSession(m_engine->m_slots[0], m_cache, m_engine->m_sessionScope));
+        });
         const size_t entries=m_cache.snapshot().entries;
         EXPECT_EQ(runPrompt(a, false), 0);
         EXPECT_EQ(m_cache.snapshot().entries, entries)<<"cancelled state cannot be admitted on reuse";
@@ -1159,6 +1225,16 @@ TEST_F(SlotSessionStateTest, WindowAnchorEligibilityKeepsItsDecodedBoundary)
 TEST_F(SlotSessionStateTest, IneligibleAndOversizedSessionsNeverPublish)
 {
     proveIneligible();
+}
+
+TEST_F(SlotSessionStateTest, InvalidDraftCannotRankOrEnterHostCache)
+{
+    invalidDraftCannotBeCached();
+}
+
+TEST_F(SlotSessionStateTest, MtpRewindRequiresMatchingAnchorEvenWithUnrestrictedTarget)
+{
+    mtpBoundaryRequiresAnchor();
 }
 
 TEST_F(SlotSessionStateTest, AutomaticDisplacementRestoresAndCachePromptFalseBypasses)
