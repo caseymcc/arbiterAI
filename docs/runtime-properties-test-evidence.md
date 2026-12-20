@@ -1,9 +1,10 @@
 # Config runtime properties: implementation evidence
 
-Task #1134 is being implemented one committed step per run. This record starts
-with the unchanged editor; subsequent steps must update the evidence as the
-controls migrate. The initial regression failures and later deliberate-break
-experiments are recorded at the time of each step; restored implementation results follow them.
+Task #1134 was implemented one committed step per run. This record starts with
+the unchanged editor and follows the controls' migration. The initial regression
+failures and later deliberate-break experiments were recorded during each step;
+restored implementation results follow them. Step 6 records the final checks
+and matched visual evidence.
 
 ## Step 1: unchanged baseline
 
@@ -2432,3 +2433,153 @@ Step 5 is complete. Step 6 still owns the full dashboard binary, required
 `./build.sh` and `arbiterai_tests`, the final matched original-fixture Before/After
 captures and completion report. No full-task completion or repository-wide test
 pass is claimed by this step.
+
+## Step 6: final repository verification and evidence audit
+
+Final production revision: `3e424f7`. This step changes only this evidence
+document; no production code, test behavior or fixture input changes.
+
+### Restoration and per-test audit
+
+- `configPanel.cpp` is byte-identical to the independent pre-`catalog_cancel`
+  snapshot retained from step 5 (`cmp` passed). SHA256 remains
+  `9b2b9795e10c30933965502651aa34130744e92c3be624738e81f112deb86777`.
+- All **24 original fixture JSON files** remain byte-identical to `73c8fbb^`,
+  before implementation. The machine-readable final audit, including each
+  fixture's SHA256, is `/mm/task/logs/step6-restoration-audit.json`.
+- Audited the original-to-final Config test diff against the records above:
+  every added/changed behavioral test has a selected-alone assertion/value
+  failure, exact baseline or narrow break, measured containing-suite result
+  and restoration record. This includes the unchanged-body
+  `EveryCatalogOptionEditReachesBothSavePaths`, whose editor helper migrated,
+  and the changed app auxiliary-retry test.
+- The two artifact-only selectors, `ConfigTest.RuntimeOptionsShot` and
+  `ConfigTest.RuntimeOptionsAfterSamplingShot`, retain the explicit exemptions
+  recorded in steps 3/4: they produce images without behavioral assertions.
+  Their pixels are inspected and independently reviewed. No other exemption
+  is needed, and step 6 adds no tests.
+- The three old preset/default selectors were replaced by the recorded exact
+  integer/arbitrary-value/removal selectors; their behavior coverage was
+  retained. No deliberate source or native/WASM binary mutation remains.
+- Working/staged diffs and `git diff --check` were inspected before the final
+  evidence commit. Report-only images/logs remain outside Git.
+
+### Required final commands
+
+Commands run directly inside the master-mind container, with a separate GPU
+lease for each build/test command. Both native and WASM Ninja files specify
+`-std=gnu++17`.
+
+```sh
+mm run --lock gpu -- ./build.sh
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_output=json:/mm/task/logs/step6-dashboard-full.json --shots /mm/task/shots/step6-full
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests --gtest_output=json:/mm/task/logs/step6-core-full.json
+mm run --lock gpu -- ./build/linux_x64_debug/dashboard/native/dashboard_tests --gtest_filter=ConfigTest.RuntimeOptionsShot:DashboardTest.WritesAPngPerTab --gtest_output=json:/mm/task/logs/step6-matched.json --shots /mm/task/shots/after-final
+```
+
+`./build.sh` exited **0**, completing all 51 steps: native dashboard target,
+WASM dashboard assets, embedding, library/server/CLI linkage and the repository
+test binary. The final source was already compiled and linked for both dashboard
+targets in step 5; no intervening production changes invalidate those checks.
+Cached third-party assembly emitted its existing GNU-stack linker warning;
+linkage succeeded.
+
+The full dashboard binary exited **0**: **206/206 tests passed**, 16 suites,
+152.626 seconds. This includes all 69 Config tests, initialization/auxiliary
+retry cases and the app/viewport suites. Full stdout and JSON:
+`/mm/task/logs/step6-dashboard-full.{log,json}`.
+`/mm/task/run-step6-verification.sh` runs the final test/capture commands with
+`pipefail`, retains stdout logs and rechecks the restored source afterward.
+
+The renderer logs missing optional `resources-lazy/Noto*` fallback fonts when
+the raw CR/tab string fixtures are rendered. Registered separately as
+**issue #1137**, without expanding this task or changing resource packaging.
+Exact-string/content assertions pass; the narrow screenshot shows fallback
+boxes for those control characters. This limitation is included in the image
+review and final report.
+
+### Final edge-case visual checks
+
+The full dashboard run recaptured the useful edge cases under
+`/mm/task/shots/step6-full`. All use `/dashboard/config`, fixed
+`FixtureNow=1795392000`, the original fixtures plus the named tests' inline
+overrides/catalog additions, expanded startup/LoRA forms and the existing
+page scroll. Wide views are 1280×800; the string-list narrow view is 960×800.
+The original fixtures are not rewritten.
+
+| PNG | Inputs and view |
+| --- | --- |
+| `runtime-empty.png` | Unsupported-property test's empty second entry; empty-state note revealed using the fixture helper |
+| `runtime-add-picker.png` | Add/filter/cancel test's registered fixture addition; first Add property control revealed, picker open and filtered by `sampling` |
+| `runtime-multiline.png` | Multiline keyboard test's inline `chat_template`; focused editor revealed 80px below the page-scroll origin |
+| `runtime-numeric-list.png` | Numeric-list widget test after editing, reordering and adding an item: `[0,1,2,3,4,6.125,0]`; first numeric item revealed at the same 80px anchor |
+| `runtime-string-list-narrow.png` | String-list widget test after exact keyboard edits, reorder and append: empty/exact multiline/CR-LF-tab/empty items; first item revealed at 80px after resizing to 960×800 |
+
+Inspected each image locally with `view_image`. The `image-review` skill's
+foreground consultation reviewed all five together, exited **0** and returned
+**PASS**: empty state/Add control visible, qualified search labels readable,
+both template lines visible, all seven numeric items/actions fit, narrow ordered
+multiline fields/actions usable. It found no unintended overlap, clipped
+actions, accidental nested scrolling, black/loading frames or required layout
+fix. Raw CR/tab fallback boxes were explicitly disclosed as issue #1137.
+Review stdout is `/mm/task/logs/step6-edge-image-review.txt`.
+
+The empty/picker and multiline/narrow views are attached to final-run task
+comments in pairs. The unavailable-catalog view is byte-identical to the
+already inspected/reviewed step-5 capture, SHA256
+`c2c9b446d154f4b5f148ae5ad63582a9e2a3dd5e91ac30eb361fe23bc60d0b98`.
+It preserves pending `12345` and saved rows while disabling Add controls.
+
+### Final core results and matched Before/After
+
+`arbiterai_tests` exited **0**: **1,000 passed, 276 skipped, 0 failed** out of
+1,276 tests in 178 suites (141.757 seconds). Skips are the existing opt-in
+live-server/network/model/integration cases; this task started no live server
+and downloaded no model for inference. Full stdout/JSON and each skip reason
+are `/mm/task/logs/step6-core-full.{log,json}`.
+
+The final matched capture command exited **0**, **2/2 passed** (4.628 seconds).
+`/mm/task/run-step6-verification.sh` finished with exit 0, including its final
+exact source comparison and working/staged whitespace checks.
+
+Original Before images are preserved under `/mm/task/shots/before`. Final After
+images are under `/mm/task/shots/after-final`. Both pairs use the original
+unchanged fixtures, headless EGL/llvmpipe, 1280×800, fixed
+`FixtureNow=1795392000`, `/dashboard/config`, expanded startup/LoRA forms and no
+open popup. The exact route/frame/tab setup is the original step-1 harness:
+
+- Runtime pair: first Flash Attention row parent anchored 60px below the page
+  scroll origin, then four frames; only the control lookup changed.
+- Page-top pair: original twelve 120-frame statistics polls followed by the
+  Overview/Storage/Config tab selections, two frames after each, offset 0.
+
+All four PNGs were inspected locally. Foreground `mm codex-ask` under the
+`image-review` skill reviewed Before/After runtime then Before/After page top,
+exited **0** and returned **PASS**, with no concrete fix required:
+
+> The exhaustive Default rows are gone. Add property appears above the explicit
+> Flash Attention and KV Cache (K) overrides, each with Remove override.
+
+The review also confirmed the second entry retains `reasoning_budget=4096`,
+VRAM/Updates are reachable sooner, the unrelated model/context/device/API-format/
+expanded LoRA controls remain present, and no unintended overlap, clipping,
+missing controls, black/loading/error frames are visible. Static image review
+does not prove interactions; those are covered by the widget tests.
+Full review text: `/mm/task/logs/step6-matched-image-review.txt`.
+
+| Capture | PNG SHA256 |
+| --- | --- |
+| Before `runtime-options.png` | `c9c1c7d5362333c045deb4460c636e43ec6db03bc25912ee232449d7d0b85762` |
+| After `runtime-options.png` | `32fa108de76bfafe9f4b580b9d8d38e5e9a723308cef98772c67d02c2ebb877d` |
+| Before `config.png` | `c3aa1b5b3095ce5bd51237faa1b7a7c0262594267d7644e491c5e81b9f36e07e` |
+| After `config.png` | `b958877457d2e619d349b8b00d22092591994c803c25061380408094bcd7edc9` |
+
+Each PNG is 1280×800 and under 105 KB. The page-top Before/After pair is attached
+to a final task comment; the runtime Before then After pair accompanies the
+completion report. No report-only screenshots are committed.
+
+All six implementation steps are verified. The required native/WASM builds,
+affected and full dashboard suites, repository build and core suite pass with
+the opt-in skips disclosed above. All deliberate breaks were restored. No
+product decision or implementation work remains open for task #1134; optional
+fallback-font packaging is tracked independently as issue #1137.
