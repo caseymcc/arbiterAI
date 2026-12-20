@@ -800,7 +800,7 @@ bool SlotEngine::rollbackReaches(int slot, int cells) const
 {
     const llama_pos posMin=llama_memory_seq_pos_min(llama_get_memory(m_ctx), slot);
     const int threshold=std::max(0, m_swaReuse>0?cells-m_swaReuse+2:cells);
-    return posMin<threshold;
+    return posMin<threshold||posMin==0;
 }
 
 int SlotEngine::restoreCheckpoint(Slot &slot, int cells)
@@ -1011,7 +1011,7 @@ int SlotEngine::sessionReuseLength(const SessionCache::Entry &entry, size_t veri
     if(cells<=0)
         return 0;
     const int threshold=std::max(0, swaReuse>0?cells-swaReuse+2:cells);
-    if(!limitedRollback||entry.posMin<threshold)
+    if(!limitedRollback||entry.posMin<threshold||entry.posMin==0)
         return cells;
     for(size_t i=entry.layout().anchors; i>0; --i)
     {
@@ -1103,7 +1103,7 @@ int SlotEngine::restoreSession(Slot &slot, const SessionCache::Entry &entry, siz
     {
         bool restored=target(entry.target, false)&&draft(entry.draft, entry.drafter, false);
         const int threshold=std::max(0, m_swaReuse>0?keep-m_swaReuse+2:keep);
-        if(restored&&m_limitedRollback&&entry.posMin>=threshold)
+        if(restored&&m_limitedRollback&&entry.posMin>=threshold&&entry.posMin!=0)
         {
             restored=false;
             for(size_t i=entry.layout().anchors; i>0; --i)

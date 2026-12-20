@@ -423,6 +423,7 @@ public:
     int getEstimatedFreeVramMb(int gpuIndex) const;
 
 private:
+    friend class ModelRuntimeTest;
     struct LoadRequest {
         std::string variant; // empty retains automatic variant selection
         int contextSize=0; // requested, before fitting; 0 retains config/native defaults

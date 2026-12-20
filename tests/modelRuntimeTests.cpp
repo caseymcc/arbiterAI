@@ -125,6 +125,11 @@ protected:
     {
         std::filesystem::remove_all(test::configPath("rt_config"));
     }
+
+    std::unique_lock<std::mutex> activeInferenceGuard()
+    {
+        return std::unique_lock<std::mutex>(ModelRuntime::instance().m_activeInferenceMutex);
+    }
 };
 
 // --- Basic load/unload ---
@@ -1314,6 +1319,28 @@ TEST_F(ModelRuntimeTest, DefaultReadyRamBudgetIsHalfSystemRam)
     int expected=hw.totalRamMb/2;
 
     EXPECT_EQ(rt.getReadyRamBudget(), expected);
+}
+
+TEST_F(ModelRuntimeTest, SessionCacheShutdownWaitsForActiveInferenceGuard)
+{
+    ModelRuntime &rt=ModelRuntime::instance();
+    rt.beginInference("shutdown-guard");
+    ASSERT_EQ(rt.getActiveInferenceCount(), 1);
+    auto guard=activeInferenceGuard();
+    std::promise<void> started;
+    auto entered=started.get_future();
+    auto stopped=std::async(std::launch::async, [&]()
+    {
+        started.set_value();
+        rt.shutdown();
+    });
+    entered.wait();
+    EXPECT_EQ(stopped.wait_for(std::chrono::milliseconds(250)), std::future_status::timeout)
+        <<"shutdown must wait for the active-inference map's guard";
+    guard.unlock();
+    stopped.get();
+    EXPECT_EQ(rt.getActiveInferenceCount(), 0);
+    EXPECT_FALSE(rt.isInferenceActive("shutdown-guard"));
 }
 
 TEST_F(ModelRuntimeTest, SessionCacheCapIsOptInIndependentAndResettable)

@@ -58,6 +58,19 @@ not repository dependencies.
 
 Step 9 changes documentation only and adds no tests or production code.
 
+## Required review corrections
+
+The review of `34cf631` requested two corrections. Shutdown now takes
+`m_activeInferenceMutex` when clearing its map, matching the guard used by
+inference bookkeeping and telemetry. Short SWA windows retained from position
+zero are eligible for full resident/host reuse, including when the required
+window threshold clamps to zero. Candidate selection and restoration apply
+the same rule; earlier checkpoints remain necessary when the final window
+has actually lost required cells.
+
+The regression and assertion-level evidence are recorded in
+[session-cache-review-corrections.md](session-cache-review-corrections.md).
+
 ## Executed correctness coverage
 
 The step 7 fixture-enabled feature matrix passed **53/53**, including **35

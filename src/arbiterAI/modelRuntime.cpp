@@ -114,7 +114,10 @@ void ModelRuntime::shutdown()
     m_models.clear();
     m_loadRequests.clear();
     m_vramReturnsUntil={};
-    m_activeInference.clear();
+    {
+        std::lock_guard<std::mutex> activeLock(m_activeInferenceMutex);
+        m_activeInference.clear();
+    }
     while(!m_pendingSwaps.empty())
     {
         m_pendingSwaps.pop();

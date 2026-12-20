@@ -1024,6 +1024,51 @@ protected:
         EXPECT_EQ(m_cache.snapshot().retainedBytes, 0u);
     }
 
+    void shortSlidingWindow(bool checkpoints)
+    {
+        load("TINYGEMMA3_PATH", "none", 1, true, true, 8192);
+        if(!m_engine)
+            return;
+        ASSERT_GT(m_engine->m_swaReuse, 18);
+        exclusive([&]() { m_engine->m_checkpointing=checkpoints; });
+        auto a=prompt();
+        a.resize(18);
+        auto b=a, follow=a;
+        b.front()=b.back();
+        follow.push_back(a.back());
+        ASSERT_EQ(runPrompt(a), 0);
+        if(checkpoints)
+            ASSERT_FALSE(m_engine->checkpointCells(0).empty());
+        else
+            ASSERT_TRUE(m_engine->checkpointCells(0).empty());
+        ASSERT_EQ(runPrompt(b), 0);
+        {
+            auto pin=m_cache.findBest(m_engine->m_sessionScope, nullptr, 0,
+                follow.data(), follow.size(),
+                [](const SessionCache::Entry &, size_t cells) { return cells; });
+            ASSERT_TRUE(pin);
+            ASSERT_EQ(pin.entry()->posMin, 0);
+            ASSERT_EQ(pin.entry()->layout().anchors>0, checkpoints);
+            EXPECT_EQ(pin.cells(), a.size());
+        }
+        int reused=-1, cold=-1;
+        const int token=firstToken(follow, true, reused);
+        EXPECT_EQ(reused, static_cast<int>(a.size()))<<"the complete short window is restorable";
+        EXPECT_EQ(m_cache.snapshot().hits, 1u);
+        EXPECT_EQ(m_cache.snapshot().restoreFailures, 0u);
+        EXPECT_EQ(firstToken(follow, false, cold), token);
+        EXPECT_EQ(cold, 0);
+
+        // A zero cap forces the resident eligibility and rollback path.
+        m_cache.setCap(0);
+        firstToken(a, false, cold);
+        const int residentToken=firstToken(a, true, reused);
+        EXPECT_EQ(reused, static_cast<int>(a.size())-1)<<"resident reuse leaves fresh logits";
+        EXPECT_EQ(firstToken(a, false, cold), residentToken);
+        EXPECT_EQ(cold, 0);
+        EXPECT_EQ(m_cache.snapshot().reservedBytes, 0u);
+    }
+
     void slidingWindowDivergence()
     {
         load("TINYGEMMA3_PATH", "none", 1, true, true, 8192);
@@ -1215,6 +1260,16 @@ TEST_F(SlotSessionAdapterTest, AutomaticHostReuseRequiresMatchingAdapterIdentity
 TEST_F(SlotSessionRollbackTest, SlidingWindowDivergenceRestoresAnEarlierWindowAndMatchesCold)
 {
     slidingWindowDivergence();
+}
+
+TEST_F(SlotSessionRollbackTest, ShortIntactSlidingWindowRestoresWithoutCheckpoints)
+{
+    shortSlidingWindow(false);
+}
+
+TEST_F(SlotSessionRollbackTest, ShortIntactSlidingWindowPrefersFullSnapshotOverEarlierCheckpoint)
+{
+    shortSlidingWindow(true);
 }
 
 } // namespace arbiterAI
