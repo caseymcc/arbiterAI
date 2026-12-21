@@ -908,6 +908,72 @@ TEST_F(OverviewTest, WritesTheWholeOverview)
     shot("overview-bottom");
 }
 
+TEST_F(OverviewTest, CachesKeepDefaultCardBoundedAcrossSlotCounts)
+{
+    start();
+    const nlohmann::json fixture=loadFixture("stats.json");
+    auto *caches=cardWithHeading(m_headless->canvas(), "CHECKPOINTS & CACHES");
+    auto *slots=overview().slotsTable()->getParent();
+    auto *lora=overview().loraTable()->getParent();
+    ASSERT_NE(caches, nullptr);
+    auto *heading=gweni::gweni_cast<gweni::controls::Label>(caches->getChildren().front());
+    ASSERT_NE(heading, nullptr);
+    RecordProperty("cacheHeadingHeight", heading->getHeight());
+    RecordProperty("cacheHeadingTopMargin", heading->getMargin().top);
+    RecordProperty("cacheHeadingBottomMargin", heading->getMargin().bottom);
+    RecordProperty("scrollbarThickness", heading->getSkin()->Metrics.ScrollBarThickness);
+    RecordProperty("tableHeaderHeight", overview().slotsTable()->getHeader()->getHeight());
+    RecordProperty("tableRowHeight", overview().slotsTable()->getRowHeight());
+    RecordProperty("summaryLineHeight",
+        m_headless->renderer()->measureText(heading->getFont(), "Enabled | 48 MiB / 256 MiB").y);
+    for(const auto &sample:std::vector<std::pair<std::string, std::string>>{
+        {"sharedLabelWidth", "Shared RAM snapshots — sessions + portable prefixes"},
+        {"sharedSummaryWidth", "Enabled | 48 MiB / 256 MiB | 3 entries | 17 restores"},
+        {"sharedScopeWidth", "Runtime-wide cap; restore within compatible engine generation/config."},
+        {"rollbackLabelWidth", "Slot rollback checkpoints"},
+        {"subsetWidth", "8 of 13 slots | Other telemetry: Unavailable"},
+        {"detailsTextWidth", "Details"},
+        {"rollbackStateWidth", "Not applicable"},
+        {"rollbackCountWidth", "18446744073709551615 / 18446744073709551615"}})
+        RecordProperty(sample.first, m_headless->renderer()->measureText(heading->getFont(), sample.second).x);
+
+    for(int width:{1920, 640})
+    {
+        resize({width, 800});
+        int followingY=-1;
+        for(int count:{5, 0, 13})
+        {
+            SCOPED_TRACE(std::to_string(width)+"px, "+std::to_string(count)+" slots");
+            nlohmann::json stats=fixture;
+            nlohmann::json model=fixture["models"][0];
+            model["slots"]=nlohmann::json::array();
+            for(int id=0; id<count; ++id)
+            {
+                model["slots"].push_back(fixture["models"][0]["slots"][0]);
+                model["slots"].back()["id"]=id;
+            }
+            stats["models"]=nlohmann::json::array({model});
+            m_data.setJson("/api/stats", stats);
+            overview().updateStats(stats);
+            overview().scroll()->setVerticalScrollOffset(0);
+            frames(2);
+            RecordProperty("cacheHeight"+std::to_string(width)+"Slots"+std::to_string(count), caches->getHeight());
+            EXPECT_LE(caches->getHeight(), slots->getHeight()+40);
+            EXPECT_EQ(caches->getHeight(), 210);
+            if(followingY>=0)
+                EXPECT_EQ(lora->getY(), followingY);
+            followingY=lora->getY();
+            if(count==5)
+            {
+                overview().scroll()->setVerticalScrollOffset(slots->getParent()->getY());
+                frames(2);
+                shot("caches-bounded-"+std::to_string(width)+"x800");
+            }
+            expectBottomReachable();
+        }
+    }
+}
+
 TEST_F(OverviewTest, CachesShowSharedAccountingAndConfirmedReuseOnTheExistingPoll)
 {
     start();
