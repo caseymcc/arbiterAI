@@ -1,12 +1,16 @@
 # Portable benchmark harness validation: task #1106 step 9
 
-This is **partial step 9 evidence**, not the required performance report.
+This records **historical harness validation**, not full-size performance results.
 The benchmark and its measurement boundaries are in
 [portable-prefix-benchmark.md](portable-prefix-benchmark.md).
-Full attention/hybrid 22K-system and marked-guidelines measurements remain
-blocked by required quiet-lock support. Step 9 remains unticked; step 10 has not
-started. The model-enabled 1K runs below validate assertions and output generation
-only; their elapsed times must not be presented as acceptance measurements.
+At the end of run 38736, full attention/hybrid 22K-system and marked-guidelines
+measurements were blocked by required quiet-lock support and step 9 remained
+unticked. The task owner subsequently approved repeated relative measurements on
+the busy host; see the replacement protocol in the benchmark document.
+The model-enabled 1K runs below validate assertions and output generation only;
+their elapsed times are excluded from acceptance measurements.
+Full-size observations are recorded separately in
+[portable-prefix-benchmark-results.md](portable-prefix-benchmark-results.md).
 
 ## Environment and commands
 
@@ -161,6 +165,8 @@ Both staged and unstaged diffs were inspected before commit, and the production
 engine remained identical to its initial HEAD. The evidence archive includes
 all commands, restoration digests, final staged diff, build output, raw validation
 JSON, lock acquisition/status, XML and stdout/stderr. No required quiet-controlled
-performance collection was started. Resume step 9 by enabling quiet exclusion or
-moving to a host that supplies it, then execute the documented full-size trials;
-only after that should step 9 be ticked and step 10 begin.
+performance collection was started in that run. Its handoff required quiet
+exclusion or a task-owner-approved replacement before full-size collection.
+The task owner has since approved the repeated busy-host protocol documented
+in the benchmark contract; these historical 1K validation timings remain
+excluded from its performance results.

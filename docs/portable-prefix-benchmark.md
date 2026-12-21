@@ -15,12 +15,13 @@ qwen-gguf-reasoning-test` and `mm ref get qwen35-0.8b-vision-test`. Build with
 
 ```bash
 (
+set -euo pipefail
 mm lock acquire --until-exit "$BASHPID" quiet gpu picard
 PORTABLE_PREFIX_BENCHMARK=1 \
 PORTABLE_PREFIX_BENCHMARK_MODEL=/refs/qwen-gguf-reasoning-test/qwen2.5-1.5b-instruct-q4_k_m.gguf \
 PORTABLE_PREFIX_BENCHMARK_SCENARIO=long_system \
 PORTABLE_PREFIX_BENCHMARK_TOKENS=22000 \
-PORTABLE_PREFIX_BENCHMARK_REPETITIONS=3 \
+PORTABLE_PREFIX_BENCHMARK_REPETITIONS=5 \
 PORTABLE_PREFIX_BENCHMARK_GPU_LAYERS=99 \
 PORTABLE_PREFIX_BENCHMARK_OUTPUT="$MM_TASK_DIR/attention-long.json" \
 ./build/linux_x64_debug/arbiterai_tests \
@@ -109,6 +110,10 @@ copying and extra prefill splits, as well as ordinary run-to-run variation; it
 is not an isolated causal estimate of split cost. Boundary stops identify the
 actual extra checkpoint endpoints visited, including the short automatic system
 boundary in the marked case. Warm compatible endpoints add no stops.
+Save timing covers the existing save operation, including identity/deduplication
+and admission checks; a declined attempt can take time while committing zero
+bytes. It is not a pure memory-copy timer. A paired median difference also need
+not equal the difference between the two separately reported medians.
 
 Bytes are charged cache-owned storage, including target/draft/drafter payload,
 tokens/index/metadata and reserved transient buffers, not process RSS, allocator
@@ -122,24 +127,30 @@ bit-identical-text expectation across different GPU decode splits. Raw first
 token IDs remain in the artifact; matched-layout state/logit correctness belongs
 to the executed regression matrix in `portable-prefix-regression-evidence.md`.
 
-## Measurement status and host prerequisite
+## Measurement protocol on a shared host
 
-Task #1106 step 9 has **not collected the required performance evidence**.
-On 2026-12-20, localworker-native returned `granted: [gpu, picard]` and
-`ignored: [quiet]` for the required per-job acquisition. Its lock status exposes
-only those two managed pools, `shared.resources: []` and `worker: {}`; no worker
-version/release is available. This is existing master-mind issue #1117, with a
-new report and raw lock evidence from run 38736. Both managed pools exclude
-competing jobs that use them, but do not establish an enforced quiet host.
+On 2026-12-20 the task owner approved repeated relative comparisons on the busy
+localworker-native host in place of enforced quiet exclusion. This host grants
+`gpu` and `picard` but ignores `quiet` (existing orchestrator issue #1117).
+The command above still requests all three per invocation. Its lock status
+exposes only the two managed pools, `shared.resources: []` and `worker: {}`;
+no worker version/release is available. The managed pools exclude cooperating
+jobs that use them; they do not establish an idle host.
 
-The small fixture runs validate assertions and artifact generation only. They
-are not accepted latency measurements. No 22K-token or marked-guidelines
-performance result, first-save overhead, speedup, universal bytes/token value or
-fully controlled quiet-host claim is made. Collect the four commands described
-above (attention/hybrid × long-system/marked-guidelines) only after the required
-quiet exclusion is supported, or after an explicit consumer-approved replacement
-measurement protocol. Keep one full warmup plus at least three measured trials,
-per-request JSON, stdout/stderr, XML, environment/model digests and active lock
-status. Summarize medians with ranges and paired first-save-minus-cold elapsed
-times, retaining all raw trials. Final public API/review documentation remains
-step 10.
+Use five measured repetitions plus one full excluded warmup for each of
+attention/hybrid × long-system/marked-guidelines, rotating control order.
+Across the five measured trials each control appears in each position once.
+Report medians, complete ranges and paired first-save-minus-cold elapsed times.
+Keep all samples, including apparent outliers, so the median limits their
+influence without selective deletion. This is a host-specific relative
+comparison; background load, thermal changes and control order remain
+confounders. There is no speedup threshold or isolated causal split-cost claim.
+Retain per-request JSON, stdout/stderr, XML, commands, environment/model digests
+and active lock status.
+
+The earlier 1K-token fixture runs in
+[portable-prefix-benchmark-validation.md](portable-prefix-benchmark-validation.md)
+remain assertion/artifact validation only. They are excluded from full-size
+performance summaries. Full-size observations under the approved protocol are in
+[portable-prefix-benchmark-results.md](portable-prefix-benchmark-results.md).
+Final public API/review documentation is step 10.
