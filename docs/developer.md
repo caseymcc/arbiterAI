@@ -226,12 +226,34 @@ Non-boolean JSON values are rejected rather than coerced. The OpenAI-compatible
 client forwards true hints for use with an ArbiterAI server; other cloud provider
 formats do not consume this local extension.
 
-Task #1106 steps 2–3 implement the hint API and
-[conservative whole-prompt boundary mapping](portable-prefix-mapping.md).
-Portable capture and reuse remain pending subsequent steps; a valid hint
-currently promises no hit.
-The delivered feature will use the existing opt-in shared RAM allowance (default
-zero/off), and `cache_prompt:false` will disable portable reads and publication.
+Enable the [shared host session cache](#shared-host-session-cache) to capture and
+reuse these endpoints through both direct library and scheduled server requests:
+
+```cpp
+Message guidelines;
+guidelines.role="user";
+guidelines.content="Stable project guidelines";
+guidelines.cacheCheckpoint=true;
+// Put guidelines before the changing task in CompletionRequest::messages.
+```
+
+Mapping uses the actual sanitized full template rendering, including effective
+tools, rendering options and the assistant header, then the complete prompt's
+token pieces. Exact audited Simple ChatML and pinned Qwen2.5/Qwen3/Qwen3.5 template
+sources are supported; a custom source that merely resembles them is not.
+Effective `tool_use` template selection is audited too. Internal endpoints in a
+grouped tool-result turn, ambiguous delimiters, content parts, unsupported
+templates (including Harmony's custom renderer), failed token-piece round trips
+and byte boundaries inside a token are skipped. Debug logs identify the message
+index and reason; ordinary rendering errors remain errors. `think_tags` overrides
+preserve the prepared endpoints. See [mapping details](portable-prefix-mapping.md).
+A valid hint never guarantees admission or a hit.
+
+The shared allowance defaults to zero/off. `cache_prompt:false` fully prefills
+and bypasses resident/portable reuse and portable publication; ordinary completed
+session handling remains. Marks do not partition lookup: unmarked requests can
+consume compatible entries. Keep sending the full history and inspect actual
+cached-token counts to determine reuse.
 
 A model whose config has no `"image"` in `input_modalities` refuses it (`ErrorCode::InvalidRequest`); a local
 vision model encodes it with its projector. Cloud providers do not receive image parts.
@@ -1144,7 +1166,8 @@ assertion-level falsification receipts are in
 #### Shared host session cache
 
 [`SessionCache`](../src/arbiterAI/sessionCache.h) retains displaced, successfully completed
-text sessions for local llama.cpp inference. It is **opt-in, default 0/off**.
+text sessions and portable nonterminal prompt-prefix checkpoints for local
+llama.cpp inference. It is **RAM-only, opt-in, default 0/off**.
 The embedding application supplies one explicit allowance shared by all engines
 owned by `ModelRuntime::instance()`:
 
@@ -1175,13 +1198,24 @@ execution slots or client session IDs are needed: callers send the conversation'
 rendered history as usual. `cache_prompt:false` bypasses resident and host reuse;
 its assignment may still admit the outgoing eligible session.
 
-Admission happens before replacement, partial resident truncation, and embeddings'
-exclusive all-sequence clear. Only successful completed text records are eligible;
+Completed-session admission happens before replacement, partial resident truncation,
+and embeddings' exclusive all-sequence clear. Only successful completed text records are eligible;
 they include generated tokens actually decoded into KV, excluding the last emitted
 token if it was not decoded. Confirmed prefixes retained after cancellation or a
 safe error remain eligible for resident reuse only; they cannot enter this host
-cache. Unfinished jobs cannot publish completed records. Multimodal requests retain
+cache as completed sessions. Unfinished jobs cannot publish completed records.
+Separately, successful prefill can publish an exact nonterminal portable boundary
+while the source is still busy. That immutable entry remains eligible if a later
+suffix fails or the source is overwritten. Multimodal requests retain
 resident image reuse but image-derived records never enter this host cache.
+
+Portable capture stops prefill after exactly N verified prompt tokens and saves
+complete state before decoding the suffix. Hybrid entries include attention KV
+through `[0,N)` and recurrent state at N. Coincident endpoints coalesce, and an
+identical compatible entry is detected before splitting or serialization.
+Existing cheap per-slot partial rollback checkpoints remain independent; portable
+attention capture also works when periodic checkpointing is disabled. All
+entries compete with completed sessions under the same cap and LRU policy.
 
 Entries bundle full host target attention/recurrent/SWA state, full draft state,
 MTP carry-over state where applicable, completed token record, prior prompt boundary,
@@ -1190,8 +1224,27 @@ proposer state is rebuilt from the next prompt; shared prediction tables remain
 advisory and target-verified. Full snapshots use pinned llama.cpp b12977's host sequence
 API without `PARTIAL_ONLY` or `ON_DEVICE`; rollback checkpoints retain their distinct
 partial format. A final recurrent state is usable for an earlier prefix only if its
-rollback range or an existing anchor reaches it. This feature creates no new stable
-message-boundary checkpoints.
+rollback range or an existing anchor reaches it. Portable boundary entries instead
+save the state at that exact endpoint, without copying partial rollback anchors.
+Identical/shorter prompts must select an earlier usable endpoint or prefill safely.
+Snapshot endpoints at or beyond the usable limit do not by themselves establish a
+hit. Attention may truncate compatible full state where its memory supports it.
+
+The engine generation fixes loaded model/context and target/speculative
+configuration; effective ordered LoRA identities and scales must also match.
+Token IDs, rather than semantic similarity, bound reuse when tools, guidelines,
+templates or rendering options change. Published entries can serve another idle
+destination even while their original source is busy; active sequences are never
+chosen as resident candidates or destinations.
+
+Executed speculative coverage includes attention with independent separate-draft
+contexts, hybrid MTP with complete draft/carry-over state, and all five n-gram
+proposers reinitialized from the incoming prompt. Target-only hybrid works too.
+Hybrid configurations unable to reject speculative cells disable unsupported
+separate-draft/ngram speculation before inference and use target-only boundaries.
+This fallback is explicit; target state alone does not imply restored draft state.
+Separate-draft evidence uses compatible same-weight independent contexts, not a
+distinct-model performance result. See the [coverage map](portable-prefix-regression-matrix.md).
 
 Restoration operates only on the selected idle target/draft sequence IDs under the
 engine thread's inference mutex. Other active sequences and their checkpoints remain
@@ -1233,6 +1286,27 @@ outside it. See [allocation details](session-cache-plumbing.md#allocation-bound)
 | `hits`, `misses` | Confirmed host restorations; lookups with no eligible candidate (off bypasses lookup) |
 | `evictions` | Capacity/LRU removals, excluding invalidation and failed entries |
 | `saveFailures`, `restoreFailures` | Save/restore errors; ordinary budget rejection is not a save error |
+| `saves`, `portableSaves` | Newly committed entries; subset captured at message/system endpoints |
+| `savedBytes`, `restoredBytes` | Cumulative charged owned bytes committed; payload bytes of confirmed restored snapshots, including saved anchors |
+| `saveAttempts`, `restoreAttempts`, `saveMs`, `restoreMs` | Serializer/restore invocations and cumulative elapsed worker time, including rejected or failed attempts |
+| `boundaryStops`, `boundaryMs` | Successful prefill endpoints visited; planning/endpoint time including nested save time |
+
+Info restore logs identify capture reason, historical source slot, saved and
+actual restored endpoint, destination slot and payload bytes. Debug save logs
+include owned/payload bytes and elapsed time. A source identifier does not imply
+its KV still exists. Hits and request reuse are confirmed only after successful
+restoration and admission; cancellation before start reports no reuse.
+`InferenceStats::cachedPromptTokens`, HTTP `timings.cache_n` and
+`usage.prompt_tokens_details.cached_tokens` report actual reuse;
+`timings.prompt_n` counts full prompt tokens minus reused tokens.
+`usage.prompt_tokens` includes both. Resident reuse does not count as a host hit.
+
+Existing prompt timing excludes preparation and incoming restoration.
+Measure end-to-end TTFT externally to include these costs. `boundaryMs` includes
+`saveMs` and must not be added to it; `restoredBytes` describes saved payload
+size, not measured backend transfer volume. Mapping preparation time is carried
+in the prepared plan. Full metric definitions are in
+[portable diagnostics](portable-prefix-diagnostics.md).
 
 Counters and peak cover the shared runtime cache lifetime. Reading them or changing
 the cap does not reset them; unload, Ready and shutdown invalidate entries without
@@ -1252,6 +1326,10 @@ and recurrent/draft anchors can be substantial, so choose an allowance from meas
 bytes for the intended models. No universal bytes/token or restore-latency promise
 is implied. [Benchmark replay and metric boundaries](session-cache-benchmark.md)
 include save cost, peak cache-owned bytes and host-quietness limitations.
+The [portable-prefix review](portable-prefix-review.md) indexes the delivered
+message-boundary contract, per-test falsification evidence, executed attention/
+hybrid/speculative results and full-size long-system/marked-guidelines
+[measurements and reproduction](portable-prefix-benchmark-results.md).
 
 #### LoRA adapters
 

@@ -148,7 +148,7 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 | `startup_defaults` | `object` | `{}` | Per-accelerator startup defaults used on restart. Keys: `cpu`, `cuda`, `vulkan`, each with `model` and optional `variant`. If unset, the server falls back to `default_model` / `default_variant`. |
 | `override_path` | `string` | `""` | Path to write runtime model config overrides |
 | `ram_budget_mb` | `int` | `0` | Ready-model RAM budget in MB (`0` = auto 50%) |
-| `session_cache_ram_mb` | `int` | `0` | Shared host-RAM allowance for displaced completed text sessions, in MiB (1,048,576 bytes). `0` = off. Nonnegative JSON integer; conversion must fit `size_t`. Applies at startup; restart to change it. Independent of Ready-model weights. |
+| `session_cache_ram_mb` | `int` | `0` | Shared host-RAM allowance for displaced completed text sessions and portable message-prefix checkpoints, in MiB (1,048,576 bytes). `0` = off. Nonnegative JSON integer; conversion must fit `size_t`. Applies at startup; restart to change it. Independent of Ready-model weights. |
 | `max_concurrent_downloads` | `int` | `2` | Maximum simultaneous model downloads |
 
 **`remote_config` object** (optional):
@@ -923,8 +923,8 @@ outside the range is left out.
 An actually restorable common prefix from an idle resident slot or the opt-in
 [host session cache](#shared-host-session-cache) avoids prefill; `timings.cache_n`
 counts actual reused cells. At least one prompt token is decoded for fresh logits.
-With `false` the whole prompt is processed, bypassing both reuse paths. Assignment
-may still admit a previously completed outgoing text session.
+With `false` the whole prompt is processed, bypassing both reuse paths and portable
+boundary publication. Assignment may still admit a previously completed outgoing text session.
 
 **`prompt_cache_key`** is an optional string naming a cached conversation for local
 soft affinity. When the body field is absent, the server uses the
@@ -1024,6 +1024,7 @@ disable affinity. The client's internal session ID never supplies a key
 automatically; see [the library contract](developer.md#named-prompt-cache-affinity).
 Completed-response cache identity ignores the key, so a response-cache hit neither
 creates nor refreshes local KV affinity.
+
 **Message-level `cache_checkpoint`** is an optional boolean hint for local
 portable text prefixes:
 
@@ -1057,15 +1058,28 @@ before variant loading, queueing or SSE, with `error.code` equal to
 `invalid_cache_checkpoint` and `error.param` identifying the zero-based
 `messages[i].cache_checkpoint` field.
 
-Task #1106 steps 2–3 provide this hint contract, validation and
-[conservative whole-prompt boundary mapping](portable-prefix-mapping.md).
-Portable capture and reuse remain pending subsequent steps, so a valid mark does
-not yet produce a portable checkpoint. They will share the opt-in RAM cap below
-(default off); `cache_prompt:false` will bypass portable reads and publication.
+With the shared RAM allowance below enabled, successful prefill captures complete
+state at verified nonterminal endpoints before processing the changing suffix.
+The automatic endpoint is the end of the initial consecutive system-message block
+when another message follows. The example's explicit first-user mark adds the
+guidelines endpoint. Identical compatible entries are detected before another
+split/copy. Unmarked requests can reuse previously captured entries.
+
+Mapping audits the exact effective full template source and the actual sanitized
+rendering, tools and generation header, then resolves through the complete
+prompt's token pieces. Supported sources are the audited Simple ChatML and pinned
+Qwen2.5/Qwen3/Qwen3.5 templates, including effective `tool_use` selection.
+Custom/unsupported sources, Harmony's custom renderer, ambiguous delimiters,
+content parts, endpoints inside grouped tool-result turns, failed token-piece
+round trips and byte boundaries inside a token are skipped. Debug logs identify
+`messages[i]` and the skip reason; there is no per-hint HTTP status or guarantee
+of a hit. Template rendering errors remain ordinary errors. `think_tags` retains
+the prepared endpoints. See [mapping support](portable-prefix-mapping.md).
 
 <a id="shared-host-session-cache"></a>
 **Shared host session cache.** Add an explicit allowance to the server's startup
-configuration to retain displaced completed text sessions:
+configuration to retain displaced completed text sessions and portable prompt
+boundaries in the same RAM-only cache:
 
 ```json
 {
@@ -1090,19 +1104,38 @@ prefers a usable [named entry](#prompt-cache-affinity) when supplied; otherwise 
 compares compatible idle resident and host candidates by reachable prefix length
 within the soft-protection destination policy, verifies tokens after hash lookup,
 and prefers resident state on ties.
+Published boundaries can restore into another idle slot while the original slot
+is busy or after it is overwritten, without retaining the source KV.
 Only the uncached suffix is prefilled. `timings.cache_n`, `timings.prompt_n` and
 cached-prompt telemetry describe actual reused/fresh cells, including restoration.
 
 Before replacement or partial resident truncation, the cache can save successful
 completed text state, including decoded generated tokens, full target/draft/MTP
 state and existing rollback anchors. The last emitted but undecoded token is
-prefilled on the next turn. Failed/cancelled/unfinished work is excluded from host
-admission, including confirmed prefixes that remain available for resident reuse.
+prefilled on the next turn. Failed/cancelled/unfinished work cannot publish a
+completed-session entry, including confirmed prefixes that remain available for
+resident reuse. A fully successful portable snapshot captured before a later
+suffix fails remains eligible.
 Image-derived sessions remain eligible for resident reuse only. Embeddings save
 eligible completed text sessions before their exclusive sequence clear.
-LoRA identities and scales must match. Hybrid/recurrent/limited-window prefixes
+Loaded engine generation fixes the model/context and target/speculative
+configuration; effective ordered LoRA identities and scales must match.
+Changed tools, guidelines, templates or rendering options never authorize reuse
+beyond their first actual token mismatch. Hybrid/recurrent/limited-window prefixes
 require reachable saved state or an existing rollback anchor; a matching token
-record alone is insufficient.
+record alone is insufficient. Portable hybrid entries save attention KV through
+`[0,N)` and recurrent state at N. A later completed hybrid session cannot invent
+an earlier boundary. At least one incoming prompt token must still decode for
+logits; identical/shorter prompts use an earlier eligible state or prefill safely.
+Cheap per-slot partial checkpoints remain separate.
+
+Complete separate-draft and hybrid MTP state restoration is supported where the
+underlying configuration supports speculation. All five n-gram proposers rebuild
+from the incoming prompt and target-verify proposals. Unsupported hybrid
+separate-draft/ngram configurations explicitly disable speculation before
+inference and restore target-only boundaries. Executed separate-draft coverage
+uses independent contexts with compatible same weights; see the
+[speculative coverage and limits](portable-prefix-regression-matrix.md).
 
 Admission and successful host use update LRU order. The cap includes snapshots,
 draft/drafter and rollback buffers, tokens, adapters, metadata (including affinity
@@ -1123,14 +1156,18 @@ restore clears only its idle destination and reuse bookkeeping, then tries anoth
 candidate or cold prefill. Active neighbors keep their state. Entries belong to
 one engine/context generation: unload, eviction, Ready, reload, backend reset and
 shutdown invalidate them; Ready promotion and process restart start empty.
-There is no disk persistence, automatic allowance selection, new message-boundary
-checkpoint policy or mid-response sampler/RNG recovery.
+There is no disk/restart/cross-reload persistence, cross-process transfer,
+automatic allowance selection or mid-response sampler/RNG recovery.
+Portable capture covers text only; image/audio positions are outside its contract.
 
 Inspect [`GET /api/stats`](#get-apistats)'s `session_cache` for actual retained/peak
 bytes, host hits/misses, evictions and failures. The
 [benchmark](session-cache-benchmark.md) measured a 16K continuation on one attention
 model; snapshots with draft/recurrent anchors can be much larger. Size the allowance
 from observations for your workload; no universal bytes/token or latency is promised.
+The [portable-prefix review](portable-prefix-review.md) links contracts, regression
+and falsification evidence, and measured 22K-system/8K-marked-guidelines workloads
+with first-save, warm restore and shared-cap pressure results and reproduction.
 
 Cancellation (including a client disconnect) keeps the slot's confirmed prefix while its backend state
 remains valid: previously reused cells, successfully decoded prompt cells and committed generated tokens.
@@ -2581,7 +2618,17 @@ Current system snapshot including hardware, loaded models, and performance metri
     "misses": 0,
     "evictions": 0,
     "save_failures": 0,
-    "restore_failures": 0
+    "restore_failures": 0,
+    "saves": 0,
+    "portable_saves": 0,
+    "saved_bytes": 0,
+    "restored_bytes": 0,
+    "save_attempts": 0,
+    "restore_attempts": 0,
+    "boundary_stops": 0,
+    "save_ms": 0.0,
+    "restore_ms": 0.0,
+    "boundary_ms": 0.0
   },
   "compute": {"paused": false}
 }
@@ -2605,9 +2652,29 @@ These bytes include target/draft state, rollback buffers, tokens, metadata and
 index storage; they are separate from model weights and device KV/recurrent-state
 allocation reports.
 
-`hits` counts successful full restorations; `misses` counts lookups finding no
+`hits` counts successful full restorations admitted to a request; `misses` counts lookups finding no
 eligible candidate. `evictions` counts capacity/LRU removals, excluding generation
 invalidation and failed entries. Save/restore failures have separate counters.
+`saves` counts newly committed entries, excluding duplicates/rejected saves;
+`portable_saves` is its message/system-boundary subset. `saved_bytes` accumulates
+charged owned bytes committed; `restored_bytes` accumulates confirmed snapshot
+payload size, including saved anchors, rather than backend transfer volume.
+`save_attempts`/`restore_attempts` and `save_ms`/`restore_ms` include rejected,
+failed and cancelled helper invocations. `boundary_stops` counts successful
+prefill endpoints visited; terminal marks, opt-out, zero cap and already-cached
+endpoints add no stops. `boundary_ms` covers planning/endpoint handling and
+includes nested `save_ms`; do not sum them as independent costs.
+Info restore logs report capture reason, historical source slot, saved/actual
+endpoint, destination slot and payload bytes. Debug logs report saves and
+per-message mapping skips.
+
+Request `timings.cache_n`, `timings.prompt_n` and cached-token usage report actual
+reuse/decoding after successful start, not lookup matches or attempted restores.
+Cancellation before start reports zero reuse. Full prompt usage retains cached
+tokens. Existing prompt timing excludes preparation and incoming restoration;
+external TTFT includes them. Shared aggregate counters can overlap across engines:
+isolate a workload and compare before/after snapshots for attribution.
+See [metric definitions](portable-prefix-diagnostics.md).
 Counters and peak last for the runtime's lifetime, surviving unload, Ready
 transitions and shutdown. Library `ModelRuntime::reset()` or a process restart
 resets them and disables the cap; reading diagnostics never resets them.
