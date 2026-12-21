@@ -284,6 +284,7 @@
     "misses": 9,
     "evictions": 2,
     "save_failures": 1,
-    "restore_failures": 4
+    "restore_failures": 4,
+    "portable_saves": 12
   }
 }

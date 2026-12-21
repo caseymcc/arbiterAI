@@ -70,6 +70,41 @@ class OverviewTest: public DashboardTest
 protected:
     OverviewPanel &overview() { return m_app->overview(); }
 
+    std::string cacheText(const std::string &name)
+    {
+        auto *label=gweni::gweni_cast<gweni::controls::Label>(findNamed(m_headless->canvas(), name));
+        EXPECT_NE(label, nullptr)<<name;
+        EXPECT_TRUE(label && !label->hidden())<<name;
+        return label?label->getText():std::string();
+    }
+
+    gweni::controls::DataTable *cacheTable()
+    {
+        return gweni::gweni_cast<gweni::controls::DataTable>(findNamed(m_headless->canvas(), "cache-slots"));
+    }
+
+    void openCacheDetails()
+    {
+        auto *card=cardWithHeading(m_headless->canvas(), "CHECKPOINTS & CACHES");
+        ASSERT_NE(card, nullptr);
+        overview().scroll()->setVerticalScrollOffset(card->getParent()->getY()+card->getY());
+        frames(2);
+        auto *button=findNamed(card, "cache-details-button");
+        ASSERT_NE(button, nullptr);
+        click(button);
+        auto *details=findNamed(m_headless->canvas(), "cache-details");
+        ASSERT_NE(details, nullptr);
+        EXPECT_FALSE(details->hidden());
+    }
+
+    void pollCacheStats(const nlohmann::json &stats)
+    {
+        m_data.setJson("/api/stats", stats);
+        const size_t polls=m_data.count("/api/stats");
+        frames(120);
+        EXPECT_EQ(m_data.count("/api/stats"), polls+1);
+    }
+
     std::pair<int, int> diagnosticsMinimumWidths()
     {
         auto *table=overview().slotsTable();
@@ -1127,42 +1162,83 @@ TEST_F(OverviewTest, CachesShowSharedAccountingAndConfirmedReuseOnTheExistingPol
         frames(2);
         shot("caches-"+std::to_string(width));
     }
-    auto shown=[this](const std::string &name)
-    {
-        auto *label=gweni::gweni_cast<gweni::controls::Label>(findNamed(m_headless->canvas(), name));
-        EXPECT_NE(label, nullptr)<<name;
-        return label?label->getText():std::string();
-    };
-    EXPECT_EQ(shown("cache-host-state"), "Shared host snapshots: Enabled | No TTL");
-    const nlohmann::json fixture=loadFixture("stats.json");
-    for(const auto &field:fixture["session_cache"].items())
-        EXPECT_EQ(shown("cache-host-"+field.key()), field.key()+": "+field.value().dump()
-            +(field.key().find("bytes")!=std::string::npos?" bytes":""));
-    EXPECT_EQ(shown("cache-totals"), "Displayed live slots: 5 of 5 | Checkpoints: 3 | Payload: 9437184 bytes");
-    EXPECT_EQ(shown("cache-slot-0"), "gpt-oss-120b | Slot #0");
-    EXPECT_EQ(shown("cache-checkpoints-0"), "Enabled | Checkpoints: 2 | Limit: 4 per slot | Payload: 6291456 bytes");
-    EXPECT_EQ(shown("cache-resident-0"), "Resident prefix: 7 events | Last: 12s ago");
-    EXPECT_EQ(shown("cache-host_session-0"), "Host restore: 2 events | Last: 1m 30s ago");
-    EXPECT_EQ(shown("cache-checkpoint-0"), "Checkpoint restore: 3 events | Last: 30s ago");
-    EXPECT_EQ(shown("cache-checkpoint-1"), "Checkpoint restore: 0 events | Last: Never used");
-    EXPECT_EQ(shown("cache-checkpoints-4"), "Not applicable | Checkpoints: 0 | Limit: 0 per slot | Payload: 0 bytes");
+    ASSERT_NE(cacheTable(), nullptr);
+    EXPECT_EQ(cacheTable()->rowCount(), 5);
+    EXPECT_EQ(cacheText("cache-shared-label"), "Shared RAM snapshots — sessions + portable prefixes");
+    EXPECT_EQ(cacheText("cache-summary"), "Enabled | 48.0 MiB / 256.0 MiB | 3 entries | 17 hits");
+    EXPECT_EQ(cacheText("cache-subset"), "Displayed slots: 5 of 5");
+    EXPECT_EQ(rowCells(cacheTable(), 0), std::vector<std::string>({"gpt-oss-120b", "#0", "Enabled", "2 / 4", "6.0 MiB"}));
+    EXPECT_EQ(rowCells(cacheTable(), 2), std::vector<std::string>({"gpt-oss-120b", "#2", "Enabled, empty", "0 / 4", "0 B"}));
+    EXPECT_EQ(rowCells(cacheTable(), 4), std::vector<std::string>({"llama-3.1-8b", "#0", "Not applicable", "0 / 0", "0 B"}));
+    resize({640, 800});
+    auto *details=findNamed(m_headless->canvas(), "cache-details");
+    ASSERT_NE(details, nullptr);
+    EXPECT_TRUE(details->hidden());
+    const size_t beforeOpen=m_data.count("/api/stats");
+    const size_t requestsBeforeOpen=m_data.requests().size();
+    openCacheDetails();
+    EXPECT_EQ(m_data.count("/api/stats"), beforeOpen);
+    EXPECT_EQ(m_data.requests().size(), requestsBeforeOpen);
+    for(const auto &value:std::vector<std::pair<std::string, std::string>>{
+        {"retained_bytes", "50331648 bytes"}, {"reserved_bytes", "1048576 bytes"},
+        {"cap_bytes", "268435456 bytes"}, {"peak_owned_bytes", "75497472 bytes"},
+        {"entries", "3"}, {"hits", "17"}, {"misses", "9"}, {"evictions", "2"},
+        {"save_failures", "1"}, {"restore_failures", "4"}, {"portable_saves", "12"}})
+        EXPECT_EQ(cacheText("cache-host-"+value.first), value.first+": "+value.second);
+    EXPECT_EQ(cacheText("cache-totals"), "Displayed live slots: 5 of 5 | Checkpoints: 3 | Payload: 9437184 bytes");
+    EXPECT_EQ(cacheText("cache-resident-0"), "Resident prefix: 7 events | Last: 12s ago");
+    EXPECT_EQ(cacheText("cache-host_session-0"), "Host restore: 2 events | Last: 1m 30s ago");
+    EXPECT_EQ(cacheText("cache-checkpoint-0"), "Checkpoint restore: 3 events | Last: 30s ago");
+    EXPECT_EQ(cacheText("cache-checkpoint-1"), "Checkpoint restore: 0 events | Last: Never used");
+    EXPECT_NE(cacheText("cache-portable-publications").find("cumulative successful portable publications"), std::string::npos);
+    auto *body=gweni::gweni_cast<gweni::controls::ScrollControl>(findNamed(details, "cache-details-scroll"));
+    auto *close=findNamed(details, "cache-details-close");
+    ASSERT_NE(body, nullptr);
+    ASSERT_NE(close, nullptr);
+    EXPECT_GT(body->getMaxVerticalScrollOffset(), 0);
+    body->scrollToBottom();
+    frames(2);
+    auto *policy=findNamed(details, "cache-memory-policy");
+    ASSERT_NE(policy, nullptr);
+    const gweni::Point policyPosition=policy->localPosToCanvas(gweni::Point());
+    const gweni::Point bodyPosition=body->localPosToCanvas(gweni::Point(body->getViewport().x, body->getViewport().y));
+    EXPECT_GE(policyPosition.y, bodyPosition.y);
+    EXPECT_LE(policyPosition.y+policy->getHeight(), bodyPosition.y+body->getViewport().h);
+    const gweni::Point closePosition=close->localPosToCanvas(gweni::Point());
+    EXPECT_GE(closePosition.y, 0);
+    EXPECT_LE(closePosition.y+close->getHeight(), 800);
 
     nlohmann::json stats=loadFixture("stats.json");
     stats["session_cache"]["hits"]=18;
+    stats["session_cache"]["portable_saves"]=13;
     stats["models"][0]["slots"][0]["checkpoints"]["count"]=1;
     stats["models"][0]["slots"][0]["checkpoints"]["payload_bytes"]=1048576;
     stats["models"][0]["slots"][0]["reuse"]["resident"]["last_success_age_ms"]=14000;
     overview().modelsTable()->getRow(0)->setName("unchanged-model-row");
-    overview().slotsTable()->getRow(0)->setName("unchanged-slot-row");
-    m_data.setJson("/api/stats", stats);
-    const size_t polls=m_data.count("/api/stats");
-    frames(120);
-    EXPECT_EQ(m_data.count("/api/stats"), polls+1);
-    EXPECT_EQ(shown("cache-host-hits"), "hits: 18");
-    EXPECT_EQ(shown("cache-totals"), "Displayed live slots: 5 of 5 | Checkpoints: 2 | Payload: 4194304 bytes");
-    EXPECT_EQ(shown("cache-resident-0"), "Resident prefix: 7 events | Last: 14s ago");
+    cacheTable()->getRow(0)->setName("unchanged-cache-row");
+    pollCacheStats(stats);
+    EXPECT_EQ(cacheText("cache-summary"), "Enabled | 48.0 MiB / 256.0 MiB | 3 entries | 18 hits");
+    EXPECT_EQ(rowCells(cacheTable(), 0)[3], "1 / 4");
+    EXPECT_EQ(rowCells(cacheTable(), 0)[4], "1.0 MiB");
+    EXPECT_EQ(cacheText("cache-host-hits"), "hits: 18");
+    EXPECT_EQ(cacheText("cache-host-portable_saves"), "portable_saves: 13");
+    EXPECT_EQ(cacheText("cache-totals"), "Displayed live slots: 5 of 5 | Checkpoints: 2 | Payload: 4194304 bytes");
+    EXPECT_EQ(cacheText("cache-resident-0"), "Resident prefix: 7 events | Last: 14s ago");
     EXPECT_EQ(overview().modelsTable()->getRow(0)->getName(), "unchanged-model-row");
-    EXPECT_EQ(overview().slotsTable()->getRow(0)->getName(), "unchanged-slot-row");
+    EXPECT_EQ(cacheTable()->getRow(0)->getName(), "unchanged-cache-row");
+    click(close);
+    EXPECT_TRUE(details->hidden());
+    stats["session_cache"]["hits"]=19;
+    stats["session_cache"]["portable_saves"]=14;
+    pollCacheStats(stats);
+    EXPECT_EQ(cacheText("cache-summary"), "Enabled | 48.0 MiB / 256.0 MiB | 3 entries | 19 hits");
+    const size_t beforeReopen=m_data.count("/api/stats");
+    const size_t requestsBeforeReopen=m_data.requests().size();
+    openCacheDetails();
+    EXPECT_EQ(m_data.count("/api/stats"), beforeReopen);
+    EXPECT_EQ(m_data.requests().size(), requestsBeforeReopen);
+    EXPECT_EQ(cacheText("cache-host-hits"), "hits: 19");
+    EXPECT_EQ(cacheText("cache-host-portable_saves"), "portable_saves: 14");
     for(const auto &request:m_data.requests())
         EXPECT_EQ(request.method, "GET");
 }
@@ -1170,12 +1246,8 @@ TEST_F(OverviewTest, CachesShowSharedAccountingAndConfirmedReuseOnTheExistingPol
 TEST_F(OverviewTest, CachesDistinguishPartialUnavailableDisabledAndNeverUsed)
 {
     start();
-    auto shown=[this](const std::string &name)
-    {
-        auto *label=gweni::gweni_cast<gweni::controls::Label>(findNamed(m_headless->canvas(), name));
-        EXPECT_NE(label, nullptr)<<name;
-        return label?label->getText():std::string();
-    };
+    openCacheDetails();
+    ASSERT_NE(cacheTable(), nullptr);
     nlohmann::json stats=loadFixture("stats.json");
     stats["session_cache"]["cap_bytes"]=0;
     stats["session_cache"]["reserved_bytes"]=nullptr;
@@ -1187,68 +1259,177 @@ TEST_F(OverviewTest, CachesDistinguishPartialUnavailableDisabledAndNeverUsed)
     stats["models"][0]["slots"][3]["checkpoints"].erase("payload_bytes");
     stats["models"][2]["slots"][0]["reuse"]["resident"]["events"]=-1;
     overview().updateStats(stats);
-    EXPECT_EQ(shown("cache-host-state"), "Shared host snapshots: Disabled (cap = 0 bytes) | No TTL");
-    EXPECT_EQ(shown("cache-host-reserved_bytes"), "reserved_bytes: Unavailable");
-    EXPECT_EQ(shown("cache-host-hits"), "hits: Unavailable");
-    EXPECT_EQ(shown("cache-resident-0"), "Resident prefix: 7 events | Last: Unavailable");
-    EXPECT_EQ(shown("cache-checkpoints-1"), "Disabled | Checkpoints: 1 | Limit: 4 per slot | Payload: 3145728 bytes");
-    EXPECT_EQ(shown("cache-checkpoints-2"), "Unavailable | Checkpoints: Unavailable | Limit: Unavailable per slot | Payload: Unavailable");
-    EXPECT_EQ(shown("cache-resident-2"), "Resident prefix: Unavailable events | Last: Unavailable");
-    EXPECT_EQ(shown("cache-resident-4"), "Resident prefix: Unavailable events | Last: Unavailable");
-    EXPECT_EQ(shown("cache-totals"), "Displayed live slots: 5 of 5 | Checkpoints: Incomplete (3 known) | Payload: Incomplete (9437184 bytes known)");
+    frames(2);
+    EXPECT_EQ(cacheText("cache-summary"), "Disabled | 48.0 MiB / 0 B | 3 entries | Unavailable hits");
+    EXPECT_EQ(rowCells(cacheTable(), 0)[2], "Enabled");
+    EXPECT_EQ(rowCells(cacheTable(), 1)[2], "Disabled");
+    EXPECT_EQ(rowCells(cacheTable(), 2), std::vector<std::string>({"gpt-oss-120b", "#2", "Unavailable", "Unavailable / Unavailable", "Unavailable"}));
+    EXPECT_EQ(cacheText("cache-host-state"), "Shared host snapshots: Disabled (cap = 0 bytes) | No TTL");
+    EXPECT_EQ(cacheText("cache-host-reserved_bytes"), "reserved_bytes: Unavailable");
+    EXPECT_EQ(cacheText("cache-host-hits"), "hits: Unavailable");
+    EXPECT_EQ(cacheText("cache-resident-0"), "Resident prefix: 7 events | Last: Unavailable");
+    EXPECT_EQ(cacheText("cache-resident-2"), "Resident prefix: Unavailable events | Last: Unavailable");
+    EXPECT_EQ(cacheText("cache-resident-4"), "Resident prefix: Unavailable events | Last: Unavailable");
+    EXPECT_EQ(cacheText("cache-totals"), "Displayed live slots: 5 of 5 | Checkpoints: Incomplete (3 known) | Payload: Incomplete (9437184 bytes known)");
 
-    stats["session_cache"]={{"cap_bytes", 1}, {"entries", 0}};
-    stats["models"][0]["slots"][0]["checkpoints"]["count"]=1.5;
-    stats["models"][0]["slots"][0]["reuse"]["resident"]["last_success_age_ms"]="12";
+    for(const nlohmann::json &invalid:std::vector<nlohmann::json>{nullptr, -1, 1.5, "12", true, nlohmann::json::array(), nlohmann::json::object()})
+    {
+        SCOPED_TRACE(invalid.dump());
+        stats["session_cache"]={{"cap_bytes", invalid}, {"entries", invalid}, {"hits", invalid}, {"retained_bytes", invalid}, {"portable_saves", invalid}};
+        auto &slot=stats["models"][0]["slots"][0];
+        slot["checkpoints"]={{"applicable", invalid}, {"enabled", invalid}, {"count", invalid}, {"max_per_slot", invalid}, {"payload_bytes", invalid}};
+        slot["reuse"]["resident"]={{"events", invalid}, {"last_success_age_ms", invalid}};
+        slot["reuse"]["host_session"]={{"events", 7}, {"last_success_age_ms", invalid}};
+        overview().updateStats(stats);
+        EXPECT_EQ(cacheText("cache-summary"), "Unavailable | Unavailable / Unavailable | Unavailable entries | Unavailable hits");
+        // A real boolean applicable flag still has its documented meaning.
+        if(!invalid.is_boolean())
+            EXPECT_EQ(rowCells(cacheTable(), 0)[2], "Unavailable");
+        EXPECT_EQ(rowCells(cacheTable(), 0)[3], "Unavailable / Unavailable");
+        EXPECT_EQ(rowCells(cacheTable(), 0)[4], "Unavailable");
+        EXPECT_EQ(cacheText("cache-host-portable_saves"), "portable_saves: Unavailable");
+        EXPECT_EQ(cacheText("cache-resident-0"), "Resident prefix: Unavailable events | Last: Unavailable");
+        EXPECT_EQ(cacheText("cache-host_session-0"), "Host restore: 7 events | Last: Unavailable");
+        EXPECT_EQ(cacheText("cache-totals"), "Displayed live slots: 5 of 5 | Checkpoints: Incomplete (1 known) | Payload: Incomplete (3145728 bytes known)");
+        slot["checkpoints"]["applicable"]=true;
+        overview().updateStats(stats);
+        if(!invalid.is_boolean())
+            EXPECT_EQ(rowCells(cacheTable(), 0)[2], "Unavailable");
+        slot["checkpoints"]["enabled"]=true;
+        overview().updateStats(stats);
+        EXPECT_EQ(rowCells(cacheTable(), 0)[2], "Enabled");
+    }
+    stats["session_cache"]={{"cap_bytes", 1}, {"entries", 0}, {"retained_bytes", 0}, {"hits", 0}};
+    stats["models"][0]["slots"][0]["checkpoints"]={{"applicable", true}, {"enabled", true}, {"count", 0}, {"max_per_slot", 4}, {"payload_bytes", 0}};
+    stats["models"][0]["slots"][0]["reuse"]["resident"]={{"events", 0}, {"last_success_age_ms", nullptr}};
     overview().updateStats(stats);
-    EXPECT_EQ(shown("cache-host-state"), "Shared host snapshots: Enabled, empty | No TTL");
-    EXPECT_EQ(shown("cache-host-retained_bytes"), "retained_bytes: Unavailable");
-    EXPECT_EQ(shown("cache-resident-0"), "Resident prefix: 7 events | Last: Unavailable");
+    EXPECT_EQ(cacheText("cache-summary"), "Enabled, empty | 0 B / 1 B | 0 entries | 0 hits");
+    EXPECT_EQ(rowCells(cacheTable(), 0)[2], "Enabled, empty");
+    EXPECT_EQ(cacheText("cache-resident-0"), "Resident prefix: 0 events | Last: Never used");
     stats.erase("session_cache");
     stats.erase("models");
     overview().updateStats(stats);
-    EXPECT_EQ(shown("cache-host-state"), "Shared host snapshots: Unavailable | No TTL");
-    EXPECT_EQ(shown("cache-totals"), "Live slot telemetry: Unavailable");
+    EXPECT_EQ(cacheText("cache-summary"), "Unavailable | Unavailable / Unavailable | Unavailable entries | Unavailable hits");
+    EXPECT_EQ(cacheText("cache-subset"), "Live slot telemetry: Unavailable");
+    EXPECT_EQ(placeholder(cacheTable()), "Unavailable");
+    EXPECT_EQ(cacheText("cache-host-state"), "Shared host snapshots: Unavailable | No TTL");
+    EXPECT_EQ(cacheText("cache-totals"), "Live slot telemetry: Unavailable");
 }
 
 TEST_F(OverviewTest, CachesReplaceCurrentIncarnationsAndBoundDisplayedTotals)
 {
     start();
-    auto shown=[this](const std::string &name)
-    {
-        auto *label=gweni::gweni_cast<gweni::controls::Label>(findNamed(m_headless->canvas(), name));
-        EXPECT_NE(label, nullptr)<<name;
-        return label?label->getText():std::string();
-    };
+    openCacheDetails();
+    ASSERT_NE(cacheTable(), nullptr);
     nlohmann::json stats=loadFixture("stats.json");
     stats["models"][0]["state"]="Ready";
-    overview().updateStats(stats);
-    EXPECT_EQ(shown("cache-slot-0"), "llama-3.1-8b | Slot #0");
-    EXPECT_EQ(shown("cache-totals"), "Displayed live slots: 1 of 1 | Checkpoints: 0 | Payload: 0 bytes");
+    pollCacheStats(stats);
+    EXPECT_EQ(cacheTable()->rowCount(), 1);
+    EXPECT_EQ(rowCells(cacheTable(), 0), std::vector<std::string>({"llama-3.1-8b", "#0", "Not applicable", "0 / 0", "0 B"}));
+    EXPECT_EQ(cacheText("cache-slot-0"), "llama-3.1-8b | Slot #0");
+    EXPECT_EQ(cacheText("cache-totals"), "Displayed live slots: 1 of 1 | Checkpoints: 0 | Payload: 0 bytes");
     stats["models"]=nlohmann::json::array();
-    overview().updateStats(stats);
-    EXPECT_EQ(shown("cache-totals"), "No live slots | Checkpoints: 0 | Payload: 0 bytes");
-    gweni::controls::Base *oldSlot=findNamed(m_headless->canvas(), "cache-slot-0");
+    pollCacheStats(stats);
+    EXPECT_EQ(placeholder(cacheTable()), "No live slots");
+    EXPECT_EQ(cacheText("cache-totals"), "No live slots | Checkpoints: 0 | Payload: 0 bytes");
+    EXPECT_EQ(cacheText("cache-host-hits"), "hits: 17");
+    EXPECT_EQ(cacheText("cache-host-portable_saves"), "portable_saves: 12");
+    auto *oldSlot=findNamed(m_headless->canvas(), "cache-slot-0");
     EXPECT_TRUE(!oldSlot || oldSlot->hidden());
     stats=loadFixture("stats.json");
-    auto &model=stats["models"][0];
-    model["slots"]=nlohmann::json::array({model["slots"][2]});
-    model["slots"][0]["checkpoints"]={{"applicable", true}, {"enabled", true}, {"max_per_slot", 4}, {"count", 0}, {"payload_bytes", 0}};
-    for(int i=0; i<12; ++i)
-        model["slots"].push_back(model["slots"][0]);
+    nlohmann::json slot=stats["models"][0]["slots"][2];
+    stats["models"][0]["slots"]=nlohmann::json::array();
+    for(int id=0; id<13; ++id)
+    {
+        slot["id"]=id;
+        stats["models"][0]["slots"].push_back(slot);
+    }
     stats["models"].erase(2);
-    overview().updateStats(stats);
-    EXPECT_EQ(shown("cache-totals"), "Displayed live slots: 8 of 13 | Checkpoints: 0 | Payload: 0 bytes");
-    EXPECT_EQ(shown("cache-checkpoints-0"), "Enabled, empty | Checkpoints: 0 | Limit: 4 per slot | Payload: 0 bytes");
-    EXPECT_EQ(shown("cache-checkpoint-0"), "Checkpoint restore: 0 events | Last: Never used");
-    EXPECT_EQ(shown("cache-host-hits"), "hits: 17");
+    pollCacheStats(stats);
+    EXPECT_EQ(cacheTable()->rowCount(), 8);
+    EXPECT_EQ(cacheText("cache-subset"), "Displayed slots: 8 of 13");
+    EXPECT_EQ(rowCells(cacheTable(), 7), std::vector<std::string>({"gpt-oss-120b", "#7", "Enabled, empty", "0 / 4", "0 B"}));
+    EXPECT_EQ(cacheText("cache-totals"), "Displayed live slots: 8 of 13 | Checkpoints: 0 | Payload: 0 bytes");
+    EXPECT_EQ(cacheText("cache-checkpoint-0"), "Checkpoint restore: 0 events | Last: Never used");
+    EXPECT_EQ(cacheText("cache-resident-0"), "Resident prefix: 0 events | Last: Never used");
+    EXPECT_EQ(cacheText("cache-host-hits"), "hits: 17");
+    EXPECT_EQ(cacheText("cache-host-portable_saves"), "portable_saves: 12");
     EXPECT_EQ(findNamed(m_headless->canvas(), "cache-slot-8"), nullptr);
-    model["slots"]=nullptr;
+    EXPECT_GT(cacheTable()->getBody()->getMaxVerticalScrollOffset(), 0);
+    cacheTable()->getBody()->scrollToBottom();
+    frames(2);
+    EXPECT_EQ(rowCells(cacheTable(), 7)[1], "#7");
+    stats["models"][0]["slots"]=nullptr;
+    pollCacheStats(stats);
+    EXPECT_EQ(placeholder(cacheTable()), "Unavailable");
+    EXPECT_EQ(cacheText("cache-totals"), "Live slot telemetry: Unavailable");
+    oldSlot=findNamed(m_headless->canvas(), "cache-slot-0");
+    EXPECT_TRUE(!oldSlot || oldSlot->hidden());
+    stats["models"][0]["slots"]=nlohmann::json::array();
+    pollCacheStats(stats);
+    EXPECT_EQ(placeholder(cacheTable()), "No live slots");
+    EXPECT_EQ(cacheText("cache-totals"), "No live slots (not applicable or no engine) | Checkpoints: 0 | Payload: 0 bytes");
+    slot["id"]=42;
+    stats["models"][0]["slots"].push_back(slot);
+    pollCacheStats(stats);
+    EXPECT_EQ(cacheTable()->rowCount(), 1);
+    EXPECT_EQ(rowCells(cacheTable(), 0)[1], "#42");
+    EXPECT_EQ(cacheText("cache-slot-0"), "gpt-oss-120b | Slot #42");
+    EXPECT_EQ(cacheText("cache-host_session-0"), "Host restore: 0 events | Last: Never used");
+    EXPECT_EQ(cacheText("cache-host-hits"), "hits: 17");
+    click(findNamed(m_headless->canvas(), "cache-details-close"));
+    expectBottomReachable();
+}
+
+TEST_F(OverviewTest, CachesPreserveExactLargeCountersAndDisplayedSubsetTotals)
+{
+    start();
+    openCacheDetails();
+    ASSERT_NE(cacheTable(), nullptr);
+    nlohmann::json stats=loadFixture("stats.json");
+    nlohmann::json slot=stats["models"][0]["slots"][2];
+    auto &slots=stats["models"][0]["slots"];
+    slots=nlohmann::json::array();
+    for(int id=0; id<13; ++id)
+    {
+        slot["id"]=id;
+        slots.push_back(slot);
+    }
+    stats["models"][2]["slots"]=nullptr;
+    slots[0]["checkpoints"]["count"]=9007199254740993ULL;
+    slots[0]["checkpoints"]["max_per_slot"]=18446744073709551615ULL;
+    slots[0]["checkpoints"]["payload_bytes"]=18446744073709551614ULL;
+    slots[1]["checkpoints"]["payload_bytes"]=1;
+    // Outside the displayed subset: neither this payload nor count belongs in totals.
+    slots[8]["checkpoints"]["count"]=18446744073709551615ULL;
+    slots[8]["checkpoints"]["payload_bytes"]=18446744073709551615ULL;
+    for(const char *name:{"retained_bytes", "reserved_bytes", "cap_bytes", "peak_owned_bytes", "entries", "hits", "misses", "evictions", "save_failures", "restore_failures", "portable_saves"})
+        stats["session_cache"][name]=18446744073709551615ULL;
+    for(const char *name:{"resident", "host_session", "checkpoint"})
+        slots[0]["reuse"][name]={{"events", 9007199254740993ULL}, {"last_success_age_ms", 999}};
     overview().updateStats(stats);
-    EXPECT_EQ(shown("cache-totals"), "Live slot telemetry: Unavailable");
-    model["slots"]=nlohmann::json::array();
+    frames(2);
+    EXPECT_EQ(cacheTable()->rowCount(), 8);
+    EXPECT_EQ(cacheText("cache-summary"), "Enabled | 16.0 EiB / 16.0 EiB | 18.4E entries | 18.4E hits");
+    EXPECT_EQ(cacheText("cache-subset"), "Displayed slots: 8 of 13 | Other telemetry: Unavailable");
+    EXPECT_EQ(rowCells(cacheTable(), 0)[3], "9007199254740993 / 18446744073709551615");
+    EXPECT_EQ(rowCells(cacheTable(), 0)[4], "16.0 EiB");
+    EXPECT_EQ(cacheText("cache-checkpoints-0"), "Enabled | Checkpoints: 9007199254740993 | Limit: 18446744073709551615 per slot | Payload: 18446744073709551614 bytes");
+    EXPECT_EQ(cacheText("cache-totals"), "Displayed live slots: 8 of 13 | Checkpoints: 9007199254740993 | Payload: 18446744073709551615 bytes | Other slot telemetry: Unavailable");
+    for(const char *name:{"retained_bytes", "reserved_bytes", "cap_bytes", "peak_owned_bytes", "entries", "hits", "misses", "evictions", "save_failures", "restore_failures", "portable_saves"})
+        EXPECT_EQ(cacheText(std::string("cache-host-")+name), std::string(name)+": 18446744073709551615"+(std::string(name).find("bytes")!=std::string::npos?" bytes":""));
+    EXPECT_EQ(cacheText("cache-resident-0"), "Resident prefix: 9007199254740993 events | Last: 999ms ago");
+    EXPECT_EQ(cacheText("cache-host_session-0"), "Host restore: 9007199254740993 events | Last: 999ms ago");
+    EXPECT_EQ(cacheText("cache-checkpoint-0"), "Checkpoint restore: 9007199254740993 events | Last: 999ms ago");
+    slots[0]["checkpoints"]["count"]=18446744073709551615ULL;
+    slots[1]["checkpoints"]["count"]=1;
+    slots[1]["checkpoints"]["payload_bytes"]=2;
     overview().updateStats(stats);
-    EXPECT_EQ(shown("cache-totals"), "No live slots (not applicable or no engine) | Checkpoints: 0 | Payload: 0 bytes");
+    EXPECT_EQ(cacheText("cache-totals"), "Displayed live slots: 8 of 13 | Checkpoints: Unavailable (overflow) | Payload: Unavailable (overflow) | Other slot telemetry: Unavailable");
+    slots[1]["checkpoints"].erase("count");
+    slots[1]["checkpoints"]["payload_bytes"]=nullptr;
+    overview().updateStats(stats);
+    EXPECT_EQ(cacheText("cache-totals"), "Displayed live slots: 8 of 13 | Checkpoints: Incomplete (18446744073709551615 known) | Payload: Incomplete (18446744073709551614 bytes known) | Other slot telemetry: Unavailable");
 }
 
 TEST_F(OverviewTest, ASplitModelShowsItsShareOnEachGpu)
