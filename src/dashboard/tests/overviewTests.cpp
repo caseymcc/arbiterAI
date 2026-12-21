@@ -974,6 +974,51 @@ TEST_F(OverviewTest, CachesKeepDefaultCardBoundedAcrossSlotCounts)
     }
 }
 
+TEST_F(OverviewTest, CacheDetailsOpensClosesAndUsesLatestPollWithoutRequests)
+{
+    start();
+    resize({640, 800});
+    auto *caches=cardWithHeading(m_headless->canvas(), "CHECKPOINTS & CACHES");
+    ASSERT_NE(caches, nullptr);
+    overview().scroll()->setVerticalScrollOffset(caches->getParent()->getY()+caches->getY());
+    frames(2);
+    auto *button=findNamed(caches, "cache-details-button");
+    ASSERT_NE(button, nullptr);
+    auto *details=findNamed(m_headless->canvas(), "cache-details");
+    ASSERT_NE(details, nullptr);
+    EXPECT_TRUE(details->hidden());
+    const size_t polls=m_data.count("/api/stats");
+    click(button);
+    EXPECT_FALSE(details->hidden());
+    EXPECT_EQ(m_data.count("/api/stats"), polls);
+    auto *close=findNamed(details, "cache-details-close");
+    ASSERT_NE(close, nullptr);
+    auto *hits=gweni::gweni_cast<gweni::controls::Label>(findNamed(details, "cache-host-hits"));
+    ASSERT_NE(hits, nullptr);
+    EXPECT_EQ(hits->getText(), "hits: 17");
+    shot("cache-details-640x800");
+    click(close);
+    EXPECT_TRUE(details->hidden());
+    // Headless clicks advance the clock by a second; the second click reaches
+    // the existing two-second poll, which must remain the only new request.
+    EXPECT_EQ(m_data.count("/api/stats"), polls+1);
+
+    nlohmann::json stats=loadFixture("stats.json");
+    stats["session_cache"]["hits"]=9007199254740993ULL;
+    overview().updateStats(stats);
+    frames(2);
+    click(button);
+    EXPECT_FALSE(details->hidden());
+    EXPECT_EQ(hits->getText(), "hits: 9007199254740993");
+    stats["session_cache"]["hits"]=18446744073709551615ULL;
+    overview().updateStats(stats);
+    frames(2);
+    EXPECT_EQ(hits->getText(), "hits: 18446744073709551615");
+    EXPECT_EQ(m_data.count("/api/stats"), polls+1);
+    click(close);
+    EXPECT_TRUE(details->hidden());
+}
+
 TEST_F(OverviewTest, CachesShowSharedAccountingAndConfirmedReuseOnTheExistingPoll)
 {
     start();

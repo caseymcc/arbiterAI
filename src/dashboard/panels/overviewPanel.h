@@ -10,6 +10,7 @@
 #include <gweni/controls/dialogs/query.h>
 #include <gweni/controls/progressBar.h>
 #include <gweni/controls/scrollControl.h>
+#include <gweni/controls/windowControl.h>
 
 #include <nlohmann/json.hpp>
 
@@ -117,6 +118,11 @@ private:
     gweni::controls::DataTable *m_models;
     gweni::controls::DataTable *m_slots;
     gweni::controls::Base *m_caches;
+    gweni::controls::Label *m_cacheSummary;
+    gweni::controls::Label *m_cacheSubset;
+    gweni::controls::DataTable *m_cacheSlots;
+    gweni::controls::WindowControl *m_cacheDetails;
+    gweni::controls::ScrollControl *m_cacheDetailScroll;
     std::vector<gweni::controls::Label *> m_cacheLines;
     gweni::controls::DataTable *m_lora;
     gweni::controls::Base *m_downloads;
@@ -126,6 +132,7 @@ private:
 
     bool m_haveHardware=false;
     nlohmann::json m_lastModels=nlohmann::json::array();
+    nlohmann::json m_latestCacheStats;
     std::string m_shownModels;
     std::string m_shownGpus;
     std::string m_shownDownloads;

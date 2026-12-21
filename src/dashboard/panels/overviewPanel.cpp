@@ -48,6 +48,20 @@ std::string cacheNumber(const nlohmann::json &value, const std::string &unit="")
     return integer?std::to_string(*integer)+unit:"Unavailable";
 }
 
+std::string cacheSize(const nlohmann::json &value)
+{
+    const std::optional<uint64_t> bytes=cacheInteger(value);
+    if(!bytes)
+        return "Unavailable";
+    if(*bytes<1024)
+        return std::to_string(*bytes)+" B";
+    if(*bytes<1024*1024)
+        return formatFixed(static_cast<double>(*bytes)/1024, 1)+" KiB";
+    if(*bytes<1024ULL*1024*1024)
+        return formatFixed(static_cast<double>(*bytes)/(1024*1024), 1)+" MiB";
+    return formatFixed(static_cast<double>(*bytes)/(1024ULL*1024*1024), 1)+" GiB";
+}
+
 std::string checkpointState(const nlohmann::json &checkpoints)
 {
     const nlohmann::json &applicable=field(checkpoints, "applicable");
@@ -494,8 +508,74 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
     m_slots=addTable(slots, TableHeight, {{"Model", 200}, {"Slot", 60}, {"State", 100}, {"Job", 80}, {"Tokens", 100}});
     setRows(m_slots, {}, "No slots");
 
-    m_caches=addCard(diagnostics, "CHECKPOINTS & CACHES", gweni::DockPosition::None, 0, 0);
+    m_caches=addCard(diagnostics, "CHECKPOINTS & CACHES", gweni::DockPosition::None, 0, 210);
+    m_caches->setSizeFlags({gweni::SizeFlag::Expand, gweni::SizeFlag::Fixed});
+    auto cacheLabel=[this](const std::string &name, const std::string &caption)
+    {
+        gweni::controls::Label *label=m_caches->newChild<gweni::controls::Label>();
+        label->setName(name);
+        label->setText(caption);
+        label->setDock(gweni::DockPosition::Top);
+        return label;
+    };
+    cacheLabel("cache-shared-label", "Shared RAM snapshots — sessions + portable prefixes");
+    m_cacheSummary=cacheLabel("cache-summary", "");
+    m_cacheSummary->setToolTipText("Retained shared RAM / runtime-wide cap; entries are searchable snapshots. "
+        "Hits are confirmed host restores. Exact bytes and full counters are in Details.");
+    gweni::controls::Label *scope=cacheLabel("cache-scope",
+        "Runtime-wide cap; restore within compatible engine generation/config.");
+    scope->setTextColor(palette::muted);
+    scope->setToolTipText("Any available compatible slot may restore shared portable prefixes while the source is busy "
+        "or overwritten. Source slot IDs identify provenance, not ownership. Zero shared cap disables session "
+        "snapshots and portable capture; resident reuse and slot rollback can still work.");
+    gweni::controls::Base *rollback=m_caches->newChild<gweni::controls::Base>();
+    rollback->setDock(gweni::DockPosition::Top);
+    rollback->setHeight(22);
+    rollback->setSizeFlags({gweni::SizeFlag::Expand, gweni::SizeFlag::Fixed});
+    gweni::controls::Button *details=rollback->newChild<gweni::controls::Button>();
+    details->setName("cache-details-button");
+    details->setText("Details");
+    details->setDock(gweni::DockPosition::Right);
+    details->onPressCaller.addCallback(details, [this](gweni::event::Handler &, gweni::event::Info)
+    {
+        renderCaches(m_latestCacheStats);
+        m_cacheDetails->setHidden(false);
+        m_cacheDetails->makeModal();
+    });
+    gweni::controls::Label *rollbackLabel=rollback->newChild<gweni::controls::Label>();
+    rollbackLabel->setText("Slot rollback checkpoints");
+    rollbackLabel->setDock(gweni::DockPosition::Center);
+    rollbackLabel->setToolTipText("Count / limit is per slot. Payload is serialized target + draft + drafter checkpoint "
+        "bytes, separate from shared RAM and device allocations. Up to eight live Loaded-engine slots are displayed.");
+    m_cacheSubset=cacheLabel("cache-subset", "");
+    m_cacheSubset->setTextColor(palette::muted);
+    m_cacheSlots=addTable(m_caches, 105, {{"Model", 140}, {"Slot", 60}, {"State", 110},
+        {"Count / limit", 100}, {"Payload", 100}});
+    m_cacheSlots->setDock(gweni::DockPosition::Center);
     diagnostics->setContent(m_slots, gweni::gweni_cast<gweni::controls::Label>(m_caches->getChildren().front()));
+
+    m_cacheDetails=page->newChild<gweni::controls::WindowControl>();
+    m_cacheDetails->setName("cache-details");
+    m_cacheDetails->setTitle("Checkpoints & Caches — Details");
+    m_cacheDetails->setDock(gweni::DockPosition::Center);
+    m_cacheDetails->setMargin(gweni::Margin(8, 8, 8, 8));
+    m_cacheDetails->setMinimumSize({0, 0});
+    m_cacheDetails->disableResizing();
+    m_cacheDetails->setDeleteOnClose(false);
+    m_cacheDetails->setHidden(true);
+    gweni::controls::Button *close=m_cacheDetails->newChild<gweni::controls::Button>();
+    close->setName("cache-details-close");
+    close->setText("Close Details");
+    close->setDock(gweni::DockPosition::Bottom);
+    close->onPressCaller.addCallback(close, [this](gweni::event::Handler &, gweni::event::Info)
+    {
+        m_cacheDetails->setHidden(true);
+    });
+    m_cacheDetailScroll=m_cacheDetails->newChild<OverviewScroll>();
+    m_cacheDetailScroll->setName("cache-details-scroll");
+    m_cacheDetailScroll->setDock(gweni::DockPosition::Center);
+    m_cacheDetailScroll->setScroll(false, true);
+    m_cacheDetailScroll->setAutoHideBars(false);
 
     gweni::controls::Base *lora=addCard(content, "LORA ADAPTERS", gweni::DockPosition::Top, 0, LoraTableHeight+40);
     m_lora=addTable(lora, LoraTableHeight, {{"Model", 200}, {"Id", 60}, {"Adapter", 300}, {"Scale", 100}});
@@ -595,7 +675,8 @@ void OverviewPanel::updateStats(const nlohmann::json &stats)
         }
         renderModels(m_lastModels);
     }
-    renderCaches(stats);
+    m_latestCacheStats=stats;
+    renderCaches(m_latestCacheStats);
 }
 
 void OverviewPanel::updateHardware(const nlohmann::json &hardware)
@@ -948,9 +1029,12 @@ void OverviewPanel::renderCaches(const nlohmann::json &stats)
     const std::optional<uint64_t> entries=cacheInteger(field(host, "entries"));
     const std::string hostState=!cap?"Unavailable":(*cap==0?"Disabled (cap = 0 bytes)":
         (entries && *entries==0?"Enabled, empty":"Enabled"));
+    m_cacheSummary->setText((!cap?"Unavailable":(*cap==0?"Disabled":(entries && *entries==0?"Enabled, empty":"Enabled")))
+        +std::string(" | ")+cacheSize(field(host, "retained_bytes"))+" / "+cacheSize(field(host, "cap_bytes"))
+        +" | "+cacheNumber(field(host, "entries"))+" entries | "+cacheNumber(field(host, "hits"))+" hits");
     lines.push_back({"cache-host-state", "Shared host snapshots: "+hostState+" | No TTL"});
     for(const char *name:{"retained_bytes", "reserved_bytes", "cap_bytes", "peak_owned_bytes",
-        "entries", "hits", "misses", "evictions", "save_failures", "restore_failures"})
+        "entries", "hits", "misses", "evictions", "save_failures", "restore_failures", "portable_saves"})
     {
         const std::string unit=std::string(name).find("bytes")!=std::string::npos?" bytes":"";
         lines.push_back({"cache-host-"+std::string(name), std::string(name)+": "+cacheNumber(field(host, name), unit)});
@@ -961,6 +1045,11 @@ void OverviewPanel::renderCaches(const nlohmann::json &stats)
     lines.push_back({"cache-host-events",
         "Runtime history: hits are confirmed host restores; misses have no eligible candidate. Evictions are capacity/LRU removals, "
         "excluding invalidation and failed entries. Counters and peak persist until runtime reset or process exit.", true});
+    lines.push_back({"cache-portable-publications",
+        "portable_saves counts cumulative successful portable publications, not currently retained portable entries. "
+        "Shared RAM holds completed sessions and portable prefixes under one runtime-wide allowance. Restore eligibility "
+        "requires the matching loaded-engine generation/configuration. Any available compatible slot can restore while the "
+        "source is busy or overwritten; source slot IDs identify provenance, not ownership.", true});
 
     const nlohmann::json &models=field(stats, "models");
     struct Summary {
@@ -1015,6 +1104,29 @@ void OverviewPanel::renderCaches(const nlohmann::json &stats)
         totals="Displayed live slots: "+std::to_string(summaries.size())+" of "+std::to_string(liveSlots)
             +" | Checkpoints: "+count.shown()+" | Payload: "+payload.shown(" bytes")
             +(unavailable?" | Other slot telemetry: Unavailable":"");
+    m_cacheSubset->setText((unavailable && summaries.empty()?"Live slot telemetry: Unavailable":
+        "Displayed slots: "+std::to_string(summaries.size())+" of "+std::to_string(liveSlots))
+        +(unavailable && !summaries.empty()?" | Other telemetry: Unavailable":""));
+    std::vector<std::vector<std::string>> rows;
+    for(const Summary &summary:summaries)
+    {
+        const nlohmann::json &checkpoints=field(*summary.slot, "checkpoints");
+        rows.push_back({text(*summary.model, "model", "Unknown model"), "#"+cacheNumber(field(*summary.slot, "id")),
+            checkpointState(checkpoints), cacheNumber(field(checkpoints, "count"))+" / "
+                +cacheNumber(field(checkpoints, "max_per_slot")), cacheSize(field(checkpoints, "payload_bytes"))});
+    }
+    if(m_cacheSlots->rowCount()!=static_cast<int>(std::max(size_t(1), rows.size())))
+        setRows(m_cacheSlots, rows, unavailable?"Unavailable":"No live slots");
+    else
+    {
+        if(rows.empty())
+            rows.push_back({unavailable?"Unavailable":"No live slots", "", "", "", ""});
+        for(size_t row=0; row<rows.size(); ++row)
+        {
+            for(size_t column=0; column<rows[row].size(); ++column)
+                m_cacheSlots->getRow(static_cast<int>(row))->setCellText(static_cast<int>(column), rows[row][column]);
+        }
+    }
     lines.push_back({"cache-totals", totals});
     lines.push_back({"cache-payload-accounting",
         "Resident checkpoints: No TTL. Payload bytes = serialized target + draft + drafter; not allocator usage or total process RAM. "
@@ -1046,12 +1158,13 @@ void OverviewPanel::renderCaches(const nlohmann::json &stats)
         "Host snapshots: capacity/LRU-managed, invalidated with engine generation. Resident checkpoints: pruned/replaced with prompt state "
         "or checkpoint limits; cleared on invalidation. Configured affinity protection is a soft replacement preference, not guaranteed retention or expiry.", true});
     lines.push_back({"cache-memory-policy",
-        "A zero host cap disables snapshots only; resident prompt reuse and checkpointing can still work. Resident prompt state, host snapshots, "
+        "A zero host cap disables shared session snapshots and portable capture; resident prompt reuse and rollback checkpointing can still work. "
+        "Resident prompt state, host snapshots, "
         "checkpoint payloads and device KV/recurrent allocations are separate measures. Host snapshots already include their rollback anchors.", true});
 
     while(m_cacheLines.size()<lines.size())
     {
-        auto *label=m_caches->newChild<gweni::controls::Label>();
+        auto *label=m_cacheDetailScroll->newChild<gweni::controls::Label>();
         label->setDock(gweni::DockPosition::Top);
         label->setWrap(true);
         m_cacheLines.push_back(label);
