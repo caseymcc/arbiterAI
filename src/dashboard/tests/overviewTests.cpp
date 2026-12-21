@@ -82,15 +82,23 @@ protected:
         slots+=body->getSkin()->Metrics.ScrollBarThickness;
         auto *card=table->getParent();
         slots+=card->getPadding().left+card->getPadding().right;
-        auto *heading=gweni::gweni_cast<gweni::controls::Label>(
-            cardWithHeading(m_headless->canvas(), "CHECKPOINTS & CACHES")->getChildren().front());
-        int caches=0;
-        for(const char *sample:{"peak_owned_bytes: 18446744073709551615 bytes",
-            "Checkpoint restore: 18446744073709551615 events",
-            "Shared host snapshots: Disabled (cap = 0 bytes)"})
-            caches=std::max(caches, m_headless->renderer()->measureText(heading->getFont(), sample).x);
-        caches+=heading->getTextPadding().left+heading->getTextPadding().right
-            +heading->getParent()->getPadding().left+heading->getParent()->getPadding().right;
+        auto *cacheCard=cardWithHeading(m_headless->canvas(), "CHECKPOINTS & CACHES");
+        auto *cacheTable=gweni::gweni_cast<gweni::controls::DataTable>(findNamed(cacheCard, "cache-slots"));
+        if(!cacheTable)
+        {
+            for(auto *child:cacheCard->getChildren())
+            {
+                if((cacheTable=gweni::gweni_cast<gweni::controls::DataTable>(child)))
+                    break;
+            }
+        }
+        int caches=cacheTable->getPadding().left+cacheTable->getPadding().right
+            +cacheTable->getBody()->getPadding().left+cacheTable->getBody()->getPadding().right
+            +cacheTable->getBody()->getMargin().left+cacheTable->getBody()->getMargin().right
+            +body->getSkin()->Metrics.ScrollBarThickness;
+        for(int column=0; column<cacheTable->getColumnCount(); ++column)
+            caches+=cacheTable->getColumnWidth(column);
+        caches+=cacheCard->getPadding().left+cacheCard->getPadding().right;
         return {slots, caches};
     }
 
@@ -118,6 +126,9 @@ protected:
             EXPECT_GE(slots->getWidth(), minimum.first);
             EXPECT_GE(caches->getWidth(), minimum.second);
             EXPECT_EQ(overview().slotsTable()->getBody()->getMaxHorizontalScrollOffset(), 0);
+            auto *cacheTable=gweni::gweni_cast<gweni::controls::DataTable>(caches->getChildren().back());
+            ASSERT_NE(cacheTable, nullptr);
+            EXPECT_EQ(cacheTable->getBody()->getMaxHorizontalScrollOffset(), 0);
             EXPECT_EQ(row->getHeight(), std::max(slots->getHeight()+slots->getMargin().top+slots->getMargin().bottom,
                 caches->getHeight()+caches->getMargin().top+caches->getMargin().bottom));
         }
@@ -433,8 +444,14 @@ TEST_F(OverviewTest, MeasuredDiagnosticsBreakpointRetainsRowsAndOffsetsAcrossRes
     RecordProperty("cachesMinimumContentWidth", minimum.second);
     RecordProperty("diagnosticsViewportBreakpoint", breakpoint);
     RecordProperty("diagnosticsWindowBreakpoint", breakpoint+chrome);
+    auto *cacheTable=gweni::gweni_cast<gweni::controls::DataTable>(caches->getChildren().back());
+    ASSERT_NE(cacheTable, nullptr);
+    auto *cacheFirstRow=cacheTable->getRow(0);
+    cacheFirstRow->setName("preserved-rollback-across-layout");
+    int tableX[2]={0, 0};
+    int tableY[2]={0, 0};
     int offset=0;
-    for(const gweni::Point &size:{gweni::Point(1920, 800), gweni::Point(640, 600),
+    for(const gweni::Point &size:{gweni::Point(1920, 800), gweni::Point(640, 600), gweni::Point(520, 600),
         gweni::Point(breakpoint+chrome-1, 800), gweni::Point(breakpoint+chrome, 800),
         gweni::Point(breakpoint+chrome+1, 800), gweni::Point(breakpoint+chrome, 5000),
         gweni::Point(breakpoint+chrome-1, 5000), gweni::Point(breakpoint+chrome, 600),
@@ -450,7 +467,12 @@ TEST_F(OverviewTest, MeasuredDiagnosticsBreakpointRetainsRowsAndOffsetsAcrossRes
         expectCardGeometry();
         ASSERT_EQ(slots->getRow(0), firstRow);
         EXPECT_EQ(firstRow->getName(), "preserved-across-layout");
-        ASSERT_NE(findNamed(caches, "cache-slot-7"), nullptr);
+        ASSERT_EQ(cacheTable->getRow(0), cacheFirstRow);
+        EXPECT_EQ(cacheFirstRow->getName(), "preserved-rollback-across-layout");
+        ASSERT_EQ(cacheTable->rowCount(), 8);
+        EXPECT_EQ(cacheTable->getRow(7)->getCellText(1), "#7");
+        EXPECT_EQ(caches->getHeight(), 210);
+        EXPECT_GT(cacheTable->getBody()->getMaxVerticalScrollOffset(), 0);
         for(auto *line:caches->getChildren())
         {
             if(!line->hidden())
@@ -460,12 +482,32 @@ TEST_F(OverviewTest, MeasuredDiagnosticsBreakpointRetainsRowsAndOffsetsAcrossRes
                 EXPECT_LE(line->right(), caches->getWidth());
             }
         }
+        int tableIndex=0;
+        for(auto *table:{slots, cacheTable})
+        {
+            auto *body=table->getBody();
+            tableX[tableIndex]=std::min(tableX[tableIndex], body->getMaxHorizontalScrollOffset());
+            tableY[tableIndex]=std::min(tableY[tableIndex], body->getMaxVerticalScrollOffset());
+            EXPECT_EQ(body->getHorizontalScrollOffset(), tableX[tableIndex]);
+            EXPECT_EQ(body->getVerticalScrollOffset(), tableY[tableIndex]);
+            ++tableIndex;
+        }
         const auto settled=layoutSnapshot();
         frames(8);
         EXPECT_EQ(layoutSnapshot(), settled);
         expectBottomReachable();
         offset=std::max(0, overview().scroll()->getMaxVerticalScrollOffset()-10);
         overview().scroll()->setVerticalScrollOffset(offset);
+        tableIndex=0;
+        for(auto *table:{slots, cacheTable})
+        {
+            auto *body=table->getBody();
+            tableX[tableIndex]=std::min(20, body->getMaxHorizontalScrollOffset());
+            tableY[tableIndex]=std::min(10, body->getMaxVerticalScrollOffset());
+            body->setHorizontalScrollOffset(tableX[tableIndex]);
+            body->setVerticalScrollOffset(tableY[tableIndex]);
+            ++tableIndex;
+        }
         frames(2);
     }
     stats["models"]=nlohmann::json::array();
@@ -475,9 +517,65 @@ TEST_F(OverviewTest, MeasuredDiagnosticsBreakpointRetainsRowsAndOffsetsAcrossRes
     frames(2);
     EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(),
         std::min(previous, overview().scroll()->getMaxVerticalScrollOffset()));
-    EXPECT_EQ(findNamed(caches, "cache-slot-0"), nullptr);
+    EXPECT_EQ(placeholder(cacheTable), "No live slots");
     expectCardGeometry();
     expectBottomReachable();
+}
+
+TEST_F(OverviewTest, DiagnosticsTelemetryUpdatesKeepRowsAndTableOffsets)
+{
+    start();
+    resize({520, 800});
+    nlohmann::json stats=loadFixture("stats.json");
+    const nlohmann::json slot=stats["models"][0]["slots"][0];
+    stats["models"][0]["slots"]=nlohmann::json::array();
+    for(int id=0; id<8; ++id)
+    {
+        stats["models"][0]["slots"].push_back(slot);
+        stats["models"][0]["slots"].back()["id"]=id;
+    }
+    overview().updateStats(stats);
+    frames(2);
+    auto *slots=overview().slotsTable();
+    auto *caches=cardWithHeading(m_headless->canvas(), "CHECKPOINTS & CACHES");
+    auto *rollback=gweni::gweni_cast<gweni::controls::DataTable>(caches->getChildren().back());
+    ASSERT_NE(rollback, nullptr);
+    auto *slotRow=slots->getRow(0);
+    auto *rollbackRow=rollback->getRow(0);
+    slotRow->setName("stable-slot-row");
+    rollbackRow->setName("stable-rollback-row");
+    slots->setSelectedRow(slotRow);
+    rollback->setSelectedRow(rollbackRow);
+    for(auto *table:{slots, rollback})
+    {
+        table->getBody()->setVerticalScrollOffset(10);
+        table->getBody()->setHorizontalScrollOffset(20);
+    }
+    overview().scroll()->setVerticalScrollOffset(200);
+    frames(2);
+    const int slotX=slots->getBody()->getHorizontalScrollOffset();
+    const int rollbackX=rollback->getBody()->getHorizontalScrollOffset();
+    ASSERT_GT(slotX, 0);
+    ASSERT_GT(rollbackX, 0);
+    stats["models"][0]["slots"][0]["tokens_used"]=9876;
+    stats["models"][0]["slots"][0]["state"]="prefill";
+    stats["models"][0]["slots"][0]["checkpoints"]["count"]=3;
+    m_data.setJson("/api/stats", stats);
+    overview().updateStats(stats);
+    frames(2);
+    EXPECT_EQ(slots->getRow(0)->getName(), "stable-slot-row");
+    EXPECT_EQ(rollback->getRow(0)->getName(), "stable-rollback-row");
+    EXPECT_EQ(slots->getSelectedRow(), slotRow);
+    EXPECT_EQ(rollback->getSelectedRow(), rollbackRow);
+    EXPECT_EQ(slots->getRow(0)->getCellText(2), "Prefill");
+    EXPECT_EQ(slots->getRow(0)->getCellText(4), "9,876");
+    EXPECT_EQ(slots->getRow(0)->getCell(2)->getTextColor(), palette::accent);
+    EXPECT_EQ(rollback->getRow(0)->getCellText(3), "3 / 4");
+    for(auto *table:{slots, rollback})
+        EXPECT_EQ(table->getBody()->getVerticalScrollOffset(), 10);
+    EXPECT_EQ(slots->getBody()->getHorizontalScrollOffset(), slotX);
+    EXPECT_EQ(rollback->getBody()->getHorizontalScrollOffset(), rollbackX);
+    EXPECT_EQ(overview().scroll()->getVerticalScrollOffset(), 200);
 }
 
 TEST_F(OverviewTest, ResizingPreservesValidOffsetsAndClampsOnlyToTheNewRange)

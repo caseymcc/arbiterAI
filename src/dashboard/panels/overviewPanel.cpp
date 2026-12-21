@@ -55,11 +55,54 @@ std::string cacheSize(const nlohmann::json &value)
         return "Unavailable";
     if(*bytes<1024)
         return std::to_string(*bytes)+" B";
-    if(*bytes<1024*1024)
-        return formatFixed(static_cast<double>(*bytes)/1024, 1)+" KiB";
-    if(*bytes<1024ULL*1024*1024)
-        return formatFixed(static_cast<double>(*bytes)/(1024*1024), 1)+" MiB";
-    return formatFixed(static_cast<double>(*bytes)/(1024ULL*1024*1024), 1)+" GiB";
+    double amount=static_cast<double>(*bytes)/1024;
+    for(const char *unit:{"KiB", "MiB", "GiB", "TiB", "PiB", "EiB"})
+    {
+        if(amount<1024 || std::string(unit)=="EiB")
+            return formatFixed(amount, 1)+" "+unit;
+        amount/=1024;
+    }
+    return "Unavailable";
+}
+
+std::string cacheCount(const nlohmann::json &value)
+{
+    const std::optional<uint64_t> count=cacheInteger(value);
+    if(!count || *count<100000)
+        return cacheNumber(value);
+    double amount=static_cast<double>(*count)/1000;
+    for(const char *suffix:{"k", "M", "G", "T", "P", "E"})
+    {
+        if(amount<1000 || std::string(suffix)=="E")
+            return formatFixed(amount, 1)+suffix;
+        amount/=1000;
+    }
+    return "Unavailable";
+}
+
+void updateDiagnosticRows(gweni::controls::DataTable *table,
+    const std::vector<std::vector<std::string>> &rows, const std::string &empty)
+{
+    const int count=static_cast<int>(std::max(size_t(1), rows.size()));
+    while(table->rowCount()>count)
+        table->removeRow(table->getRow(table->rowCount()-1));
+    while(table->rowCount()<count)
+        table->addRow();
+    for(int index=0; index<count; ++index)
+    {
+        gweni::controls::DataTableRow *row=table->getRow(index);
+        for(int column=0; column<table->getColumnCount(); ++column)
+        {
+            const std::string value=rows.empty()?(column==0?empty:""):
+                rows[static_cast<size_t>(index)][static_cast<size_t>(column)];
+            row->setCellText(column, value);
+            row->getCell(column)->setToolTipText(value);
+            if(rows.empty())
+                row->getCell(column)->setTextColor(palette::muted);
+            else
+                row->getCell(column)->clearTextColor();
+        }
+    }
 }
 
 std::string checkpointState(const nlohmann::json &checkpoints)
@@ -250,10 +293,10 @@ class OverviewDiagnostics: public gweni::controls::Base
 public:
     GWENI_DRAWS_NOTHING
 
-    void setContent(gweni::controls::DataTable *slots, gweni::controls::Label *cacheHeading)
+    void setContent(gweni::controls::DataTable *slots, gweni::controls::DataTable *caches)
     {
         m_slots=slots;
-        m_cacheHeading=cacheHeading;
+        m_caches=caches;
     }
 
 protected:
@@ -308,31 +351,53 @@ protected:
     }
 
 private:
+    int tableWidth(gweni::controls::DataTable *table, gweni::skin::Base *skin)
+    {
+        Base *body=table->getBody();
+        int width=table->getPadding().left+table->getPadding().right
+            +body->getPadding().left+body->getPadding().right
+            +body->getMargin().left+body->getMargin().right+skin->Metrics.ScrollBarThickness;
+        for(int column=0; column<table->getColumnCount(); ++column)
+        {
+            auto *header=table->getHeader()->getCells()[static_cast<size_t>(column)];
+            const int caption=measureText(header->getFont(), header->getText()).x
+                +header->getTextPadding().left+header->getTextPadding().right;
+            table->setColumnWidth(column, std::max(table->getColumnWidth(column), caption));
+            width+=table->getColumnWidth(column);
+        }
+        return width;
+    }
+
     void measureMinimumWidths(gweni::skin::Base *skin)
     {
-        if(!m_slots || !m_cacheHeading)
+        if(!m_slots || !m_caches)
             return;
-        Base *body=m_slots->getBody();
-        m_slotsWidth=m_slots->getPadding().left+m_slots->getPadding().right
-            +body->getPadding().left+body->getPadding().right
-            +body->getMargin().left+body->getMargin().right;
-        for(int column=0; column<m_slots->getColumnCount(); ++column)
-            m_slotsWidth+=m_slots->getColumnWidth(column);
-        m_slotsWidth+=skin->Metrics.ScrollBarThickness;
         Base *slots=m_slots->getParent();
-        m_slotsWidth+=slots->getPadding().left+slots->getPadding().right;
-
-        // Keep a complete numeric field or event count readable; longer
-        // summaries and policy paragraphs wrap. Max uint64 makes this stable
-        // across polls rather than dependent on the current counter values.
-        m_cachesWidth=0;
-        for(const char *sample:{"peak_owned_bytes: 18446744073709551615 bytes",
-            "Checkpoint restore: 18446744073709551615 events",
-            "Shared host snapshots: Disabled (cap = 0 bytes)"})
-            m_cachesWidth=std::max(m_cachesWidth, measureText(m_cacheHeading->getFont(), sample).x);
-        Base *caches=m_cacheHeading->getParent();
-        m_cachesWidth+=m_cacheHeading->getTextPadding().left+m_cacheHeading->getTextPadding().right
-            +caches->getPadding().left+caches->getPadding().right;
+        m_slotsWidth=tableWidth(m_slots, skin)+slots->getPadding().left+slots->getPadding().right;
+        Base *caches=m_caches->getParent();
+        m_cachesWidth=tableWidth(m_caches, skin);
+        for(Base *child:caches->getChildren())
+        {
+            int width=0;
+            if(auto *label=gweni::gweni_cast<gweni::controls::Label>(child))
+            {
+                // Stable bounds for the compact summary and subset: polls must not move the breakpoint.
+                const std::string sample=label->getName()=="cache-summary"?
+                    "Enabled, empty | Unavailable / Unavailable | Unavailable entries | Unavailable hits":
+                    (label->getName()=="cache-subset"?
+                        "Displayed slots: 8 of 18446744073709551615 | Other telemetry: Unavailable":label->getText());
+                width=measureText(label->getFont(), sample).x
+                    +label->getTextPadding().left+label->getTextPadding().right;
+            }
+            else if(child!=m_caches)
+            {
+                for(Base *control:child->getChildren())
+                    width+=control->getPreferredSize().width+control->getMargin().left+control->getMargin().right;
+                width+=child->getPadding().left+child->getPadding().right;
+            }
+            m_cachesWidth=std::max(m_cachesWidth, width+child->getMargin().left+child->getMargin().right);
+        }
+        m_cachesWidth+=caches->getPadding().left+caches->getPadding().right;
     }
 
     int minimumWidth() const
@@ -346,7 +411,7 @@ private:
     bool beside() const { return getWidth()>=minimumWidth(); }
 
     gweni::controls::DataTable *m_slots=nullptr;
-    gweni::controls::Label *m_cacheHeading=nullptr;
+    gweni::controls::DataTable *m_caches=nullptr;
     int m_slotsWidth=0;
     int m_cachesWidth=0;
 };
@@ -521,7 +586,7 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
     cacheLabel("cache-shared-label", "Shared RAM snapshots — sessions + portable prefixes");
     m_cacheSummary=cacheLabel("cache-summary", "");
     m_cacheSummary->setToolTipText("Retained shared RAM / runtime-wide cap; entries are searchable snapshots. "
-        "Hits are confirmed host restores. Exact bytes and full counters are in Details.");
+        "Hits are confirmed host restores. Large counts use decimal k/M/G/T/P/E; sizes use binary units. Exact bytes and full counters are in Details.");
     gweni::controls::Label *scope=cacheLabel("cache-scope",
         "Runtime-wide cap; restore within compatible engine generation/config.");
     scope->setTextColor(palette::muted);
@@ -551,8 +616,9 @@ OverviewPanel::OverviewPanel(gweni::controls::Base *page, DataSource &data, std:
     m_cacheSubset->setTextColor(palette::muted);
     m_cacheSlots=addTable(m_caches, 105, {{"Model", 140}, {"Slot", 60}, {"State", 110},
         {"Count / limit", 100}, {"Payload", 100}});
+    m_cacheSlots->setName("cache-slots");
     m_cacheSlots->setDock(gweni::DockPosition::Center);
-    diagnostics->setContent(m_slots, gweni::gweni_cast<gweni::controls::Label>(m_caches->getChildren().front()));
+    diagnostics->setContent(m_slots, m_cacheSlots);
 
     m_cacheDetails=page->newChild<gweni::controls::WindowControl>();
     m_cacheDetails->setName("cache-details");
@@ -1011,7 +1077,7 @@ void OverviewPanel::renderSlots(const nlohmann::json &models)
             colors.push_back(state.second);
         }
     }
-    setRows(m_slots, rows, "No slots");
+    updateDiagnosticRows(m_slots, rows, "No slots");
     for(int i=0; i<static_cast<int>(rows.size()); ++i)
         m_slots->getRow(i)->getCell(2)->setTextColor(colors[i]);
 }
@@ -1031,7 +1097,7 @@ void OverviewPanel::renderCaches(const nlohmann::json &stats)
         (entries && *entries==0?"Enabled, empty":"Enabled"));
     m_cacheSummary->setText((!cap?"Unavailable":(*cap==0?"Disabled":(entries && *entries==0?"Enabled, empty":"Enabled")))
         +std::string(" | ")+cacheSize(field(host, "retained_bytes"))+" / "+cacheSize(field(host, "cap_bytes"))
-        +" | "+cacheNumber(field(host, "entries"))+" entries | "+cacheNumber(field(host, "hits"))+" hits");
+        +" | "+cacheCount(field(host, "entries"))+" entries | "+cacheCount(field(host, "hits"))+" hits");
     lines.push_back({"cache-host-state", "Shared host snapshots: "+hostState+" | No TTL"});
     for(const char *name:{"retained_bytes", "reserved_bytes", "cap_bytes", "peak_owned_bytes",
         "entries", "hits", "misses", "evictions", "save_failures", "restore_failures", "portable_saves"})
@@ -1115,18 +1181,7 @@ void OverviewPanel::renderCaches(const nlohmann::json &stats)
             checkpointState(checkpoints), cacheNumber(field(checkpoints, "count"))+" / "
                 +cacheNumber(field(checkpoints, "max_per_slot")), cacheSize(field(checkpoints, "payload_bytes"))});
     }
-    if(m_cacheSlots->rowCount()!=static_cast<int>(std::max(size_t(1), rows.size())))
-        setRows(m_cacheSlots, rows, unavailable?"Unavailable":"No live slots");
-    else
-    {
-        if(rows.empty())
-            rows.push_back({unavailable?"Unavailable":"No live slots", "", "", "", ""});
-        for(size_t row=0; row<rows.size(); ++row)
-        {
-            for(size_t column=0; column<rows[row].size(); ++column)
-                m_cacheSlots->getRow(static_cast<int>(row))->setCellText(static_cast<int>(column), rows[row][column]);
-        }
-    }
+    updateDiagnosticRows(m_cacheSlots, rows, unavailable?"Unavailable":"No live slots");
     lines.push_back({"cache-totals", totals});
     lines.push_back({"cache-payload-accounting",
         "Resident checkpoints: No TTL. Payload bytes = serialized target + draft + drafter; not allocator usage or total process RAM. "
