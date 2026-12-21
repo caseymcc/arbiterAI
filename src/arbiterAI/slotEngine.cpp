@@ -787,6 +787,7 @@ bool SlotEngine::assign(const std::shared_ptr<SlotJob> &job)
             if(started)
             {
                 incoming.restored();
+                recordReuse(destination, ReuseSource::HostSession);
                 spdlog::info("[llama] cache_prompt: restored host {} from slot {} snapshot endpoint {} at {} cells on slot {} ({} payload bytes)",
                     captureSource(incoming.entry()->captureReason), incoming.entry()->sourceSlot,
                     incoming.entry()->layout().tokens, kept, destination.id, incoming.entry()->layout().stateBytes);
@@ -1279,6 +1280,7 @@ bool SlotEngine::saveSequence(Slot &slot, SessionCache &cache, const SessionCach
     layout.tokens=count;
     layout.adapters=lora.adapters.size();
     layout.anchors=includeAnchors?slot.checkpoints.size():0;
+    layout.affinityBytes=slot.affinity?slot.affinity.key.size():0;
     const size_t targetBytes=llama_state_seq_get_size_ext(m_ctx, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
     size_t draftBytes=0, drafterBytes=0;
     if(targetBytes==0||(m_speculative&&!m_speculative->sessionSizes(slot.id, draftBytes, drafterBytes)))
@@ -1306,7 +1308,8 @@ bool SlotEngine::saveSequence(Slot &slot, SessionCache &cache, const SessionCach
         if(entry.promptCells!=promptCells||entry.posMin!=posMin
             ||entry.posMax!=static_cast<int>(count)-1||entry.layout().adapters!=layout.adapters
             ||entry.layout().anchors!=layout.anchors||entry.layout().stateBytes!=layout.stateBytes
-            ||entry.target.size!=targetBytes||entry.draft.size!=draftBytes||entry.drafter.size!=drafterBytes)
+            ||entry.target.size!=targetBytes||entry.draft.size!=draftBytes||entry.drafter.size!=drafterBytes
+            ||entry.affinityKey()!=slot.affinity.key||entry.affinityOrder()!=slot.affinity.order)
             return false;
         for(size_t i=0; i<layout.adapters; ++i)
             if(!(entry.adapters()[i]==SessionCache::Adapter{reinterpret_cast<uintptr_t>(lora.adapters[i]), lora.scales[i]}))

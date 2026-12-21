@@ -179,7 +179,7 @@ public:
     ErrorCode tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmdCtx,
         const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
         MultimodalPrompt &prompt, std::string &formattedPrompt,
-        std::shared_ptr<ChatSession> *session=nullptr, PromptCheckpointPlan *checkpoints=nullptr);
+        std::shared_ptr<ChatSession> *session=nullptr);
 
     /// The reply of a request without a ChatSession (an api_format override):
     /// \p result as its content, split on <think> tags with api_format think_tags.

@@ -908,7 +908,8 @@ ErrorCode Llama::renderPrompt(const CompletionRequest &originalRequest, const Mo
 
 ErrorCode Llama::renderPrompt(llama_model *model, const std::shared_ptr<ChatFormat> &format,
     const CompletionRequest &originalRequest, const ModelInfo &modelInfo,
-    std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session, PromptCheckpointPlan *checkpoints)
+    std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session,
+    PromptCheckpointPlan *checkpoints)
 {
     if(checkpoints)
         *checkpoints={};
@@ -1003,7 +1004,8 @@ ErrorCode Llama::tokenizePrompt(llama_model *model,
 
 ErrorCode Llama::tokenizePrompt(llama_model *model, const std::shared_ptr<ChatFormat> &format,
     const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
-    std::vector<int32_t> &tokens, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session, PromptCheckpointPlan *checkpoints)
+    std::vector<int32_t> &tokens, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session,
+    PromptCheckpointPlan *checkpoints)
 {
     const llama_vocab *vocab=llama_model_get_vocab(model);
 
@@ -1144,7 +1146,7 @@ void MultimodalPrompt::reset(mtmd_context *ctx, mtmd_input_chunks *chunks)
 ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmdCtx,
     const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
     MultimodalPrompt &prompt, std::string &formattedPrompt,
-    std::shared_ptr<ChatSession> *session, PromptCheckpointPlan *checkpoints)
+    std::shared_ptr<ChatSession> *session)
 {
     if(!validateThinkingMode(request, modelInfo))
         return ErrorCode::InvalidRequest;

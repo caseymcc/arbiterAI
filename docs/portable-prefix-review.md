@@ -7,6 +7,11 @@ is busy or after overwrite. This extends merged #1102's immutable `SessionCache`
 one runtime-wide opt-in cap, reservations, LRU, generation identity and
 diagnostics. There is no second cache, additional slot reservation or persistence.
 
+The [merge follow-up](portable-prefix-rebase-validation.md) records the rebase
+onto main, integration with named affinity and per-slot reuse events, and fresh
+assertion-failure and regression evidence. Results below retain their original
+pre-rebase provenance.
+
 ## Delivered contract and implementation
 
 The public contracts are in [developer.md](developer.md#message) and
@@ -46,8 +51,10 @@ sequence IDs. Entries publish after complete success; cancellation before
 publication abandons reservations. An earlier successful boundary can survive a
 later request failure.
 
-Selection compares usable resident and all compatible host candidates; longest
-wins, resident wins ties. Actual token IDs bound reuse despite hash acceleration.
+Selection preserves main's explicit named-affinity preference and soft-protection
+destination policy. Otherwise it compares usable resident and all compatible host
+candidates; longest wins, resident wins ties.
+Actual token IDs bound reuse despite hash acceleration.
 Loaded generation fixes model/context and target/speculative configuration;
 ordered effective LoRA identities/scales must match. A hybrid later state cannot
 supply arbitrary earlier recurrent state. Identical/shorter prompts use an

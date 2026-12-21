@@ -6585,7 +6585,11 @@ TEST_F(LlamaSessionAffinityTest, NewerResidentReleasesOldAndDuplicateHostProtect
         ASSERT_EQ(SlotEngineTestAccess::newestSharedOrder(*engine, "A"), old.order);
         const auto before=runtime.getSessionCacheSnapshot();
         runtime.setSessionCacheRamCap(before.retainedBytes);
-        ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 1));
+        auto replacement=b;
+        ++replacement.back();
+        ASSERT_EQ(prefill(engine, replacement, std::nullopt, false), 0);
+        const int replacementSlot=engine->kvRecord(0)==replacement?0:1;
+        ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, replacementSlot));
         EXPECT_EQ(SlotEngineTestAccess::newestSharedOrder(*engine, "A"), owner==0?old.order:0u)
             <<"a resident owner suppresses protection of both older and equal host copies";
         EXPECT_EQ(runtime.getSessionCacheSnapshot().evictions, before.evictions+1);
@@ -6637,6 +6641,36 @@ TEST_F(LlamaSessionAffinityTest, SharedAdmissionAndRelocationPreserveSuccessfulP
     EXPECT_FALSE(SlotEngineTestAccess::affinity(*engine, 0));
     EXPECT_EQ(SlotEngineTestAccess::restoreBest(*engine, 1, follow), 0);
     ASSERT_EQ(ModelRuntime::instance().unloadModel(Name), ErrorCode::Success);
+}
+
+TEST_F(LlamaSessionAffinityTest, IdenticalSnapshotsPreserveNewNamedPublication)
+{
+    auto &runtime=ModelRuntime::instance();
+    runtime.setSessionCacheRamCap(128*1024*1024);
+    ASSERT_EQ(loadAffinity(0), ErrorCode::Success);
+    auto engine=runtime.getSlotEngine(Name);
+    const std::vector<int32_t> tokens{1, 10, 11, 12, 20, 21};
+    ASSERT_EQ(prefill(engine, tokens, "A"), 0);
+    ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 0));
+    ASSERT_GT(prefill(engine, tokens, "B"), 0);
+    const auto owner=SlotEngineTestAccess::affinity(*engine);
+    ASSERT_EQ(owner.key, "B");
+    ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 0));
+    EXPECT_EQ(SlotEngineTestAccess::newestSharedOrder(*engine, "B"), owner.order)
+        <<"identical token/state payloads cannot discard a new named publication";
+    const auto saved=runtime.getSessionCacheSnapshot();
+    ASSERT_TRUE(SlotEngineTestAccess::saveResident(*engine, 0));
+    EXPECT_EQ(runtime.getSessionCacheSnapshot().saves, saved.saves)
+        <<"an identical copy of the same publication still deduplicates";
+    SlotEngineTestAccess::discardResident(*engine, 0);
+    auto follow=tokens;
+    follow.push_back(22);
+    ASSERT_EQ(SlotEngineTestAccess::restoreBest(*engine, 0, follow), tokens.size());
+    const auto restored=SlotEngineTestAccess::affinity(*engine);
+    EXPECT_EQ(restored.key, owner.key);
+    EXPECT_EQ(restored.order, owner.order);
+    EXPECT_EQ(restored.successfulUse, owner.successfulUse);
+    ASSERT_EQ(runtime.unloadModel(Name), ErrorCode::Success);
 }
 
 TEST_F(LlamaSessionAffinityTest, RestoreReservesAffinityStringTerminatorAtExactCap)
