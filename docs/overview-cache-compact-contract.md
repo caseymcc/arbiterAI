@@ -196,3 +196,49 @@ narrow stacked verbose card were confirmed. Limitations noted were small,
 muted text and narrow table overflow. Static captures do not establish
 interaction or refresh correctness. Final visual review and matched before/
 after attachments remain required in step 5.
+
+## Implemented presentation and final evidence
+
+The historical red contracts above are now green. The default card is fixed at
+210 layout units, with a short shared-RAM summary, explicit subset indication,
+resident rollback table and Details button. The active-font fit measures the
+actual tables, summary and controls, including padding and scrollbar gutters;
+it stacks the cards when the actual Overview viewport cannot fit both. Table
+rows and valid page/table offsets survive telemetry-only updates and resizing.
+Details uses the latest owned stats response, preserves exact diagnostics and
+scrolls internally with a reachable closing control. Operator guidance is in
+[server Overview](server.md#38-dashboard) and
+[session-cache Overview diagnostics](session-cache-server.md#overview-diagnostics).
+
+Final evidence is outside git under `$MM_TASK_DIR/step5`. The matched `after/`
+images use the frozen baseline `stats.json` (SHA-256
+`35d36887c8c55a37b964031c0aea7cb676f9e53ae986c84fb15d389c6c08a437`),
+the same initial capture loops, fixed epoch, software EGL renderer, scale and
+scroll conditions above. The current fixture is restored byte-for-byte afterward.
+The frozen-fixture poll test fails only its later `portable_saves` assertion
+(`Unavailable` versus the newer fixture's `12`); this capture-only run is not a
+regression gate. The bounded-layout capture passes. Current-fixture regression
+runs are separate. Details has its own 640×800 capture using the current fixture.
+
+Final image-review returns PASS for both original 1920/640×3000 comparisons,
+both realistic 1920/640×800 comparisons and narrow Details. The bounded card
+removes the wide gap under Slots and brings following cards up; narrow stacking,
+summary/table labels and Details/Close controls remain readable. Static captures
+supplement the rendered interaction assertions. The unrelated narrow download
+progress overflow remains tracked separately as #1140.
+
+Every added or changed test has assertion-level falsification and measured
+containing-suite fallout recorded on task #1139: the initial height contract and
+Details interaction are test-first failures; step 3's report covers the measured
+fit, stable rows and affected viewport/breakpoint cases (attachment 4459);
+step 4's report covers the four cache data/poll/lifecycle/precision cases
+(attachment 4462). Temporary production mutations were restored byte-for-byte;
+none is included in the commits. Final commands and results are recorded in the
+task completion and `step5` logs/XML. No runtime/cache policy, endpoint or polling
+change was required.
+
+Final gates pass: `./build.sh` (core/server/native/Wasm), six focused cache tests,
+all 49 containing Overview cases and all 217 dashboard cases. The ordinary
+`arbiterai_tests` run has 1,019 passes, 322 skips and zero failures (1,341 total).
+`git diff --check` passes. Full logs/XML are `step5/{build,focused,overview,
+dashboard,core}.*`; the final validation report is attached to task #1139.

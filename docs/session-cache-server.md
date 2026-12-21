@@ -12,9 +12,9 @@ JSON integer measured in MiB (1,048,576 bytes), default **0/off**. For example:
 This setting supplies one shared allowance to `ModelRuntime::setSessionCacheRamCap`
 for all local engines; it does not reserve RAM eagerly. It is independent of
 `ram_budget_mb` (Ready-model weights, where zero means automatic). Absence and
-explicit zero both disable host-session caching. Negative values, booleans,
-floating-point numbers (even `0.0`), strings, null, containers, and values whose
-byte conversion exceeds `size_t` fail before library initialization, filesystem
+explicit zero both disable shared session snapshots and portable prefix capture.
+Negative values, booleans, floating-point numbers (even `0.0`), strings, null,
+containers, and values whose byte conversion exceeds `size_t` fail before library initialization, filesystem
 setup or listening, in normal and `--self-test` modes. The largest representable
 whole-MiB allowance is accepted without allocating its payload. No per-model
 setting or configuration hot reload is added. Restart to change the server cap;
@@ -23,10 +23,11 @@ embedding callers can use the live byte setter directly.
 `GET /api/stats` adds `session_cache`, serialized from one thread-safe runtime
 snapshot. It includes `cap_bytes`, `retained_bytes`, `reserved_bytes`,
 `peak_owned_bytes`, `entries`, `hits`, `misses`, `evictions`, `save_failures` and
-`restore_failures`. Values are JSON integers without MB rounding or floating-point
-conversion. Retained pinned entries stay charged even when no longer searchable;
-entry count is searchable entries only. Peak is the high-water mark of retained
-plus reserved bytes.
+`restore_failures`, plus `portable_saves` and portable-operation diagnostics (see
+[metric definitions](portable-prefix-diagnostics.md)). Values are JSON integers
+without MB rounding or floating-point conversion. Retained pinned entries stay
+charged even when no longer searchable; entry count is searchable entries only.
+Peak is the high-water mark of retained plus reserved bytes.
 These host allocations are independent of device KV/recurrent-state telemetry.
 Reading the endpoint does not reset the cache or counters.
 
@@ -70,8 +71,8 @@ The counters and timestamps belong to the slot in its current engine
 incarnation. Discarding/invalidation clears retained prompt/checkpoint state but
 preserves this history; recreation starts new counters. This differs from the
 shared host history, which survives engine unload and shutdown until runtime
-reset or process exit. A zero host cap disables host snapshots only; validated
-resident prompt and checkpoint reuse still count.
+reset or process exit. A zero host cap disables shared session snapshots and
+portable capture; validated resident prompt and checkpoint reuse still count.
 
 ## Additive API slot diagnostics
 
@@ -113,7 +114,7 @@ engines, contribute no live summaries. Recompute current-slot totals on each
 successful response; if any live checkpoint summary is unavailable, label totals
 incomplete rather than presenting a complete zero.
 
-The shared ten-field host summary remains independent: `retained_bytes` includes
+Shared host accounting remains independent: `retained_bytes` includes
 pinned entries retired from lookup, `reserved_bytes` covers in-progress
 allocations, `peak_owned_bytes` is the retained-plus-reserved high-water mark,
 and `entries` counts searchable entries only. Do not sum host bytes, resident
@@ -130,50 +131,81 @@ Reads preserve runtime locking/ownership and copy bounded published scalars only
 
 ### Overview diagnostics
 
-The read-only **Checkpoints & Caches** card sits beside Parallel Slots when the
-actual Overview viewport can fit both usable content widths and their margins;
-otherwise it sits immediately below Parallel Slots. LoRA Adapters follows the
-pair. The minimum for Parallel Slots includes its column widths and scrollbar
-gutter. The cache minimum is measured in the active font from complete numeric
-byte/event fields sized for unsigned 64-bit values and the disabled-host label;
-longer summaries and policy text wrap. This keeps the breakpoint independent of
-the current counter values. Resizing preserves logical scroll offsets while
-clamping to the final valid range, with a stable Overview scrollbar gutter.
-The card consumes the existing two-second `/api/stats` poll. The host
-section is explicitly shared across all models, displays every field of
-`session_cache`, and labels byte values in bytes without rounded conversions.
-It describes the runtime-lifetime counters and peak separately from the current
-engine-incarnation event history.
+The read-only **Checkpoints & Caches** card has a fixed 210-layout-unit height,
+comparable to Parallel Slots, independent of the number of live slots. Its default
+view labels **Shared RAM snapshots — sessions + portable prefixes** and shows
+availability/enabled state, retained size versus the shared cap, searchable entry
+count and confirmed host restores (**hits**). Sizes use labelled binary units
+such as MiB. The **Slot rollback checkpoints** table shows Model, Slot, State,
+Count / limit and Payload, with at most eight current Loaded-engine summaries.
+Rows scroll inside the card; adding slots never moves the following cards.
+The displayed subset is explicit, including unavailable other slot telemetry.
 
-Up to eight live Loaded-engine slots have individual summaries. Each shows
-checkpoint applicability/enabled state, count, configured limit **per slot**,
-serialized target + draft + drafter payload bytes, and the three distinct reuse
-event counts and last-success ages. Resident-prefix events include resident
-checkpoint restores; the card never sums those overlapping measures. Ages are
-the latest API observation, with no extra timer or requests. Zero confirmed events
-show **Never used**; positive events with unknown ages show **Unavailable**.
+The card sits beside Parallel Slots only when the actual Overview viewport fits
+both usable content widths and their margins; otherwise it stacks immediately
+below it, before LoRA Adapters. The fit measures the active font, table columns
+and headers, summary/subset labels, controls, padding and scrollbar gutters.
+Stable summary samples keep live counter changes from moving the breakpoint.
+Resizing preserves logical page/table scroll offsets, clamped only to the final
+valid range, with a stable Overview scrollbar gutter. Telemetry-only updates
+preserve row controls.
 
-The count and payload totals cover **displayed slots only**, with displayed/known
+An explicit **Details** button opens a diagnostic view that is closed by default.
+Its body scrolls internally and **Close Details** remains reachable at narrow
+sizes. It shows exact integer bytes and full event counts, including values above
+2^53, for retained/reserved/cap/peak host accounting, entries, hits, misses,
+evictions, save/restore failures and `portable_saves`. The latter is cumulative
+successful portable publications, **not** currently retained portable entries.
+Counters and peak are runtime history; retained/reserved bytes and searchable
+entries describe current accounting. Retained includes pinned entries retired
+from lookup; reserved covers in-progress allocations; peak owned is the retained
+plus reserved high-water mark. These are overlapping measures, not additive totals.
+
+The shared allowance is runtime-wide across local engines. Completed sessions and
+portable prefixes can restore into another available compatible slot in the
+matching loaded-engine generation/configuration, while the source is busy or
+after it is overwritten. Source slot IDs identify provenance, not ownership.
+Resident rollback checkpoints remain separate **per-slot** vectors governed by
+`ctx_checkpoints` / `max_per_slot`; they are not a shared pool. A zero
+`session_cache_ram_mb` disables shared session snapshots and portable capture;
+resident prompt reuse and per-slot rollback checkpointing can still work.
+
+Details shows each displayed slot's applicability/enabled state, exact count,
+limit **per slot**, serialized target + draft + drafter payload bytes, and separate
+resident-prefix, host-restore and checkpoint-restore event counts and last-success
+ages. Resident-prefix events include resident checkpoint restores; do not sum
+these overlapping measures. Ages are the latest API observation, without an extra
+timer. Zero confirmed events show **Never used**; positive events with unknown
+ages show **Unavailable**. The existing two-second `/api/stats` poll supplies both
+views. Opening/reopening Details uses the latest owned response, including polls
+while closed, and an open view follows subsequent responses without extra requests.
+
+Count and payload totals cover **displayed slots only**, with displayed/known
 live-slot counts beside them. Unknown fields make the relevant total
-**Incomplete**, preserving any known subtotal. Missing model/slot telemetry does
-not reuse the previous refresh's summaries. Ready/unloaded models are excluded
-even if an older response supplies stale slots; recreated engines start from
-their fresh event history. Missing, null, negative or non-integer scalar values
-show **Unavailable**, never invented zero. Empty live engines and unsupported
-memory are distinguished from disabled checkpointing; a zero host cap disables
-host snapshots only.
+**Incomplete**, preserving any known subtotal; overflow is explicit. Missing
+model/slot telemetry clears the previous refresh's summaries. Ready/unloaded
+models are excluded even if an older response supplies stale slots; recreated
+engines start from fresh event history, while legitimate runtime-lifetime host
+counters persist. Missing, null, negative, non-integer or malformed scalar values
+show **Unavailable**, never invented zero. Not applicable, disabled, enabled-empty,
+never-used and unavailable states remain distinct.
 
-The explanatory notes label snapshots and resident checkpoints **No TTL** and
-describe capacity/LRU management, generation invalidation, checkpoint pruning,
-and configured affinity's soft preference. Serialized checkpoint sizes are
-separate from resident prompt state, shared host retention and device KV/recurrent
-allocations. Host snapshots' embedded rollback anchors are already included in
-host accounting, and are not counted again as host allocations. No combined
-cache-RAM figure, per-object usage or expiry countdown is presented.
+Details labels snapshots and resident checkpoints **No TTL** and explains
+capacity/LRU management, generation invalidation, checkpoint pruning and affinity's
+soft replacement preference. Serialized checkpoint payload is separate from
+resident prompt state, shared host retention and device KV/recurrent allocations.
+Host snapshots already include their embedded rollback anchors; restoring them
+can transfer anchors into a destination, without counting them again as host
+allocations. There is no combined cache-RAM total, live portable/completed-entry
+breakdown, per-object inventory or cache control. See the existing
+[portable metric definitions](portable-prefix-diagnostics.md),
+[selection contract](portable-prefix-selection.md) and
+[portable-prefix review](portable-prefix-review.md).
 
-The card's integrated core, API, real-model and dashboard checks, per-test
-falsification evidence and matched screenshot conditions are indexed in
+The original integrated core, API and real-model checks are indexed in
 [Checkpoints & Caches validation](checkpoints-caches-test-evidence.md).
+The compact presentation's matched capture recipe and test-first layout contract
+are in [compact cache card evidence](overview-cache-compact-contract.md).
 
 The seven model-free `ServerSessionCacheTest.*` cases are compiled into the
 ordinary `arbiterai_tests` binary and included in the explicit host-session CI

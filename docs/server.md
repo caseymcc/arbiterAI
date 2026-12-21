@@ -3388,24 +3388,41 @@ Installing it (see [`POST /api/update/apply`](#post-apiupdateapply)):
   off), active requests with the downloads in progress, and the last ten inferences and swaps.
   An inference that speculated shows its acceptance rate in the **Accepted** column (`draft_accepted_tokens`
   of `draft_tokens`), the others `-`.
-  **Checkpoints & Caches** is read-only and uses the existing two-second stats refresh.
-  It sits beside Parallel Slots only when the actual Overview viewport fits both measured
-  content minima and margins; otherwise it sits immediately below it, before LoRA Adapters.
-  Slot columns and their scrollbar gutter establish one minimum; complete byte/event fields
-  measured in the active font establish the other. Longer summaries wrap, and resizing preserves
-  valid scroll offsets. Its single shared host section shows all ten
-  `session_cache` fields, with bytes labelled explicitly and counters labelled as runtime history.
-  It shows at most eight current Loaded-engine slot summaries, their checkpoint counts, per-slot
-  limits, serialized payload bytes, and separate resident-prefix, host-restore and checkpoint-restore
-  events with last-success ages. The count/payload totals cover the displayed slots only; the
-  heading reports how many live slots were omitted. Missing/null/invalid scalars show
-  **Unavailable**, incomplete totals retain that label, zero confirmed events show **Never used**,
-  and applicability, disabled checkpointing and a disabled/empty host cache remain distinct.
-  Each successful refresh replaces these summaries, including after Ready/unload/recreation;
-  missing model telemetry clears the previous summaries. The retention/accounting notes explain
-  **No TTL**, soft affinity protection, overlapping reuse measures and the separate host,
-  serialized-checkpoint and device-memory accounting. There are no cache controls or entry inventories.
-  Changes to these diagnostics alone preserve the existing model/slot table rows.
+  **Checkpoints & Caches** is a read-only, fixed-height companion to Parallel Slots.
+  Its default **Shared RAM snapshots — sessions + portable prefixes** summary shows
+  availability/enabled state, retained size versus the runtime-wide cap, searchable entries
+  and confirmed host restores (hits), using labelled binary size units. The internally scrolling
+  **Slot rollback checkpoints** table shows Model, Slot, State, Count / limit and Payload
+  (serialized target + draft + drafter bytes), with limits **per slot**. At most eight current
+  Loaded-engine summaries appear, with explicit displayed-subset and unavailable-other-telemetry
+  indications. More slots do not enlarge the card or delay LoRA Adapters and following cards.
+  The cards sit beside each other only when the actual Overview viewport fits both tables,
+  summaries and controls measured in the active font, including headers, margins, padding
+  and scrollbar gutters; otherwise Caches stacks immediately below Slots. Stable summary width
+  samples avoid counter-driven breakpoint changes. Resizing preserves valid page/table offsets,
+  clamping to the final range, and telemetry-only updates preserve row controls.
+  The explicit **Details** button opens a closed-by-default view with an internally scrolling
+  body and reachable **Close Details** control. It preserves exact integer byte accounting,
+  full runtime-lifetime counters, displayed-slot count/payload totals and separate per-slot
+  resident-prefix, host-restore and checkpoint-restore events with last-success ages.
+  `portable_saves` counts cumulative successful portable publications, not retained portable
+  entries. Details uses the latest owned response from the existing two-second stats poll,
+  including polls while closed; opening/reopening makes no additional request.
+  Shared session/portable snapshots can restore into another available compatible slot in the
+  matching loaded-engine generation/configuration while the source is busy or overwritten;
+  source IDs indicate provenance, not ownership. Resident rollback vectors remain per slot.
+  A zero shared cap disables session snapshots and portable capture; resident prompt reuse
+  and rollback checkpointing can still work. Missing/null/invalid fields show **Unavailable**;
+  displayed-only totals retain **Incomplete** or explicit overflow. **Never used**, not applicable,
+  disabled and enabled-empty states remain distinct. Ready/unload/recreation and missing telemetry
+  remove stale summaries while runtime host counters persist. Details explains **No TTL**,
+  capacity/LRU, generation invalidation, checkpoint pruning, soft affinity, retained pinned retired
+  entries versus searchable entries, reserved allocations and peak high-water accounting.
+  Shared retention, serialized checkpoint payload and device allocations remain separate;
+  overlapping resident/checkpoint reuse counts and embedded host rollback anchors are not added
+  together. There are no cache controls or entry inventories. See
+  [Overview diagnostics](session-cache-server.md#overview-diagnostics) and the existing
+  [portable metric definitions](portable-prefix-diagnostics.md).
 - **Storage** — the storage bar (used against the limit, or the free space), auto-cleanup and the
   cleanup preview, active downloads (progress, size, speed, ETA), and the model files with size,
   download and last-use dates, uses and state, coloured by age (green up to 14 days, amber up to
