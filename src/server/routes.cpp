@@ -683,6 +683,10 @@ nlohmann::json buildServerConfigResponse(const nlohmann::json &cfg)
         response["startup_models"]=cfg["startup_models"];
     }
 
+    // the file's allowance, and what the running cache holds
+    response["session_cache_ram_mb"]=cfg.contains("session_cache_ram_mb")?cfg["session_cache_ram_mb"]:nlohmann::json(0);
+    response["session_cache"]=sessionCacheToJson(ModelRuntime::instance().getSessionCacheSnapshot());
+
     return response;
 }
 
@@ -3271,6 +3275,18 @@ void handleSetServerConfig(const httplib::Request &req, httplib::Response &res)
         cfg["startup_models"]=body["startup_models"];
     }
 
+    size_t sessionCacheBytes=0;
+    if(body.contains("session_cache_ram_mb"))
+    {
+        if(!parseSessionCacheRamCap(nlohmann::json{{"session_cache_ram_mb", body["session_cache_ram_mb"]}}, sessionCacheBytes, error))
+        {
+            res.status=400;
+            res.set_content(errorJson(error, "invalid_request_error", "session_cache_ram_mb", "invalid_value").dump(), "application/json");
+            return;
+        }
+        cfg["session_cache_ram_mb"]=body["session_cache_ram_mb"];
+    }
+
     UpdatePolicy updatePolicy;
     if(body.contains("updates"))
     {
@@ -3292,6 +3308,13 @@ void handleSetServerConfig(const httplib::Request &req, httplib::Response &res)
     UpdateManager *updates=updateManager();
     if(body.contains("updates") && updates)
         updates->setPolicy(updatePolicy);
+
+    // the cap applies at once: a smaller one evicts down to it
+    if(body.contains("session_cache_ram_mb"))
+    {
+        ModelRuntime::instance().setSessionCacheRamCap(sessionCacheBytes);
+        spdlog::info("Session cache RAM cap set to {} bytes", sessionCacheBytes);
+    }
 
     res.set_content(buildServerConfigResponse(cfg).dump(), "application/json");
 }

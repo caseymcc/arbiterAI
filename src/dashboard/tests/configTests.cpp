@@ -2614,3 +2614,72 @@ TEST_F(DashboardTest, AnEmptyIdleFieldIsNotSavedAsZero)
     EXPECT_EQ(m_data.count("/api/server/config", "PUT"), 0u);
     EXPECT_EQ(updates.message(), "The delay and the idle time must be whole numbers");
 }
+
+TEST_F(DashboardTest, ThePromptCacheCardShowsTheAllowanceAndWhatTheCacheHolds)
+{
+    nlohmann::json config=loadFixture("serverConfig.json");
+    config["session_cache_ram_mb"]=512;
+    config["session_cache"]={{"cap_bytes", 536870912}, {"retained_bytes", 104857600}, {"entries", 3}};
+    m_data.setJson("/api/server/config", config);
+    start("/dashboard/config");
+    arbiterAI::dashboard::SessionCacheSettings &cache=m_app->config().sessionCache();
+
+    EXPECT_EQ(cache.ramMb()->getText(), "512");
+    EXPECT_EQ(cache.statusText(), "Now: 512 MB allowed, 100 MB held in 3 entries");
+
+    m_app->config().scroll()->scrollToBottom();
+    frames(4);
+    shot("config-prompt-cache");
+}
+
+TEST_F(DashboardTest, ThePromptCacheCardSaysWhenTheCacheIsOff)
+{
+    nlohmann::json config=loadFixture("serverConfig.json");
+    config["session_cache_ram_mb"]=0;
+    config["session_cache"]={{"cap_bytes", 0}, {"retained_bytes", 0}, {"entries", 0}};
+    m_data.setJson("/api/server/config", config);
+    start("/dashboard/config");
+
+    EXPECT_EQ(m_app->config().sessionCache().ramMb()->getText(), "0");
+    EXPECT_EQ(m_app->config().sessionCache().statusText(), "Now: off");
+}
+
+TEST_F(DashboardTest, SavingThePromptCachePutsTheAllowanceAndShowsItInUse)
+{
+    nlohmann::json saved=loadFixture("serverConfig.json");
+    saved["session_cache_ram_mb"]=2048;
+    saved["session_cache"]={{"cap_bytes", 2147483648LL}, {"retained_bytes", 0}, {"entries", 0}};
+    m_data.setJson("/api/server/config", saved, "PUT");
+    start("/dashboard/config");
+    arbiterAI::dashboard::SessionCacheSettings &cache=m_app->config().sessionCache();
+
+    cache.ramMb()->setText("2048");
+    m_app->config().scroll()->scrollToBottom();
+    frames(4);
+    click(cache.saveButton());
+
+    ASSERT_EQ(m_data.count("/api/server/config", "PUT"), 1u);
+    nlohmann::json body;
+    for(const auto &request:m_data.requests())
+    {
+        if(request.method=="PUT")
+            body=request.body;
+    }
+    EXPECT_EQ(body, (nlohmann::json{{"session_cache_ram_mb", 2048}}));
+    EXPECT_EQ(cache.message(), "Saved; in use now");
+    EXPECT_EQ(cache.statusText(), "Now: 2.0 GB allowed, 0 MB held in 0 entries");
+}
+
+TEST_F(DashboardTest, APromptCacheAllowanceThatIsNotAWholeNumberIsNotSaved)
+{
+    start("/dashboard/config");
+    arbiterAI::dashboard::SessionCacheSettings &cache=m_app->config().sessionCache();
+
+    cache.ramMb()->setText("");
+    m_app->config().scroll()->scrollToBottom();
+    frames(4);
+    click(cache.saveButton());
+
+    EXPECT_EQ(m_data.count("/api/server/config", "PUT"), 0u);
+    EXPECT_EQ(cache.message(), "The RAM must be a whole number of MiB (0: off)");
+}

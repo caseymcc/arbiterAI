@@ -121,6 +121,63 @@ TEST(ServerSessionCacheTest, SerializesSnapshotCountersAndOperationTimes)
     EXPECT_EQ(nlohmann::json::parse(sessionCacheToJson(snapshot).dump()), expected);
 }
 
+TEST(ServerSessionCacheTest, ServerConfigSavesAndAppliesTheCapAndRejectsInvalidOnes)
+{
+    ModelRuntime::reset();
+    const std::filesystem::path path=std::filesystem::temp_directory_path()/"arbiterai_session_cache_config.json";
+    {
+        std::ofstream file(path);
+        file<<R"({"port": 8080, "startup_models": []})";
+    }
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup()
+        {
+            setServerConfigPath("");
+            std::filesystem::remove(path);
+            ModelRuntime::reset();
+        }
+    } cleanup{path};
+    setServerConfigPath(path.string());
+
+    httplib::Response got;
+    handleGetServerConfig(httplib::Request(), got);
+    nlohmann::json body=nlohmann::json::parse(got.body);
+    EXPECT_EQ(body.at("session_cache_ram_mb"), 0);
+    EXPECT_EQ(body.at("session_cache").at("cap_bytes"), 0);
+
+    httplib::Request put;
+    put.body=R"({"session_cache_ram_mb": 64})";
+    httplib::Response saved;
+    handleSetServerConfig(put, saved);
+    ASSERT_LT(saved.status, 300)<<saved.body; // -1: the handler left the default
+    body=nlohmann::json::parse(saved.body);
+    EXPECT_EQ(body.at("session_cache_ram_mb"), 64);
+    EXPECT_EQ(body.at("session_cache").at("cap_bytes"), size_t(64)*1024*1024);
+    EXPECT_EQ(ModelRuntime::instance().getSessionCacheSnapshot().capBytes, size_t(64)*1024*1024);
+    std::ifstream file(path);
+    const nlohmann::json written=nlohmann::json::parse(file);
+    EXPECT_EQ(written.at("session_cache_ram_mb"), 64);
+    EXPECT_EQ(written.at("port"), 8080);
+
+    for(const char *invalid:{R"({"session_cache_ram_mb": -1})", R"({"session_cache_ram_mb": 1.5})",
+        R"({"session_cache_ram_mb": "64"})", R"({"session_cache_ram_mb": true})"})
+    {
+        httplib::Request bad;
+        bad.body=invalid;
+        httplib::Response refused;
+        handleSetServerConfig(bad, refused);
+        EXPECT_EQ(refused.status, 400)<<invalid;
+        EXPECT_EQ(ModelRuntime::instance().getSessionCacheSnapshot().capBytes, size_t(64)*1024*1024)<<invalid;
+    }
+
+    put.body=R"({"session_cache_ram_mb": 0})";
+    httplib::Response off;
+    handleSetServerConfig(put, off);
+    ASSERT_LT(off.status, 300)<<off.body;
+    EXPECT_EQ(ModelRuntime::instance().getSessionCacheSnapshot().capBytes, 0u);
+}
+
 TEST(ServerSessionCacheTest, StatsReadsTheLiveSharedRuntimeSnapshotWithoutResettingIt)
 {
     ModelRuntime::reset();

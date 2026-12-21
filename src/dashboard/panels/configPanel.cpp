@@ -596,6 +596,7 @@ ConfigPanel::ConfigPanel(gweni::controls::Base *page, DataSource &data):
     m_gpuList=m_gpuCard->newChild<gweni::controls::Base>();
     m_gpuList->setDock(gweni::DockPosition::Top);
 
+    m_sessionCache=std::make_unique<SessionCacheSettings>(m_content, m_data);
     m_updates=std::make_unique<UpdateSettings>(m_content, m_data);
 
     renderModels();
@@ -711,6 +712,7 @@ void ConfigPanel::updateConfig(const nlohmann::json &config)
         for(const nlohmann::json &entry:config["startup_models"])
             addEntry(StartupModel::fromJson(entry));
     }
+    m_sessionCache->updateConfig(config);
     if(config.contains("updates"))
         m_updates->updateConfig(config["updates"]);
     renderModels();
@@ -2121,10 +2123,10 @@ void ConfigPanel::resizeRuntimeEntry(uint64_t id, int delta)
 void ConfigPanel::layoutContent()
 {
     // the scrolled content is as tall as its parts: the intro card, the
-    // message, the header, the models, the GPU card and the updates card,
-    // with their margins
+    // message, the header, the models, the GPU card, the prompt cache card
+    // and the updates card, with their margins
     m_content->setHeight(60+12+(m_message->getText().empty()?0:RowHeight)+RowHeight+8+m_listHeight+m_gpuCardHeight+12
-        +UpdateSettings::Height+12);
+        +SessionCacheSettings::Height+12+UpdateSettings::Height+12);
 }
 
 void ConfigPanel::renderGpus()

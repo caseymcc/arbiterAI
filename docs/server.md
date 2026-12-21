@@ -148,7 +148,7 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 | `startup_defaults` | `object` | `{}` | Per-accelerator startup defaults used on restart. Keys: `cpu`, `cuda`, `vulkan`, each with `model` and optional `variant`. If unset, the server falls back to `default_model` / `default_variant`. |
 | `override_path` | `string` | `""` | Path to write runtime model config overrides |
 | `ram_budget_mb` | `int` | `0` | Ready-model RAM budget in MB (`0` = auto 50%) |
-| `session_cache_ram_mb` | `int` | `0` | Shared host-RAM allowance for displaced completed text sessions and portable message-prefix checkpoints, in MiB (1,048,576 bytes). `0` = off. Nonnegative JSON integer; conversion must fit `size_t`. Applies at startup; restart to change it. Independent of Ready-model weights. |
+| `session_cache_ram_mb` | `int` | `0` | Shared host-RAM allowance for displaced completed text sessions and portable message-prefix checkpoints, in MiB (1,048,576 bytes). `0` = off. Nonnegative JSON integer; conversion must fit `size_t`. Applies at startup; `PUT /api/server/config` (the dashboard's Config tab, **Prompt cache** card) saves a new value and applies it at once. Independent of Ready-model weights. |
 | `max_concurrent_downloads` | `int` | `2` | Maximum simultaneous model downloads |
 
 **`remote_config` object** (optional):
@@ -1092,8 +1092,10 @@ boundaries in the same RAM-only cache:
 `session_cache_ram_mb` is a nonnegative JSON integer in **MiB (1,048,576 bytes)**;
 absence or `0` means **off**. Negative values, booleans, floating-point values
 (including `0.0`), strings, null and byte-conversion overflow are rejected before
-initialization/listening, including in `--self-test`. Restart to change the server
-allowance. It is one shared cap across loaded local engines, allocated on demand,
+initialization/listening, including in `--self-test`. `PUT /api/server/config` with
+`{"session_cache_ram_mb": 512}` saves a new allowance to the file and applies it at once (a smaller cap
+evicts down to it); the same rules reject an invalid value with 400. `GET /api/server/config` returns
+the file's `session_cache_ram_mb` and the running cache as `session_cache` (the `/api/stats` fields). It is one shared cap across loaded local engines, allocated on demand,
 independent of `ram_budget_mb` for Ready-model weights (whose zero means automatic).
 The embedded library's byte setter can change the cap live.
 
@@ -3377,6 +3379,9 @@ Installing it (see [`POST /api/update/apply`](#post-apiupdateapply)):
   whether `allow_apply` is on (set in the file only), and the auto-update policy
   (`auto_apply`, `auto_apply_scope`, `auto_apply_delay_hours`, `auto_apply_window`,
   `idle_minutes`), saved with `PUT /api/server/config`.
+- The Config tab's **Prompt cache** card shows the running host session cache (allowed, held, entries,
+  or "off") and edits `session_cache_ram_mb` (MiB, 0: off), saved with `PUT /api/server/config` and
+  applied at once.
 
 - **Overview** — performance (prompt/generation tokens/s, active requests, total inferences,
   model swaps), system memory and CPU, a tokens/s chart (prompt on the left axis, generation on
