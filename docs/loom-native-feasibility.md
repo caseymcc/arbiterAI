@@ -1,6 +1,7 @@
 # Loom native feasibility — task 1141, step 1
 
-Status on 2026-12-21: **blocked before implementation**. The required Strix
+Status on 2026-12-22: **blocked before implementation**, including after the
+host update (see the recheck below). The required Strix
 Halo NPU cannot be opened from the supplied project container. Step 1 remains
 open: no learned model or native modality has been executed, no compatible
 SDK/library/adapter pair has been qualified, and no provider support is claimed.
@@ -224,3 +225,58 @@ report it back to task 1085 rather than dropping a modality.
 Only this evidence document changed. No tests were added or changed, so no
 test-falsification record applies. No build/test result or native inference
 success is claimed; dependency and implementation steps remain untouched.
+
+## Recheck after host update — 2026-12-22
+
+The user's host firmware/distro update is visible. Read-only host inspection
+through `mm run --lock picard -- bash -c ...` at 05:56 UTC observed:
+
+| Item | Updated observation |
+| --- | --- |
+| Host OS | Ubuntu 26.04.1 LTS, Resolute Raccoon |
+| Host kernel | `7.0.0-48-generic`, `#48-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec 2 13:12:37 UTC 2026` |
+| Container OS | Ubuntu 24.04.5 LTS, Noble |
+| GPU `amdgpu` srcversion | `2D617CF7524C5869599930A` |
+| NPU `amdxdna` srcversion | `164AA59DE545F6F8216470A` |
+| NPU firmware / VBNV | `1.1.2.65` / `RyzenAI-npu5` |
+| Host NPU node | `/dev/accel/accel0`, `261:0`, `root:render`, `0660` with ACL |
+| Host execution account | UID 1000 `caseymcc`; shell read/write checks now both true |
+| Container NPU node | `/dev/accel` still absent |
+| Container account | UID 1000 `ubuntu`, groups 1000, 44 (`video`), 991 |
+
+Host memory snapshot: total 127,102,008 KiB, available 112,342,792 KiB
+(about 107.1 GiB). GPU sysfs reported VRAM total 2,147,483,648 bytes,
+used 188,350,464; GTT total 130,152,456,192 bytes, used 18,661,376.
+These remain instantaneous inventory observations, not reserved or measured
+device-accessible free memory. NPU-accessible memory remains unmeasured.
+
+Repeated the same extracted, checksum-pinned native diagnostic:
+
+```sh
+mm lock status
+mm run --lock gpu -- /mm/task/feasibility/wheel/hrx_loom-0.3.0.data/scripts/amdf-info --format=json --device=xdna --activate
+```
+
+It still passively discovers `amd.xdna.strix_halo.17f0_11` at PCI
+`0000:f5:00.1`, but reports `result.complete: false`, `result.exit_code: 1`,
+and `activation.create.error` with operation `device_create`, errno domain,
+code **2**, message `native operation failed`. `/dev/accel` is absent in
+the inference environment, so the host update has not removed the container
+access blocker. The diagnostic's system memory pool capacity is now
+130,152,456,192 bytes; no NPU allocation or execution was measured.
+Host NPU activation was not attempted; host read/write permission alone
+does not prove driver compatibility.
+
+Logs are saved under `$MM_TASK_DIR/feasibility/resume-2026-12-22/` as
+`host.txt` and `npu-activation.json`, with task attachments for both.
+`mm lock status` again returned an empty `worker` object, so worker
+version/release cannot be reported. Both locks were free before inspection
+and released by their commands. No deployment was stopped or evicted.
+
+Step 1 remains open. The required next action is to expose
+`/dev/accel/accel0` to the task container with read/write permissions and an
+allowing device policy, recreating the container if necessary. Re-run native
+activation afterward; an accessible node still does not qualify the
+driver interfaces, eight-column context, adapter boundary or any modality.
+No code or tests changed in this recheck, so no build, test or falsification
+result is claimed.
