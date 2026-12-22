@@ -4,6 +4,7 @@
 #include "drainController.h"
 #include "requestLimits.h"
 #include "sessionCacheConfig.h"
+#include "serverSettings.h"
 #include "processEnd.h"
 #include "installer.h"
 #include "updateApplier.h"
@@ -420,31 +421,6 @@ void scheduleStartupModelLoadAfterDownload(const StartupModelEntry &entry)
     }).detach();
 }
 
-int64_t parseStorageLimit(const std::string &str)
-{
-    if(str.empty()||str=="0") return 0;
-
-    char suffix=str.back();
-    std::string numStr=str;
-
-    if(suffix=='G'||suffix=='g')
-    {
-        numStr.pop_back();
-        return static_cast<int64_t>(std::stod(numStr)*1073741824);
-    }
-    if(suffix=='M'||suffix=='m')
-    {
-        numStr.pop_back();
-        return static_cast<int64_t>(std::stod(numStr)*1048576);
-    }
-    if(suffix=='K'||suffix=='k')
-    {
-        numStr.pop_back();
-        return static_cast<int64_t>(std::stod(numStr)*1024);
-    }
-    return std::stoll(str);
-}
-
 /// SIGTERM/SIGINT are blocked in every thread and taken by sigwait() on a
 /// thread of their own, so the drain runs as ordinary code, not in a handler.
 class StopSignals {
@@ -857,6 +833,7 @@ int main(int argc, char *argv[])
             return 1;
         }
     }
+    arbiterAI::server::setStartupServerConfig(cfg);
     size_t sessionCacheRamCap=0;
     std::string sessionCacheError;
     if(!arbiterAI::server::parseSessionCacheRamCap(cfg, sessionCacheRamCap, sessionCacheError))
@@ -870,6 +847,12 @@ int main(int argc, char *argv[])
     // Storage
     nlohmann::json storageCfg=cfg.value("storage", nlohmann::json::object());
     std::string storageLimitStr=storageCfg.value("limit", "0");
+    int64_t storageLimitBytes=0;
+    if(!arbiterAI::server::parseStorageLimit(storageLimitStr, storageLimitBytes))
+    {
+        std::cerr<<"Error: storage.limit must be 0 or a size such as 500G, 800M or a number of bytes\n";
+        return 1;
+    }
     bool cleanupEnabled=storageCfg.value("cleanup_enabled", true);
     int cleanupMaxAgeDays=storageCfg.value("cleanup_max_age_days", 30);
     int cleanupIntervalHours=storageCfg.value("cleanup_interval_hours", 24);
@@ -1023,8 +1006,6 @@ int main(int argc, char *argv[])
     }
 
     // ── Configure StorageManager ─────────────────────────────────
-    int64_t storageLimitBytes=parseStorageLimit(storageLimitStr);
-
     arbiterAI::StorageManager &storage=arbiterAI::StorageManager::instance();
     // initialize() creates models_dir and starts the cleanup timer.
     if(!selfTest)

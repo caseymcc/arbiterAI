@@ -2615,48 +2615,73 @@ TEST_F(DashboardTest, AnEmptyIdleFieldIsNotSavedAsZero)
     EXPECT_EQ(updates.message(), "The delay and the idle time must be whole numbers");
 }
 
-TEST_F(DashboardTest, ThePromptCacheCardShowsTheAllowanceAndWhatTheCacheHolds)
+namespace
+{
+
+nlohmann::json serverSettings()
+{
+    return nlohmann::json::array({
+        {{"key", "session_cache_ram_mb"}, {"group", "Memory"}, {"label", "Prompt cache in host RAM, MiB (0: off)"}, {"type", "integer"},
+            {"default", 0}, {"value", 512}, {"applies", "now"}, {"minimum", 0}, {"in_use", "512 MiB, 100 MiB held in 3 entries"},
+            {"restart_pending", false}},
+        {{"key", "storage.cleanup_enabled"}, {"group", "Downloads and storage"}, {"label", "Delete models that go unused"}, {"type", "flag"},
+            {"default", true}, {"value", true}, {"applies", "now"}, {"in_use", "yes"}, {"restart_pending", false}},
+        {{"key", "logging.level"}, {"group", "Logging"}, {"label", "Log level"}, {"type", "choice"}, {"default", "info"}, {"value", "info"},
+            {"applies", "now"}, {"choices", {"trace", "debug", "info", "warn", "error"}}, {"in_use", "info"}, {"restart_pending", false}},
+        {{"key", "port"}, {"group", "Network"}, {"label", "Port"}, {"type", "integer"}, {"default", 8080}, {"value", 8081},
+            {"applies", "restart"}, {"minimum", 1}, {"maximum", 65535}, {"in_use", "8080"}, {"restart_pending", true}},
+        {{"key", "models_dir"}, {"group", "Paths"}, {"label", "Model files directory"}, {"type", "text"}, {"default", "/models"},
+            {"value", "/models"}, {"applies", "restart"}, {"in_use", "/models"}, {"restart_pending", false}}
+    });
+}
+
+}//namespace
+
+TEST_F(DashboardTest, TheServerSettingsCardShowsEachSettingAndWhatIsInUse)
 {
     nlohmann::json config=loadFixture("serverConfig.json");
-    config["session_cache_ram_mb"]=512;
-    config["session_cache"]={{"cap_bytes", 536870912}, {"retained_bytes", 104857600}, {"entries", 3}};
+    config["settings"]=serverSettings();
     m_data.setJson("/api/server/config", config);
+    resize(gweni::Point(1280, 2400));
     start("/dashboard/config");
-    arbiterAI::dashboard::SessionCacheSettings &cache=m_app->config().sessionCache();
+    arbiterAI::dashboard::ServerSettingsCard &settings=m_app->config().serverSettings();
 
-    EXPECT_EQ(cache.ramMb()->getText(), "512");
-    EXPECT_EQ(cache.statusText(), "Now: 512 MB allowed, 100 MB held in 3 entries");
+    auto *cache=dynamic_cast<gweni::controls::TextBox *>(settings.editor("session_cache_ram_mb"));
+    ASSERT_NE(cache, nullptr);
+    EXPECT_EQ(cache->getText(), "512");
+    EXPECT_EQ(settings.inUse("session_cache_ram_mb"), "now: 512 MiB, 100 MiB held in 3 entries");
+    auto *cleanup=dynamic_cast<gweni::controls::CheckBox *>(settings.editor("storage.cleanup_enabled"));
+    ASSERT_NE(cleanup, nullptr);
+    EXPECT_TRUE(cleanup->isChecked());
+    auto *port=dynamic_cast<gweni::controls::TextBox *>(settings.editor("port"));
+    ASSERT_NE(port, nullptr);
+    EXPECT_EQ(port->getText(), "8081");
+    EXPECT_EQ(settings.inUse("port"), "restart to use; running with 8080");
+    EXPECT_EQ(settings.inUse("models_dir"), "after a restart; running with /models");
+    EXPECT_FALSE(settings.saveButton()->isDisabled());
 
-    m_app->config().scroll()->scrollToBottom();
     frames(4);
-    shot("config-prompt-cache");
+    shot("config-server-settings");
 }
 
-TEST_F(DashboardTest, ThePromptCacheCardSaysWhenTheCacheIsOff)
+TEST_F(DashboardTest, SavingServerSettingsPutsOnlyTheChangedOnes)
 {
     nlohmann::json config=loadFixture("serverConfig.json");
-    config["session_cache_ram_mb"]=0;
-    config["session_cache"]={{"cap_bytes", 0}, {"retained_bytes", 0}, {"entries", 0}};
+    config["settings"]=serverSettings();
     m_data.setJson("/api/server/config", config);
-    start("/dashboard/config");
-
-    EXPECT_EQ(m_app->config().sessionCache().ramMb()->getText(), "0");
-    EXPECT_EQ(m_app->config().sessionCache().statusText(), "Now: off");
-}
-
-TEST_F(DashboardTest, SavingThePromptCachePutsTheAllowanceAndShowsItInUse)
-{
-    nlohmann::json saved=loadFixture("serverConfig.json");
-    saved["session_cache_ram_mb"]=2048;
-    saved["session_cache"]={{"cap_bytes", 2147483648LL}, {"retained_bytes", 0}, {"entries", 0}};
+    nlohmann::json saved=config;
+    saved["settings"][0]["value"]=2048;
+    saved["settings"][0]["in_use"]="2.0 GiB, 0 MiB held in 0 entries";
+    saved["settings"][3]["value"]=8082;
     m_data.setJson("/api/server/config", saved, "PUT");
+    resize(gweni::Point(1280, 2400));
     start("/dashboard/config");
-    arbiterAI::dashboard::SessionCacheSettings &cache=m_app->config().sessionCache();
+    arbiterAI::dashboard::ServerSettingsCard &settings=m_app->config().serverSettings();
 
-    cache.ramMb()->setText("2048");
-    m_app->config().scroll()->scrollToBottom();
-    frames(4);
-    click(cache.saveButton());
+    dynamic_cast<gweni::controls::TextBox *>(settings.editor("session_cache_ram_mb"))->setText("2048");
+    dynamic_cast<gweni::controls::TextBox *>(settings.editor("port"))->setText("8082");
+    frames(2);
+    click(settings.saveButton());
 
     ASSERT_EQ(m_data.count("/api/server/config", "PUT"), 1u);
     nlohmann::json body;
@@ -2665,21 +2690,68 @@ TEST_F(DashboardTest, SavingThePromptCachePutsTheAllowanceAndShowsItInUse)
         if(request.method=="PUT")
             body=request.body;
     }
-    EXPECT_EQ(body, (nlohmann::json{{"session_cache_ram_mb", 2048}}));
-    EXPECT_EQ(cache.message(), "Saved; in use now");
-    EXPECT_EQ(cache.statusText(), "Now: 2.0 GB allowed, 0 MB held in 0 entries");
+    EXPECT_EQ(body, (nlohmann::json{{"settings", {{"session_cache_ram_mb", 2048}, {"port", 8082}}}}));
+    EXPECT_EQ(settings.message(), "Saved; restart the server for: Port");
+    EXPECT_EQ(settings.inUse("session_cache_ram_mb"), "now: 2.0 GiB, 0 MiB held in 0 entries");
 }
 
-TEST_F(DashboardTest, APromptCacheAllowanceThatIsNotAWholeNumberIsNotSaved)
+TEST_F(DashboardTest, SavingOnlyLiveServerSettingsSaysTheyAreInUse)
 {
+    nlohmann::json config=loadFixture("serverConfig.json");
+    config["settings"]=serverSettings();
+    m_data.setJson("/api/server/config", config);
+    m_data.setJson("/api/server/config", config, "PUT");
+    resize(gweni::Point(1280, 2400));
     start("/dashboard/config");
-    arbiterAI::dashboard::SessionCacheSettings &cache=m_app->config().sessionCache();
+    arbiterAI::dashboard::ServerSettingsCard &settings=m_app->config().serverSettings();
 
-    cache.ramMb()->setText("");
-    m_app->config().scroll()->scrollToBottom();
-    frames(4);
-    click(cache.saveButton());
+    dynamic_cast<gweni::controls::CheckBox *>(settings.editor("storage.cleanup_enabled"))->setChecked(false);
+    frames(2);
+    click(settings.saveButton());
 
+    ASSERT_EQ(m_data.count("/api/server/config", "PUT"), 1u);
+    nlohmann::json body;
+    for(const auto &request:m_data.requests())
+    {
+        if(request.method=="PUT")
+            body=request.body;
+    }
+    EXPECT_EQ(body, (nlohmann::json{{"settings", {{"storage.cleanup_enabled", false}}}}));
+    EXPECT_EQ(settings.message(), "Saved; in use now");
+}
+
+TEST_F(DashboardTest, AServerSettingOutsideItsLimitsIsNotSaved)
+{
+    nlohmann::json config=loadFixture("serverConfig.json");
+    config["settings"]=serverSettings();
+    m_data.setJson("/api/server/config", config);
+    resize(gweni::Point(1280, 2400));
+    start("/dashboard/config");
+    arbiterAI::dashboard::ServerSettingsCard &settings=m_app->config().serverSettings();
+
+    dynamic_cast<gweni::controls::TextBox *>(settings.editor("port"))->setText("70000");
+    frames(2);
+    click(settings.saveButton());
     EXPECT_EQ(m_data.count("/api/server/config", "PUT"), 0u);
-    EXPECT_EQ(cache.message(), "The RAM must be a whole number of MiB (0: off)");
+    EXPECT_EQ(settings.message(), "Port: at least 1 and at most 65535");
+
+    dynamic_cast<gweni::controls::TextBox *>(settings.editor("port"))->setText("");
+    click(settings.saveButton());
+    EXPECT_EQ(m_data.count("/api/server/config", "PUT"), 0u);
+    EXPECT_EQ(settings.message(), "Port: a whole number, please");
+
+    dynamic_cast<gweni::controls::TextBox *>(settings.editor("port"))->setText("8081");
+    click(settings.saveButton());
+    EXPECT_EQ(m_data.count("/api/server/config", "PUT"), 0u);
+    EXPECT_EQ(settings.message(), "Nothing changed");
+}
+
+TEST_F(DashboardTest, AServerThatDoesNotReportItsSettingsShowsNoForm)
+{
+    m_data.setJson("/api/server/config", loadFixture("serverConfig.json"));
+    start("/dashboard/config");
+    arbiterAI::dashboard::ServerSettingsCard &settings=m_app->config().serverSettings();
+
+    EXPECT_EQ(settings.editor("port"), nullptr);
+    EXPECT_TRUE(settings.saveButton()->isDisabled());
 }

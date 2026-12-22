@@ -1,15 +1,19 @@
 #include "sessionCacheConfig.h"
+#include "serverSettings.h"
 #include "routes.h"
 #include "configTestSupport.h"
 #include "arbiterAI/modelRuntime.h"
+#include "arbiterAI/storageManager.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
 
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <iterator>
 #include <string>
 #include <thread>
@@ -176,6 +180,118 @@ TEST(ServerSessionCacheTest, ServerConfigSavesAndAppliesTheCapAndRejectsInvalidO
     handleSetServerConfig(put, off);
     ASSERT_LT(off.status, 300)<<off.body;
     EXPECT_EQ(ModelRuntime::instance().getSessionCacheSnapshot().capBytes, 0u);
+}
+
+TEST(ServerSessionCacheTest, ServerSettingsAreListedSavedAppliedAndValidated)
+{
+    ModelRuntime::reset();
+    const std::filesystem::path path=std::filesystem::temp_directory_path()/"arbiterai_server_settings_config.json";
+    {
+        std::ofstream file(path);
+        file<<R"({"port": 8080, "storage": {"cleanup_enabled": true}, "startup_models": []})";
+    }
+    StorageManager &storage=StorageManager::instance();
+    struct Cleanup {
+        std::filesystem::path path;
+        int64_t limit;
+        CleanupPolicy policy;
+        spdlog::level::level_enum level;
+        ~Cleanup()
+        {
+            setServerConfigPath("");
+            setStartupServerConfig(nlohmann::json::object());
+            std::filesystem::remove(path);
+            StorageManager::instance().setStorageLimit(limit);
+            StorageManager::instance().setCleanupPolicy(policy);
+            spdlog::set_level(level);
+            spdlog::default_logger()->set_level(level);
+            ModelRuntime::reset();
+        }
+    } cleanup{path, storage.getStorageLimit(), storage.getCleanupPolicy(), spdlog::get_level()};
+    setServerConfigPath(path.string());
+    setStartupServerConfig(nlohmann::json{{"port", 8080}});
+
+    httplib::Response got;
+    handleGetServerConfig(httplib::Request(), got);
+    nlohmann::json body=nlohmann::json::parse(got.body);
+    ASSERT_TRUE(body.at("settings").is_array());
+    std::map<std::string, nlohmann::json> settings;
+    for(const nlohmann::json &setting:body.at("settings"))
+        settings[setting.at("key").get<std::string>()]=setting;
+    ASSERT_EQ(settings.size(), serverSettings().size());
+    EXPECT_EQ(settings.at("port").at("value"), 8080);
+    EXPECT_EQ(settings.at("port").at("applies"), "restart");
+    EXPECT_EQ(settings.at("port").at("restart_pending"), false);
+    EXPECT_EQ(settings.at("storage.limit").at("value"), "0");
+    EXPECT_EQ(settings.at("logging.level").at("type"), "choice");
+    EXPECT_EQ(settings.at("session_cache_ram_mb").at("in_use"), "off");
+
+    httplib::Request put;
+    put.body=R"({"settings": {"session_cache_ram_mb": 64, "max_concurrent_downloads": 5, "storage.limit": "2G",
+        "storage.cleanup_enabled": false, "storage.cleanup_max_age_days": 9, "logging.level": "debug", "port": 8090,
+        "ram_budget_mb": 4096}})";
+    httplib::Response saved;
+    handleSetServerConfig(put, saved);
+    ASSERT_LT(saved.status, 300)<<saved.body;
+    EXPECT_EQ(ModelRuntime::instance().getSessionCacheSnapshot().capBytes, size_t(64)*1024*1024);
+    EXPECT_EQ(ModelRuntime::instance().getMaxConcurrentDownloads(), 5);
+    EXPECT_EQ(ModelRuntime::instance().getReadyRamBudget(), 4096);
+    EXPECT_EQ(storage.getStorageLimit(), int64_t(2)*1024*1024*1024);
+    EXPECT_FALSE(storage.getCleanupPolicy().enabled);
+    EXPECT_EQ(storage.getCleanupPolicy().maxAge, std::chrono::hours(9*24));
+    EXPECT_EQ(spdlog::get_level(), spdlog::level::debug);
+
+    body=nlohmann::json::parse(saved.body);
+    for(const nlohmann::json &setting:body.at("settings"))
+        settings[setting.at("key").get<std::string>()]=setting;
+    EXPECT_EQ(settings.at("port").at("value"), 8090);
+    EXPECT_EQ(settings.at("port").at("in_use"), "8080");
+    EXPECT_EQ(settings.at("port").at("restart_pending"), true);
+    EXPECT_EQ(settings.at("max_concurrent_downloads").at("in_use"), "5");
+
+    std::ifstream file(path);
+    const nlohmann::json written=nlohmann::json::parse(file);
+    EXPECT_EQ(written.at("port"), 8090);
+    EXPECT_EQ(written.at("session_cache_ram_mb"), 64);
+    EXPECT_EQ(written.at("storage").at("limit"), "2G");
+    EXPECT_EQ(written.at("storage").at("cleanup_enabled"), false);
+    EXPECT_EQ(written.at("storage").at("cleanup_max_age_days"), 9);
+    EXPECT_EQ(written.at("logging").at("level"), "debug");
+    EXPECT_EQ(written.at("startup_models"), nlohmann::json::array());
+
+    for(const char *invalid:{R"({"settings": {"port": 0}})", R"({"settings": {"port": 70000}})", R"({"settings": {"port": "8081"}})",
+        R"({"settings": {"storage.limit": "lots"}})", R"({"settings": {"logging.level": "loud"}})",
+        R"({"settings": {"host": ""}})", R"({"settings": {"storage.cleanup_enabled": 1}})",
+        R"({"settings": {"no_such_setting": 1}})", R"({"settings": [1]})",
+        R"({"settings": {"max_concurrent_downloads": 3, "port": -1}})"})
+    {
+        httplib::Request bad;
+        bad.body=invalid;
+        httplib::Response refused;
+        handleSetServerConfig(bad, refused);
+        EXPECT_EQ(refused.status, 400)<<invalid;
+    }
+    // a refused body changes nothing, not even its valid settings
+    EXPECT_EQ(ModelRuntime::instance().getMaxConcurrentDownloads(), 5);
+    std::ifstream again(path);
+    EXPECT_EQ(nlohmann::json::parse(again).at("port"), 8090);
+}
+
+TEST(ServerSessionCacheTest, StorageLimitsParseSizesAndRefuseTheRest)
+{
+    int64_t bytes=-1;
+    EXPECT_TRUE(parseStorageLimit("0", bytes));
+    EXPECT_EQ(bytes, 0);
+    EXPECT_TRUE(parseStorageLimit("", bytes));
+    EXPECT_EQ(bytes, 0);
+    EXPECT_TRUE(parseStorageLimit("500G", bytes));
+    EXPECT_EQ(bytes, int64_t(500)*1024*1024*1024);
+    EXPECT_TRUE(parseStorageLimit("1.5m", bytes));
+    EXPECT_EQ(bytes, int64_t(1572864));
+    EXPECT_TRUE(parseStorageLimit("4096", bytes));
+    EXPECT_EQ(bytes, 4096);
+    for(const char *invalid:{"G", "lots", "-5G", "5T", "1e9", "5 G"})
+        EXPECT_FALSE(parseStorageLimit(invalid, bytes))<<invalid;
 }
 
 TEST(ServerSessionCacheTest, StatsReadsTheLiveSharedRuntimeSnapshotWithoutResettingIt)

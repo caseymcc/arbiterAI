@@ -2,7 +2,7 @@
 #define _ARBITERAI_DASHBOARD_CONFIGPANEL_H_
 
 #include "data/dataSource.h"
-#include "panels/sessionCacheSettings.h"
+#include "panels/serverSettingsCard.h"
 #include "panels/updateSettings.h"
 #include "panels/vramOverride.h"
 
@@ -67,7 +67,7 @@ ContextFit contextFit(const nlohmann::json &option, double vramMb);
 /// adapters (the model config's lora_adapters and their default scales) and
 /// explicit runtime overrides (editors from /api/runtime-options), saved to
 /// /api/server/config and loaded at once; the VRAM overrides; and
-/// the prompt cache's RAM (SessionCacheSettings); and the update settings
+/// the server settings (ServerSettingsCard); and the update settings
 /// (UpdateSettings).
 /// Each initialization request retries until it succeeds; successful config
 /// is never loaded again, so edits are never overwritten.
@@ -205,7 +205,7 @@ public:
     };
     const std::vector<GpuRow> &gpuRows() const { return m_gpuRows; }
     VramOverride &vram() { return m_vram; }
-    SessionCacheSettings &sessionCache() { return *m_sessionCache; }
+    ServerSettingsCard &serverSettings() { return *m_serverSettings; }
     UpdateSettings &updates() { return *m_updates; }
     gweni::controls::ScrollControl *scroll() const { return m_scroll; }
 
@@ -265,7 +265,7 @@ private:
     gweni::controls::Base *m_list;
     gweni::controls::Base *m_gpuCard;
     gweni::controls::Base *m_gpuList;
-    std::unique_ptr<SessionCacheSettings> m_sessionCache;
+    std::unique_ptr<ServerSettingsCard> m_serverSettings;
     std::unique_ptr<UpdateSettings> m_updates;
 
     std::vector<StartupModel> m_models;

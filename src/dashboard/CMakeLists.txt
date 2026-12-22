@@ -37,8 +37,8 @@ add_library(dashboard_core STATIC
     panels/configPanel.cpp
     panels/updateControls.h
     panels/updateControls.cpp
-    panels/sessionCacheSettings.h
-    panels/sessionCacheSettings.cpp
+    panels/serverSettingsCard.h
+    panels/serverSettingsCard.cpp
     panels/updateSettings.h
     panels/updateSettings.cpp
 )

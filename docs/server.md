@@ -148,8 +148,28 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 | `startup_defaults` | `object` | `{}` | Per-accelerator startup defaults used on restart. Keys: `cpu`, `cuda`, `vulkan`, each with `model` and optional `variant`. If unset, the server falls back to `default_model` / `default_variant`. |
 | `override_path` | `string` | `""` | Path to write runtime model config overrides |
 | `ram_budget_mb` | `int` | `0` | Ready-model RAM budget in MB (`0` = auto 50%) |
-| `session_cache_ram_mb` | `int` | `0` | Shared host-RAM allowance for displaced completed text sessions and portable message-prefix checkpoints, in MiB (1,048,576 bytes). `0` = off. Nonnegative JSON integer; conversion must fit `size_t`. Applies at startup; `PUT /api/server/config` (the dashboard's Config tab, **Prompt cache** card) saves a new value and applies it at once. Independent of Ready-model weights. |
+| `session_cache_ram_mb` | `int` | `0` | Shared host-RAM allowance for displaced completed text sessions and portable message-prefix checkpoints, in MiB (1,048,576 bytes). `0` = off. Nonnegative JSON integer; conversion must fit `size_t`. Applies at startup; `PUT /api/server/config` (the dashboard's Config tab, **Server settings** card) saves a new value and applies it at once. Independent of Ready-model weights. |
 | `max_concurrent_downloads` | `int` | `2` | Maximum simultaneous model downloads |
+
+#### Editing settings on a running server
+
+`GET /api/server/config` lists the settings above that the dashboard can edit as `settings`, one entry
+each: `key` (a dotted path in the file, e.g. `storage.limit`), `group`, `label`, `type` (`integer`, `text`,
+`flag` or `choice`), `default`, `value` (the file's, or the default), `minimum`/`maximum` (integers),
+`choices`, `applies` (`now` or `restart`), `in_use` (what the running server uses, as text) and
+`restart_pending` (a restart setting whose file value differs from the one the server started with).
+
+`PUT /api/server/config` with `{"settings": {"port": 8081, "storage.limit": "500G"}}` validates every
+entry first (an unknown key or an invalid value is a 400 naming the key, and nothing is saved), writes
+them to the file, keeping its other keys, and applies the `now` settings at once:
+
+| Applies at once | After a restart |
+|-----------------|-----------------|
+| `session_cache_ram_mb`, `ram_budget_mb` (`0`: half the RAM), `max_concurrent_downloads`, `storage.limit`, `storage.cleanup_enabled`, `storage.cleanup_max_age_days`, `storage.cleanup_interval_hours`, `logging.level` | `host`, `port`, `max_request_body_mb`, `models_dir`, `logging.directory`, `logging.rotate_hour`, `logging.retain_days` |
+
+Paths and lists that can lock the dashboard out or point the server elsewhere (`allowed_origins`,
+`model_config_paths`, `remote_config`, `override_path`, `injected_config_dir`) stay file-only.
+The dashboard's Config tab shows this list as the **Server settings** card.
 
 **`remote_config` object** (optional):
 
@@ -3379,9 +3399,10 @@ Installing it (see [`POST /api/update/apply`](#post-apiupdateapply)):
   whether `allow_apply` is on (set in the file only), and the auto-update policy
   (`auto_apply`, `auto_apply_scope`, `auto_apply_delay_hours`, `auto_apply_window`,
   `idle_minutes`), saved with `PUT /api/server/config`.
-- The Config tab's **Prompt cache** card shows the running host session cache (allowed, held, entries,
-  or "off") and edits `session_cache_ram_mb` (MiB, 0: off), saved with `PUT /api/server/config` and
-  applied at once.
+- The Config tab's **Server settings** card edits the server settings that `GET /api/server/config`
+  lists as `settings` (memory, downloads and storage, logging, network, paths), shows what each is running
+  with, and marks the ones that apply after a restart; Save sends the changed ones with
+  `PUT /api/server/config` (see Editing settings on a running server).
 
 - **Overview** — performance (prompt/generation tokens/s, active requests, total inferences,
   model swaps), system memory and CPU, a tokens/s chart (prompt on the left axis, generation on

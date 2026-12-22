@@ -443,6 +443,7 @@ endif()
         src/server/originGuard.cpp
         src/server/requestLimits.cpp
         src/server/sessionCacheConfig.cpp
+        src/server/serverSettings.cpp
         src/server/chatRequest.cpp
         src/server/routes.cpp
     )
@@ -599,7 +600,9 @@ add_executable(arbiterAI-server
     src/server/requestLimits.h
     src/server/requestLimits.cpp
     src/server/sessionCacheConfig.h
+    src/server/serverSettings.h
     src/server/sessionCacheConfig.cpp
+    src/server/serverSettings.cpp
 )
 
 target_include_directories(arbiterAI-server

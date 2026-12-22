@@ -7,6 +7,7 @@
 #include "chatRequest.h"
 #include "chatCompletionResponse.h"
 #include "sessionCacheConfig.h"
+#include "serverSettings.h"
 
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/modelManager.h"
@@ -686,6 +687,7 @@ nlohmann::json buildServerConfigResponse(const nlohmann::json &cfg)
     // the file's allowance, and what the running cache holds
     response["session_cache_ram_mb"]=cfg.contains("session_cache_ram_mb")?cfg["session_cache_ram_mb"]:nlohmann::json(0);
     response["session_cache"]=sessionCacheToJson(ModelRuntime::instance().getSessionCacheSnapshot());
+    response["settings"]=serverSettingsJson(cfg);
 
     return response;
 }
@@ -3287,6 +3289,17 @@ void handleSetServerConfig(const httplib::Request &req, httplib::Response &res)
         cfg["session_cache_ram_mb"]=body["session_cache_ram_mb"];
     }
 
+    if(body.contains("settings"))
+    {
+        std::string param;
+        if(!mergeServerSettings(cfg, body["settings"], error, param))
+        {
+            res.status=400;
+            res.set_content(errorJson(error, "invalid_request_error", param, "invalid_value").dump(), "application/json");
+            return;
+        }
+    }
+
     UpdatePolicy updatePolicy;
     if(body.contains("updates"))
     {
@@ -3315,6 +3328,8 @@ void handleSetServerConfig(const httplib::Request &req, httplib::Response &res)
         ModelRuntime::instance().setSessionCacheRamCap(sessionCacheBytes);
         spdlog::info("Session cache RAM cap set to {} bytes", sessionCacheBytes);
     }
+    if(body.contains("settings"))
+        applyLiveServerSettings(body["settings"]);
 
     res.set_content(buildServerConfigResponse(cfg).dump(), "application/json");
 }
