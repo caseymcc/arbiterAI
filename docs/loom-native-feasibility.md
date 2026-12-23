@@ -1,15 +1,17 @@
 # Loom native feasibility — task 1141, step 1
 
-Status on 2026-12-23: **blocked before provider implementation**. NPU device
-exposure is fixed: activation and six source-built XDNA embedding fixture tests
-now pass. Native GPU text execution encounters a new container prerequisite:
-NUMA-bound allocation fails with `EPERM`; an equivalent `mbind` probe fails in
-the container and succeeds on the host. See the latest recheck below.
-Step 1 remains open: no learned package or Arbiter-owned adapter has executed,
-and no provider support is claimed. The embedding package was acquired during
-setup but has not run. The existing deployment was not stopped or evicted.
+Status on 2026-12-23, after the seccomp update: **step 1 established; provider
+implementation has not started**. The node-0 `mbind` probe and native GPU text
+fixture pass. A small private C ABI adapter built against the library-declared
+system pin executes the learned Qwen embedding package on the eight-column
+Strix Halo NPU, including native admission, advancement, result delivery and
+retirement. A separately compiled GCC 13 C++17 consumer produces all three
+pinned reference hashes with socket creation, connections and process execution
+denied before Loom initialization. See the final section for commands,
+toolchain requirements, measured results and remaining qualification limits.
+The existing deployment was not stopped or evicted.
 
-The initial investigation and earlier recheck below are historical observations.
+The initial investigation and earlier rechecks below are historical observations.
 
 ## Source identities and native boundary
 
@@ -480,3 +482,323 @@ were added/changed, so no new-test falsification applies. The unchanged
 upstream fixture results above are execution evidence, not falsification
 claims. ArbiterAI builds, installed consumption and provider tests were not
 run; no implementation or full qualification result is claimed.
+
+## Recheck after scoped seccomp update — 2026-12-23
+
+The user's update permits the required `mbind` operation in a fresh task
+container. Repeated the original probe, unchanged:
+
+```text
+mbind(node=0,bytes=32768): result=0 errno=0 (Success)
+```
+
+The container still reports `Seccomp: 2`, `Seccomp_filters: 1`,
+`Mems_allowed_list: 0` and no effective capabilities. Under `mm run --lock gpu`,
+`NativeTextRegistryTest.CompleteResponseNeedsOnlyFinalDeliveryCredit` now passes
+(one selected test, no skips). This resolves the preceding allocation blocker.
+
+### Demonstrated source pair and private boundary
+
+The working source pair is:
+
+- `hrx-loom-library`: `8966651c36f2895cd53ac904e32954f9213a4c55`;
+- its declared `hrx-system`: `0c6717c6e97a6c8a319599f48f15f7f888c1558f`.
+
+This pair is demonstrated for the embedding selection below. The discussion's
+different system pin is not being presented as compatible. The diagnostic
+wheel remains independent of the execution proof.
+
+Created a small **feasibility-only** source overlay at
+`loom/src/loom/serve/arbiter_adapter/`, within the existing implementation
+package group. Its `probe.c` exposes only:
+
+```c
+int arbiterLoomProbe(const char *card, const char *request,
+                     void (*output)(const char *, size_t));
+```
+
+The consumer header includes only `<stddef.h>`. The implementation links native
+host/device/pool ownership, the XDNA compiler target and HAL route, source-card
+resolution, finite registration, embedding protocol and finite call/driver APIs.
+It does not link the HTTP registration/router/test harness. It prepares a
+registration, admits via `loom_service_finite_service_try_open`, advances the
+serialized native owner, copies semantic output during the callback, closes the
+call, drains service ownership, retires the registration and releases the device
+group/host. This demonstrates an ordinary linkable native service path beyond
+compiler linking or a service connection.
+
+No existing upstream file or visibility rule was changed. Byte comparison with
+the acquired system archive checked **15,985 original files**, with no changed
+or missing original file. Only the four overlay files were added. The source
+overlay, consumer, build declarations and build-toolchain workaround are retained
+with this run's task evidence, rather than introduced as an unimplemented
+production provider.
+
+The maintainable integration candidate is therefore an Arbiter-owned private
+C ABI target in this allowed source subtree, built reproducibly at this pair of
+pins. It has no separately versioned upstream embedding-SDK stability promise.
+Arbiter must maintain the wrapper against these internal contracts and retain
+dependency notices. The pinned system uses Apache-2.0 WITH LLVM-exception;
+the CXX parser dependency is MIT. A distributable dependency/license closure,
+shared-library export policy, installation, dependency discovery and version
+diagnostics remain step 2 work. The cold synchronous probe is not a production
+concurrent owner: in particular, its release-error branch reports failure and
+preserves dependencies until process exit. Production retryable retirement,
+admission, cancellation and shutdown belong to the ownership steps.
+
+### Additional toolchain prerequisite
+
+The library's source programs contain C++ providers. The first probe, using the
+previous fixture build, failed during preparation:
+
+```text
+tooling/input/format.c:92: UNIMPLEMENTED;
+input format 'cxx' is not linked into this tool
+```
+
+Enabled upstream's `-DLOOM_IMPORT_CXX=ON`, which acquires its locked semantic
+parser:
+
+```text
+benvanik/cplusplus f7148eebbb18079babd42decb1cd9936b0370b2d
+archive SHA256 cbde54d09095806149b18a0af4ebd54ac52b8e4dbc500aa858f056025bca458a
+```
+
+AMD Clang 22 then crashed with exit **139** while instantiating ranges in
+`ast_rewriter_instantiate.cc:1089` and `ast_rewriter_pending_body.cc:416`.
+No source patch or warning suppression was applied. The already installed
+Clang 24 compiled the first failing translation unit successfully:
+
+```text
+/opt/emsdk/upstream/bin/clang++
+clang 24.0.0git, llvm-project 83ee07799c341b60965f07892f7bb3d175da05be
+target x86_64-unknown-linux-gnu
+```
+
+A `CMAKE_PROJECT_INCLUDE` hook defers setting **only** `iree_cxx_parser`'s
+`CXX_COMPILER_LAUNCHER` to a script that substitutes this Clang 24 executable.
+The parser uses C++23 and the container's libstdc++ 13; the runtime and importer
+bindings continue to use AMD Clang 22. This build succeeds. This narrowly scoped
+build workaround is recorded, not an upstream source fix or a supported
+arbitrary-toolchain claim. A clean unified-toolchain setup remains to be selected
+and validated during packaging.
+
+Reproduction in the persistent feasibility directories:
+
+```sh
+S="$MM_TASK_DIR/feasibility/system-library-pin"
+B="$MM_TASK_DIR/feasibility/system-library-pin-clang-build"
+E="$MM_TASK_DIR/feasibility/resume-2026-12-23-seccomp"
+# Copy the evidence's BUILD.bazel, probe.h, probe.c and main.cpp into:
+# "$S/loom/src/loom/serve/arbiter_adapter/"
+cmake -S "$S" -B "$B" -DLOOM_IMPORT_CXX=ON \
+  -DCMAKE_PROJECT_INCLUDE="$E/parser-toolchain.cmake"
+mm run --lock builder -- cmake --build "$B" --parallel 8 \
+  --target loom_serve_arbiter_adapter_native_probe
+```
+
+The initial configure/compiler options and pinned dependency cache are those
+recorded in the preceding section. The hook and launcher in the evidence use
+this worker's absolute paths. Step 2 must turn this feasibility setup into
+portable, pinned dependency tooling.
+
+### Real NPU execution through a C++17 consumer
+
+The prepared card, acquisition lock and checkpoint identities remain those
+recorded above. Explicit selection is `embedding` / `embed` / `bfp16ebs8` /
+`source`, device `xdna://0?columns=8`, fixed backing. The probe uses:
+
+| Bound | Executed setting |
+| --- | --- |
+| Resident packages | 1 |
+| Outstanding requests, including active | 1; no additional waiting credit |
+| Retained executable variants | 0 |
+| Shared host workers | 4 |
+| Input | Three reference strings, 23 tokens total |
+| Rounded token slots | 16 + 8 + 8 = 32 of the package's 128 |
+| Output | Three ordered vectors, 1,024 dimensions each |
+| Concurrent device work | One native cohort |
+
+This one-cohort probe does not test the 128-slot boundary or every supported
+dimension. Those remain embedding integration and qualification work.
+
+The request is:
+
+```json
+{
+  "model": "probe",
+  "input": [
+    "A small embedding model for document retrieval.",
+    "The library is open on Saturday.",
+    "Bonjour, le monde."
+  ],
+  "dimensions": 1024,
+  "encoding_format": "float"
+}
+```
+
+An earlier probe request omitted `model` and correctly failed
+`INVALID_ARGUMENT: model and input are required` after native preparation.
+The corrected request succeeds. No facade behavior is inferred from this
+native protocol validation.
+
+Compiled the consumer separately, without upstream include directories:
+
+```sh
+mm run --lock builder -- g++ -std=c++17 -Wall -Wextra -Werror \
+  -c "$E/main.cpp" -o "$E/consumer-cxx17.o"
+```
+
+Linked that object with the probe library and its native dependency closure
+using the generated Ninja link invocation, replacing only the consumer object
+and output path. The exact argument vector is saved as
+`consumer-link-command.json`. This is a real separately compiled C++17 consumer;
+it is **not** the later installed `find_package(arbiterAI)` acceptance check.
+
+Before entering Loom, the consumer installs an additional process-local seccomp
+filter returning `EPERM` for `socket`, `connect`, `execve` and `execveat`.
+Filter installation failure exits before inference. It then invokes the C ABI:
+
+```sh
+mm run --lock gpu -- "$E/consumer-cxx17" \
+  "$MM_TASK_DIR/feasibility/packages/qwen3-embedding/model.json" \
+  > "$E/isolated-embedding-response.json"
+```
+
+Execution exits **0**. Three kernels compile/bind; three ordered vectors are
+returned, and the call, service, model, device group and host retire. No
+`loom-serve`, HTTP inference, inference subprocess, Python model execution or
+cloud credential participates. The filter demonstrates denial of new sockets,
+connections and executable launches; a full qualification harness and network
+namespace isolation have not been built.
+
+Compared the resulting F32 values offline with the **unchanged** library pin's
+`test/reference.json` and `test/publisher.f32`. The publisher reference SHA256 is
+`1aad091167fdfd25115c82e295ded9ea25cdceb8ef6da772f3e414ce6844e3a6`.
+Its minimum cosine is 0.995 and absolute unit-norm tolerance is 0.000002.
+
+| Index | Publisher cosine | L2 norm | Exact native regression SHA256 |
+| --- | --- | --- | --- |
+| 0 | 0.9992806734659534 | 1.0000000387867494 | `ed03ec385a543076e3b23f9e631c9e70bf802f63b231ea04a4ca6ac0640cc4ad` |
+| 1 | 0.9992636265226438 | 1.0000000445381365 | `e7395a6556f5e833018c5cdf0688f7ca36f5d562b54abe0307f03fafbab3041d` |
+| 2 | 0.9982722680432607 | 1.0000000022206401 | `be7582489c6cf40874004375cce819902f134b3c40186bfb51097b217557241d` |
+
+All three exact native regression hashes match. `prompt_tokens` and
+`total_tokens` both equal **23**, matching the pinned reference token counts.
+This is a learned-model numerical check, not merely nonempty output.
+
+### Current memory and host observations
+
+Host OS/kernel, GPU/NPU module identities and firmware remain the updated values
+in the preceding section. The host snapshot in this run reports
+104,414,020 KiB available RAM (about 99.6 GiB) out of 127,102,008 KiB.
+GPU VRAM total/used is 2,147,483,648 / 188,350,464 bytes, and GTT
+total/used is 130,152,456,192 / 18,661,376 bytes. Container OS remains Ubuntu
+24.04.5. Both wheel diagnostics activate and destroy their devices successfully;
+they still do not establish source-pair inference compatibility.
+
+The learned native NPU probe observes **1,252,667,392 bytes** committed/reserved
+in its fixed native pool before retirement, including a **444,596,224-byte**
+workspace subset. These are actual allocated device-accessible pool extents,
+not a total process peak or an upper memory limit. Host/compiler/driver costs
+are additional; the workspace must not be added to its containing pool total.
+
+The source-built XDNA HAL explicitly returns
+`UNAVAILABLE: XDNA device does not support sample_observation` for a device
+memory observation request. Consequently device-accessible **free** memory
+remains unavailable: neither the host's available RAM nor the diagnostic's
+130,152,456,192-byte system-pool capacity is relabeled as a free NPU budget.
+This does not prevent actual allocation/execution. Production reporting must
+preserve this unavailable state. The fixed-pool probe has no total-memory cap;
+the executed package/request bounds above and measured footprint are the
+feasibility evidence, not a memory guarantee.
+
+Device executions held `gpu`; host inspection held `picard`. The worker again
+reported that `builder` is unmanaged and continued without it, as allowed for
+CPU builds by the active project skill. `mm lock status` shows no remaining
+leases and an empty worker metadata object (version/release unavailable).
+The running deployment was not stopped or evicted.
+
+### Paths for the remaining modalities and acquisition prerequisites
+
+At the **library-declared system pin**, rechecked the native contracts:
+
+| Modality | Native path | Feasibility evidence this run |
+| --- | --- | --- |
+| Text/streaming | `loom_serve_text_service_try_open`, detached text stream, shared runtime owner | Requested native GPU fixture passes |
+| Vision | Text service's finite image component and upstream media policy | AMDGPU media target links; `MediaExecutionTest.RaggedCohortConditionsPackedAndIsolatedTextChunks` passes |
+| Recognition | `try_open_recognition` or owned finite transcription/consumer | AMDGPU stream target links; `SourceRecognitionStreamTest.FinalPacketSurvivesSlotReuseAndModelDestruction` passes |
+| Synthesis | `loom_serve_speech_service_try_open`, native waveform stream | AMDGPU speech target links; `Parameters/SourceSpeechServiceTest.NativeCreditAndFinalOutputHaveIndependentOwners/0` passes |
+| Image generation | `loom_serve_image_service_try_accept`, native consumer receipt and PNG encoding | AMDGPU image target links; `ImageNativeOwnershipTest.NativeProjectionAndPressurePreserveCallerOwnership` passes |
+| Embeddings | Public finite registration/service/native-call APIs | Learned Qwen package passes the C ABI/reference check above |
+
+The unchanged upstream fixture tests each ran one selected test without skips.
+Some fixture setup retains upstream HTTP test-harness infrastructure; they are
+not being presented as native-only learned-package qualification. The image
+ownership test uses synthetic generation. The first vision command selected
+the wrong suite and ran zero tests; it is retained as an invalid attempt.
+The corrected suite selection above ran and passed one test. No zero-test run
+is counted as evidence.
+
+Built the four additional native modality targets with:
+
+```sh
+mm run --lock builder -- cmake --build "$B" --parallel 8 --target \
+  loom_tooling_target_amdgpu_serve_source_recognition_stream_test \
+  loom_tooling_target_amdgpu_serve_source_speech_service_test \
+  loom_tooling_target_amdgpu_serve_image_service_test \
+  loom_tooling_target_amdgpu_serve_source_text_media_test
+```
+
+The exact fixture invocations, including source paths and filters, are in the
+attached `native-*-test.log` files. These paths reuse the source services, model
+policies and tokenization. No missing native modality boundary or missing-kernel
+port has been established by this investigation; learned GPU package behavior
+still needs qualification.
+
+Ran the matching pinned setup fetcher with `--preset=<selection> --dry-run
+--json --no-input` for every matrix selection. Text `target-only`, `vision`,
+`embedding`, and recognition `streaming` plans resolve successfully. These are
+acquisition plans, not downloaded/verified model executions. The remaining
+two plans stop explicitly:
+
+```text
+kyutai/pocket-tts: action_required, reason=gate, account=null
+krea/Krea-2-Turbo: action_required, reason=gate, account=null
+```
+
+The worker needs publisher-approved Hugging Face setup access or locally
+provisioned assets matching the pinned locks. An asynchronous task question
+requests that access without asking for tokens in task text. No publisher
+terms were accepted automatically, no fourth Pocket voice was acquired, and
+no other matrix weights were downloaded in this run. These are preparation
+prerequisites for the remaining steps, not authorization to drop modalities.
+
+### Step-1 outcome and retained evidence
+
+Step 1 now establishes a narrow maintainable source-overlay boundary and one
+actual learned native modality, with native GPU fixture execution and a credible
+native interface for every remaining matrix row. Proceed to **step 2 only** in
+the next run. Package approvals, portable dependency setup, actual GPU learned
+execution, all facade/lifecycle/control translations, installed consumption,
+full-model qualification and CI remain open. This evidence does not advertise
+any ArbiterAI Loom capabilities.
+
+Files persist under
+`$MM_TASK_DIR/feasibility/resume-2026-12-23-seccomp/`: source overlay, separate
+C++17 consumer, compiler launcher/hook, source-integrity result, build logs,
+device and host observations, acquisition plans/errors, native fixture logs,
+native request output and reference comparison. The source/evidence archive and
+principal logs are attached to task 1141. Findings are also posted to **idea
+1085**, now identified as the correct destination, rather than a task endpoint.
+The complete archive is attachment **4497**, `step1-native-evidence.tar.gz`,
+SHA256 `3867e0b5b618afbdd68b8810efe1bcec74d53bbc3f62fd88da81a2c1a417e1da`.
+Principal attachments are reference report **4493**, native execution **4494**,
+host snapshot **4495**, GPU text fixture **4496**, and parser crash **4498**.
+
+Only this evidence document changes in ArbiterAI. No project or upstream tests
+are added or changed, so no new-test falsification recipe applies in this run.
+Unchanged upstream tests and offline comparison to their immutable publisher
+reference are feasibility observations. ArbiterAI builds/tests and the installed
+consumer check remain unrun at this documentation-only step; default build
+inputs are unchanged. No feature-completion claim is made.
