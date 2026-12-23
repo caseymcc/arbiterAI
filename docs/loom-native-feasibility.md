@@ -1,11 +1,15 @@
 # Loom native feasibility — task 1141, step 1
 
-Status on 2026-12-22: **blocked before implementation**, including after the
-host update (see the recheck below). The required Strix
-Halo NPU cannot be opened from the supplied project container. Step 1 remains
-open: no learned model or native modality has been executed, no compatible
-SDK/library/adapter pair has been qualified, and no provider support is claimed.
-No weights were acquired and the existing deployment was not stopped or evicted.
+Status on 2026-12-23: **blocked before provider implementation**. NPU device
+exposure is fixed: activation and six source-built XDNA embedding fixture tests
+now pass. Native GPU text execution encounters a new container prerequisite:
+NUMA-bound allocation fails with `EPERM`; an equivalent `mbind` probe fails in
+the container and succeeds on the host. See the latest recheck below.
+Step 1 remains open: no learned package or Arbiter-owned adapter has executed,
+and no provider support is claimed. The embedding package was acquired during
+setup but has not run. The existing deployment was not stopped or evicted.
+
+The initial investigation and earlier recheck below are historical observations.
 
 ## Source identities and native boundary
 
@@ -280,3 +284,199 @@ activation afterward; an accessible node still does not qualify the
 driver interfaces, eight-column context, adapter boundary or any modality.
 No code or tests changed in this recheck, so no build, test or falsification
 result is claimed.
+
+## Recheck after container device exposure — 2026-12-23
+
+The container now has `/dev/accel/accel0` (`261:0`, `root:991`, `0660`);
+the unchanged UID 1000 account belongs to group 991 and passes read/write
+checks. The same checksum-pinned wheel diagnostic, under `mm run --lock gpu`,
+now exits **0**, with `result.complete: true`. It creates and destroys the
+Strix Halo device, reporting eight columns, six rows, fixed-full-array placement,
+and time-sliced contexts with a maximum of eight columns. This is activation,
+not learned inference or qualification of the wheel against the library.
+
+Refreshed host inspection through `picard` still reports Ubuntu 26.04.1,
+kernel `7.0.0-48-generic`, amdgpu srcversion `2D617CF7524C5869599930A`,
+amdxdna srcversion `164AA59DE545F6F8216470A`, and NPU firmware `1.1.2.65`.
+The container remains Ubuntu 24.04.5. Host memory at the snapshot was
+127,102,008 KiB total, 107,837,764 KiB available (about 102.8 GiB).
+GPU VRAM total/used was 2,147,483,648 / 188,350,464 bytes; GTT total/used
+was 130,152,456,192 / 18,661,376 bytes. These are observations, not reservations.
+No deployment was stopped to obtain them.
+
+### Library-declared source build
+
+Acquired the library-declared system revision
+`0c6717c6e97a6c8a319599f48f15f7f888c1558f` and inspected its native service
+headers, target declarations and fixtures. Its serving package group still
+admits an adapter under `loom/src/loom/serve/arbiter_adapter`; no visibility
+exception or upstream patch has been applied. Finite registration and native
+call targets remain public. The separate private C ABI/source-overlay boundary
+remains a candidate, not a completed adapter.
+
+The acquired system archive has SHA256
+`491d35ed527399bbab8dff7942da65b4e0d93230994921540310f2da45da12ec`.
+The library archive has SHA256
+`200aee85f81c4bb85098d47297ccb5aa470dff1c1311208773968792b73a9aca`.
+Use immutable revisions when reacquiring; archive identities are recorded for
+this acquisition, not promised as GitHub archive-format stability.
+
+CMake's documented source build avoids a Bazel bootstrap for this check:
+
+```sh
+S="$MM_TASK_DIR/feasibility/system-library-pin"
+B="$MM_TASK_DIR/feasibility/system-library-pin-clang-build"
+cmake -S "$S" -B "$B" -GNinja \
+  -DLIBHRX_BUILD=OFF -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang \
+  -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DFETCHCONTENT_BASE_DIR="$MM_TASK_DIR/feasibility/system-library-pin-build/_deps"
+mm run --lock builder -- cmake --build "$B" --parallel 8 --target \
+  loom_tooling_target_amdgpu_serve_native_text_service_test \
+  loom_tooling_target_amd_xdna_serve_source_embedding_service_test
+```
+
+Both targets built successfully, with CMake 3.28.3 and AMD Clang 22
+(`roc-7.2.1`, commit `f58b06dce1f9c15707c5f808fd002e18c2accf7e`),
+using the native AMDGPU and XDNA drivers. These binaries do not use the wheel's
+compiler/runtime libraries. An initial GCC configure/build in
+`system-library-pin-build` stopped on `-Werror=array-bounds` in
+`runtime/src/iree/async/util/continuation.h:75`, inlined into
+`iree_async_proactor_posix_submit_continuation`. It is preserved in the build log;
+no warning suppression or source fix was used. The independent Clang build
+succeeded without modifying upstream source.
+
+The worker said `builder` is not managed on this host and continued without it.
+The active project skill permits CPU builds/tests without a lock. Every device
+test below held `gpu`; host inspections/probes held `picard`. Lock status
+again returned an empty `worker` object, so version/release is unavailable.
+All leases were released after the commands.
+
+### Native driver/service fixtures and the new GPU allocation blocker
+
+From the configured source/build roots above:
+
+```sh
+mm run --lock gpu -- env \
+  LOOM_SERVE_TEST_MODEL_SOURCE="$S/loom/src/loom/serve/fixture/text/prepare.loom" \
+  "$B/loom/src/loom/tooling/target/amdgpu/serve/native_text_service_test" \
+  --gtest_filter=NativeTextRegistryTest.CompleteResponseNeedsOnlyFinalDeliveryCredit
+
+mm run --lock gpu -- env \
+  LOOM_SERVE_TEST_MODEL_SOURCE="$S/loom/src/loom/serve/fixture/embedding/prepare.loom" \
+  LOOM_SERVE_TEST_DIRECT_STAGE_SOURCE="$S/loom/src/loom/tooling/target/amd/xdna/serve/testdata/resident_embedding.loom" \
+  LOOM_SERVE_TEST_CHECKPOINT_STAGE_SOURCE="$S/loom/src/loom/tooling/target/amd/xdna/serve/testdata/resident_checkpoint.loom" \
+  "$B/loom/src/loom/tooling/target/amd/xdna/serve/source_embedding_service_test" \
+  --gtest_filter=SourceEmbeddingServiceTest.DirectDispatchReturnsCompactRaggedVectors
+# Repeat the second command without --gtest_filter for its complete six-test suite.
+```
+
+The XDNA selected test passed, followed by **6/6 passing** in its containing
+binary, with no skips. They exercise the AIE2P resident fixture kernel, original
+input/index ordering, compact dimensions, checkpoint preparation, reconfiguration,
+cancellation and retirement. The exact vector assertions include `[1,1,1,3]`,
+`[6,3,2,3]`, and requested two-dimensional `[4,2]`. These are synthetic fixture
+vectors, not Qwen embeddings or normalization evidence. These embedding fixtures
+use their in-process HTTP test harness for admission: they establish native
+compiler/device execution, **not** acceptance of the required native-call-only
+adapter/facade path. No inference service or Python model process was launched.
+No claim is made about the Qwen package's eight-column cohort or memory behavior.
+
+The native GPU text test exited **1**, before producing its native result:
+
+```text
+native_service_test.cc:178: Expected: error code OK
+Actual: PERMISSION_DENIED
+runtime/src/iree/hal/driver/amd/fabric/memory.c:538
+[memory_create] libamdf ERRNO status 0x00000001
+byte_length=32768 minimum_alignment=4096 profile_ordinal=3
+placement_kind=1 placement_node=0
+```
+
+The enclosing assertion at `native_service_test.cc:577` also failed because
+advancement reported that error. The source allocation diagnostic observed
+system-pool capacity 130,152,456,192 bytes and available 109,231,587,328 bytes.
+That is an availability observation; the requested allocation failed, so it
+does not establish an accessible GPU budget. NPU fixtures prove small fixture
+allocations, not a measured free NPU budget.
+
+`libamdf/src/platform/linux/host_memory.c:248` implements the NUMA bind with:
+
+```c
+unsigned long nodes = 1;
+syscall(SYS_mbind, pointer, 32768, MPOL_BIND | MPOL_F_STATIC_NODES,
+        &nodes, 2UL, 0UL);
+```
+
+A standalone C probe allocates an anonymous writable mapping, makes that same
+call, prints the return/errno, and unmaps it. Built in the container with `cc`,
+the identical binary produced:
+
+```text
+container: mbind(node=0,bytes=32768): result=-1 errno=1 (Operation not permitted)
+host:      mbind(node=0,bytes=32768): result=0 errno=0 (Success)
+```
+
+The host invocation used `mm run --lock picard -- <probe>`, exclusively for this
+prerequisite comparison. Container `/proc/self/status` reports `Seccomp: 2`,
+`Seccomp_filters: 1`, `CapEff: 0000000000000000`. This is consistent with a
+container syscall/security policy denial; the actual filter has not been
+inspected, so seccomp specifically is not established as the sole cause.
+No security policy, memory-placement code or upstream boundary was changed.
+Host execution is not being substituted for the required container inference.
+
+### Setup-only embedding acquisition
+
+Using the **declared system pin's** `loom.model.fetch_main`, acquired the
+library pin's `embedding` / `bfp16ebs8` / `source` selection into
+`$MM_TASK_DIR/feasibility/packages/qwen3-embedding`. This was setup only.
+A dedicated `fetch-venv` supplies `huggingface_hub==2.8.0`; its full package
+versions are saved as `fetch-requirements.txt`. No Python model was executed.
+
+```sh
+PYTHONPATH="$S/loom/py" \
+  "$MM_TASK_DIR/feasibility/fetch-venv/bin/python" -m loom.model.fetch_main \
+  "$MM_TASK_DIR/feasibility/library/model/Qwen/Qwen3-Embedding-0.6B/model.json" \
+  --preset=embedding \
+  --output="$MM_TASK_DIR/feasibility/packages/qwen3-embedding"
+```
+
+The card and lock were published successfully. Observed SHA256 identities:
+
+| Prepared file | SHA256 |
+| --- | --- |
+| `model.json` | `e7013528270181d5e6b4362c0cee64aabd0f301712f0c17f0b347100a03bd278` |
+| `model.json.lock` | `db6a1e62bd8e54fcb741ba98b634a40b32c79afe41da6df7a34d7543ea88bd0c` |
+| `parameter/model.safetensors` | `0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd` |
+
+The weight file is a link into this container account's Hugging Face cache;
+future runs must check that its target remains available before using it.
+No other matrix weights were acquired. No learned package was executed.
+
+### Resume condition and evidence
+
+Permit the required NUMA-node-0 `mbind` operation in the supplied task
+container's security policy, recreating the container if required. Prefer a
+policy scoped to required operations. Repeat the probe and GPU native fixture
+before expanding adapter work. The preceding rechecks' missing-device resume
+condition is resolved; recreating `/dev/accel` is no longer the requested fix.
+
+Step 1 remains unticked: source linkability and native XDNA fixture execution
+are demonstrated, but GPU native execution, the private adapter boundary,
+the pinned learned-package pair and the complete modality paths remain
+unqualified. No modality was removed or replaced. Continue the same step once
+the observed allocation prerequisite is fixed.
+
+Raw evidence persists under
+`$MM_TASK_DIR/feasibility/resume-2026-12-23/`: host and activation output,
+GCC/Clang configure/build logs, selected and full-suite test logs,
+`mbind-probe.c`, the probe binary and container/host output, and setup records.
+Relevant logs/source are attached on task 1141. Repeating the required findings
+cross-post with `mm comment --task 1085 ...` again returned
+`no task 1085 in arbiter-ai`; the correct destination remains unresolved.
+
+Only this evidence document changed in ArbiterAI. No project or upstream tests
+were added/changed, so no new-test falsification applies. The unchanged
+upstream fixture results above are execution evidence, not falsification
+claims. ArbiterAI builds, installed consumption and provider tests were not
+run; no implementation or full qualification result is claimed.
