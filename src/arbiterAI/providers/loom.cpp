@@ -2,7 +2,11 @@
 #include "arbiterAI/computeGate.h"
 #include "arbiterAI/providers/loomController.h"
 
+#include <adapter.h>
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <fstream>
 #include <stdexcept>
 
 namespace arbiterAI
@@ -59,7 +63,11 @@ nlohmann::json textRequest(const CompletionRequest &request, bool streaming)
         {
             wire["content"]=nlohmann::json::array();
             for(const ContentPart &part:message.parts)
-                wire["content"].push_back({{"type", "text"}, {"text", part.text}});
+                if(part.type == "image")
+                    wire["content"].push_back({{"type", "image_url"}, {"image_url",
+                        {{"url", "data:" + part.mimeType + ";base64," + base64Encode(part.imageData)}}}});
+                else
+                    wire["content"].push_back({{"type", "text"}, {"text", part.text}});
         }
         body["messages"].push_back(std::move(wire));
     }
@@ -106,6 +114,114 @@ void finalResponse(const nlohmann::json &event, const ModelInfo &model, Completi
 }
 }
 
+bool checkLoomImageParts(const CompletionRequest &request, const ModelInfo &model,
+    std::string &error)
+{
+    error.clear();
+    auto rejected=[&error](const std::string &reason)
+    {
+        error="Invalid prepared Loom image input: " + reason;
+        return false;
+    };
+    size_t count=0;
+    for(const Message &message:request.messages)
+    {
+        for(const ContentPart &part:message.parts)
+        {
+            if(part.type != "text" && part.type != "image")
+            {
+                error="Loom accepts text and image content parts only";
+                return false;
+            }
+            if(part.type == "image")
+            {
+                ++count;
+                if(message.role != "user")
+                {
+                    error="Loom images must appear in user messages";
+                    return false;
+                }
+            }
+        }
+    }
+    if(!count) return true;
+    if(!model.supportsImageInput() || !model.loomOptions || model.mode != "chat")
+    {
+        error="Loom image input requires an image-capable chat configuration";
+        return false;
+    }
+    // Resolve the same prepared selection as actual load, including all assets.
+    std::string declaration;
+    const detail::LoomResult selected=detail::loomDeclaration(model, declaration);
+    if(selected.code != ErrorCode::Success)
+    {
+        error=selected.diagnostic;
+        return false;
+    }
+    try
+    {
+        const LoomOptions &options=*model.loomOptions;
+        std::ifstream file(std::filesystem::path(options.packagePath) / options.cardPath);
+        const nlohmann::json card=nlohmann::json::parse(file);
+        const nlohmann::json &image=card.at("services").at(options.service).at("components").at("image");
+        if(image.at("version") != 1)
+            return rejected("unsupported image component version");
+        const nlohmann::json &limits=image.at("constraints");
+        auto bound=[&limits](const char *name, uint32_t ceiling) -> uint32_t
+        {
+            const nlohmann::json &value=limits.at(name);
+            if(!value.is_number_integer() || value.get<int64_t>() <= 0)
+                return 0;
+            return static_cast<uint32_t>(std::min<int64_t>(value.get<int64_t>(), ceiling));
+        };
+        const uint32_t maximumCount=bound("images_per_conversation", 4);
+        const uint32_t maximumWidth=bound("maximum_width", 4096);
+        const uint32_t maximumHeight=bound("maximum_height", 4096);
+        const uint32_t maximumBytes=bound("maximum_compressed_bytes", kMaxImagePartBytes);
+        if(!maximumCount || !maximumWidth || !maximumHeight || !maximumBytes)
+            return rejected("image bounds must be positive integers");
+        const double aspect=limits.at("maximum_aspect_ratio").get<double>();
+        if(!std::isfinite(aspect) || aspect < 1)
+            return rejected("invalid image aspect bound");
+        if(count > maximumCount)
+            return rejected("image count exceeds prepared conversation bound");
+        uint64_t pixels=0;
+        uint64_t retained=0;
+        for(const Message &message:request.messages)
+        {
+            for(const ContentPart &part:message.parts)
+            {
+                if(part.type != "image") continue;
+                if((part.mimeType != "image/png" && part.mimeType != "image/jpeg") ||
+                    part.imageData.empty() || part.imageData.size() > maximumBytes)
+                    return rejected("expected bounded PNG/JPEG bytes and matching MIME type");
+                retained+=4 * ((part.imageData.size() + 2) / 3) + part.mimeType.size() + 14;
+                if(retained > static_cast<uint64_t>(options.bounds.hostMemoryMb) * 1024 * 1024)
+                    return rejected("image transport exceeds retained-input allowance");
+                const std::string url="data:" + part.mimeType + ";base64," + base64Encode(part.imageData);
+                char diagnostic[1024]={};
+                uint32_t width=0, height=0;
+                const int inspected=arbiter_loom_image_inspect(url.data(), url.size(),
+                    maximumWidth, maximumHeight, maximumBytes, &width, &height,
+                    diagnostic, sizeof(diagnostic));
+                if(inspected != ARBITER_LOOM_OK)
+                    return rejected(diagnostic);
+                if(!width || !height || static_cast<double>(std::max(width, height)) /
+                    std::min(width, height) > std::min(aspect, 200.0))
+                    return rejected("image aspect ratio exceeds prepared bound");
+                pixels+=static_cast<uint64_t>(width) * height;
+                if(pixels > uint64_t{4} * 4096 * 4096)
+                    return rejected("image pixels exceed request bound");
+            }
+        }
+        return true;
+    }
+    catch(const std::exception &failure)
+    {
+        return rejected(failure.what());
+    }
+}
+
 std::string Loom::lastErrorDetail() const
 {
     std::lock_guard<std::mutex> lock(m_diagnosticMutex);
@@ -136,13 +252,13 @@ ErrorCode Loom::text(const CompletionRequest &request, const ModelInfo &model,
         return result(ErrorCode::InvalidRequest, "Loom text requires a configured text service and matching model name");
     if(request.messages.empty() || (request.max_tokens && *request.max_tokens > model.loomOptions->bounds.contextTokens))
         return result(ErrorCode::InvalidRequest, "Loom messages are required and output must fit the configured context bound");
+    std::string imageError;
+    if(!checkLoomImageParts(request, model, imageError))
+        return result(ErrorCode::InvalidRequest, imageError);
     for(const Message &message:request.messages)
     {
         if(message.role != "system" && message.role != "user" && message.role != "assistant" && message.role != "tool")
             return result(ErrorCode::InvalidRequest, "Unsupported Loom message role");
-        for(const ContentPart &part:message.parts)
-            if(part.type != "text")
-                return result(ErrorCode::InvalidRequest, "This text path accepts text content parts only");
     }
     if(streaming && !callback)
         return result(ErrorCode::InvalidRequest, "Loom streaming requires an output callback");

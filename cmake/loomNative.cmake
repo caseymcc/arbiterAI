@@ -35,8 +35,12 @@ int main() {
     // Invalid declaration is rejected before host/device creation or file I/O.
     const int prepare=arbiter_loom_session_prepare_controlled(session, nullptr, nullptr, nullptr, 0);
     const int release=arbiter_loom_session_release(&session, nullptr, 0);
+    uint32_t width=99, height=99;
+    const int inspect=arbiter_loom_image_inspect(nullptr, 0, 1, 1, 1,
+        &width, &height, nullptr, 0);
     return memory.available || call != ARBITER_LOOM_INVALID ||
-        prepare != ARBITER_LOOM_INVALID || release || session;
+        prepare != ARBITER_LOOM_INVALID || release || session ||
+        inspect != ARBITER_LOOM_INVALID || width || height;
 }
 ")
 # Execute the actual library, not just its package metadata. Do not cache the

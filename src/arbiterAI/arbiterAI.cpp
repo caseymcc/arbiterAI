@@ -296,6 +296,10 @@ ErrorCode ArbiterAI::completion(const CompletionRequest &request, CompletionResp
     if(!checkMessageCheckpoints(request.messages, checkpointError))
         return ErrorCode::InvalidRequest;
     std::string imageError;
+#ifdef ARBITERAI_ENABLE_LOOM
+    if(modelInfo && modelInfo->provider=="loom" && !checkLoomImageParts(request, *modelInfo, imageError))
+        return ErrorCode::InvalidRequest;
+#endif
     if(modelInfo && modelInfo->provider=="llama" && !checkImageParts(request.messages, imageError))
         return ErrorCode::InvalidRequest;
 
@@ -399,6 +403,10 @@ ErrorCode ArbiterAI::streamingCompletion(const CompletionRequest &request,
     if(!checkMessageCheckpoints(request.messages, checkpointError))
         return ErrorCode::InvalidRequest;
     std::string imageError;
+#ifdef ARBITERAI_ENABLE_LOOM
+    if(modelInfo->provider=="loom" && !checkLoomImageParts(request, *modelInfo, imageError))
+        return ErrorCode::InvalidRequest;
+#endif
     if(modelInfo->provider=="llama" && !checkImageParts(request.messages, imageError))
         return ErrorCode::InvalidRequest;
 
@@ -446,6 +454,10 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
         if(!checkMessageCheckpoints(requests[i].messages, checkpointError))
             continue;
         std::string imageError;
+#ifdef ARBITERAI_ENABLE_LOOM
+        if(modelInfo && modelInfo->provider=="loom" && !checkLoomImageParts(requests[i], *modelInfo, imageError))
+            continue;
+#endif
         if(modelInfo && modelInfo->provider=="llama" && !checkImageParts(requests[i].messages, imageError))
             continue;
 

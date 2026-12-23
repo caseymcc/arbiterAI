@@ -6,6 +6,9 @@
 #include "arbiterAI/chatClient.h"
 #include "arbiterAI/providers/baseProvider.h"
 #include "arbiterAI/cacheManager.h"
+#ifdef ARBITERAI_ENABLE_LOOM
+#include "arbiterAI/providers/loom.h"
+#endif
 #ifdef ARBITERAI_ENABLE_LLAMA
 #include "arbiterAI/providers/llama.h"
 #endif
@@ -89,6 +92,10 @@ ErrorCode ChatClient::completion(const CompletionRequest& request, CompletionRes
     if(!checkMessageCheckpoints(fullRequest.messages, checkpointError))
         return ErrorCode::InvalidRequest;
     std::string imageError;
+#ifdef ARBITERAI_ENABLE_LOOM
+    if(m_modelInfo.provider=="loom" && !checkLoomImageParts(fullRequest, m_modelInfo, imageError))
+        return ErrorCode::InvalidRequest;
+#endif
     if(m_modelInfo.provider=="llama" && !checkImageParts(fullRequest.messages, imageError))
     {
         return ErrorCode::InvalidRequest;
@@ -185,6 +192,10 @@ ErrorCode ChatClient::streamingCompletion(const CompletionRequest& request, Stre
     if(!checkMessageCheckpoints(fullRequest.messages, checkpointError))
         return ErrorCode::InvalidRequest;
     std::string imageError;
+#ifdef ARBITERAI_ENABLE_LOOM
+    if(m_modelInfo.provider=="loom" && !checkLoomImageParts(fullRequest, m_modelInfo, imageError))
+        return ErrorCode::InvalidRequest;
+#endif
     if(m_modelInfo.provider=="llama" && !checkImageParts(fullRequest.messages, imageError))
     {
         return ErrorCode::InvalidRequest;

@@ -86,6 +86,7 @@ def main():
         "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_C_COMPILER={args.cc}",
         f"-DCMAKE_CXX_COMPILER={args.cxx}", "-DLIBHRX_BUILD=OFF",
         "-DBUILD_SHARED_LIBS=OFF", "-DLOOM_IMPORT_CXX=ON",
+        "-DLOOM_MEDIA_IMAGE_INPUT=ON",
         f"-DFETCHCONTENT_BASE_DIR={dependencies}",
         f"-DCMAKE_PROJECT_INCLUDE={ADAPTER / 'inject.cmake'}",
         f"-DARBITER_LOOM_PARSER_CXX={args.parser_cxx}", env=env)

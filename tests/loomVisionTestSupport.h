@@ -1,0 +1,44 @@
+#ifndef _ARBITERAI_LOOM_VISION_TEST_SUPPORT_H_
+#define _ARBITERAI_LOOM_VISION_TEST_SUPPORT_H_
+
+#include "arbiterAI/arbiterAI.h"
+
+namespace arbiterAI
+{
+namespace test
+{
+inline ContentPart loomColorImage(size_t color)
+{
+    // Lossless RGB PNGs: red 32x32, blue 64x32, green 32x64, yellow 32x32.
+    const char *encoded[]={
+        "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg==",
+        "iVBORw0KGgoAAAANSUhEUgAAAEAAAAAgCAIAAAAt/+nTAAAASElEQVR4nO3PwQkAMBCEwO2/6aSIe4ggTAG67cnxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUnH0HT+Gowd79qAAAAAElFTkSuQmCC",
+        "iVBORw0KGgoAAAANSUhEUgAAACAAAABACAIAAAD07OL5AAAAMUlEQVR4nO3NsQkAAAjAsP7/tF7hIASyp6ZbAoFAIBAIBAKBQCAQCAQCgUAgEAi+BQvB3PhqaHxrxgAAAABJRU5ErkJggg==",
+        "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/mj5RNkuZ47SZtr0DAAAAAAAAAACAxw5dKvhqiYlpRgAAAABJRU5ErkJggg=="};
+    ContentPart image;
+    image.type="image";
+    image.mimeType="image/png";
+    base64Decode(encoded[color], image.imageData);
+    return image;
+}
+
+inline ContentPart loomRedJpeg()
+{
+    // RGB red 32x32, libjpeg-turbo default subsampling, quality 100.
+    ContentPart image;
+    image.type="image";
+    image.mimeType="image/jpeg";
+    base64Decode(
+        "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/"
+        "2wBDAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAARCAAgACADASIAAhEBAxEB/"
+        "8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAk"
+        "M2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKz"
+        "tLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREA"
+        "AgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RV"
+        "VldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq"
+        "8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD8X6KKK/ynP+/gKKKKACiiigAooooA/9k=", image.imageData);
+    return image;
+}
+}
+}
+#endif

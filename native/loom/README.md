@@ -6,13 +6,16 @@ creation/join and a private serialized native session with explicit retirement.
 The internal C++17 owner now prepares device/package registrations and executes
 finite and native text calls. ArbiterAI routes explicit facade load/unload, reporting
 and shutdown through one process-wide residency controller. Provider inference
-supports text completion and ordered text streaming. The other modality
+supports text completion, ordered text streaming and image-conditioned chat
+through the upstream text policy and independently owned image component.
+CPU-only image inspection uses the native codec table even without llama.
+The other modality
 translations remain subsequent steps.
 The native feasibility proof and the
 separate remaining modality work are described in
 `docs/loom-native-feasibility.md`.
 
-The adapter version is `0.4.0`, private ABI `1` (additive exports). The native runtime source is
+The adapter version is `0.5.0`, private ABI `1` (additive exports). The native runtime source is
 `ROCm/hrx-system@0c6717c6e97a6c8a319599f48f15f7f888c1558f`, the system revision
 declared by `ROCm/hrx-loom-library@8966651c36f2895cd53ac904e32954f9213a4c55`.
 The library revision identifies the package contracts, not a separately linked
