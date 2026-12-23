@@ -23,9 +23,20 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cmake/loomIdentity.cpp" "
 #include <adapter.h>
 #include <cstring>
 int main() {
-    return arbiter_loom_abi_version() != ${ARBITER_LOOM_NATIVE_ABI} ||
+    if(arbiter_loom_abi_version() != ${ARBITER_LOOM_NATIVE_ABI} ||
         std::strcmp(arbiter_loom_system_revision(), \"${ARBITER_LOOM_SYSTEM_REVISION}\") ||
-        std::strcmp(arbiter_loom_library_revision(), \"${ARBITER_LOOM_LIBRARY_REVISION}\");
+        std::strcmp(arbiter_loom_library_revision(), \"${ARBITER_LOOM_LIBRARY_REVISION}\")) return 1;
+    arbiter_loom_session *session=nullptr;
+    const arbiter_loom_session_options options={\"xdna://0\", \"/\", \"{}\", 1, 1, 1, 1};
+    if(arbiter_loom_session_allocate(&options, &session, nullptr, 0) || !session) return 2;
+    const auto memory=arbiter_loom_session_memory_observation(session);
+    const int call=arbiter_loom_session_call(session, nullptr, 0, nullptr, nullptr,
+        nullptr, nullptr, 0);
+    // Invalid declaration is rejected before host/device creation or file I/O.
+    const int prepare=arbiter_loom_session_prepare(session, nullptr, 0);
+    const int release=arbiter_loom_session_release(&session, nullptr, 0);
+    return memory.available || call != ARBITER_LOOM_INVALID ||
+        prepare != ARBITER_LOOM_INVALID || release || session;
 }
 ")
 # Execute the actual library, not just its package metadata. Do not cache the

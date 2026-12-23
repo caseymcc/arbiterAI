@@ -15,6 +15,64 @@ extern "C" {
 #endif
 
 typedef struct arbiter_loom_host arbiter_loom_host;
+typedef struct arbiter_loom_session arbiter_loom_session;
+
+enum arbiter_loom_status {
+    ARBITER_LOOM_OK=0,
+    ARBITER_LOOM_INVALID=1,
+    ARBITER_LOOM_FAILURE=2,
+    ARBITER_LOOM_CAPACITY=3,
+    ARBITER_LOOM_UNSUPPORTED=4,
+    ARBITER_LOOM_CANCELLED=5
+};
+
+typedef struct arbiter_loom_session_options {
+    const char *device;
+    const char *directory;
+    const char *declaration;
+    uint32_t workers;
+    uint32_t concurrency;
+    uint32_t context_tokens;
+    uint64_t device_memory_bytes;
+} arbiter_loom_session_options;
+
+typedef struct arbiter_loom_session_memory {
+    /* No pool observation exists until available is nonzero. */
+    int available;
+    uint64_t managed_peak_bytes;
+    /* 1: elastic native physical allowance; 0: fixed backing observed at owner
+     * turns, with possible allocation overshoot. Neither includes host/driver
+     * overhead. This does not report total or available device memory. */
+    int elastic;
+} arbiter_loom_session_memory;
+/* Copies observations on the serialized owner; session must be non-NULL. */
+ARBITER_LOOM_API arbiter_loom_session_memory arbiter_loom_session_memory_observation(
+    const arbiter_loom_session *session);
+
+/* All session methods use one serialized outer owner, never a native worker.
+ * allocate copies its input and submits no work. A failed prepare still owns
+ * a session and MUST be followed by release. release drains accepted work;
+ * on failure it preserves *session and all remaining dependencies for retry.
+ * No dependency may be freed on terminal readiness alone. */
+ARBITER_LOOM_API int arbiter_loom_session_allocate(
+    const arbiter_loom_session_options *options, arbiter_loom_session **session,
+    char *error, size_t error_capacity);
+ARBITER_LOOM_API int arbiter_loom_session_prepare(
+    arbiter_loom_session *session, char *error, size_t error_capacity);
+ARBITER_LOOM_API int arbiter_loom_session_release(
+    arbiter_loom_session **session, char *error, size_t error_capacity);
+
+/* Internal finite-call transport, without HTTP framing. Input is copied by the
+ * native call. Output is borrowed only during this callback, on the outer
+ * owner. Cancellation is sampled at owner turns; accepted CPU/device work is
+ * collected before return. A cancelled session stops admission until release.
+ * Other modality transports are added alongside their facade translations. */
+typedef int (*arbiter_loom_cancel_fn)(void *user);
+typedef void (*arbiter_loom_output_fn)(void *user, const char *data, size_t size);
+ARBITER_LOOM_API int arbiter_loom_session_call(
+    arbiter_loom_session *session, const char *data, size_t size,
+    arbiter_loom_output_fn output, arbiter_loom_cancel_fn cancelled, void *user,
+    char *error, size_t error_capacity);
 
 /* Private ABI. Strings have process lifetime; diagnostics are caller-owned.
  * Zero means success. No upstream types or allocations cross this boundary. */

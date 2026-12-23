@@ -1,0 +1,485 @@
+#include "adapter.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <inttypes.h>
+
+#include "iree/base/threading/notification.h"
+#include "iree/hal/driver/amd/registration/driver_module.h"
+#include "loomc/target/amd/xdna/base.h"
+#include "loomc/target/amd/xdna/iree_hal.h"
+#include "loomc/target/amdgpu/base.h"
+#include "loomc/target/amdgpu/iree_hal.h"
+#include "loom/runtime/device/device.h"
+#include "loom/runtime/driver.h"
+#include "loom/serve/server/model_registration.h"
+#include "loom/service/finite/embedding/protocol.h"
+#include "loom/service/finite/registration.h"
+
+struct arbiter_loom_session {
+    arbiter_loom_session_options options;
+    iree_notification_t notification;
+    loom_runtime_host_t *host;
+    loom_runtime_device_group_t *group;
+    loom_runtime_pool_t *pool;
+    loom_serve_model_configuration_t configuration;
+    loom_serve_model_registration_options_t factory_options;
+    loom_serve_registration_t registration;
+    loom_service_finite_registration_t *finite_registration;
+    loom_service_finite_service_t *finite_service;
+    loom_serve_service_t service;
+    loom_runtime_service_t runtime;
+    loom_runtime_driver_t driver;
+    bool attempted;
+    bool prepared;
+    bool attached;
+    bool drained;
+    arbiter_loom_session_memory memory;
+};
+
+static int diagnostic(iree_status_t status, char *error, size_t capacity)
+{
+    if(error && capacity)
+    {
+        error[0]='\0';
+        if(!iree_status_is_ok(status))
+        {
+            iree_host_size_t length=0;
+            if(!iree_status_format(status, capacity, error, &length))
+            {
+                snprintf(error, capacity, "Loom native operation failed (code %d)",
+                    (int)iree_status_code(status));
+            }
+            error[capacity - 1]='\0';
+        }
+    }
+    int result=ARBITER_LOOM_FAILURE;
+    switch(iree_status_code(status))
+    {
+        case IREE_STATUS_OK: result=ARBITER_LOOM_OK; break;
+        case IREE_STATUS_INVALID_ARGUMENT:
+        case IREE_STATUS_NOT_FOUND: result=ARBITER_LOOM_INVALID; break;
+        case IREE_STATUS_RESOURCE_EXHAUSTED: result=ARBITER_LOOM_CAPACITY; break;
+        case IREE_STATUS_UNIMPLEMENTED: result=ARBITER_LOOM_UNSUPPORTED; break;
+        case IREE_STATUS_CANCELLED: result=ARBITER_LOOM_CANCELLED; break;
+        default: break;
+    }
+    iree_status_free(status);
+    return result;
+}
+
+static void wake(void *self)
+{
+    iree_notification_post(self, IREE_ALL_WAITERS);
+}
+
+static loom_runtime_wake_callback_t observer(arbiter_loom_session *session)
+{
+    return (loom_runtime_wake_callback_t){wake, &session->notification};
+}
+
+static void wait_turn(arbiter_loom_session *session, int32_t ticket, bool ready)
+{
+    if(ready)
+    {
+        iree_notification_cancel_wait(&session->notification);
+    }
+    else
+    {
+        /* Timed wake permits cancellation sampling without polling native tasks.
+         * A timeout never authorizes release of accepted ownership. */
+        iree_notification_commit_wait(&session->notification, ticket,
+            IREE_DURATION_ZERO, iree_time_now() + 10000000);
+    }
+}
+
+static iree_status_t check_budget(arbiter_loom_session *session)
+{
+    if(!session->pool)
+    {
+        return iree_ok_status();
+    }
+    const loom_runtime_pool_statistics_t stats=loom_runtime_pool_statistics(session->pool);
+    session->memory.available=1;
+    const uint64_t bytes=session->memory.elastic ?
+        stats.retained.committed_bytes : stats.storage.bytes_committed;
+    if(bytes > session->memory.managed_peak_bytes)
+    {
+        session->memory.managed_peak_bytes=bytes;
+    }
+    if(bytes > session->options.device_memory_bytes)
+    {
+        return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+            "Loom managed backing exceeds configured allowance (%" PRIu64 " > %" PRIu64
+            " bytes); fixed backing checks may overshoot", bytes,
+            session->options.device_memory_bytes);
+    }
+    return iree_ok_status();
+}
+
+arbiter_loom_session_memory arbiter_loom_session_memory_observation(
+    const arbiter_loom_session *session)
+{
+    return session->memory;
+}
+
+int arbiter_loom_session_allocate(const arbiter_loom_session_options *options,
+    arbiter_loom_session **out, char *error, size_t capacity)
+{
+    if(out)
+    {
+        *out=NULL;
+    }
+    if(!out || !options || !options->device || !options->directory ||
+        !options->declaration || options->workers < 1 || options->workers > 64 ||
+        options->concurrency < 1 || options->concurrency > 64 ||
+        !options->context_tokens || !options->device_memory_bytes)
+    {
+        return diagnostic(iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+            "Loom session requires owned declaration, device and explicit bounds"),
+            error, capacity);
+    }
+    if(strncmp(options->device, "xdna://", 7) &&
+        strncmp(options->device, "amdgpu://", 9))
+    {
+        return diagnostic(iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+            "Loom session device must select xdna:// or amdgpu://"), error, capacity);
+    }
+    arbiter_loom_session *session=calloc(1, sizeof(*session));
+    if(!session)
+    {
+        return diagnostic(iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+            "Loom session allocation failed"), error, capacity);
+    }
+    session->options=*options;
+    session->options.device=strdup(options->device);
+    session->options.directory=strdup(options->directory);
+    session->options.declaration=strdup(options->declaration);
+    iree_notification_initialize(&session->notification);
+    *out=session;
+    if(!session->options.device || !session->options.directory ||
+        !session->options.declaration)
+    {
+        arbiter_loom_session_release(out, NULL, 0);
+        return diagnostic(iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+            "Loom session input copy failed"), error, capacity);
+    }
+    return diagnostic(iree_ok_status(), error, capacity);
+}
+
+static iree_status_t prepare(arbiter_loom_session *session)
+{
+    const iree_allocator_t allocator=iree_allocator_system();
+    const bool npu=!strncmp(session->options.device, "xdna://", 7);
+    session->memory.elastic=!npu;
+    const loomc_iree_hal_target_provider_t *provider=npu ?
+        loomc_xdna_iree_hal_target_provider() : loomc_amdgpu_iree_hal_target_provider();
+    const loom_runtime_compiler_options_t compiler={
+        .target_environment_create=npu ? loomc_target_environment_create_xdna :
+            loomc_target_environment_create_amdgpu,
+        .target_providers=&provider, .target_provider_count=1,
+    };
+    IREE_RETURN_IF_ERROR(loom_serve_model_configuration_initialize(
+        iree_make_cstring_view(session->options.declaration),
+        iree_make_cstring_view(session->options.directory), NULL, allocator,
+        &session->configuration));
+    loom_serve_model_configuration_t resolved={0};
+    IREE_RETURN_IF_ERROR(loom_serve_model_configuration_resolve(
+        &session->configuration, allocator, &resolved));
+    loom_serve_model_configuration_deinitialize(&session->configuration);
+    session->configuration=resolved;
+    /* A single adapter command executes at a time. Upstream queues cannot
+     * hide another unbounded admission queue behind the outer owner. */
+    session->configuration.pending_requests=1;
+    session->configuration.variant_capacity=0;
+    session->configuration.device_index=0;
+    session->configuration.pool_index=0;
+    if(session->configuration.kind == LOOM_SERVICE_KIND_TEXT)
+    {
+        session->configuration.text.rows=1;
+        session->configuration.text.max_sessions=1;
+        session->configuration.text.checkpoint_capacity=0;
+        session->configuration.text.session_cache_capacity=0;
+        session->configuration.text.prefix_cache_capacity=0;
+        session->configuration.text.cache_target_bytes=0;
+        session->configuration.text.draft_depth=0;
+        session->configuration.text.context_capacity=iree_min(
+            session->configuration.text.context_capacity, session->options.context_tokens);
+        session->configuration.text.prefill_capacity=iree_min(
+            session->configuration.text.prefill_capacity,
+            session->configuration.text.context_capacity);
+        session->configuration.text.max_tokens=iree_min(
+            session->configuration.text.max_tokens,
+            session->configuration.text.context_capacity);
+    }
+    IREE_RETURN_IF_ERROR(loom_runtime_host_create(session->options.workers,
+        NULL, &compiler, allocator, &session->host));
+    iree_status_t registration_status=iree_hal_amd_driver_module_register(
+        iree_hal_driver_registry_default());
+    /* The process registry compares the exact immutable factory pointer. */
+    if(iree_status_code(registration_status) == IREE_STATUS_ALREADY_EXISTS)
+    {
+        iree_status_free(registration_status);
+        registration_status=iree_ok_status();
+    }
+    IREE_RETURN_IF_ERROR(registration_status);
+    iree_hal_driver_t *driver=NULL;
+    IREE_RETURN_IF_ERROR(iree_hal_driver_registry_acquire_driver(
+        iree_hal_driver_registry_default(), npu ? IREE_SV("xdna") :
+        IREE_SV("amdgpu"), &driver));
+    const loom_runtime_device_options_t device={
+        .driver=driver, .uri=iree_make_cstring_view(session->options.device),
+        .name=IREE_SV("device"),
+    };
+    iree_status_t status=loom_runtime_device_group_allocate(
+        session->host, 1, &device, allocator, &session->group);
+    iree_hal_driver_release(driver);
+    IREE_RETURN_IF_ERROR(status);
+    const loom_runtime_pool_options_t policy={
+        .elastic=!npu, .weight_slab_size=2 * 1024 * 1024,
+        .state_slab_size=2 * 1024 * 1024,
+        .memory_limit=npu ? 0 : session->options.device_memory_bytes,
+    };
+    const loom_runtime_pool_binding_t binding={.name=IREE_SV("pool"), .device_mask=1};
+    IREE_RETURN_IF_ERROR(loom_runtime_device_group_create_pool(
+        session->group, binding, &policy, &session->pool));
+    loom_runtime_device_group_set_observer(session->group, observer(session));
+    if(session->configuration.kind == LOOM_SERVICE_KIND_EMBEDDING)
+    {
+        const loom_service_finite_model_options_t model={
+            .sources=session->configuration.sources,
+            .asset_directory=session->configuration.assets,
+            .options=session->configuration.options,
+        };
+        const loom_service_finite_registration_options_t options={
+            .protocol=loom_service_embedding_protocol(),
+            .name=session->configuration.name, .capacity=1,
+        };
+        IREE_RETURN_IF_ERROR(loom_service_finite_registration_allocate(
+            loom_runtime_device_group_at(session->group, 0), session->pool,
+            &model, &options, observer(session), allocator,
+            &session->finite_registration));
+    }
+    else
+    {
+        session->factory_options.device_group=session->group;
+        const loom_serve_registration_factory_t factory=
+            loom_serve_model_registration_factory(&session->factory_options);
+        if(!(factory.kinds & (1u << session->configuration.kind)))
+        {
+            return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                "Unsupported Loom service kind");
+        }
+        IREE_RETURN_IF_ERROR(factory.create(factory.self,
+            &session->configuration, observer(session), NULL, allocator,
+            &session->registration));
+    }
+    bool complete=false;
+    status=iree_ok_status();
+    loom_runtime_compilation_report_t report={0};
+    while(!complete)
+    {
+        const int32_t ticket=iree_notification_prepare_wait(&session->notification);
+        status=iree_status_join(status, loom_runtime_device_group_advance(session->group));
+        status=iree_status_join(status, check_budget(session));
+        if(session->finite_registration)
+        {
+            status=iree_status_join(status, loom_service_finite_registration_prepare(
+                session->finite_registration, iree_status_is_ok(status) ? 0 :
+                LOOM_SERVICE_FINITE_LOAD_FLAG_CANCEL, &complete,
+                &session->finite_service, &report));
+        }
+        else
+        {
+            status=iree_status_join(status, session->registration.prepare(
+                session->registration.self, iree_status_is_ok(status) ?
+                LOOM_SERVE_REGISTRATION_PREPARE_FLAG_DEMAND :
+                LOOM_SERVE_REGISTRATION_PREPARE_FLAG_CANCEL,
+                &complete, &session->service, &report));
+        }
+        wait_turn(session, ticket, complete);
+    }
+    status=iree_status_join(status, check_budget(session));
+    if(iree_status_is_ok(status))
+    {
+        session->runtime=session->finite_service ?
+            loom_service_finite_service_interface(session->finite_service).runtime :
+            session->service.runtime;
+        loom_runtime_driver_initialize(1, &session->runtime, &session->driver);
+        loom_runtime_driver_set_observer(&session->driver, observer(session));
+        session->attached=true;
+        session->prepared=true;
+    }
+    return status;
+}
+
+int arbiter_loom_session_prepare(arbiter_loom_session *session,
+    char *error, size_t capacity)
+{
+    if(!session || session->attempted)
+    {
+        return diagnostic(iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+            "Loom session preparation is single-use"), error, capacity);
+    }
+    session->attempted=true;
+    return diagnostic(prepare(session), error, capacity);
+}
+
+int arbiter_loom_session_call(arbiter_loom_session *session,
+    const char *data, size_t size, arbiter_loom_output_fn output,
+    arbiter_loom_cancel_fn cancelled, void *user, char *error, size_t capacity)
+{
+    if(!session || !session->prepared || session->driver.stopping ||
+        (!data && size) || !output)
+    {
+        return diagnostic(iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+            "Loom call requires a ready session, input and output"), error, capacity);
+    }
+    if(!session->finite_service)
+    {
+        return diagnostic(iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+            "This service needs its modality-specific native transport"), error, capacity);
+    }
+    if(cancelled && cancelled(user))
+    {
+        return diagnostic(iree_make_status(IREE_STATUS_CANCELLED,
+            "Loom call cancelled before submission"), error, capacity);
+    }
+    iree_string_builder_t body;
+    iree_string_builder_initialize(iree_allocator_system(), &body);
+    iree_status_t status=iree_string_builder_append_string(&body,
+        iree_make_string_view(data, size));
+    loom_service_finite_call_t *call=NULL;
+    if(iree_status_is_ok(status))
+    {
+        status=loom_service_finite_service_try_open(session->finite_service,
+            &body, LOOM_SERVICE_FINITE_OUTPUT_JSON, &call);
+    }
+    iree_string_builder_deinitialize(&body);
+    if(iree_status_is_ok(status) && !call)
+    {
+        status=iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+            "Loom native request capacity exhausted");
+    }
+    bool aborted=false;
+    while(call && !loom_service_finite_call_is_complete(call))
+    {
+        const int32_t ticket=iree_notification_prepare_wait(&session->notification);
+        aborted |= cancelled && cancelled(user);
+        session->driver.stopping |= aborted;
+        session->driver.status=iree_status_join(session->driver.status,
+            loom_runtime_device_group_advance(session->group));
+        session->driver.status=iree_status_join(session->driver.status, check_budget(session));
+        bool progress=false;
+        loom_runtime_driver_advance(&session->driver, &progress);
+        loom_runtime_driver_collect(&session->driver, &progress);
+        wait_turn(session, ticket, progress || loom_service_finite_call_is_complete(call));
+    }
+    session->driver.status=iree_status_join(session->driver.status, check_budget(session));
+    if(call)
+    {
+        status=iree_status_join(status, loom_service_finite_call_status(call));
+        if(iree_status_is_ok(status) && !aborted)
+        {
+            const iree_string_view_t result=loom_service_finite_call_response(call);
+            output(user, result.data, result.size);
+        }
+        loom_service_finite_call_close(call);
+    }
+    status=iree_status_join(status, iree_status_clone(session->driver.status));
+    if(aborted)
+    {
+        status=iree_status_join(status, iree_make_status(IREE_STATUS_CANCELLED,
+            "Loom call cancelled; accepted work collected"));
+    }
+    return diagnostic(status, error, capacity);
+}
+
+int arbiter_loom_session_release(arbiter_loom_session **out,
+    char *error, size_t capacity)
+{
+    if(!out || !*out)
+    {
+        return diagnostic(iree_ok_status(), error, capacity);
+    }
+    arbiter_loom_session *session=*out;
+    session->prepared=false;
+    if(session->attached && !session->drained)
+    {
+        session->driver.stopping=true;
+        bool pending=true;
+        while(pending)
+        {
+            const int32_t ticket=iree_notification_prepare_wait(&session->notification);
+            session->driver.status=iree_status_join(session->driver.status,
+                loom_runtime_device_group_advance(session->group));
+            bool progress=false;
+            loom_runtime_driver_advance(&session->driver, &progress);
+            pending=loom_runtime_driver_collect(&session->driver, &progress);
+            wait_turn(session, ticket, progress || !pending);
+        }
+        loom_runtime_driver_set_observer(&session->driver,
+            (loom_runtime_wake_callback_t){0});
+        iree_status_free(session->driver.status);
+        session->driver.status=iree_ok_status();
+        session->drained=true;
+    }
+    if(session->registration.self || session->finite_registration)
+    {
+        bool retired=false;
+        while(!retired)
+        {
+            const int32_t ticket=iree_notification_prepare_wait(&session->notification);
+            /* Progress all releases even after a shared terminal device error. */
+            iree_status_ignore(loom_runtime_device_group_advance(session->group));
+            iree_status_t status=session->finite_registration ?
+                loom_service_finite_registration_retire(session->finite_registration, &retired) :
+                session->registration.retire(session->registration.self, &retired);
+            if(!iree_status_is_ok(status))
+            {
+                iree_notification_cancel_wait(&session->notification);
+                return diagnostic(status, error, capacity);
+            }
+            wait_turn(session, ticket, retired);
+        }
+        if(session->finite_registration)
+        {
+            loom_service_finite_registration_free(session->finite_registration);
+            session->finite_registration=NULL;
+            session->finite_service=NULL;
+        }
+        else
+        {
+            session->registration.destroy(session->registration.self);
+            memset(&session->registration, 0, sizeof(session->registration));
+        }
+    }
+    if(session->group)
+    {
+        while(loom_runtime_device_group_is_pending(session->group))
+        {
+            const int32_t ticket=iree_notification_prepare_wait(&session->notification);
+            iree_status_ignore(loom_runtime_device_group_advance(session->group));
+            wait_turn(session, ticket, !loom_runtime_device_group_is_pending(session->group));
+        }
+        /* Detachment joins the final wake access before freeing its payload. */
+        loom_runtime_device_group_set_observer(session->group,
+            (loom_runtime_wake_callback_t){0});
+        iree_status_t status=loom_runtime_device_group_free(session->group);
+        if(!iree_status_is_ok(status))
+        {
+            return diagnostic(status, error, capacity);
+        }
+        session->group=NULL;
+    }
+    loom_serve_model_configuration_deinitialize(&session->configuration);
+    loom_runtime_host_release(session->host);
+    iree_notification_deinitialize(&session->notification);
+    free((void *)session->options.device);
+    free((void *)session->options.directory);
+    free((void *)session->options.declaration);
+    free(session);
+    *out=NULL;
+    return diagnostic(iree_ok_status(), error, capacity);
+}
