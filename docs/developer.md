@@ -1417,6 +1417,16 @@ with a warning; `ignore_eos` adds a -inf bias on every end-of-generation token. 
 harmony stop token or a stop sequence; `completion()` returns it and the scheduler copies it to
 `InferenceJob::finishReason`.
 
+#### Optional native Loom adapter (in development)
+
+`ARBITERAI_ENABLE_LOOM` defaults to OFF. Its private adapter is prepared
+separately from vcpkg, using pinned HRX source and a newer native toolchain;
+ArbiterAI and installed consumers remain C++17. Normal builds do not fetch
+Loom dependencies or model assets. Setup, version diagnostics, installation,
+notices and the currently verified host-only boundary are described in
+[`native/loom/README.md`](../native/loom/README.md). Provider registration and
+modality support are still subsequent implementation steps.
+
 ### Testing Provider
 
 [`Mock`](../src/arbiterAI/providers/mock.h) provides deterministic responses via `<echo>` tags for testing. See the [Testing Guide](testing.md) for details.

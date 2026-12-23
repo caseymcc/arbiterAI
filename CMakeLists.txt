@@ -15,9 +15,14 @@ option(ARBITERAI_ENABLE_VIBEVOICE "Enable local vibevoice.cpp text-to-speech sup
 option(ARBITERAI_ENABLE_ORPHEUS "Enable local Orpheus TTS via a dlopen'd chatllm.cpp engine library" OFF)
 option(ARBITERAI_ENABLE_SHERPA "Enable local audio (STT / speaker embedding / audio tagging) via sherpa-onnx" ON)
 option(ARBITERAI_ENABLE_ONNX_GENAI "Enable local inference via ONNX Runtime GenAI (CPU/GPU now, Ryzen AI NPU when its execution provider is available)" OFF)
+option(ARBITERAI_ENABLE_LOOM "Enable the pinned private in-process HRX Loom adapter" OFF)
+if(ARBITERAI_ENABLE_LOOM)
+    include(native/loom/pins.cmake)
+endif()
 
 # Map each enabled engine onto its vcpkg manifest feature (see vcpkg.json).
 # ARBITERAI_ENABLE_LLAMA has no entry: llama-cpp is a base dependency, not a feature.
+# Loom uses a separately compiled private prefix; see native/loom/README.md.
 foreach(_pair "WHISPER:whisper" "STABLE_DIFFUSION:stable-diffusion"
               "VIBEVOICE:vibevoice" "ORPHEUS:orpheus" "SHERPA:sherpa-onnx"
               "ONNX_GENAI:onnx-genai")
@@ -145,6 +150,9 @@ if(ARBITERAI_ENABLE_ONNX_GENAI)
 endif()
 find_package(libgit2 CONFIG REQUIRED)
 find_package(Threads REQUIRED)
+if(ARBITERAI_ENABLE_LOOM)
+    include(cmake/loomNative.cmake)
+endif()
 find_package(spdlog CONFIG REQUIRED)
 find_path(PICOSHA2_INCLUDE_DIRS "picosha2.h")
 find_package(OpenSSL REQUIRED)
@@ -305,6 +313,8 @@ if(ARBITERAI_ENABLE_LLAMA)
         ${PICOSHA2_INCLUDE_DIRS}
         ${CMAKE_CURRENT_BINARY_DIR}/generated)
     set_property(TARGET arbiterai_llama_buildinfo PROPERTY POSITION_INDEPENDENT_CODE ON)
+    set(_arbiterai_llama_libraries
+        ${MTMD_LIBRARY} ${LLAMA_COMMON_LIBRARY} arbiterai_llama_buildinfo llama)
 endif()
 
 # Add library
@@ -321,6 +331,7 @@ target_include_directories(arbiterai
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>
         $<INSTALL_INTERFACE:include>
+        $<INSTALL_INTERFACE:include/arbiterAI>
     PRIVATE
         ${PICOSHA2_INCLUDE_DIRS}
 )
@@ -358,17 +369,19 @@ if(ARBITERAI_ENABLE_ONNX_GENAI)
     target_compile_definitions(arbiterai PUBLIC ARBITERAI_ENABLE_ONNX_GENAI=1)
 endif()
 
+if(ARBITERAI_ENABLE_LOOM)
+    target_link_libraries(arbiterai PRIVATE ArbiterLoomNative::Adapter)
+    target_compile_definitions(arbiterai PUBLIC ARBITERAI_ENABLE_LOOM=1)
+endif()
+
 target_link_libraries(arbiterai
     PUBLIC
         cpr::cpr
         nlohmann_json::nlohmann_json
         # libmtmd is static and calls into llama and ggml, so it comes first
-        $<$<BOOL:${ARBITERAI_ENABLE_LLAMA}>:${MTMD_LIBRARY}>
-        $<$<BOOL:${ARBITERAI_ENABLE_LLAMA}>:${LLAMA_COMMON_LIBRARY}>
         # Must follow llama-common: it references these symbols, and a static
         # archive only resolves against libraries listed after it.
-        $<$<BOOL:${ARBITERAI_ENABLE_LLAMA}>:arbiterai_llama_buildinfo>
-        $<$<BOOL:${ARBITERAI_ENABLE_LLAMA}>:llama>
+        ${_arbiterai_llama_libraries}
         $<$<BOOL:${ARBITERAI_ENABLE_WHISPER}>:whisper>
         $<$<BOOL:${ARBITERAI_ENABLE_STABLE_DIFFUSION}>:stable-diffusion>
         $<$<BOOL:${ARBITERAI_ENABLE_STABLE_DIFFUSION}>:ZLIB::ZLIB>
@@ -497,6 +510,11 @@ endif()
         target_sources(arbiterai_tests PRIVATE
             tests/sherpaOnnxProviderTests.cpp
         )
+    endif()
+
+    if(ARBITERAI_ENABLE_LOOM)
+        target_sources(arbiterai_tests PRIVATE tests/loomNativeTests.cpp)
+        target_link_libraries(arbiterai_tests PRIVATE ArbiterLoomNative::Adapter)
     endif()
     
     find_package(ZLIB REQUIRED)
@@ -634,9 +652,14 @@ install(
 
 install(
     DIRECTORY src/arbiterAI/
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/arbiterAI
     FILES_MATCHING PATTERN "*.h"
 )
+
+if(ARBITERAI_ENABLE_LLAMA)
+    install(TARGETS arbiterai_llama_buildinfo
+        EXPORT arbiterAITargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+endif()
 
 install(
     FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/arbiterAI/version.h"

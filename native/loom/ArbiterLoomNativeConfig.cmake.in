@@ -1,0 +1,12 @@
+if(NOT TARGET ArbiterLoomNative::Adapter)
+    get_filename_component(_arbiter_loom_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+    add_library(ArbiterLoomNative::Adapter SHARED IMPORTED)
+    set_target_properties(ArbiterLoomNative::Adapter PROPERTIES
+        IMPORTED_LOCATION "${_arbiter_loom_prefix}/lib/libarbiter_loom_native.so.@ARBITER_LOOM_NATIVE_VERSION@"
+        IMPORTED_SONAME "libarbiter_loom_native.so.@ARBITER_LOOM_NATIVE_ABI@"
+        INTERFACE_INCLUDE_DIRECTORIES "${_arbiter_loom_prefix}/include/arbiter-loom-native")
+    unset(_arbiter_loom_prefix)
+endif()
+set(ArbiterLoomNative_ABI @ARBITER_LOOM_NATIVE_ABI@)
+set(ArbiterLoomNative_SYSTEM_REVISION "@ARBITER_LOOM_SYSTEM_REVISION@")
+set(ArbiterLoomNative_LIBRARY_REVISION "@ARBITER_LOOM_LIBRARY_REVISION@")
