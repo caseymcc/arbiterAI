@@ -7,6 +7,7 @@ ARBITER_LOOM_1 {
         arbiter_loom_host_release;
         arbiter_loom_session_allocate;
         arbiter_loom_session_prepare;
+        arbiter_loom_session_prepare_controlled;
         arbiter_loom_session_release;
         arbiter_loom_session_call;
         arbiter_loom_session_memory_observation;

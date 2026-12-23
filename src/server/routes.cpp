@@ -883,6 +883,14 @@ nlohmann::json loadedModelToJson(const LoadedModel &m, std::chrono::steady_clock
         {"cpu_mapped_buffer_mb", m.cpuMappedBufferMb}
     };
 
+    if(!m.memoryUsageAvailable)
+    {
+        j["vram_usage_mb"]=nullptr;
+        j["ram_usage_mb"]=nullptr;
+        j["estimated_vram_mb"]=nullptr;
+        j["cpu_mapped_buffer_mb"]=nullptr;
+    }
+
     if(!m.provider.empty())
     {
         j["provider"]=m.provider;
@@ -893,8 +901,7 @@ nlohmann::json loadedModelToJson(const LoadedModel &m, std::chrono::steady_clock
     }
     if(m.providerManaged)
     {
-        // Held in the provider's own cache: no VRAM figures, and it cannot be
-        // unloaded through the model-management endpoints.
+        // The provider owns and retires these native resources.
         j["provider_managed"]=true;
     }
 

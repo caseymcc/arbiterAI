@@ -4,14 +4,14 @@ This optional package isolates HRX's private source interfaces and C++20/23
 tooling from ArbiterAI and its C++17 consumers. It exports identity, host
 creation/join and a private serialized native session with explicit retirement.
 The internal C++17 owner now prepares device/package registrations and executes
-finite native calls. ArbiterAI's facade still registers a configuration stub
-whose inference methods return `NotImplemented`; lifecycle routing and modality
-translations are subsequent steps.
+finite native calls. ArbiterAI now routes explicit facade load/unload, reporting
+and shutdown through one process-wide residency controller. Provider inference
+methods still return `NotImplemented`; modality translations are subsequent steps.
 The native feasibility proof and the
 separate remaining modality work are described in
 `docs/loom-native-feasibility.md`.
 
-The adapter version is `0.2.0`, private ABI `1` (additive exports). The native runtime source is
+The adapter version is `0.3.0`, private ABI `1` (additive exports). The native runtime source is
 `ROCm/hrx-system@0c6717c6e97a6c8a319599f48f15f7f888c1558f`, the system revision
 declared by `ROCm/hrx-loom-library@8966651c36f2895cd53ac904e32954f9213a4c55`.
 The library revision identifies the package contracts, not a separately linked
@@ -145,7 +145,21 @@ remaining owners and diagnostics for explicit `close()` retry. Destruction
 retries rather than freeing a live owner; a persistent platform release failure
 can therefore make final destruction wait indefinitely. There is no unsafe
 timeout, detached cleanup thread or preserve-by-leaking path. No reporting entry
-should be removed before close succeeds (facade integration remains step 5).
+is removed before close succeeds. Facade and telemetry reporting read the same
+controller, including in llama-disabled library builds. Current RAM/VRAM is
+unavailable (`memoryUsageAvailable=false`, C++ values -1, server JSON null);
+the native managed historical peak is not current residency.
+
+A closed compute gate rejects native load/submit and every direct Loom provider
+entry point. Facade streaming retains its normal gate wait notifications. Epochs
+also detect a gate close/open entirely between native turns. Interrupted requests
+cancel at safe turns; accepted compiler, CPU and device segments still drain.
+The additive `arbiter_loom_session_prepare_controlled` entry point applies the
+same checkpoint rule during preparation. Retirement always drains, even while
+the gate remains closed. Shutdown seals the shared controller before waiting
+for loads and accepted requests, and releases dependencies only after retirement.
+Reinitialization reopens admission only after retirement. Resource-changing
+loads require explicit successful unload; no package is automatically evicted.
 
 Cancellation is sampled at owner turns with a 10 ms notification timeout.
 Already accepted CPU/JIT/device segments cannot be interrupted; collection and
@@ -257,3 +271,31 @@ backend preferences and other engines' option blocks on Loom are rejected.
 Inherited incompatible settings also prevent a transition into Loom; remove and
 re-add such an entry with a clean Loom config. The existing schema version and
 legacy configuration behavior are unchanged.
+
+
+### Explicit prepared lifecycle (step 5)
+
+`loadModel(name)` uses only the model's `loom_options`. The facade accepts an
+explicit variant/context only when it exactly matches that selection. A non-null
+llama runtime override or explicit GGUF GPU-index vector fails `InvalidRequest`.
+Unsupported llama completion controls fail before facade/ChatClient cache lookup
+and inside the provider, including explicit false/default-valued fields.
+
+The controller validates the local card, selected service kind against mode,
+preset consistency, variant/program membership and prepared asset existence.
+Card and executable source paths must stay inside the canonical package. Local
+checkpoint/tokenizer links into the publisher acquisition cache are supported;
+no resolver, downloader, HTTP client or inference subprocess is invoked.
+Prepared files are trusted immutable local inputs: changing them requires unload
+and preparation again. Successful upstream preparation owns the device validation;
+no GGUF inventory/fit calculation is used for Loom admission. The current device
+policy requires eight-column XDNA for embedding and explicit AMDGPU for the other
+service kinds. Policy acceptance alone is not a qualification claim.
+
+The one shared controller covers all facade instances and direct providers.
+A second residency or concurrent lifecycle transition fails explicitly rather
+than creating another engine. Failed load is retired before another is admitted;
+a failed release retains its owner (and any successful-load report) for retry.
+Configuration deletion does not hide ownership from `unloadModel`. The default
+build still does not require this SDK. See `docs/loom-lifecycle-evidence.md` for
+step-5 validation and remaining work.

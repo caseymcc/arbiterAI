@@ -731,6 +731,27 @@ inline ErrorCode parseCompletionPriority(const nlohmann::json &j, std::optional<
     return ErrorCode::Success;
 }
 
+/// Validate provider-specific controls before cache lookup or dispatch.
+inline bool validCompletionProviderControls(const CompletionRequest &request, const std::string &provider)
+{
+    if(provider != "loom")
+        return true;
+    if(request.priority || request.enable_thinking || request.typical_p || request.top_n_sigma ||
+        request.min_keep || request.repeat_penalty || request.repeat_last_n || request.ignore_eos ||
+        request.dry_multiplier || request.dry_base || request.dry_allowed_length ||
+        request.dry_penalty_last_n || request.dry_sequence_breakers || request.xtc_probability ||
+        request.xtc_threshold || request.mirostat || request.mirostat_tau || request.mirostat_eta ||
+        request.dynatemp_range || request.dynatemp_exponent || request.samplers ||
+        request.cache_prompt || request.prompt_cache_key || request.lora ||
+        request.speculative_n_max || request.speculative_n_min || request.grammar ||
+        request.json_schema || request.logit_bias || request.timeout_ms || request.low_speed_time_s)
+        return false;
+    for(const Message &message:request.messages)
+        if(message.cacheCheckpoint)
+            return false;
+    return true;
+}
+
 /// Explicit zero requires local llama inference; omitted limits use the model default.
 inline bool validCompletionOutputLimit(const CompletionRequest &request, const std::string &provider)
 {

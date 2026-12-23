@@ -1,9 +1,18 @@
 #include <gtest/gtest.h>
+#include "configTestSupport.h"
+#include "arbiterAI/computeGate.h"
+#include "arbiterAI/providers/loom.h"
+#include "arbiterAI/providers/loomController.h"
+#include "arbiterAI/chatClient.h"
+#ifdef ARBITERAI_ENABLE_LLAMA
+#include "routes.h"
+#endif
 
 #include "arbiterAI/providers/loomOwner.h"
 #include <adapter.h>
 
 #include <chrono>
+#include <fstream>
 #include <stdexcept>
 #include <vector>
 
@@ -300,4 +309,319 @@ TEST(LoomOwnerTests, CancellationWaitsForAcceptedBorrower)
     EXPECT_EQ(outputs.load(), 0);
     EXPECT_TRUE(borrowed.expired());
     EXPECT_EQ(probe->events, (std::vector<std::string>{"begin:owned", "collected:owned", "retire"}));
+}
+
+
+TEST(LoomOwnerTests, GateRejectsAdmissionAndCancelsAcceptedTurnsAcrossEpochs)
+{
+    arbiterAI::ComputeGate &gate=arbiterAI::ComputeGate::instance();
+    gate.open();
+    std::shared_ptr<Probe> probe=std::make_shared<Probe>();
+    LoomOwner owner(bounds(), std::make_unique<Backend>(probe));
+    ASSERT_EQ(owner.ready().code, ErrorCode::Success);
+    std::future<LoomResult> accepted=owner.submit("accepted", {});
+    entered(probe);
+    gate.close("Loom test");
+    std::future<LoomResult> rejected=owner.submit("closed", {});
+    std::shared_ptr<Probe> blocked=std::make_shared<Probe>();
+    LoomOwner loading(bounds(), std::make_unique<Backend>(blocked));
+    EXPECT_EQ(loading.ready().code, ErrorCode::ServerOverloaded);
+    arbiterAI::Loom provider;
+    arbiterAI::CompletionRequest request;
+    arbiterAI::CompletionResponse response;
+    arbiterAI::ModelInfo model;
+    EXPECT_EQ(provider.completion(request, model, response), ErrorCode::ServerOverloaded);
+    EXPECT_EQ(provider.streamingCompletion(request, {}), ErrorCode::ServerOverloaded);
+    arbiterAI::EmbeddingRequest embedding;
+    arbiterAI::EmbeddingResponse embeddings;
+    EXPECT_EQ(provider.getEmbeddings(embedding, embeddings), ErrorCode::ServerOverloaded);
+    arbiterAI::AudioTranscriptionRequest audio;
+    arbiterAI::AudioTranscriptionResponse transcript;
+    EXPECT_EQ(provider.transcribe(audio, model, transcript), ErrorCode::ServerOverloaded);
+    arbiterAI::SpeechRequest speech;
+    arbiterAI::SpeechResponse waveform;
+    EXPECT_EQ(provider.synthesizeSpeech(speech, model, waveform), ErrorCode::ServerOverloaded);
+    arbiterAI::ImageGenerationRequest image;
+    arbiterAI::ImageGenerationResponse bitmap;
+    EXPECT_EQ(provider.generateImage(image, model, bitmap), ErrorCode::ServerOverloaded);
+    gate.open();
+    release(probe);
+    EXPECT_EQ(accepted.get().code, ErrorCode::Cancelled);
+    EXPECT_EQ(rejected.get().code, ErrorCode::ServerOverloaded);
+    EXPECT_EQ(owner.close().code, ErrorCode::Success);
+    EXPECT_EQ(probe->calls, 1);
+}
+
+
+namespace arbiterAI
+{
+namespace detail
+{
+struct LoomControllerTestAccess {
+    static LoomController::Factory replace(LoomController &controller, LoomController::Factory factory)
+    {
+        std::lock_guard<std::mutex> lock(controller.m_mutex);
+        return std::exchange(controller.m_factory, std::move(factory));
+    }
+};
+}
+}
+
+namespace
+{
+class LoomLifecycleTests : public ::testing::Test
+{
+protected:
+    void SetUp() override
+    {
+        arbiterAI::ComputeGate::instance().open();
+        root=arbiterAI::test::configTestRoot()/"loom-lifecycle";
+        std::filesystem::create_directories(root);
+        std::ofstream(root/"control.loom")<<"owned fixture";
+        card={
+            {"services", {{"embed", {{"kind", "embedding"}}}}},
+            {"programs", {{"source", {{"inputs", {{{"path", "control.loom"}}}}}}}},
+            {"variants", {{"bfp16ebs8", {{"services", {{"embed", {{"programs", {"source"}}}}}}}}}},
+            {"presets", {{"embedding", {{"service", "embed"}, {"variant", "bfp16ebs8"}, {"programs", "source"}}}}}
+        };
+        writeCard();
+        model.model="lifecycle";
+        model.provider="loom";
+        model.mode="embedding";
+        arbiterAI::LoomOptions options;
+        options.packagePath=root.string();
+        options.cardPath="model.json";
+        options.service="embed";
+        options.preset="embedding";
+        options.variant="bfp16ebs8";
+        options.programs="source";
+        options.device="xdna://0?columns=8";
+        options.bounds=bounds();
+        model.loomOptions=options;
+        probe=std::make_shared<Probe>();
+        probe->block=false;
+    }
+    void TearDown() override
+    {
+        arbiterAI::ComputeGate::instance().open();
+    }
+    void writeCard() { std::ofstream(root/"model.json")<<card.dump(); }
+    arbiterAI::detail::LoomController::Factory factory()
+    {
+        return [this](const arbiterAI::LoomOptions &, std::string declaration)
+        {
+            lastDeclaration=std::move(declaration);
+            return std::make_unique<Backend>(probe);
+        };
+    }
+    std::filesystem::path root;
+    nlohmann::json card;
+    arbiterAI::ModelInfo model;
+    std::shared_ptr<Probe> probe;
+    std::string lastDeclaration;
+};
+}
+
+TEST_F(LoomLifecycleTests, ValidatesPreparedPathsSelectionAndDevicePolicy)
+{
+    std::string declaration;
+    ASSERT_EQ(arbiterAI::detail::loomDeclaration(model, declaration).code, ErrorCode::Success);
+    EXPECT_EQ(nlohmann::json::parse(declaration).at("model").at("preset"), "embedding");
+    const arbiterAI::ModelInfo valid=model;
+    for(const std::string &change:{"card", "variant", "programs", "service", "preset", "mode", "device", "columns", "context"})
+    {
+        SCOPED_TRACE(change);
+        model=valid;
+        if(change == "card") model.loomOptions->cardPath="../model.json";
+        if(change == "variant") model.loomOptions->variant="other";
+        if(change == "programs") model.loomOptions->programs="other";
+        if(change == "service") model.loomOptions->service="other";
+        if(change == "preset") model.loomOptions->preset="other";
+        if(change == "mode") model.mode="chat";
+        if(change == "device") model.loomOptions->device="amdgpu://0";
+        if(change == "columns") model.loomOptions->device="xdna://0?columns=4";
+        if(change == "context") model.loomOptions->bounds.contextTokens=129;
+        const LoomResult result=arbiterAI::detail::loomDeclaration(model, declaration);
+        EXPECT_EQ(result.code, ErrorCode::InvalidRequest);
+        EXPECT_FALSE(result.diagnostic.empty());
+    }
+    model=valid;
+    const std::filesystem::path cached=arbiterAI::test::configTestRoot()/"cached.safetensors";
+    std::ofstream(cached)<<"prepared cache blob";
+    std::filesystem::create_symlink(cached, root/"weights.safetensors");
+    card["variants"]["bfp16ebs8"]["services"]["embed"]["parameters"]=
+        {{"model", {{"files", {{{"path", "weights.safetensors"}}}}}}};
+    writeCard();
+    EXPECT_EQ(arbiterAI::detail::loomDeclaration(model, declaration).code, ErrorCode::Success);
+    card["presets"]["embedding"]["variant"]="other";
+    writeCard();
+    EXPECT_EQ(arbiterAI::detail::loomDeclaration(model, declaration).code, ErrorCode::InvalidRequest);
+    card["presets"]["embedding"]["variant"]="bfp16ebs8";
+    writeCard();
+    std::filesystem::remove(root/"control.loom");
+    EXPECT_EQ(arbiterAI::detail::loomDeclaration(model, declaration).code, ErrorCode::InvalidRequest);
+    const std::filesystem::path outside=arbiterAI::test::configTestRoot()/"outside.loom";
+    std::ofstream(outside)<<"outside";
+    std::filesystem::create_symlink(outside, root/"control.loom");
+    EXPECT_EQ(arbiterAI::detail::loomDeclaration(model, declaration).code, ErrorCode::InvalidRequest);
+}
+
+TEST_F(LoomLifecycleTests, ResidencyReportsOnlySuccessfulLoadAndRealRetirement)
+{
+    arbiterAI::detail::LoomController controller(factory());
+    ASSERT_EQ(controller.load(model).code, ErrorCode::Success);
+    ASSERT_EQ(controller.loaded().size(), 1u);
+    EXPECT_EQ(controller.loaded()[0].provider, "loom");
+    EXPECT_EQ(controller.loaded()[0].state, arbiterAI::ModelState::Loaded);
+    EXPECT_FALSE(controller.loaded()[0].memoryUsageAvailable);
+    EXPECT_EQ(controller.loaded()[0].ramUsageMb, -1);
+    EXPECT_EQ(controller.loaded()[0].vramUsageMb, -1);
+#ifdef ARBITERAI_ENABLE_LLAMA
+    const nlohmann::json report=arbiterAI::server::loadedModelToJson(controller.loaded()[0]);
+    EXPECT_TRUE(report.at("ram_usage_mb").is_null());
+    EXPECT_TRUE(report.at("vram_usage_mb").is_null());
+    EXPECT_TRUE(report.at("estimated_vram_mb").is_null());
+#endif
+    EXPECT_EQ(controller.load(model).code, ErrorCode::Success);
+    arbiterAI::ModelInfo other=model;
+    other.model="other";
+    EXPECT_EQ(controller.load(other).code, ErrorCode::ServerOverloaded);
+    other=model;
+    ++other.loomOptions->bounds.maxQueue;
+    EXPECT_EQ(controller.load(other).code, ErrorCode::ServerOverloaded);
+    probe->releaseFailures=1;
+    EXPECT_EQ(controller.unload(model.model).code, ErrorCode::GenerationError);
+    EXPECT_EQ(controller.loaded().size(), 1u);
+    EXPECT_FALSE(probe->destroyed);
+    EXPECT_EQ(controller.submit(model.model, "closed", {}).get().code, ErrorCode::ModelNotLoaded);
+    EXPECT_EQ(controller.unload(model.model).code, ErrorCode::Success);
+    EXPECT_TRUE(controller.loaded().empty());
+    EXPECT_TRUE(probe->destroyed);
+    probe=std::make_shared<Probe>();
+    probe->failPrepare=true;
+    EXPECT_EQ(controller.load(model).code, ErrorCode::ModelLoadError);
+    EXPECT_TRUE(controller.loaded().empty());
+    EXPECT_TRUE(probe->destroyed);
+    EXPECT_EQ(probe->retirements, 1);
+    EXPECT_EQ(controller.shutdown().code, ErrorCode::Success);
+}
+
+TEST_F(LoomLifecycleTests, ShutdownSealsAdmissionDrainsAndCanRestart)
+{
+    probe->block=true;
+    arbiterAI::detail::LoomController controller(factory());
+    ASSERT_EQ(controller.load(model).code, ErrorCode::Success);
+    std::future<LoomResult> call=controller.submit(model.model, "borrowed",
+        [&controller](const std::string &)
+        {
+            EXPECT_EQ(controller.shutdown().code, ErrorCode::InvalidRequest);
+        });
+    entered(probe);
+    std::future<LoomResult> stopped=std::async(std::launch::async, [&controller] { return controller.shutdown(); });
+    // Retirement starts after the controller seals admission and the owner
+    // closes its queue. Probe by a load: a resident idempotent load would pass.
+    LoomResult admission;
+    for(int attempt=0; attempt < 5000; ++attempt)
+    {
+        admission=controller.load(model);
+        if(admission.code != ErrorCode::Success) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(admission.code, ErrorCode::ServerOverloaded);
+    EXPECT_EQ(controller.submit(model.model, "late", {}).get().code, ErrorCode::ModelNotLoaded);
+    EXPECT_EQ(stopped.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    EXPECT_EQ(controller.loaded().size(), 1u);
+    release(probe);
+    EXPECT_EQ(call.get().code, ErrorCode::Success);
+    EXPECT_EQ(stopped.get().code, ErrorCode::Success);
+    EXPECT_TRUE(controller.loaded().empty());
+    EXPECT_EQ(controller.load(model).code, ErrorCode::ServerOverloaded);
+    EXPECT_EQ(controller.start().code, ErrorCode::Success);
+    probe=std::make_shared<Probe>();
+    probe->block=false;
+    EXPECT_EQ(controller.load(model).code, ErrorCode::Success);
+    EXPECT_EQ(controller.shutdown().code, ErrorCode::Success);
+}
+
+TEST_F(LoomLifecycleTests, FacadeRoutesOwnershipRejectsLlamaOverridesAndDirectClientGate)
+{
+    arbiterAI::detail::LoomController &controller=arbiterAI::detail::LoomController::instance();
+    ASSERT_EQ(controller.shutdown().code, ErrorCode::Success);
+    const arbiterAI::detail::LoomController::Factory original=
+        arbiterAI::detail::LoomControllerTestAccess::replace(controller, factory());
+    struct Restore {
+        arbiterAI::detail::LoomController &controller;
+        arbiterAI::detail::LoomController::Factory original;
+        ~Restore()
+        {
+            controller.shutdown();
+            arbiterAI::detail::LoomControllerTestAccess::replace(controller, std::move(original));
+            controller.start();
+        }
+    } restore{controller, original};
+    arbiterAI::ArbiterAI ai;
+    ASSERT_EQ(ai.initialize({arbiterAI::test::emptyLocalConfig()}), ErrorCode::Success);
+    std::string error;
+    ASSERT_TRUE(arbiterAI::ModelManager::instance().addModelFromJson(
+        arbiterAI::ModelManager::modelInfoToJson(model), error))<<error;
+    EXPECT_EQ(ai.loadModel(model.model, "other"), ErrorCode::InvalidRequest);
+    EXPECT_EQ(ai.loadModel(model.model, "", 129), ErrorCode::InvalidRequest);
+    EXPECT_EQ(ai.loadModel(model.model, "", 0, nullptr, {0}), ErrorCode::InvalidRequest);
+#ifdef ARBITERAI_ENABLE_LLAMA
+    arbiterAI::RuntimeOptions overrides;
+    EXPECT_EQ(ai.loadModel(model.model, "", 0, &overrides), ErrorCode::InvalidRequest);
+#endif
+    EXPECT_EQ(ai.loadModel(model.model), ErrorCode::Success);
+    arbiterAI::ArbiterAI peer;
+    EXPECT_EQ(ai.getLoadedModels().size(), 1u);
+    EXPECT_EQ(peer.getLoadedModels().size(), 1u);
+    EXPECT_EQ(ai.getTelemetrySnapshot().models.size(), 1u);
+    // Configuration removal must not orphan the native owner.
+    ASSERT_TRUE(arbiterAI::ModelManager::instance().removeModel(model.model));
+    EXPECT_EQ(peer.unloadModel(model.model), ErrorCode::Success);
+    EXPECT_TRUE(ai.getLoadedModels().empty());
+    EXPECT_TRUE(ai.getTelemetrySnapshot().models.empty());
+    model.mode="chat";
+    ASSERT_TRUE(arbiterAI::ModelManager::instance().addModelFromJson(
+        arbiterAI::ModelManager::modelInfoToJson(model), error))<<error;
+    std::shared_ptr<arbiterAI::ChatClient> client=ai.createChatClient(model.model);
+    ASSERT_NE(client, nullptr);
+    arbiterAI::CompletionRequest request;
+    request.model=model.model;
+    request.messages={{"user", "gate"}};
+    arbiterAI::CompletionResponse response;
+    arbiterAI::ComputeGate::instance().close("Loom direct ChatClient test");
+    EXPECT_EQ(client->completion(request, response), ErrorCode::ServerOverloaded);
+    EXPECT_EQ(ai.loadModel(model.model), ErrorCode::ServerOverloaded);
+    std::atomic<bool> waiting{false};
+    std::future<ErrorCode> facade=std::async(std::launch::async, [&ai, &request, &waiting]
+    {
+        return ai.streamingCompletion(request, [](const std::string &) {}, [&waiting] { waiting=true; });
+    });
+    for(int attempt=0; attempt < 5000 && !waiting.load(); ++attempt)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_TRUE(waiting.load());
+    EXPECT_EQ(facade.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    arbiterAI::ComputeGate::instance().open();
+    EXPECT_EQ(facade.get(), ErrorCode::NotImplemented);
+    request.cache_prompt=false;
+    EXPECT_EQ(ai.completion(request, response), ErrorCode::InvalidRequest);
+    EXPECT_EQ(client->completion(request, response), ErrorCode::InvalidRequest);
+    arbiterAI::Loom provider;
+    EXPECT_EQ(provider.completion(request, model, response), ErrorCode::InvalidRequest);
+    EXPECT_EQ(ai.shutdown(), ErrorCode::Success);
+}
+
+TEST(LoomOwnerTests, ControlledPreparationCancelsBeforeHostCreation)
+{
+    arbiter_loom_session *session=nullptr;
+    const arbiter_loom_session_options options={
+        "xdna://0?columns=8", "/unused", "{}", 1, 1, 128, 64 * 1024 * 1024};
+    char error[512]={};
+    ASSERT_EQ(arbiter_loom_session_allocate(&options, &session, error, sizeof(error)), ARBITER_LOOM_OK);
+    EXPECT_EQ(arbiter_loom_session_prepare_controlled(session,
+        [](void *) { return 1; }, nullptr, error, sizeof(error)), ARBITER_LOOM_CANCELLED)<<error;
+    EXPECT_NE(std::string(error).find("before admission"), std::string::npos);
+    EXPECT_EQ(arbiter_loom_session_release(&session, error, sizeof(error)), ARBITER_LOOM_OK);
+    EXPECT_EQ(session, nullptr);
 }

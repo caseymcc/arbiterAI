@@ -270,6 +270,7 @@ if(ARBITERAI_ENABLE_LOOM)
         ./src/arbiterAI/providers/loom.h
         ./src/arbiterAI/providers/loom.cpp
         ./src/arbiterAI/providers/loomOwner.cpp
+        ./src/arbiterAI/providers/loomController.cpp
         ./src/arbiterAI/providers/loomNative.cpp
     )
 endif()
@@ -666,6 +667,7 @@ install(
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/arbiterAI
     FILES_MATCHING PATTERN "*.h"
     PATTERN "loomOwner.h" EXCLUDE
+    PATTERN "loomController.h" EXCLUDE
 )
 
 if(ARBITERAI_ENABLE_LLAMA)

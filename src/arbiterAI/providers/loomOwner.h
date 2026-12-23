@@ -69,12 +69,14 @@ public:
     // Failure preserves the backend; a subsequent close explicitly retries.
     LoomResult close();
     LoomOwnerSnapshot snapshot() const;
+    bool onWorkerThread() const { return std::this_thread::get_id() == m_thread.get_id(); }
 
 private:
     struct Command {
         std::string input;
         LoomBackend::Output output;
         std::shared_ptr<std::atomic<bool>> cancelled;
+        uint64_t gateEpoch=0;
         std::promise<LoomResult> result;
     };
     void work();
