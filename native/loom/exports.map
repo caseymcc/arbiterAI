@@ -1,0 +1,9 @@
+ARBITER_LOOM_1 {
+    global:
+        arbiter_loom_abi_version;
+        arbiter_loom_system_revision;
+        arbiter_loom_library_revision;
+        arbiter_loom_host_create;
+        arbiter_loom_host_release;
+    local: *;
+};

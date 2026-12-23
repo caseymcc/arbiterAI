@@ -1,0 +1,40 @@
+include("${ARBITER_LOOM_ADAPTER_DIR}/pins.cmake")
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    message(FATAL_ERROR "The pinned Loom adapter currently supports Linux x86_64 only")
+endif()
+if(NOT LOOM_IMPORT_CXX)
+    message(FATAL_ERROR "The Loom adapter requires LOOM_IMPORT_CXX=ON for source packages")
+endif()
+if(BUILD_SHARED_LIBS)
+    message(FATAL_ERROR "Build the adapter with BUILD_SHARED_LIBS=OFF; its private dependencies must be static")
+endif()
+
+set(_adapter_binary "${CMAKE_BINARY_DIR}/arbiter-loom")
+file(MAKE_DIRECTORY "${_adapter_binary}")
+configure_file("${ARBITER_LOOM_ADAPTER_DIR}/identity.h.in" "${_adapter_binary}/identity.h" @ONLY)
+add_library(arbiter_loom_native SHARED "${ARBITER_LOOM_ADAPTER_DIR}/adapter.c")
+target_include_directories(arbiter_loom_native PRIVATE
+    "${ARBITER_LOOM_ADAPTER_DIR}" "${_adapter_binary}")
+target_link_libraries(arbiter_loom_native PRIVATE loom::runtime::host)
+set_target_properties(arbiter_loom_native PROPERTIES
+    VERSION "${ARBITER_LOOM_NATIVE_VERSION}" SOVERSION "${ARBITER_LOOM_NATIVE_ABI}"
+    C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden
+    LIBRARY_OUTPUT_DIRECTORY "${_adapter_binary}")
+target_link_options(arbiter_loom_native PRIVATE
+    "-Wl,--version-script=${ARBITER_LOOM_ADAPTER_DIR}/exports.map"
+    "-Wl,--exclude-libs,ALL" "-Wl,-z,defs")
+set_property(TARGET arbiter_loom_native APPEND PROPERTY LINK_DEPENDS
+    "${ARBITER_LOOM_ADAPTER_DIR}/exports.map")
+
+# A separate component avoids installing unrelated upstream tools/SDK exports.
+install(TARGETS arbiter_loom_native LIBRARY DESTINATION lib COMPONENT ArbiterLoomNative)
+install(FILES "${ARBITER_LOOM_ADAPTER_DIR}/adapter.h"
+    DESTINATION include/arbiter-loom-native COMPONENT ArbiterLoomNative)
+configure_file("${ARBITER_LOOM_ADAPTER_DIR}/ArbiterLoomNativeConfig.cmake.in"
+    "${_adapter_binary}/ArbiterLoomNativeConfig.cmake" @ONLY)
+include(CMakePackageConfigHelpers)
+write_basic_package_version_file("${_adapter_binary}/ArbiterLoomNativeConfigVersion.cmake"
+    VERSION "${ARBITER_LOOM_NATIVE_VERSION}" COMPATIBILITY ExactVersion)
+install(FILES "${_adapter_binary}/ArbiterLoomNativeConfig.cmake"
+    "${_adapter_binary}/ArbiterLoomNativeConfigVersion.cmake"
+    DESTINATION lib/cmake/ArbiterLoomNative COMPONENT ArbiterLoomNative)

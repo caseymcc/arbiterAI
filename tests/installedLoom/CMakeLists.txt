@@ -1,0 +1,19 @@
+cmake_minimum_required(VERSION 3.15)
+project(InstalledArbiterLoomConsumer LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+find_package(arbiterAI CONFIG REQUIRED)
+# Private adapter use here verifies packaging before the provider is implemented.
+find_package(ArbiterLoomNative 0.1.0 EXACT CONFIG REQUIRED)
+add_executable(installed_loom_consumer main.cpp)
+target_link_libraries(installed_loom_consumer PRIVATE arbiterAI::arbiterai ArbiterLoomNative::Adapter)
+target_compile_options(installed_loom_consumer PRIVATE -Wall -Wextra -Werror)
+
+option(BUILD_TESTING "Build the native ABI checks against the installed package" OFF)
+if(BUILD_TESTING)
+    find_package(GTest CONFIG REQUIRED)
+    add_executable(installed_loom_tests ../loomNativeTests.cpp)
+    target_link_libraries(installed_loom_tests PRIVATE
+        ArbiterLoomNative::Adapter GTest::gtest_main)
+endif()
