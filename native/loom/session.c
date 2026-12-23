@@ -16,6 +16,8 @@
 #include "loom/runtime/driver.h"
 #include "loom/serve/server/model_registration.h"
 #include "loom/serve/service/text/stream.h"
+#include "loom/serve/service/recognition/http.h"
+#include "loom/serve/service/recognition/stream.h"
 #include "loom/service/finite/embedding/protocol.h"
 #include "loom/service/finite/registration.h"
 #include "loom/service/media/image.h"
@@ -498,6 +500,123 @@ static iree_status_t text_call(arbiter_loom_session *session,
     return status;
 }
 
+/* Private finite PCM16LE transport. The outer owner retains data through this
+ * call; the stream copies only granted F32 credit and owns revisions. */
+static iree_status_t recognition_call(arbiter_loom_session *session,
+    const char *data, size_t size, arbiter_loom_output_fn output,
+    arbiter_loom_cancel_fn cancelled, void *user)
+{
+    if(size < 6 || memcmp(data, "ASR1", 4) || (size - 4) % 2 ||
+        (size - 4) / 2 > 655360)
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+            "Recognition expects 1-655360 PCM16LE mono 16kHz samples");
+    const size_t frames=(size - 4) / 2;
+    float *samples=NULL;
+    IREE_RETURN_IF_ERROR(iree_allocator_malloc(iree_allocator_system(),
+        frames * sizeof(float), (void **)&samples));
+    for(size_t i=0; i < frames; ++i)
+    {
+        const uint8_t *pcm=(const uint8_t *)data + 4 + 2 * i;
+        const int32_t value=(int32_t)(pcm[0] | ((uint32_t)pcm[1] << 8));
+        samples[i]=(float)(value >= 32768 ? value - 65536 : value) / 32768.0f;
+    }
+    const loom_serve_recognition_request_t request={
+        .language=IREE_SV("en"), .temperature=0,
+        .outputs=LOOM_SERVE_RECOGNITION_OUTPUT_TRANSCRIPT,
+    };
+    loom_serve_recognition_stream_t *call=NULL;
+    iree_status_t status=session->service.try_open_recognition(
+        session->service.runtime.self, &request, &call);
+    if(iree_status_is_ok(status) && !call)
+        status=iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+            "Loom native recognition capacity exhausted");
+    if(call)
+    {
+        const loom_serve_recognition_format_t format=loom_serve_recognition_stream_format(call);
+        if(format.sample_rate != 16000 || format.channels != 1)
+            status=iree_status_join(status, iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                "Recognition native format differs from prepared 16kHz mono contract"));
+    }
+    bool aborted=false;
+    size_t sent=0;
+    while(call && !loom_serve_recognition_stream_is_complete(call))
+    {
+        const int32_t ticket=iree_notification_prepare_wait(&session->notification);
+        aborted |= cancelled && cancelled(user);
+        session->driver.stopping |= aborted || !iree_status_is_ok(status);
+        bool progress=false;
+        if(!session->driver.stopping && sent < frames)
+        {
+            iree_host_size_t accepted=0;
+            status=loom_serve_recognition_stream_write(call,
+                iree_make_const_byte_span(samples + sent, (frames - sent) * sizeof(float)),
+                &accepted);
+            sent+=accepted;
+            progress=accepted != 0;
+            if(sent == frames) loom_serve_recognition_stream_finish(call);
+            session->driver.stopping |= !iree_status_is_ok(status);
+        }
+        session->driver.status=iree_status_join(session->driver.status,
+            loom_runtime_device_group_advance(session->group));
+        session->driver.status=iree_status_join(session->driver.status, check_budget(session));
+        loom_runtime_driver_advance(&session->driver, &progress);
+        loom_runtime_driver_collect(&session->driver, &progress);
+        while(loom_serve_recognition_stream_peek(call))
+        {
+            /* The native document already owns the latest hypothesis. Consume
+             * every revision to return credit; only the final document escapes. */
+            loom_serve_recognition_stream_consume(call);
+            progress=true;
+        }
+        wait_turn(session, ticket, progress || loom_serve_recognition_stream_is_complete(call));
+    }
+    if(call)
+    {
+        status=iree_status_join(status, loom_serve_recognition_stream_status(call));
+        status=iree_status_join(status, iree_status_clone(session->driver.status));
+        const loom_serve_recognition_document_t *document=
+            loom_serve_recognition_stream_document(call);
+        const loom_serve_recognition_stream_statistics_t *statistics=
+            loom_serve_recognition_stream_statistics(call);
+        if(iree_status_is_ok(status) && !aborted)
+        {
+            if(!document || !statistics || !statistics->has_recognition_complete ||
+                statistics->input_frames != frames || sent != frames)
+                status=iree_make_status(IREE_STATUS_DATA_LOSS,
+                    "Recognition retired without a finalized document and exact input clock");
+            else
+            {
+                iree_string_builder_t body;
+                iree_string_builder_initialize(iree_allocator_system(), &body);
+                status=loom_serve_transcription_format(document,
+                    LOOM_SERVE_TRANSCRIPTION_RESPONSE_FORMAT_JSON, &body);
+                if(iree_status_is_ok(status))
+                {
+                    /* Append receipt facts to the upstream semantic JSON. */
+                    body.size--;
+                    status=iree_string_builder_append_format(&body,
+                        ",\"complete\":true,\"input_frames\":%zu,\"sample_rate\":16000,\"channels\":1}", frames);
+                }
+                if(iree_status_is_ok(status))
+                {
+                    const iree_string_view_t event=iree_string_builder_view(&body);
+                    output(user, event.data, event.size);
+                    aborted |= cancelled && cancelled(user);
+                }
+                iree_string_builder_deinitialize(&body);
+            }
+        }
+        /* Close only after callbacks and all event borrowers have retired. */
+        loom_serve_recognition_stream_close(call);
+    }
+    iree_allocator_free(iree_allocator_system(), samples);
+    if(aborted)
+        status=iree_status_join(status, iree_make_status(IREE_STATUS_CANCELLED,
+            "Loom recognition cancelled; accepted work collected"));
+    session->driver.stopping |= aborted || !iree_status_is_ok(session->driver.status);
+    return status;
+}
+
 int arbiter_loom_session_call(arbiter_loom_session *session,
     const char *data, size_t size, arbiter_loom_output_fn output,
     arbiter_loom_cancel_fn cancelled, void *user, char *error, size_t capacity)
@@ -508,7 +627,8 @@ int arbiter_loom_session_call(arbiter_loom_session *session,
         return diagnostic(iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
             "Loom call requires a ready session, input and output"), error, capacity);
     }
-    if(!session->finite_service && !session->service.try_open_text)
+    if(!session->finite_service && !session->service.try_open_text &&
+        !session->service.try_open_recognition)
     {
         return diagnostic(iree_make_status(IREE_STATUS_UNIMPLEMENTED,
             "This service needs its modality-specific native transport"), error, capacity);
@@ -517,6 +637,10 @@ int arbiter_loom_session_call(arbiter_loom_session *session,
     {
         return diagnostic(iree_make_status(IREE_STATUS_CANCELLED,
             "Loom call cancelled before submission"), error, capacity);
+    }
+    if(session->service.try_open_recognition)
+    {
+        return diagnostic(recognition_call(session, data, size, output, cancelled, user), error, capacity);
     }
     if(session->service.try_open_text)
     {

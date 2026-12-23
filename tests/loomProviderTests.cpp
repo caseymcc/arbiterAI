@@ -632,6 +632,7 @@ namespace
 {
 struct TextProbe {
     nlohmann::json request;
+    std::string rawInput;
     std::vector<std::string> events;
     LoomResult result;
     int calls=0;
@@ -647,7 +648,8 @@ public:
     LoomResult retire() override { return {}; }
     LoomResult call(const std::string &input, const Output &output, const Cancel &cancel) override
     {
-        m_probe->request=nlohmann::json::parse(input);
+        m_probe->rawInput=input;
+        if(input.compare(0, 4, "ASR1") != 0) m_probe->request=nlohmann::json::parse(input);
         ++m_probe->calls;
         if(m_probe->delay) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         if(cancel())
@@ -1247,4 +1249,188 @@ TEST_F(LoomEmbeddingTests, FacadeRejectsDimensionOverrideForOtherProviders)
     arbiterAI::EmbeddingResponse response;
     EXPECT_EQ(ai.getEmbeddings(embedding, response), ErrorCode::InvalidRequest);
     EXPECT_EQ(text->calls, 0);
+}
+
+namespace
+{
+std::vector<uint8_t> recognitionWav(const std::vector<uint8_t> &pcm)
+{
+    std::vector<uint8_t> bytes;
+    auto text=[&](const char *s) { bytes.insert(bytes.end(), s, s + 4); };
+    auto integer=[&](uint32_t value, int count)
+    { for(int i=0; i < count; ++i) bytes.push_back((value >> (8*i)) & 255); };
+    text("RIFF"); integer(36 + pcm.size(), 4); text("WAVE");
+    text("fmt "); integer(16, 4); integer(1, 2); integer(1, 2);
+    integer(16000, 4); integer(32000, 4); integer(2, 2); integer(16, 2);
+    text("data"); integer(pcm.size(), 4);
+    bytes.insert(bytes.end(), pcm.begin(), pcm.end());
+    return bytes;
+}
+
+class LoomRecognitionTests : public LoomTextTests
+{
+protected:
+    void SetUp() override
+    {
+        LoomTextTests::SetUp();
+        model.mode="transcription";
+        card["model"]["id"]="moonshine-ai/moonshine-streaming-tiny";
+        card["services"]["embed"]={
+            {"kind", "recognition"}, {"version", 1},
+            {"interface", {{"input", {{"encoding", "f32"}, {"sample_rate", 16000}, {"channels", 1}}},
+                {"output", "revisable-transcript"}}},
+            {"constraints", {{"input_samples", 655360}, {"encoder_positions", 2048},
+                {"decoder_tokens", 512}, {"resident_requests", 4}}}};
+        card["variants"]["original"]=card["variants"]["bfp16ebs8"];
+        card["presets"]["embedding"]["variant"]="original";
+        model.loomOptions->variant="original";
+        // Retained input limit must cover the maximum supported recording.
+        model.loomOptions->bounds.hostMemoryMb=4;
+        model.loomOptions->bounds.contextTokens=512;
+        writeCard();
+        std::string error;
+        ASSERT_TRUE(arbiterAI::ModelManager::instance().updateModelFromJson(
+            arbiterAI::ModelManager::modelInfoToJson(model), error))<<error;
+        audio.model=model.model;
+        audio.filename="reference.pcm";
+        audio.audio={0, 128, 0, 0, 255, 127};
+        text->events={reply().dump()};
+    }
+    nlohmann::json reply()
+    {
+        return {{"text", "Hello."}, {"complete", true}, {"input_frames", 3},
+            {"sample_rate", 16000}, {"channels", 1}};
+    }
+    arbiterAI::AudioTranscriptionRequest audio;
+};
+}
+
+TEST_F(LoomRecognitionTests, MapsPcmAndWavToOwnedNativeInputAndFinalTranscript)
+{
+    arbiterAI::AudioTranscriptionResponse response;
+    ASSERT_EQ(ai.transcribe(audio, response), ErrorCode::Success);
+    EXPECT_EQ(text->rawInput, std::string("ASR1") + std::string(audio.audio.begin(), audio.audio.end()));
+    EXPECT_EQ(response.text, "Hello.");
+    EXPECT_EQ(response.model, model.model);
+    EXPECT_EQ(response.provider, "loom");
+    EXPECT_DOUBLE_EQ(response.duration, 3.0/16000);
+    EXPECT_TRUE(response.language.empty());
+    EXPECT_TRUE(response.segments.empty());
+    EXPECT_DOUBLE_EQ(response.cost, 0.0);
+    const std::string wire=text->rawInput;
+    audio.audio=recognitionWav(audio.audio);
+    audio.filename="reference.WAV";
+    audio.language="en"; audio.prompt=""; audio.temperature=0;
+    audio.wordTimestamps=false; audio.diarize=false; audio.responseFormat="text";
+    ASSERT_EQ(ai.transcribe(audio, response), ErrorCode::Success);
+    EXPECT_EQ(text->rawInput, wire);
+    EXPECT_EQ(text->calls, 2);
+    EXPECT_EQ(ai.getLoadedModels().size(), 1u);
+    EXPECT_EQ(ai.unloadModel(model.model), ErrorCode::Success);
+    EXPECT_TRUE(ai.getLoadedModels().empty());
+}
+
+TEST_F(LoomRecognitionTests, RejectsUnsupportedControlsAudioAndPackageBeforeAdmission)
+{
+    arbiterAI::Loom provider;
+    arbiterAI::AudioTranscriptionResponse response;
+    const auto valid=audio;
+    for(const std::string &change:{"language", "prompt", "temperature", "nan", "format", "words", "diarize",
+        "model", "empty", "odd", "long", "extension", "wav", "rate", "channels", "length", "duplicate"})
+    {
+        SCOPED_TRACE(change);
+        audio=valid;
+        if(change == "language") audio.language="fr";
+        if(change == "prompt") audio.prompt="bias";
+        if(change == "temperature") audio.temperature=0.2;
+        if(change == "nan") audio.temperature=std::numeric_limits<double>::quiet_NaN();
+        if(change == "format") audio.responseFormat="verbose_json";
+        if(change == "words") audio.wordTimestamps=true;
+        if(change == "diarize") audio.diarize=true;
+        if(change == "model") audio.model="other";
+        if(change == "empty") audio.audio.clear();
+        if(change == "odd") audio.audio.push_back(0);
+        if(change == "long") audio.audio.resize(655361*2);
+        if(change == "extension") audio.filename="a.mp3";
+        if(change == "wav") audio.filename="a.wav";
+        if(change == "rate" || change == "channels" || change == "length" || change == "duplicate")
+        {
+            audio.audio=recognitionWav(audio.audio); audio.filename="a.wav";
+            if(change == "rate") audio.audio[24]=0;
+            if(change == "channels") audio.audio[22]=2;
+            if(change == "length") audio.audio[4]++;
+            if(change == "duplicate")
+            {
+                audio.audio.insert(audio.audio.end(), {'d','a','t','a',2,0,0,0,0,0});
+                audio.audio[4]+=10;
+            }
+        }
+        EXPECT_EQ(provider.transcribe(audio, model, response), ErrorCode::InvalidRequest);
+        EXPECT_FALSE(provider.lastErrorDetail().empty());
+    }
+    audio=valid;
+    const auto original=card;
+    for(const std::string &change:{"identity", "version", "frames", "geometry", "variant", "device", "context"})
+    {
+        SCOPED_TRACE(change);
+        auto selected=model;
+        card=original;
+        if(change == "context") selected.loomOptions->bounds.contextTokens=513;
+        if(change == "identity") card["model"]["id"]="other";
+        if(change == "version") card["services"]["embed"]["version"]=2;
+        if(change == "frames") card["services"]["embed"]["constraints"]["input_samples"]=700000;
+        if(change == "geometry") card["services"]["embed"]["interface"]["input"]["sample_rate"]=8000;
+        if(change == "variant") selected.loomOptions->variant="bfp16ebs8";
+        if(change == "device") selected.loomOptions->device="xdna://0?columns=8";
+        writeCard();
+        EXPECT_EQ(provider.transcribe(audio, selected, response), ErrorCode::InvalidRequest);
+    }
+    EXPECT_EQ(text->calls, 0);
+    EXPECT_TRUE(ai.getLoadedModels().empty());
+}
+
+TEST_F(LoomRecognitionTests, PublishesOnlyValidatedSuccessfullyRetiredResult)
+{
+    arbiterAI::Loom provider;
+    arbiterAI::AudioTranscriptionResponse response;
+    for(const std::string &change:{"missing", "duplicate", "text", "complete", "frames", "rate", "terminal"})
+    {
+        SCOPED_TRACE(change);
+        auto event=reply();
+        if(change == "text") event["text"]=5;
+        if(change == "complete") event["complete"]=false;
+        if(change == "frames") event["input_frames"]=2;
+        if(change == "rate") event["sample_rate"]=8000;
+        text->events={event.dump()}; text->result={};
+        if(change == "missing") text->events.clear();
+        if(change == "duplicate") text->events.push_back(event.dump());
+        if(change == "terminal") text->result={ErrorCode::GenerationError, "terminal device failure", true};
+        response.text="stale";
+        EXPECT_EQ(provider.transcribe(audio, model, response), ErrorCode::GenerationError);
+        EXPECT_TRUE(response.text.empty());
+        EXPECT_DOUBLE_EQ(response.duration, -1);
+        EXPECT_FALSE(provider.lastErrorDetail().empty());
+        EXPECT_EQ(ai.unloadModel(model.model), ErrorCode::Success);
+    }
+}
+
+TEST_F(LoomRecognitionTests, DirectGateRejectsAndDurationBoundaryIsExact)
+{
+    arbiterAI::Loom provider;
+    arbiterAI::AudioTranscriptionResponse response;
+    const auto validAudio=audio.audio;
+    audio.audio.clear();
+    arbiterAI::ComputeGate::instance().close("recognition admission");
+    EXPECT_EQ(provider.transcribe(audio, model, response), ErrorCode::ServerOverloaded);
+    EXPECT_EQ(text->calls, 0);
+    arbiterAI::ComputeGate::instance().open();
+    audio.audio=validAudio;
+    audio.audio.resize(655360*2);
+    auto event=reply(); event["input_frames"]=655360; text->events={event.dump()};
+    ASSERT_EQ(provider.transcribe(audio, model, response), ErrorCode::Success);
+    EXPECT_EQ(text->rawInput.size(), 4u + 655360*2);
+    EXPECT_DOUBLE_EQ(response.duration, 40.96);
+    audio.audio.push_back(0); audio.audio.push_back(0);
+    EXPECT_EQ(provider.transcribe(audio, model, response), ErrorCode::InvalidRequest);
+    EXPECT_EQ(text->calls, 1);
 }

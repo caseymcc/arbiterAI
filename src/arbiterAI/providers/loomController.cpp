@@ -91,6 +91,8 @@ LoomResult loomDeclaration(const ModelInfo &model, std::string &declaration)
             return {ErrorCode::InvalidRequest, "Loom package/service has no qualified path for this device"};
         if(kind == "embedding" && options.bounds.contextTokens != 128)
             return {ErrorCode::InvalidRequest, "Loom embedding context must equal the fixed 128-token-slot cohort"};
+        if(kind == "recognition" && options.bounds.contextTokens != 512)
+            return {ErrorCode::InvalidRequest, "Loom Moonshine context must equal its fixed 512-token decoder bound"};
         const nlohmann::json &variant=contents.at("variants").at(options.variant)
             .at("services").at(options.service);
         const nlohmann::json &programs=variant.at("programs");

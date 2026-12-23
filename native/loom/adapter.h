@@ -84,6 +84,9 @@ ARBITER_LOOM_API int arbiter_loom_session_release(
  * no final record is delivered on failure. Output is borrowed during callback, on the outer
  * owner. Cancellation is sampled at owner turns; accepted CPU/device work is
  * collected before return. A cancelled session stops admission until release.
+ * Recognition input is ASR1 followed by 1-655360 PCM16LE mono 16kHz samples;
+ * output is finalized upstream transcript JSON plus complete/input_frames/
+ * sample_rate/channels receipt facts. Internal revisions are consumed in order.
  * Other modality transports are added alongside their facade translations. */
 typedef void (*arbiter_loom_output_fn)(void *user, const char *data, size_t size);
 ARBITER_LOOM_API int arbiter_loom_session_call(
