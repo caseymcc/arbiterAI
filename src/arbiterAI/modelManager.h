@@ -101,6 +101,30 @@ struct Pricing
     double audio_output_cost_per_character=0.0;///< Per character synthesized (mode: speech)
 };
 
+struct LoomBounds {
+    int contextTokens=0;
+    int maxConcurrency=0;
+    int maxQueue=0;
+    int maxResidentPackages=0;
+    int workers=0;
+    int hostMemoryMb=0;
+    int deviceMemoryMb=0;
+};
+
+struct LoomOptions {
+    std::string packagePath;
+    std::string cardPath;
+    std::string service;
+    std::optional<std::string> preset;
+    std::string variant;
+    std::string programs;
+    std::string device;
+    LoomBounds bounds;
+};
+
+/// Prepared local selection only; this never resolves or downloads assets.
+nlohmann::json loomOptionsToJson(const LoomOptions &options);
+
 inline void to_json(nlohmann::json &j, const Pricing &p)
 {
     j=nlohmann::json{
@@ -149,6 +173,7 @@ struct ModelInfo
     std::optional<ContextScaling> contextScaling;
     std::vector<ModelVariant> variants;
     RuntimeOptions runtimeOptions;              // Per-model llama.cpp runtime options
+    std::optional<LoomOptions> loomOptions;      // Native prepared package, independent of GGUF/runtime_options
     std::vector<std::string> backendPriority;   // Ordered preference: ["vulkan", "rocm", "cuda"]
     std::vector<std::string> disabledBackends;  // Backends to exclude (model-level override)
     std::string apiFormat;                      // API output format: "" (default/openai) or "harmony"
@@ -263,6 +288,7 @@ private:
     bool validateModelJson(const nlohmann::json &modelJson, std::string &error) const;
     bool checkCompatibility(const ModelInfo &info, std::string &error) const;
     void mergeModelInfo(ModelInfo &existing, const ModelInfo &source, const nlohmann::json &sourceJson) const;
+    nlohmann::json modelJsonForValidation(const nlohmann::json &source) const;
 
     /// Persist a single injected model config to the injected config directory.
     bool saveInjectedConfig(const std::string &modelName) const;

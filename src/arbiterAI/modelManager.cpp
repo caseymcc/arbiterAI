@@ -298,6 +298,34 @@ bool ModelManager::validateConfig(const nlohmann::json &config, std::string &err
     try
     {
         validator.validate(config);
+        for(const nlohmann::json &model:config.at("models"))
+        {
+            if(!model.contains("loom_options"))
+                continue;
+            const nlohmann::json &options=model.at("loom_options");
+            const std::string package=options.at("package_path").get<std::string>();
+            const std::string card=options.at("card_path").get<std::string>();
+            if(package.find('\0')!=std::string::npos||!std::filesystem::path(package).is_absolute())
+            {
+                error="loom_options.package_path must be an absolute local directory path";
+                return false;
+            }
+            if(card.find('\0')!=std::string::npos||card.find('\\')!=std::string::npos||
+                card.find("//")!=std::string::npos||
+                std::filesystem::path(card).is_absolute())
+            {
+                error="loom_options.card_path must be a relative path inside package_path";
+                return false;
+            }
+            for(const std::filesystem::path &part:std::filesystem::path(card))
+            {
+                if(part=="."||part==".."||part.empty())
+                {
+                    error="loom_options.card_path must not contain empty, '.' or '..' segments";
+                    return false;
+                }
+            }
+        }
         return true;
     }
     catch(const std::exception &e)
@@ -305,6 +333,27 @@ bool ModelManager::validateConfig(const nlohmann::json &config, std::string &err
         error=e.what();
         return false;
     }
+}
+
+nlohmann::json loomOptionsToJson(const LoomOptions &options)
+{
+    nlohmann::json result={
+        {"package_path", options.packagePath}, {"card_path", options.cardPath},
+        {"service", options.service}, {"variant", options.variant},
+        {"programs", options.programs}, {"device", options.device},
+        {"bounds", {
+            {"context_tokens", options.bounds.contextTokens},
+            {"max_concurrency", options.bounds.maxConcurrency},
+            {"max_queue", options.bounds.maxQueue},
+            {"max_resident_packages", options.bounds.maxResidentPackages},
+            {"workers", options.bounds.workers},
+            {"host_memory_mb", options.bounds.hostMemoryMb},
+            {"device_memory_mb", options.bounds.deviceMemoryMb}
+        }}
+    };
+    if(options.preset)
+        result["preset"]=*options.preset;
+    return result;
 }
 
 bool ModelManager::parseModelInfo(const nlohmann::json &modelJson, ModelInfo &info) const
@@ -317,6 +366,28 @@ bool ModelManager::parseModelInfo(const nlohmann::json &modelJson, ModelInfo &in
 
     info.model=modelJson["model"].get<std::string>();
     info.provider=modelJson["provider"].get<std::string>();
+    if(modelJson.contains("loom_options"))
+    {
+        const nlohmann::json &options=modelJson.at("loom_options");
+        LoomOptions parsed;
+        parsed.packagePath=options.at("package_path").get<std::string>();
+        parsed.cardPath=options.at("card_path").get<std::string>();
+        parsed.service=options.at("service").get<std::string>();
+        if(options.contains("preset"))
+            parsed.preset=options.at("preset").get<std::string>();
+        parsed.variant=options.at("variant").get<std::string>();
+        parsed.programs=options.at("programs").get<std::string>();
+        parsed.device=options.at("device").get<std::string>();
+        const nlohmann::json &bounds=options.at("bounds");
+        parsed.bounds.contextTokens=bounds.at("context_tokens").get<int>();
+        parsed.bounds.maxConcurrency=bounds.at("max_concurrency").get<int>();
+        parsed.bounds.maxQueue=bounds.at("max_queue").get<int>();
+        parsed.bounds.maxResidentPackages=bounds.at("max_resident_packages").get<int>();
+        parsed.bounds.workers=bounds.at("workers").get<int>();
+        parsed.bounds.hostMemoryMb=bounds.at("host_memory_mb").get<int>();
+        parsed.bounds.deviceMemoryMb=bounds.at("device_memory_mb").get<int>();
+        info.loomOptions=parsed;
+    }
 
     // Schema version
     if(modelJson.contains("version"))
@@ -722,7 +793,8 @@ bool ModelManager::loadModelFile(const std::filesystem::path &filePath)
         for(const auto &modelJson:config["models"])
         {
             std::string schemaError;
-            nlohmann::json envelope={{"schema_version", schemaVersion}, {"models", nlohmann::json::array({modelJson})}};
+            nlohmann::json envelope={{"schema_version", schemaVersion},
+                {"models", nlohmann::json::array({modelJsonForValidation(modelJson)})}};
             if(!validateConfig(envelope, schemaError))
             {
                 std::string name="?";
@@ -893,6 +965,26 @@ void ModelManager::addModel(const ModelInfo &modelInfo)
     m_modelProviderMap[modelInfo.model]=modelInfo.provider;
 }
 
+nlohmann::json ModelManager::modelJsonForValidation(const nlohmann::json &source) const
+{
+    nlohmann::json result=source;
+    if(!source.is_object()||!source.contains("model")||!source["model"].is_string()||
+        !source.contains("provider")||source["provider"]!="loom")
+        return result;
+    const std::string name=source["model"].get<std::string>();
+    const auto existing=std::find_if(m_models.begin(), m_models.end(),
+        [&name](const ModelInfo &info) { return info.model==name; });
+    if(existing!=m_models.end())
+    {
+        result=modelInfoToJson(*existing);
+        if(existing->provider!="loom")
+            result.erase("loom_options");
+        for(auto it=source.begin(); it!=source.end(); ++it)
+            result[it.key()]=it.value();
+    }
+    return result;
+}
+
 bool ModelManager::validateModelJson(const nlohmann::json &modelJson, std::string &error) const
 {
     // Required fields check (independent of schema file)
@@ -904,7 +996,7 @@ bool ModelManager::validateModelJson(const nlohmann::json &modelJson, std::strin
 
     nlohmann::json envelope={
         {"schema_version", MODEL_CONFIG_SCHEMA_VERSION},
-        {"models", nlohmann::json::array({modelJson})}
+        {"models", nlohmann::json::array({modelJsonForValidation(modelJson)})}
     };
 
     std::string schemaError;
@@ -918,6 +1010,8 @@ bool ModelManager::validateModelJson(const nlohmann::json &modelJson, std::strin
 
 void ModelManager::mergeModelInfo(ModelInfo &existing, const ModelInfo &source, const nlohmann::json &sourceJson) const
 {
+    if(existing.provider!=source.provider)
+        existing.loomOptions.reset();
     existing.provider=source.provider;
     existing.ranking=source.ranking;
 
@@ -969,6 +1063,8 @@ void ModelManager::mergeModelInfo(ModelInfo &existing, const ModelInfo &source, 
         existing.onnxOptions=source.onnxOptions;
     if(sourceJson.contains("runtime_options"))
         existing.runtimeOptions=source.runtimeOptions;
+    if(sourceJson.contains("loom_options"))
+        existing.loomOptions=source.loomOptions;
     if(sourceJson.contains("backend_priority"))
         existing.backendPriority=source.backendPriority;
     if(sourceJson.contains("disabled_backends"))
@@ -1341,6 +1437,9 @@ nlohmann::json ModelManager::modelInfoToJson(const ModelInfo &info)
         }
         j["variants"]=variants;
     }
+
+    if(info.loomOptions)
+        j["loom_options"]=loomOptionsToJson(*info.loomOptions);
 
     // Runtime options
     {

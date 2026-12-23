@@ -17,6 +17,31 @@
       "items": {
         "type": "object",
         "required": ["model", "provider"],
+        "allOf": [
+          {
+            "if": { "properties": { "provider": { "const": "loom" } }, "required": ["provider"] },
+            "then": {
+              "required": ["loom_options"],
+              "not": {
+                "anyOf": [
+                  { "required": ["runtime_options"] },
+                  { "required": ["variants"] },
+                  { "required": ["file_path"] },
+                  { "required": ["download"] },
+                  { "required": ["lora_adapters"] },
+                  { "required": ["backend_priority"] },
+                  { "required": ["disabled_backends"] },
+                  { "required": ["api_format"] },
+                  { "required": ["whisper_options"] },
+                  { "required": ["sd_options"] },
+                  { "required": ["sherpa_options"] },
+                  { "required": ["onnx_options"] }
+                ]
+              }
+            },
+            "else": { "not": { "required": ["loom_options"] } }
+          }
+        ],
         "properties": {
           "model": {
             "type": "string",
@@ -30,7 +55,7 @@
           "provider": {
             "type": "string",
             "description": "Model provider/service",
-            "enum": ["anthropic", "llama", "openai", "deepseek", "openrouter", "mock", "whisper", "stable-diffusion", "vibevoice", "orpheus", "sherpa-onnx", "onnx-genai"]
+            "enum": ["anthropic", "llama", "openai", "deepseek", "openrouter", "mock", "whisper", "stable-diffusion", "vibevoice", "orpheus", "sherpa-onnx", "onnx-genai", "loom"]
           },
           "ranking": {
             "type": "integer",
@@ -47,7 +72,7 @@
           },
           "input_modalities": {
             "type": "array",
-            "description": "Content types this model accepts as input. Unset: text only. Vision-language models add \"image\" (and need a variant mmproj); a request with an image to a model without it is refused with a 400. Listed on /v1/models.",
+            "description": "Content types this model accepts as input. Unset: text only. Vision-language models add \"image\". The llama provider also needs a variant mmproj; Loom uses its prepared vision service. A request with an image to a model without image input is refused with a 400. Listed on /v1/models.",
             "items": {
               "type": "string",
               "enum": ["text", "image"]
@@ -929,6 +954,60 @@
               }
             },
             "additionalProperties": false
+          },
+          "loom_options": {
+            "type": "object",
+            "description": "Native Loom prepared local package. No acquisition at inference time. Selection identities must agree with the prepared card; load validates files, package capability and device through Loom. An update replaces this whole object; omission preserves the existing selection.",
+            "required": ["package_path", "card_path", "service", "variant", "programs", "device", "bounds"],
+            "additionalProperties": false,
+            "properties": {
+              "package_path": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Absolute directory of the prepared package. Existence and containment are checked at native load."
+              },
+              "card_path": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Path of the prepared model card relative to package_path; no parent traversal or absolute path."
+              },
+              "service": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+              "preset": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                "description": "Optional publisher preset identity to cross-check against the explicit resolved variant/programs."
+              },
+              "variant": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+              "programs": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+              "device": {
+                "type": "string",
+                "pattern": "^(amdgpu|xdna)://[0-9]+(\\?[^\\s]+)?$",
+                "description": "Explicit native device URI; no automatic device fallback. Syntax alone does not establish availability or package/device support."
+              },
+              "bounds": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["context_tokens", "max_concurrency", "max_queue", "max_resident_packages", "workers", "host_memory_mb", "device_memory_mb"],
+                "properties": {
+                  "context_tokens": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+                  "max_concurrency": { "type": "integer", "minimum": 1, "maximum": 64 },
+                  "max_queue": { "type": "integer", "minimum": 0, "maximum": 1024 },
+                  "max_resident_packages": {
+                    "type": "integer", "minimum": 1, "maximum": 1,
+                    "description": "One resident package; modality packages execute sequentially."
+                  },
+                  "workers": { "type": "integer", "minimum": 1, "maximum": 64 },
+                  "host_memory_mb": {
+                    "type": "integer", "minimum": 1, "maximum": 2147483647,
+                    "description": "Native host allocation budget in MiB, not a measured process memory value."
+                  },
+                  "device_memory_mb": {
+                    "type": "integer", "minimum": 1, "maximum": 2147483647,
+                    "description": "Native device allocation budget in MiB, not a guarantee about total device memory."
+                  }
+                }
+              }
+            }
           },
           "onnx_options": {
             "type": "object",

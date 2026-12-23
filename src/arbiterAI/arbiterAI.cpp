@@ -14,6 +14,9 @@
 #include "arbiterAI/providers/deepseek.h"
 #include "arbiterAI/providers/openrouter.h"
 #include "arbiterAI/providers/mock.h"
+#ifdef ARBITERAI_ENABLE_LOOM
+#include "arbiterAI/providers/loom.h"
+#endif
 
 #ifdef ARBITERAI_ENABLE_LLAMA
 #include "arbiterAI/modelRuntime.h"
@@ -194,6 +197,12 @@ std::unique_ptr<BaseProvider> createProvider(const std::string &provider)
     else if(provider=="onnx-genai")
     {
         return std::make_unique<OnnxGenai>();
+    }
+#endif
+#ifdef ARBITERAI_ENABLE_LOOM
+    else if(provider=="loom")
+    {
+        return std::make_unique<Loom>();
     }
 #endif
     else if(provider=="openrouter")
