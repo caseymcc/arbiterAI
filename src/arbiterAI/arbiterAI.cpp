@@ -289,7 +289,8 @@ ErrorCode ArbiterAI::completion(const CompletionRequest &request, CompletionResp
         return ErrorCode::InvalidRequest;
     if(!validCompletionThinking(request, modelInfo?modelInfo->provider:"", modelInfo?modelInfo->apiFormat:""))
         return ErrorCode::InvalidRequest;
-    if(!validCompletionOutputLimit(request, modelInfo?modelInfo->provider:""))
+    if(!validCompletionOutputLimit(request, modelInfo?modelInfo->provider:"",
+        modelInfo && modelInfo->loomOptions ? modelInfo->loomOptions->bounds.contextTokens : 0))
         return ErrorCode::InvalidRequest;
     std::string checkpointError;
     if(!checkMessageCheckpoints(request.messages, checkpointError))
@@ -304,7 +305,7 @@ ErrorCode ArbiterAI::completion(const CompletionRequest &request, CompletionResp
         if(cachedResponse)
         {
 #ifdef ARBITERAI_ENABLE_LLAMA
-            if(modelInfo&&request.enable_thinking.has_value())
+            if(modelInfo && modelInfo->provider=="llama" && request.enable_thinking.has_value())
             {
                 Llama validation;
                 const ErrorCode valid=validation.validateThinkingRequest(request, *modelInfo);
@@ -386,7 +387,8 @@ ErrorCode ArbiterAI::streamingCompletion(const CompletionRequest &request,
         return ErrorCode::InvalidRequest;
     if(!validCompletionThinking(request, modelInfo?modelInfo->provider:"", modelInfo?modelInfo->apiFormat:""))
         return ErrorCode::InvalidRequest;
-    if(!validCompletionOutputLimit(request, modelInfo?modelInfo->provider:""))
+    if(!validCompletionOutputLimit(request, modelInfo?modelInfo->provider:"",
+        modelInfo && modelInfo->loomOptions ? modelInfo->loomOptions->bounds.contextTokens : 0))
         return ErrorCode::InvalidRequest;
     if(!modelInfo)
     {
@@ -437,7 +439,8 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
             continue;
         if(!validCompletionThinking(requests[i], modelInfo?modelInfo->provider:"", modelInfo?modelInfo->apiFormat:""))
             continue;
-        if(!validCompletionOutputLimit(requests[i], modelInfo?modelInfo->provider:""))
+        if(!validCompletionOutputLimit(requests[i], modelInfo?modelInfo->provider:"",
+            modelInfo && modelInfo->loomOptions ? modelInfo->loomOptions->bounds.contextTokens : 0))
             continue;
         std::string checkpointError;
         if(!checkMessageCheckpoints(requests[i].messages, checkpointError))
@@ -452,7 +455,7 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
             if(cachedResponse)
             {
 #ifdef ARBITERAI_ENABLE_LLAMA
-                if(modelInfo&&requests[i].enable_thinking.has_value())
+                if(modelInfo && modelInfo->provider=="llama" && requests[i].enable_thinking.has_value())
                 {
                     Llama validation;
                     if(validation.validateThinkingRequest(requests[i], *modelInfo)!=ErrorCode::Success)

@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <cmath>
 #include <variant>
 
 #include <nlohmann/json.hpp>
@@ -736,7 +737,7 @@ inline bool validCompletionProviderControls(const CompletionRequest &request, co
 {
     if(provider != "loom")
         return true;
-    if(request.priority || request.enable_thinking || request.typical_p || request.top_n_sigma ||
+    if(request.priority || request.typical_p || request.top_n_sigma ||
         request.min_keep || request.repeat_penalty || request.repeat_last_n || request.ignore_eos ||
         request.dry_multiplier || request.dry_base || request.dry_allowed_length ||
         request.dry_penalty_last_n || request.dry_sequence_breakers || request.xtc_probability ||
@@ -744,7 +745,18 @@ inline bool validCompletionProviderControls(const CompletionRequest &request, co
         request.dynatemp_range || request.dynatemp_exponent || request.samplers ||
         request.cache_prompt || request.prompt_cache_key || request.lora ||
         request.speculative_n_max || request.speculative_n_min || request.grammar ||
-        request.json_schema || request.logit_bias || request.timeout_ms || request.low_speed_time_s)
+        request.json_schema || request.logit_bias || request.timeout_ms || request.low_speed_time_s ||
+        request.min_p || request.presence_penalty || request.frequency_penalty || request.stop ||
+        request.response_format)
+        return false;
+    if(request.temperature && (!std::isfinite(*request.temperature) || *request.temperature < 0 ||
+        *request.temperature > std::numeric_limits<float>::max() ||
+        (*request.temperature != 0 && *request.temperature < std::numeric_limits<float>::min())))
+        return false;
+    if(request.top_p && (!std::isfinite(*request.top_p) || *request.top_p <= 0 || *request.top_p > 1 ||
+        *request.top_p < std::numeric_limits<float>::min()))
+        return false;
+    if(request.top_k && *request.top_k < 0)
         return false;
     for(const Message &message:request.messages)
         if(message.cacheCheckpoint)
@@ -753,10 +765,13 @@ inline bool validCompletionProviderControls(const CompletionRequest &request, co
 }
 
 /// Explicit zero requires local llama inference; omitted limits use the model default.
-inline bool validCompletionOutputLimit(const CompletionRequest &request, const std::string &provider)
+inline bool validCompletionOutputLimit(const CompletionRequest &request, const std::string &provider,
+    int contextTokens=0)
 {
-    return !request.max_tokens.has_value() || request.max_tokens.value()>0
-        || (request.max_tokens.value()==0 && provider=="llama");
+    return (!request.max_tokens.has_value() || request.max_tokens.value()>0
+        || (request.max_tokens.value()==0 && provider=="llama")) &&
+        (provider != "loom" || !request.max_tokens || contextTokens == 0 ||
+            *request.max_tokens <= contextTokens);
 }
 
 /// Resolve a request override without changing the loaded model's options.
@@ -778,7 +793,7 @@ inline bool validCompletionThinking(const CompletionRequest &request, const std:
 {
     if(!request.enable_thinking.has_value())
         return true;
-    if(provider=="llama"&&apiFormat.empty())
+    if((provider=="llama" || provider=="loom")&&apiFormat.empty())
         return true;
     if(error)
         *error="chat_template_kwargs.enable_thinking requires local llama.cpp template inference; provider '"+

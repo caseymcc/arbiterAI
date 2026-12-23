@@ -23,6 +23,7 @@ target_link_libraries(arbiter_loom_native PRIVATE loom::runtime::host
     loom::service::finite::registration loom::service::finite::embedding::protocol
     loom_binding_c_target_amd_xdna_xdna loom_binding_c_target_amd_xdna_iree_hal
     loom_binding_c_target_amdgpu_amdgpu loom_binding_c_target_amdgpu_iree_hal
+    loom_binding_c_target_spirv_spirv
     iree::hal::driver::amd::registration)
 set_target_properties(arbiter_loom_native PROPERTIES
     VERSION "${ARBITER_LOOM_NATIVE_VERSION}" SOVERSION "${ARBITER_LOOM_NATIVE_ABI}"

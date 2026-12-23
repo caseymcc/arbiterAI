@@ -4,14 +4,15 @@ This optional package isolates HRX's private source interfaces and C++20/23
 tooling from ArbiterAI and its C++17 consumers. It exports identity, host
 creation/join and a private serialized native session with explicit retirement.
 The internal C++17 owner now prepares device/package registrations and executes
-finite native calls. ArbiterAI now routes explicit facade load/unload, reporting
+finite and native text calls. ArbiterAI routes explicit facade load/unload, reporting
 and shutdown through one process-wide residency controller. Provider inference
-methods still return `NotImplemented`; modality translations are subsequent steps.
+supports text completion and ordered text streaming. The other modality
+translations remain subsequent steps.
 The native feasibility proof and the
 separate remaining modality work are described in
 `docs/loom-native-feasibility.md`.
 
-The adapter version is `0.3.0`, private ABI `1` (additive exports). The native runtime source is
+The adapter version is `0.4.0`, private ABI `1` (additive exports). The native runtime source is
 `ROCm/hrx-system@0c6717c6e97a6c8a319599f48f15f7f888c1558f`, the system revision
 declared by `ROCm/hrx-loom-library@8966651c36f2895cd53ac904e32954f9213a4c55`.
 The library revision identifies the package contracts, not a separately linked
@@ -299,3 +300,42 @@ a failed release retains its owner (and any successful-load report) for retry.
 Configuration deletion does not hide ownership from `unloadModel`. The default
 build still does not require this SDK. See `docs/loom-lifecycle-evidence.md` for
 step-5 validation and remaining work.
+
+## Native text completion (step 6)
+
+The `target-only` Qwen3.8 text selection now executes through `completion`,
+ChatClient and ordered `streamingCompletion`, including the wait-notification
+overload. Its prepared package uses `service=chat`, `variant=ud-q5-k-xl`,
+`programs=text-source`, `device=amdgpu://0`. The measured execution selection is
+context 512, concurrency 1, queue 1, residency 1, workers 4, retained-input
+allowance 16 MiB and managed elastic allowance 32768 MiB. These allowances do not
+bound all host/compiler/driver memory.
+
+Sampling supports temperature, top-p, top-k and signed seed, with upstream
+source defaults when omitted. `enable_thinking` goes to the source chat policy.
+Positive explicit output limits must fit context; native prompt counting bounds
+the combined input/output. Unsupported explicit controls fail InvalidRequest
+before dispatch rather than silently falling through the parser. Image parts
+remain unsupported until the vision step. Output callbacks receive content,
+while complete results additionally expose reasoning and validated tool calls.
+Native status after partial output is always returned to the caller. A failed
+residency can require explicit unload before another request.
+
+Run the learned checks only under the GPU lock with prepared local assets:
+
+```sh
+mm run --lock gpu --lock mem_gb:40 -- env \
+ ARBITERAI_LOOM_TEXT_PACKAGE=/prepared/qwen38-text \
+ ARBITERAI_LOOM_TEXT_REFERENCE=/pinned-library/model/Qwen/Qwen3.8-27B/test/reference.json \
+ ./build/linux_x64_debug/arbiterai_tests --gtest_also_run_disabled_tests \
+ --gtest_filter=LoomNativeTextQualification.DISABLED_PreparedFacadeCompletionChatAndStreaming
+```
+
+Missing assets fail, never skip. The test disables socket/connect/exec syscalls
+before native preparation. It compares publisher text/finish reason/token usage,
+checks incremental content order, exercises positive-temperature/top-k-one and
+a one-token finish limit, retires the facade residency and separately records
+a real private owner's managed elastic peak. The ordinary deterministic
+`LoomTextTests.*` suite needs no weights or accelerator. Detailed commands,
+qualification boundaries and per-test falsification records are in
+[`docs/loom-text-evidence.md`](../../docs/loom-text-evidence.md).

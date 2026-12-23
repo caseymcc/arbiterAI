@@ -82,7 +82,8 @@ ErrorCode ChatClient::completion(const CompletionRequest& request, CompletionRes
         return ErrorCode::InvalidRequest;
     if(!validCompletionThinking(fullRequest, m_modelInfo.provider, m_modelInfo.apiFormat))
         return ErrorCode::InvalidRequest;
-    if(!validCompletionOutputLimit(fullRequest, m_modelInfo.provider))
+    if(!validCompletionOutputLimit(fullRequest, m_modelInfo.provider,
+        m_modelInfo.loomOptions ? m_modelInfo.loomOptions->bounds.contextTokens : 0))
         return ErrorCode::InvalidRequest;
     std::string checkpointError;
     if(!checkMessageCheckpoints(fullRequest.messages, checkpointError))
@@ -109,7 +110,7 @@ ErrorCode ChatClient::completion(const CompletionRequest& request, CompletionRes
         if (cached.has_value())
         {
 #ifdef ARBITERAI_ENABLE_LLAMA
-            if(fullRequest.enable_thinking.has_value())
+            if(m_modelInfo.provider=="llama" && fullRequest.enable_thinking.has_value())
             {
                 Llama validation;
                 const ErrorCode valid=validation.validateThinkingRequest(fullRequest, m_modelInfo);
@@ -177,7 +178,8 @@ ErrorCode ChatClient::streamingCompletion(const CompletionRequest& request, Stre
         return ErrorCode::InvalidRequest;
     if(!validCompletionThinking(fullRequest, m_modelInfo.provider, m_modelInfo.apiFormat))
         return ErrorCode::InvalidRequest;
-    if(!validCompletionOutputLimit(fullRequest, m_modelInfo.provider))
+    if(!validCompletionOutputLimit(fullRequest, m_modelInfo.provider,
+        m_modelInfo.loomOptions ? m_modelInfo.loomOptions->bounds.contextTokens : 0))
         return ErrorCode::InvalidRequest;
     std::string checkpointError;
     if(!checkMessageCheckpoints(fullRequest.messages, checkpointError))

@@ -11,11 +11,14 @@
 #include "loomc/target/amd/xdna/iree_hal.h"
 #include "loomc/target/amdgpu/base.h"
 #include "loomc/target/amdgpu/iree_hal.h"
+#include "loomc/target/spirv/base.h"
 #include "loom/runtime/device/device.h"
 #include "loom/runtime/driver.h"
 #include "loom/serve/server/model_registration.h"
+#include "loom/serve/service/text/stream.h"
 #include "loom/service/finite/embedding/protocol.h"
 #include "loom/service/finite/registration.h"
+#include "loom/util/json.h"
 
 struct arbiter_loom_session {
     arbiter_loom_session_options options;
@@ -118,6 +121,22 @@ static iree_status_t check_budget(arbiter_loom_session *session)
     return iree_ok_status();
 }
 
+/* The Qwen package declares inactive SPIR-V leaves beside native AMDGPU
+ * leaves. Parse its complete source without changing the selected HAL device. */
+static loomc_status_t gpu_environment(loomc_allocator_t allocator,
+    loomc_target_environment_t **out)
+{
+    loomc_target_environment_t *environments[2]={0};
+    loomc_status_t status=loomc_target_environment_create_amdgpu(allocator, &environments[0]);
+    if(loomc_status_is_ok(status))
+        status=loomc_target_environment_create_spirv(allocator, &environments[1]);
+    if(loomc_status_is_ok(status))
+        status=loomc_target_environment_create(2, environments, allocator, out);
+    loomc_target_environment_release(environments[1]);
+    loomc_target_environment_release(environments[0]);
+    return status;
+}
+
 arbiter_loom_session_memory arbiter_loom_session_memory_observation(
     const arbiter_loom_session *session)
 {
@@ -178,7 +197,7 @@ static iree_status_t prepare(arbiter_loom_session *session,
         loomc_xdna_iree_hal_target_provider() : loomc_amdgpu_iree_hal_target_provider();
     const loom_runtime_compiler_options_t compiler={
         .target_environment_create=npu ? loomc_target_environment_create_xdna :
-            loomc_target_environment_create_amdgpu,
+            gpu_environment,
         .target_providers=&provider, .target_provider_count=1,
     };
     IREE_RETURN_IF_ERROR(loom_serve_model_configuration_initialize(
@@ -205,6 +224,7 @@ static iree_status_t prepare(arbiter_loom_session *session,
         session->configuration.text.prefix_cache_capacity=0;
         session->configuration.text.cache_target_bytes=0;
         session->configuration.text.draft_depth=0;
+        session->configuration.text.continuation_epochs=1;
         session->configuration.text.context_capacity=iree_min(
             session->configuration.text.context_capacity, session->options.context_tokens);
         session->configuration.text.prefill_capacity=iree_min(
@@ -342,6 +362,114 @@ int arbiter_loom_session_prepare_controlled(arbiter_loom_session *session,
     return diagnostic(prepare(session, cancelled, user), error, capacity);
 }
 
+static iree_status_t text_delta(loom_serve_text_stream_span_t span,
+    iree_string_builder_t *body)
+{
+    IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(body,
+        span.kind == LOOM_SERVE_TEXT_CHAT_OUTPUT_CONTENT ?
+        "{\"delta\":{\"content\":" : "{\"delta\":{\"reasoning_content\":"));
+    loom_output_stream_t stream;
+    loom_output_stream_for_builder(body, &stream);
+    IREE_RETURN_IF_ERROR(loom_json_write_escaped_string(&stream, span.text));
+    return iree_string_builder_append_cstring(body, "}}");
+}
+
+static iree_status_t text_call(arbiter_loom_session *session,
+    const char *data, size_t size, arbiter_loom_output_fn output,
+    arbiter_loom_cancel_fn cancelled, void *user)
+{
+    loom_serve_text_request_t request={0};
+    iree_string_builder_initialize(iree_allocator_system(), &request.body);
+    iree_status_t status=iree_string_builder_append_string(&request.body,
+        iree_make_string_view(data, size));
+    loom_serve_text_stream_t *call=NULL;
+    if(iree_status_is_ok(status))
+    {
+        status=session->service.try_open_text(session->service.runtime.self, &request, &call);
+    }
+    /* Success moves the builder; all other outcomes preserve it. */
+    iree_string_builder_deinitialize(&request.body);
+    if(iree_status_is_ok(status) && !call)
+    {
+        status=iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+            "Loom native text request capacity exhausted");
+    }
+    bool aborted=false;
+    iree_string_builder_t body;
+    iree_string_builder_initialize(iree_allocator_system(), &body);
+    while(call && !loom_serve_text_stream_is_complete(call))
+    {
+        const int32_t ticket=iree_notification_prepare_wait(&session->notification);
+        aborted |= cancelled && cancelled(user);
+        session->driver.stopping |= aborted || !iree_status_is_ok(status);
+        session->driver.status=iree_status_join(session->driver.status,
+            loom_runtime_device_group_advance(session->group));
+        session->driver.status=iree_status_join(session->driver.status, check_budget(session));
+        bool progress=false;
+        loom_runtime_driver_advance(&session->driver, &progress);
+        loom_runtime_driver_collect(&session->driver, &progress);
+        const loom_serve_text_stream_block_t *block=loom_serve_text_stream_peek(call);
+        if(block)
+        {
+            for(iree_host_size_t i=0; i < loom_serve_text_stream_block_count(block); ++i)
+            {
+                if(!aborted && iree_status_is_ok(status) &&
+                    iree_status_is_ok(session->driver.status))
+                {
+                    iree_string_builder_reset(&body);
+                    status=text_delta(loom_serve_text_stream_block_at(block, i), &body);
+                    if(iree_status_is_ok(status))
+                    {
+                        const iree_string_view_t event=iree_string_builder_view(&body);
+                        output(user, event.data, event.size);
+                        aborted |= cancelled && cancelled(user);
+                    }
+                }
+            }
+            loom_serve_text_stream_consume(call);
+            progress=true;
+        }
+        wait_turn(session, ticket, progress || loom_serve_text_stream_is_complete(call));
+    }
+    if(call)
+    {
+        session->driver.status=iree_status_join(session->driver.status, check_budget(session));
+        status=iree_status_join(status, loom_serve_text_stream_status(call));
+        status=iree_status_join(status, iree_status_clone(session->driver.status));
+        const loom_serve_text_stream_result_t *result=loom_serve_text_stream_result(call);
+        if(iree_status_is_ok(status) && !aborted)
+        {
+            if(!result)
+            {
+                status=iree_make_status(IREE_STATUS_DATA_LOSS,
+                    "Loom text receipt retired without a final result");
+            }
+            else
+            {
+                iree_string_builder_reset(&body);
+                status=loom_serve_text_chat_response(&result->response, result->content,
+                    result->reasoning, result->calls, result->finish_reason, &body);
+                if(iree_status_is_ok(status))
+                {
+                    const iree_string_view_t event=iree_string_builder_view(&body);
+                    output(user, event.data, event.size);
+                    aborted |= cancelled && cancelled(user);
+                }
+            }
+        }
+        /* Completion includes accepted CPU borrower retirement. */
+        loom_serve_text_stream_close(call);
+    }
+    iree_string_builder_deinitialize(&body);
+    if(aborted)
+    {
+        status=iree_status_join(status, iree_make_status(IREE_STATUS_CANCELLED,
+            "Loom text call cancelled; accepted work collected"));
+    }
+    session->driver.stopping |= aborted || !iree_status_is_ok(session->driver.status);
+    return status;
+}
+
 int arbiter_loom_session_call(arbiter_loom_session *session,
     const char *data, size_t size, arbiter_loom_output_fn output,
     arbiter_loom_cancel_fn cancelled, void *user, char *error, size_t capacity)
@@ -352,7 +480,7 @@ int arbiter_loom_session_call(arbiter_loom_session *session,
         return diagnostic(iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
             "Loom call requires a ready session, input and output"), error, capacity);
     }
-    if(!session->finite_service)
+    if(!session->finite_service && !session->service.try_open_text)
     {
         return diagnostic(iree_make_status(IREE_STATUS_UNIMPLEMENTED,
             "This service needs its modality-specific native transport"), error, capacity);
@@ -361,6 +489,10 @@ int arbiter_loom_session_call(arbiter_loom_session *session,
     {
         return diagnostic(iree_make_status(IREE_STATUS_CANCELLED,
             "Loom call cancelled before submission"), error, capacity);
+    }
+    if(session->service.try_open_text)
+    {
+        return diagnostic(text_call(session, data, size, output, cancelled, user), error, capacity);
     }
     iree_string_builder_t body;
     iree_string_builder_initialize(iree_allocator_system(), &body);
