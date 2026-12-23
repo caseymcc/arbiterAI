@@ -10,6 +10,7 @@
 // subsystems never take each other's locks. storageManager.h pulls in no
 // arbiterAI headers, so this direction cannot cycle.
 #include "arbiterAI/storageManager.h"
+#include "arbiterAI/modelState.h"
 
 #include <string>
 #include <vector>
@@ -39,15 +40,6 @@ namespace arbiterAI
 
 class ChatFormat;
 class SlotEngine;
-
-enum class ModelState {
-    Unloaded,
-    Downloading,
-    Ready,      // in system RAM, quick to reload to VRAM
-    Loaded,     // fully loaded in VRAM, ready for inference
-    Unloading,
-    Loading     // llama.cpp is loading it; not usable yet, not evictable
-};
 
 /// Classification of why a model load failed, with actionable guidance.
 enum class LoadFailureReason {
@@ -148,6 +140,9 @@ struct LoadedModel {
     std::shared_ptr<ChatFormat> chatFormat; // the chat template (chat_template, else the GGUF's, else ChatML)
     int requestedContextSize=0;      // context the last load asked for (0 = default), before fit clamping
     RuntimeOptions requestedOptions; // override the last load asked for, before merging config defaults
+    /// False when the provider cannot measure current resident memory.
+    /// Such providers use -1 for unavailable RAM/VRAM, never a measured zero.
+    bool memoryUsageAvailable=true;
 };
 
 class ModelRuntime {

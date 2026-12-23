@@ -16,6 +16,7 @@
 #include "arbiterAI/providers/mock.h"
 #ifdef ARBITERAI_ENABLE_LOOM
 #include "arbiterAI/providers/loom.h"
+#include "arbiterAI/providers/loomController.h"
 #endif
 
 #ifdef ARBITERAI_ENABLE_LLAMA
@@ -101,6 +102,12 @@ ErrorCode ArbiterAI::initialize(const std::vector<std::filesystem::path> &config
     {
         return ErrorCode::InvalidRequest;
     }
+
+#ifdef ARBITERAI_ENABLE_LOOM
+    const ErrorCode loomStart=detail::LoomController::instance().start().code;
+    if(loomStart != ErrorCode::Success)
+        return loomStart;
+#endif
 
     // Load connection configurations from arbiterAI config files in configPaths
     for(const auto &configPath : configPaths)
@@ -260,7 +267,7 @@ BaseProvider *getProvider(ArbiterAI &arbiter, const std::string &providerName, c
 bool isLocalProvider(const std::string &provider)
 {
     return provider=="llama"||provider=="whisper"||provider=="stable-diffusion"||provider=="vibevoice"
-        ||provider=="orpheus"||provider=="sherpa-onnx"||provider=="onnx-genai";
+        ||provider=="orpheus"||provider=="sherpa-onnx"||provider=="onnx-genai"||provider=="loom";
 }
 
 void waitForCompute(const ModelInfo &modelInfo, const std::function<void()> &onWaiting=nullptr)
@@ -278,6 +285,8 @@ ErrorCode ArbiterAI::completion(const CompletionRequest &request, CompletionResp
     }
 
     std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(request.model);
+    if(!validCompletionProviderControls(request, modelInfo?modelInfo->provider:""))
+        return ErrorCode::InvalidRequest;
     if(!validCompletionThinking(request, modelInfo?modelInfo->provider:"", modelInfo?modelInfo->apiFormat:""))
         return ErrorCode::InvalidRequest;
     if(!validCompletionOutputLimit(request, modelInfo?modelInfo->provider:""))
@@ -373,6 +382,8 @@ ErrorCode ArbiterAI::streamingCompletion(const CompletionRequest &request,
     }
 
     std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(request.model);
+    if(!validCompletionProviderControls(request, modelInfo?modelInfo->provider:""))
+        return ErrorCode::InvalidRequest;
     if(!validCompletionThinking(request, modelInfo?modelInfo->provider:"", modelInfo?modelInfo->apiFormat:""))
         return ErrorCode::InvalidRequest;
     if(!validCompletionOutputLimit(request, modelInfo?modelInfo->provider:""))
@@ -422,6 +433,8 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
     {
         originalIndices[i]=i;
         std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(requests[i].model);
+        if(!validCompletionProviderControls(requests[i], modelInfo?modelInfo->provider:""))
+            continue;
         if(!validCompletionThinking(requests[i], modelInfo?modelInfo->provider:"", modelInfo?modelInfo->apiFormat:""))
             continue;
         if(!validCompletionOutputLimit(requests[i], modelInfo?modelInfo->provider:""))
@@ -898,19 +911,63 @@ ErrorCode ArbiterAI::getAvailableModels(std::vector<std::string>& models)
 
 // ========== Local Model Management ==========
 
-#ifdef ARBITERAI_ENABLE_LLAMA
 ErrorCode ArbiterAI::loadModel(const std::string &model, const std::string &variant, int contextSize,
     const RuntimeOptions *optionsOverride, const std::vector<int> &targetDevices)
 {
+#ifdef ARBITERAI_ENABLE_LOOM
+    const std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(model);
+    if(info && info->provider == "loom")
+    {
+        if(!info->loomOptions || optionsOverride || !targetDevices.empty() ||
+            (!variant.empty() && variant != info->loomOptions->variant) ||
+            (contextSize != 0 && contextSize != info->loomOptions->bounds.contextTokens))
+            return ErrorCode::InvalidRequest;
+        return detail::LoomController::instance().load(*info).code;
+    }
+#endif
+#ifdef ARBITERAI_ENABLE_LLAMA
     RuntimeOptions opts;
     if(optionsOverride)
-    {
         opts=*optionsOverride;
-    }
     return ModelRuntime::instance().loadModel(model, variant, contextSize, opts, targetDevices,
         optionsOverride!=nullptr);
+#else
+    return ErrorCode::NotImplemented;
+#endif
 }
 
+ErrorCode ArbiterAI::unloadModel(const std::string &model)
+{
+#ifdef ARBITERAI_ENABLE_LOOM
+    // Consult actual ownership, even if configuration was removed or changed.
+    const detail::LoomResult retired=detail::LoomController::instance().unload(model);
+    if(retired.code != ErrorCode::ModelNotLoaded)
+        return retired.code;
+    const std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(model);
+    if(info && info->provider == "loom")
+        return retired.code;
+#endif
+#ifdef ARBITERAI_ENABLE_LLAMA
+    return ModelRuntime::instance().unloadModel(model);
+#else
+    return ErrorCode::NotImplemented;
+#endif
+}
+
+std::vector<LoadedModel> ArbiterAI::getLoadedModels()
+{
+    std::vector<LoadedModel> models;
+#ifdef ARBITERAI_ENABLE_LLAMA
+    models=ModelRuntime::instance().getModelStates();
+#endif
+#ifdef ARBITERAI_ENABLE_LOOM
+    const std::vector<LoadedModel> loom=detail::LoomController::instance().loaded();
+    models.insert(models.end(), loom.begin(), loom.end());
+#endif
+    return models;
+}
+
+#ifdef ARBITERAI_ENABLE_LLAMA
 ErrorCode ArbiterAI::downloadModel(const std::string &model, const std::string &variant)
 {
     return ModelRuntime::instance().downloadModel(model, variant);
@@ -929,11 +986,6 @@ void ArbiterAI::setMaxConcurrentDownloads(int max)
 int ArbiterAI::getMaxConcurrentDownloads() const
 {
     return ModelRuntime::instance().getMaxConcurrentDownloads();
-}
-
-ErrorCode ArbiterAI::unloadModel(const std::string &model)
-{
-    return ModelRuntime::instance().unloadModel(model);
 }
 
 ErrorCode ArbiterAI::pinModel(const std::string &model)
@@ -961,24 +1013,16 @@ std::vector<ModelFit> ArbiterAI::getLocalModelCapabilities()
     return ModelRuntime::instance().getLocalModelCapabilities();
 }
 
-std::vector<LoadedModel> ArbiterAI::getLoadedModels()
-{
-    return ModelRuntime::instance().getModelStates();
-}
 #else
-ErrorCode ArbiterAI::loadModel(const std::string &, const std::string &, int,
-    const RuntimeOptions *, const std::vector<int> &) { return ErrorCode::NotImplemented; }
 ErrorCode ArbiterAI::downloadModel(const std::string &, const std::string &) { return ErrorCode::NotImplemented; }
 ErrorCode ArbiterAI::cancelDownload(const std::string &) { return ErrorCode::NotImplemented; }
 void ArbiterAI::setMaxConcurrentDownloads(int) {}
 int ArbiterAI::getMaxConcurrentDownloads() const { return 0; }
-ErrorCode ArbiterAI::unloadModel(const std::string &) { return ErrorCode::NotImplemented; }
 ErrorCode ArbiterAI::pinModel(const std::string &) { return ErrorCode::NotImplemented; }
 ErrorCode ArbiterAI::unpinModel(const std::string &) { return ErrorCode::NotImplemented; }
 ErrorCode ArbiterAI::lockModel(const std::string &) { return ErrorCode::NotImplemented; }
 ErrorCode ArbiterAI::unlockModel(const std::string &) { return ErrorCode::NotImplemented; }
 std::vector<ModelFit> ArbiterAI::getLocalModelCapabilities() { return {}; }
-std::vector<LoadedModel> ArbiterAI::getLoadedModels() { return {}; }
 #endif
 
 // ========== Telemetry ==========
@@ -995,6 +1039,11 @@ std::vector<InferenceStats> ArbiterAI::getInferenceHistory(std::chrono::minutes 
 
 ErrorCode ArbiterAI::shutdown()
 {
+#ifdef ARBITERAI_ENABLE_LOOM
+    const ErrorCode loomStop=detail::LoomController::instance().shutdown().code;
+    if(loomStop != ErrorCode::Success)
+        return loomStop;
+#endif
     StorageManager::instance().shutdown();
 #ifdef ARBITERAI_ENABLE_LLAMA
     InferenceScheduler::instance().shutdown();

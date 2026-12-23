@@ -2,6 +2,7 @@
 #define _ARBITERAI_TELEMETRYCOLLECTOR_H_
 
 #include "arbiterAI/hardwareDetector.h"
+#include "arbiterAI/modelState.h"
 #ifdef ARBITERAI_ENABLE_LLAMA
 #include "arbiterAI/modelRuntime.h"
 #endif
@@ -23,6 +24,12 @@ struct LoadedModel {
     std::string variant;
     int vramUsageMb=0;
     int ramUsageMb=0;
+    ModelState state=ModelState::Unloaded;
+    std::string provider;
+    std::string mode;
+    bool providerManaged=false;
+    bool memoryUsageAvailable=true;
+    int contextSize=0;
 };
 #endif
 

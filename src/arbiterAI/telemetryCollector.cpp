@@ -1,4 +1,7 @@
 #include "arbiterAI/telemetryCollector.h"
+#ifdef ARBITERAI_ENABLE_LOOM
+#include "arbiterAI/providers/loomController.h"
+#endif
 
 #include <spdlog/spdlog.h>
 #include <algorithm>
@@ -68,6 +71,10 @@ SystemSnapshot TelemetryCollector::getSnapshot() const
     snapshot.hardware=HardwareDetector::instance().getSystemInfo();
 #ifdef ARBITERAI_ENABLE_LLAMA
     snapshot.models=ModelRuntime::instance().getModelStates();
+#endif
+#ifdef ARBITERAI_ENABLE_LOOM
+    const std::vector<LoadedModel> loom=detail::LoomController::instance().loaded();
+    snapshot.models.insert(snapshot.models.end(), loom.begin(), loom.end());
 #endif
     snapshot.avgTokensPerSecond=getAvgTokensPerSecond();
 #ifdef ARBITERAI_ENABLE_LLAMA

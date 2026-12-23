@@ -16,6 +16,7 @@ extern "C" {
 
 typedef struct arbiter_loom_host arbiter_loom_host;
 typedef struct arbiter_loom_session arbiter_loom_session;
+typedef int (*arbiter_loom_cancel_fn)(void *user);
 
 enum arbiter_loom_status {
     ARBITER_LOOM_OK=0,
@@ -59,6 +60,11 @@ ARBITER_LOOM_API int arbiter_loom_session_allocate(
     char *error, size_t error_capacity);
 ARBITER_LOOM_API int arbiter_loom_session_prepare(
     arbiter_loom_session *session, char *error, size_t error_capacity);
+/* Cancellation is sampled between native preparation turns. Accepted compiler,
+ * CPU and device work must still drain through release before freeing inputs. */
+ARBITER_LOOM_API int arbiter_loom_session_prepare_controlled(
+    arbiter_loom_session *session, arbiter_loom_cancel_fn cancelled, void *user,
+    char *error, size_t error_capacity);
 ARBITER_LOOM_API int arbiter_loom_session_release(
     arbiter_loom_session **session, char *error, size_t error_capacity);
 
@@ -67,7 +73,6 @@ ARBITER_LOOM_API int arbiter_loom_session_release(
  * owner. Cancellation is sampled at owner turns; accepted CPU/device work is
  * collected before return. A cancelled session stops admission until release.
  * Other modality transports are added alongside their facade translations. */
-typedef int (*arbiter_loom_cancel_fn)(void *user);
 typedef void (*arbiter_loom_output_fn)(void *user, const char *data, size_t size);
 ARBITER_LOOM_API int arbiter_loom_session_call(
     arbiter_loom_session *session, const char *data, size_t size,

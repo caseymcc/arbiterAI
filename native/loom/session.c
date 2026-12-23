@@ -168,7 +168,8 @@ int arbiter_loom_session_allocate(const arbiter_loom_session_options *options,
     return diagnostic(iree_ok_status(), error, capacity);
 }
 
-static iree_status_t prepare(arbiter_loom_session *session)
+static iree_status_t prepare(arbiter_loom_session *session,
+    arbiter_loom_cancel_fn cancelled, void *user)
 {
     const iree_allocator_t allocator=iree_allocator_system();
     const bool npu=!strncmp(session->options.device, "xdna://", 7);
@@ -281,6 +282,10 @@ static iree_status_t prepare(arbiter_loom_session *session)
     while(!complete)
     {
         const int32_t ticket=iree_notification_prepare_wait(&session->notification);
+        if(iree_status_is_ok(status) && cancelled && cancelled(user))
+        {
+            status=iree_make_status(IREE_STATUS_CANCELLED, "Loom preparation cancelled at owner turn");
+        }
         status=iree_status_join(status, loom_runtime_device_group_advance(session->group));
         status=iree_status_join(status, check_budget(session));
         if(session->finite_registration)
@@ -317,13 +322,24 @@ static iree_status_t prepare(arbiter_loom_session *session)
 int arbiter_loom_session_prepare(arbiter_loom_session *session,
     char *error, size_t capacity)
 {
+    return arbiter_loom_session_prepare_controlled(session, NULL, NULL, error, capacity);
+}
+
+int arbiter_loom_session_prepare_controlled(arbiter_loom_session *session,
+    arbiter_loom_cancel_fn cancelled, void *user, char *error, size_t capacity)
+{
     if(!session || session->attempted)
     {
         return diagnostic(iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
             "Loom session preparation is single-use"), error, capacity);
     }
     session->attempted=true;
-    return diagnostic(prepare(session), error, capacity);
+    if(cancelled && cancelled(user))
+    {
+        return diagnostic(iree_make_status(IREE_STATUS_CANCELLED,
+            "Loom preparation cancelled before admission"), error, capacity);
+    }
+    return diagnostic(prepare(session, cancelled, user), error, capacity);
 }
 
 int arbiter_loom_session_call(arbiter_loom_session *session,

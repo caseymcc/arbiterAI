@@ -1,4 +1,5 @@
 #include "arbiterAI/providers/loomOwner.h"
+#include "arbiterAI/computeGate.h"
 
 #include <chrono>
 #include <exception>
@@ -52,6 +53,11 @@ std::future<LoomResult> LoomOwner::submit(std::string input, LoomBackend::Output
         return rejected(ErrorCode::InvalidRequest, "Reentrant Loom owner submission");
     }
     std::lock_guard<std::mutex> lock(m_mutex);
+    const std::pair<bool, uint64_t> gate=ComputeGate::instance().observation();
+    if(gate.first)
+    {
+        return rejected(ErrorCode::ServerOverloaded, "Loom compute gate is closed");
+    }
     if(!m_snapshot.accepting)
     {
         return rejected(ErrorCode::ModelNotLoaded, "Loom admission is closed");
@@ -71,6 +77,7 @@ std::future<LoomResult> LoomOwner::submit(std::string input, LoomBackend::Output
     command.input=std::move(input);
     command.output=std::move(output);
     command.cancelled=std::move(cancelled);
+    command.gateEpoch=gate.second;
     std::future<LoomResult> result=command.result.get_future();
     const size_t bytes=command.input.size();
     m_queue.push_back(std::move(command));
@@ -115,7 +122,12 @@ LoomOwnerSnapshot LoomOwner::snapshot() const
 void LoomOwner::work()
 {
     LoomResult prepared;
-    if(!m_backend || m_bounds.maxConcurrency < 1 || m_bounds.maxConcurrency > 64 ||
+    const std::pair<bool, uint64_t> gate=ComputeGate::instance().observation();
+    if(gate.first)
+    {
+        prepared={ErrorCode::ServerOverloaded, "Loom compute gate is closed"};
+    }
+    else if(!m_backend || m_bounds.maxConcurrency < 1 || m_bounds.maxConcurrency > 64 ||
         m_bounds.maxQueue < 0 || m_bounds.maxQueue > 1024 ||
         m_bounds.maxResidentPackages != 1 || m_bounds.workers < 1 ||
         m_bounds.workers > 64 || m_bounds.contextTokens < 1 ||
@@ -126,6 +138,11 @@ void LoomOwner::work()
     else
     {
         prepared=m_backend->prepare();
+        if(prepared.code == ErrorCode::Success &&
+            ComputeGate::instance().observation() != gate)
+        {
+            prepared={ErrorCode::Cancelled, "Loom load interrupted by compute gate", true};
+        }
     }
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -165,7 +182,9 @@ void LoomOwner::work()
         bool callbackFailed=false;
         const LoomBackend::Cancel cancel=[&command, &callbackFailed]
         {
-            return callbackFailed || (command.cancelled && command.cancelled->load());
+            const std::pair<bool, uint64_t> gate=ComputeGate::instance().observation();
+            return callbackFailed || gate.first || gate.second != command.gateEpoch ||
+                (command.cancelled && command.cancelled->load());
         };
         const LoomBackend::Output output=[&command, &callbackFailed](const std::string &chunk)
         {

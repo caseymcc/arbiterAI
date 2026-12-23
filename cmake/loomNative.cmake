@@ -33,7 +33,7 @@ int main() {
     const int call=arbiter_loom_session_call(session, nullptr, 0, nullptr, nullptr,
         nullptr, nullptr, 0);
     // Invalid declaration is rejected before host/device creation or file I/O.
-    const int prepare=arbiter_loom_session_prepare(session, nullptr, 0);
+    const int prepare=arbiter_loom_session_prepare_controlled(session, nullptr, nullptr, nullptr, 0);
     const int release=arbiter_loom_session_release(&session, nullptr, 0);
     return memory.available || call != ARBITER_LOOM_INVALID ||
         prepare != ARBITER_LOOM_INVALID || release || session;

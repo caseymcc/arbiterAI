@@ -1,4 +1,5 @@
 #include "arbiterAI/providers/loomOwner.h"
+#include "arbiterAI/computeGate.h"
 
 #include <adapter.h>
 
@@ -32,6 +33,9 @@ public:
 
     LoomResult prepare() override
     {
+        const std::pair<bool, uint64_t> gate=ComputeGate::instance().observation();
+        if(gate.first)
+            return {ErrorCode::ServerOverloaded, "Loom compute gate is closed"};
         const arbiter_loom_session_options options={
             m_options.device.c_str(), m_options.packagePath.c_str(),
             m_declaration.c_str(), static_cast<uint32_t>(m_options.bounds.workers),
@@ -43,7 +47,13 @@ public:
         int status=arbiter_loom_session_allocate(&options, &m_session, error, sizeof(error));
         if(status == ARBITER_LOOM_OK)
         {
-            status=arbiter_loom_session_prepare(m_session, error, sizeof(error));
+            std::pair<bool, uint64_t> expected=gate;
+            status=arbiter_loom_session_prepare_controlled(m_session,
+                [](void *user) -> int
+                {
+                    return ComputeGate::instance().observation() !=
+                        *static_cast<std::pair<bool, uint64_t> *>(user);
+                }, &expected, error, sizeof(error));
         }
         return {loomNativeError(status, true), error};
     }
