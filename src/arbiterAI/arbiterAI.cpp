@@ -585,6 +585,9 @@ ErrorCode ArbiterAI::getEmbeddings(const EmbeddingRequest &request, EmbeddingRes
         return ErrorCode::UnknownModel;
     }
 
+    if(request.dimensions && modelInfo->provider != "loom")
+        return ErrorCode::InvalidRequest;
+
     BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
 
     if(!provider)

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 
 namespace arbiterAI
@@ -337,11 +338,111 @@ ErrorCode Loom::streamingCompletion(const CompletionRequest &request,
     return text(request, *model, response, callback, waitCallback, true);
 }
 
-ErrorCode Loom::getEmbeddings(const EmbeddingRequest &, EmbeddingResponse &)
+ErrorCode Loom::getEmbeddings(const EmbeddingRequest &request, EmbeddingResponse &response)
 {
+    response={};
+    response.usage.prompt_tokens=-1;
+    response.usage.completion_tokens=-1;
+    response.usage.total_tokens=-1;
     if(ComputeGate::instance().isClosed())
-        return ErrorCode::ServerOverloaded;
-    return ErrorCode::NotImplemented;
+        return result(ErrorCode::ServerOverloaded, "Loom compute gate is closed");
+    const std::optional<ModelInfo> model=ModelManager::instance().getModelInfo(request.model);
+    if(!model) return result(ErrorCode::UnknownModel, "Loom embedding model is not configured");
+    if(model->provider != "loom" || model->mode != "embedding" || !model->loomOptions)
+        return result(ErrorCode::InvalidRequest, "Loom embeddings require an explicit embedding service");
+    const int dimensions=request.dimensions.value_or(1024);
+    if(dimensions < 1 || dimensions > 1024)
+        return result(ErrorCode::InvalidRequest, "Loom embedding dimensions must be between 1 and 1024");
+    const size_t count=std::holds_alternative<std::string>(request.input) ? 1 :
+        std::get<std::vector<std::string>>(request.input).size();
+    if(count < 1 || count > 16)
+        return result(ErrorCode::InvalidRequest, "Loom embedding cohort requires 1-16 sequences in 128 aligned token slots");
+    const LoomOptions &options=*model->loomOptions;
+    std::string declaration;
+    const detail::LoomResult selected=detail::loomDeclaration(*model, declaration);
+    if(selected.code != ErrorCode::Success) return result(selected.code, selected.diagnostic);
+    try
+    {
+        std::ifstream file(std::filesystem::path(options.packagePath) / options.cardPath);
+        const nlohmann::json card=nlohmann::json::parse(file);
+        const nlohmann::json &service=card.at("services").at(options.service);
+        const nlohmann::json &constraints=service.at("constraints");
+        const nlohmann::json &output=service.at("interface").at("output");
+        if(card.at("model").at("id") != "Qwen/Qwen3-Embedding-0.6B" ||
+            options.variant != "bfp16ebs8" || service.at("version") != 1 ||
+            output.at("maximum_dimensions") != 1024 ||
+            output.at("normalization") != "L2 normalization of the requested prefix" ||
+            constraints.at("cohort").at("token_capacity") != 128 ||
+            constraints.at("cohort").at("sequence_capacity") != 16 ||
+            constraints.at("cohort").at("sequence_slot_alignment") != 8 ||
+            constraints.at("cohort").at("maximum_sequence_tokens") != 128 ||
+            constraints.at("dimensions").at("minimum") != 1 ||
+            constraints.at("dimensions").at("maximum") != 1024)
+            return result(ErrorCode::InvalidRequest, "Loom embedding card does not match the qualified Qwen NPU cohort/dimensions/normalization contract");
+    }
+    catch(const std::exception &error)
+    {
+        return result(ErrorCode::InvalidRequest, std::string("Invalid prepared Loom embedding contract: ") + error.what());
+    }
+    nlohmann::json body={{"model", request.model}, {"dimensions", dimensions}, {"encoding_format", "float"}};
+    std::visit([&body](const auto &input) { body["input"]=input; }, request.input);
+    std::string input;
+    try { input=body.dump(); }
+    catch(const nlohmann::json::exception &error)
+    {
+        return result(ErrorCode::InvalidRequest, std::string("Invalid Loom embedding text: ") + error.what());
+    }
+    if(input.size() > static_cast<uint64_t>(options.bounds.hostMemoryMb) * 1024 * 1024)
+        return result(ErrorCode::ServerOverloaded, "Loom serialized embeddings exceed the retained-input allowance");
+    detail::LoomController &controller=detail::LoomController::instance();
+    const detail::LoomResult loaded=controller.load(*model);
+    if(loaded.code != ErrorCode::Success) return result(loaded.code, loaded.diagnostic);
+    bool complete=false;
+    EmbeddingResponse parsed{};
+    // Only publish after the finite call has retired successfully. A final JSON
+    // callback can precede a terminal device failure or gate cancellation.
+    const detail::LoomResult finished=controller.submit(request.model, std::move(input),
+        [&](const std::string &bytes)
+        {
+            if(complete) throw std::runtime_error("Loom emitted multiple finite embedding responses");
+            const nlohmann::json event=nlohmann::json::parse(bytes);
+            if(event.at("model") != request.model || !event.at("data").is_array() || event.at("data").size() != count)
+                throw std::runtime_error("Loom embedding model/row count mismatch");
+            parsed.model=request.model;
+            for(size_t index=0; index < count; ++index)
+            {
+                const nlohmann::json &row=event.at("data").at(index);
+                if(!row.at("index").is_number_integer() || row.at("index") != index ||
+                    !row.at("embedding").is_array() || row.at("embedding").size() != static_cast<size_t>(dimensions))
+                    throw std::runtime_error("Loom embedding index/dimensions mismatch");
+                Embedding embedding{static_cast<int>(index), {}};
+                double norm=0;
+                for(const nlohmann::json &value:row.at("embedding"))
+                {
+                    if(!value.is_number()) throw std::runtime_error("Loom embedding is not numeric");
+                    const float element=value.get<float>();
+                    if(!std::isfinite(element)) throw std::runtime_error("Loom embedding is nonfinite");
+                    norm+=static_cast<double>(element) * element;
+                    embedding.embedding.push_back(element);
+                }
+                if(std::abs(std::sqrt(norm) - 1.0) > 2e-6)
+                    throw std::runtime_error("Loom embedding prefix is not L2 normalized");
+                parsed.data.push_back(std::move(embedding));
+            }
+            const nlohmann::json &tokens=event.at("usage").at("prompt_tokens");
+            if(!tokens.is_number_integer() || tokens < 0 || tokens > std::numeric_limits<int>::max() ||
+                !event.at("usage").at("total_tokens").is_number_integer() ||
+                event.at("usage").at("total_tokens") != tokens)
+                throw std::runtime_error("Loom embedding committed usage is invalid");
+            parsed.usage.prompt_tokens=tokens.get<int>();
+            parsed.usage.completion_tokens=0;
+            parsed.usage.total_tokens=parsed.usage.prompt_tokens;
+            complete=true;
+        }).get();
+    if(finished.code != ErrorCode::Success) return result(finished.code, finished.diagnostic);
+    if(!complete) return result(ErrorCode::GenerationError, "Loom retired without a committed embedding response");
+    response=std::move(parsed);
+    return result(ErrorCode::Success);
 }
 
 ErrorCode Loom::transcribe(const AudioTranscriptionRequest &, const ModelInfo &, AudioTranscriptionResponse &)

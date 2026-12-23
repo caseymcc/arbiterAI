@@ -9,7 +9,9 @@ and shutdown through one process-wide residency controller. Provider inference
 supports text completion, ordered text streaming and image-conditioned chat
 through the upstream text policy and independently owned image component.
 CPU-only image inspection uses the native codec table even without llama.
-The other modality
+Text embeddings use the upstream finite-call service on the eight-column NPU,
+including source tokenization and normalized prefixes.
+The remaining modality
 translations remain subsequent steps.
 The native feasibility proof and the
 separate remaining modality work are described in
@@ -93,6 +95,70 @@ This consumer uses `find_package(arbiterAI)` and invokes the private adapter
 explicitly to prove packaging before provider implementation. It is a native
 host smoke check, **not** the later installed-consumer real-package acceptance.
 The package remains relocatable with its headers/library under one prefix.
+
+### Native NPU facade embeddings
+
+The prepared `Qwen/Qwen3-Embedding-0.6B` selection is `embedding` / `embed` /
+`bfp16ebs8` / `source`, with `xdna://0?columns=8`. Use the explicit `loom_options`
+configuration below with `context_tokens: 128`; other context bounds are
+rejected because the source composition has a fixed 128-slot cohort.
+The provider validates the prepared card's service version, cohort, dimensions
+and normalization contract. GPU execution is not offered for this selection.
+
+```cpp
+arbiterAI::EmbeddingRequest request;
+request.model="local-loom-embedding";
+request.input=std::vector<std::string>{"The library is open on Saturday.", "Bonjour, le monde."};
+request.dimensions=256;
+arbiterAI::EmbeddingResponse response{};
+const arbiterAI::ErrorCode code=ai.getEmbeddings(request, response);
+```
+
+String and ordered string-array inputs are supported; explicit token arrays
+are outside this facade API. Dimensions are 1–1024, default 1024. The prepared
+preset's example dimension is not silently used as a request default. The
+native source normalizes the requested prefix itself; the provider verifies
+finite values, L2 norm (absolute tolerance 2e-6), row indices and dimensions.
+No local re-normalization hides bad native output. Committed usage includes
+the publisher EOS token and has zero completion tokens. On provider failure,
+vectors are empty and token usage is unavailable (`-1`).
+
+One call has 1–16 sequences. Each token count, including EOS, rounds up to eight
+slots; their sum must fit 128. Source policy performs exact tokenization and
+rejects over-capacity sequences/cohorts with `InvalidRequest`; no truncation,
+automatic batch splitting or downloading occurs. Nine nine-token sequences
+are rejected even though their 81 actual tokens are below 128, because they
+require 144 aligned slots. Outer concurrency, queue and residency stay bounded
+at the configured limits (one executing call and one resident package).
+The host-input allowance bounds retained serialized input, not total process
+memory. Fixed NPU backing uses the existing owner-turn stop threshold and
+does not establish a hard total-memory cap.
+
+Result data is published only after successful finite-call collection.
+Native failures after a response callback, malformed output and gate
+cancellation remain failures. A direct provider call checks the compute gate;
+the facade keeps its existing wait-for-compute behavior. Accepted work drains
+through the same owner before unload or shutdown releases native resources.
+Cancellation is observed at native owner turns; a device segment already
+submitted may be noninterruptible.
+
+Opt-in qualification fails for missing assets/devices and never skips:
+
+```sh
+export ARBITERAI_LOOM_OWNER_PACKAGE=/absolute/prepared/qwen3-embedding
+export ARBITERAI_LOOM_OWNER_REFERENCE=/absolute/native-embedding-response.json
+export ARBITERAI_LOOM_EMBEDDING_REFERENCE=/absolute/pinned-library/model/Qwen/Qwen3-Embedding-0.6B/test/reference.json
+mm run --lock gpu -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_also_run_disabled_tests --gtest_filter='LoomNativeEmbeddingQualification.*'
+mm run --lock gpu -- "$MM_TASK_DIR/installed-loom-consumer/installed_loom_embedding" \
+  "$ARBITERAI_LOOM_OWNER_PACKAGE" "$ARBITERAI_LOOM_OWNER_REFERENCE" \
+  "$ARBITERAI_LOOM_EMBEDDING_REFERENCE"
+```
+
+The independent publisher F32 file must be beside its reference JSON.
+Tests deny sockets and process execution before native host creation and
+disable config sync. See [step 8 evidence](../../docs/loom-embedding-evidence.md)
+for exact references, tolerances, host prerequisites and falsification recipes.
 
 For an isolated library build without other native engines, configure
 `ARBITERAI_ENABLE_LOOM=ON`, `ARBITERAI_ENABLE_LLAMA=OFF`,

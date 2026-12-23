@@ -89,8 +89,8 @@ LoomResult loomDeclaration(const ModelInfo &model, std::string &declaration)
         if((kind == "embedding" && !npu) ||
             (kind != "embedding" && options.device.rfind("amdgpu://", 0) != 0))
             return {ErrorCode::InvalidRequest, "Loom package/service has no qualified path for this device"};
-        if(kind == "embedding" && options.bounds.contextTokens > 128)
-            return {ErrorCode::InvalidRequest, "Loom embedding cohort is limited to 128 token slots"};
+        if(kind == "embedding" && options.bounds.contextTokens != 128)
+            return {ErrorCode::InvalidRequest, "Loom embedding context must equal the fixed 128-token-slot cohort"};
         const nlohmann::json &variant=contents.at("variants").at(options.variant)
             .at("services").at(options.service);
         const nlohmann::json &programs=variant.at("programs");

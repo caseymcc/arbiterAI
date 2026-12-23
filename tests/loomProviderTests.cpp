@@ -1072,3 +1072,179 @@ TEST_F(LoomVisionTests, CachedFacadeAndChatHistoryCannotBypassImageValidation)
     EXPECT_EQ(text->calls, 0);
     EXPECT_EQ(cached.shutdown(), ErrorCode::Success);
 }
+
+
+namespace
+{
+class LoomEmbeddingTests : public LoomTextTests
+{
+protected:
+    void SetUp() override
+    {
+        LoomTextTests::SetUp();
+        model.mode="embedding";
+        model.loomOptions->device="xdna://0?columns=8";
+        card["model"]["id"]="Qwen/Qwen3-Embedding-0.6B";
+        card["services"]["embed"]={
+            {"kind", "embedding"}, {"version", 1},
+            {"interface", {{"output", {{"maximum_dimensions", 1024},
+                {"normalization", "L2 normalization of the requested prefix"}}}}},
+            {"constraints", {{"cohort", {{"token_capacity", 128}, {"sequence_capacity", 16},
+                {"sequence_slot_alignment", 8}, {"maximum_sequence_tokens", 128}}},
+                {"dimensions", {{"minimum", 1}, {"maximum", 1024}}}}}
+        };
+        writeCard();
+        update();
+        embedding.model=model.model;
+        embedding.input=std::vector<std::string>{"first", "second"};
+        embedding.dimensions=2;
+        text->events={reply().dump()};
+    }
+    void update()
+    {
+        std::string error;
+        ASSERT_TRUE(arbiterAI::ModelManager::instance().updateModelFromJson(
+            arbiterAI::ModelManager::modelInfoToJson(model), error))<<error;
+    }
+    nlohmann::json reply()
+    {
+        return {{"object", "list"}, {"model", model.model}, {"data", {
+            {{"index", 0}, {"embedding", {0.6, 0.8}}},
+            {{"index", 1}, {"embedding", {-0.8, 0.6}}}}},
+            {"usage", {{"prompt_tokens", 4}, {"total_tokens", 4}}}};
+    }
+    arbiterAI::EmbeddingRequest embedding;
+};
+}
+
+TEST_F(LoomEmbeddingTests, MapsOrderedInputsDimensionsAndCommittedUsage)
+{
+    arbiterAI::EmbeddingResponse response;
+    ASSERT_EQ(ai.getEmbeddings(embedding, response), ErrorCode::Success);
+    EXPECT_EQ(text->request.at("input"), nlohmann::json::array({"first", "second"}));
+    EXPECT_EQ(text->request.at("dimensions"), 2);
+    EXPECT_EQ(text->request.at("encoding_format"), "float");
+    ASSERT_EQ(response.data.size(), 2u);
+    EXPECT_EQ(response.data[0].index, 0);
+    EXPECT_EQ(response.data[1].index, 1);
+    EXPECT_EQ(response.data[0].embedding, (std::vector<float>{0.6f, 0.8f}));
+    EXPECT_EQ(response.data[1].embedding, (std::vector<float>{-0.8f, 0.6f}));
+    EXPECT_EQ(response.model, model.model);
+    EXPECT_EQ(response.usage.prompt_tokens, 4);
+    EXPECT_EQ(response.usage.completion_tokens, 0);
+    EXPECT_EQ(response.usage.total_tokens, 4);
+    embedding.input="single";
+    embedding.dimensions.reset();
+    nlohmann::json single=reply();
+    single["data"]=nlohmann::json::array({{{"index", 0}, {"embedding", std::vector<float>(1024, 0)}}});
+    single["data"][0]["embedding"][0]=1;
+    text->events={single.dump()};
+    ASSERT_EQ(ai.getEmbeddings(embedding, response), ErrorCode::Success);
+    EXPECT_EQ(text->request.at("input"), "single");
+    EXPECT_EQ(text->request.at("dimensions"), 1024);
+    EXPECT_EQ(response.data[0].embedding.size(), 1024u);
+}
+
+TEST_F(LoomEmbeddingTests, RejectsDimensionsCohortAndUnqualifiedSelectionBeforeAdmission)
+{
+    arbiterAI::Loom provider;
+    arbiterAI::EmbeddingResponse response;
+    for(int dimensions:{-1, 0, 1025})
+    {
+        embedding.dimensions=dimensions;
+        EXPECT_EQ(provider.getEmbeddings(embedding, response), ErrorCode::InvalidRequest);
+        EXPECT_NE(provider.lastErrorDetail().find("dimensions"), std::string::npos);
+    }
+    embedding.dimensions=2;
+    embedding.input=std::vector<std::string>{};
+    EXPECT_EQ(provider.getEmbeddings(embedding, response), ErrorCode::InvalidRequest);
+    embedding.input=std::vector<std::string>(17, "x");
+    EXPECT_EQ(provider.getEmbeddings(embedding, response), ErrorCode::InvalidRequest);
+    embedding.input="x";
+    const arbiterAI::ModelInfo valid=model;
+    for(const std::string &bad:{"mode", "device", "context", "variant", "path"})
+    {
+        SCOPED_TRACE(bad);
+        model=valid;
+        if(bad == "mode") model.mode="chat";
+        if(bad == "device") model.loomOptions->device="amdgpu://0";
+        if(bad == "context") model.loomOptions->bounds.contextTokens=64;
+        if(bad == "variant") model.loomOptions->variant="other";
+        if(bad == "path") model.loomOptions->packagePath="/missing-loom-package";
+        update();
+        EXPECT_EQ(provider.getEmbeddings(embedding, response), ErrorCode::InvalidRequest);
+        EXPECT_FALSE(provider.lastErrorDetail().empty());
+    }
+    model=valid;
+    update();
+    card["services"]["embed"]["constraints"]["cohort"]["token_capacity"]=256;
+    writeCard();
+    EXPECT_EQ(provider.getEmbeddings(embedding, response), ErrorCode::InvalidRequest);
+    EXPECT_EQ(text->calls, 0);
+    EXPECT_TRUE(ai.getLoadedModels().empty());
+    EXPECT_TRUE(response.data.empty());
+    EXPECT_EQ(response.usage.total_tokens, -1);
+}
+
+TEST_F(LoomEmbeddingTests, RejectsMalformedOutputWithoutPublishingPartialRows)
+{
+    arbiterAI::Loom provider;
+    arbiterAI::EmbeddingResponse response;
+    for(const std::string &bad:{"index", "count", "dimension", "normalization", "range", "usage", "model", "missing", "duplicate"})
+    {
+        SCOPED_TRACE(bad);
+        nlohmann::json event=reply();
+        if(bad == "index") event["data"][1]["index"]=0;
+        if(bad == "count") event["data"].erase(1);
+        if(bad == "dimension") event["data"][0]["embedding"]={1};
+        if(bad == "normalization") event["data"][0]["embedding"]={1, 1};
+        if(bad == "range") event["data"][0]["embedding"]={1e300, 0};
+        if(bad == "usage") event["usage"]["total_tokens"]=3;
+        if(bad == "model") event["model"]="wrong";
+        text->events=bad == "missing" ? std::vector<std::string>{} : std::vector<std::string>{event.dump()};
+        if(bad == "duplicate") text->events.push_back(event.dump());
+        response.data={{7, {99}}};
+        EXPECT_EQ(provider.getEmbeddings(embedding, response), ErrorCode::GenerationError);
+        EXPECT_TRUE(response.data.empty());
+        EXPECT_EQ(response.usage.prompt_tokens, -1);
+        EXPECT_EQ(response.usage.total_tokens, -1);
+        EXPECT_FALSE(provider.lastErrorDetail().empty());
+        // Each case starts with a fresh native owner.
+        ASSERT_EQ(ai.unloadModel(model.model), ErrorCode::Success);
+    }
+}
+
+TEST_F(LoomEmbeddingTests, DirectGateAndTerminalFailureRemainFailures)
+{
+    arbiterAI::Loom provider;
+    arbiterAI::EmbeddingResponse response;
+    arbiterAI::ComputeGate::instance().close("embedding gate test");
+    EXPECT_EQ(provider.getEmbeddings(embedding, response), ErrorCode::ServerOverloaded);
+    EXPECT_EQ(text->calls, 0);
+    arbiterAI::ComputeGate::instance().open();
+    text->result={ErrorCode::GenerationError, "NPU failed after output", true};
+    EXPECT_EQ(provider.getEmbeddings(embedding, response), ErrorCode::GenerationError);
+    EXPECT_TRUE(response.data.empty());
+    EXPECT_EQ(response.usage.total_tokens, -1);
+    EXPECT_NE(provider.lastErrorDetail().find("NPU failed"), std::string::npos);
+    ASSERT_EQ(ai.unloadModel(model.model), ErrorCode::Success);
+    text->result={ErrorCode::InvalidRequest, "128 aligned token slots exceeded"};
+    text->events.clear();
+    EXPECT_EQ(provider.getEmbeddings(embedding, response), ErrorCode::InvalidRequest);
+    EXPECT_NE(provider.lastErrorDetail().find("128"), std::string::npos);
+}
+
+TEST_F(LoomEmbeddingTests, FacadeRejectsDimensionOverrideForOtherProviders)
+{
+    arbiterAI::ModelInfo other;
+    other.model="embedding-other";
+    other.provider="mock";
+    other.mode="embedding";
+    std::string error;
+    ASSERT_TRUE(arbiterAI::ModelManager::instance().addModelFromJson(
+        arbiterAI::ModelManager::modelInfoToJson(other), error))<<error;
+    embedding.model=other.model;
+    arbiterAI::EmbeddingResponse response;
+    EXPECT_EQ(ai.getEmbeddings(embedding, response), ErrorCode::InvalidRequest);
+    EXPECT_EQ(text->calls, 0);
+}

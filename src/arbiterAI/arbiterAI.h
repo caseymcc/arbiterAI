@@ -1025,6 +1025,7 @@ struct EmbeddingRequest
 {
     std::string model;
     std::variant<std::string, std::vector<std::string>> input;
+    std::optional<int> dimensions; ///< Loom normalized prefix length; absent selects 1024.
 };
 
 /**
