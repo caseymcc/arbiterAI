@@ -569,6 +569,7 @@ enum class DownloadStatus {
 |-------|------|-------------|
 | `model` | `std::string` | Model identifier |
 | `input` | `std::variant<std::string, std::vector<std::string>>` | Text to embed |
+| `dimensions` | `std::optional<int>` | Loom only: normalized prefix length 1–1024, default 1024; explicit overrides for other facade providers return `InvalidRequest` |
 
 **`EmbeddingResponse`:**
 
@@ -1423,9 +1424,11 @@ harmony stop token or a stop sequence; `completion()` returns it and the schedul
 separately from vcpkg, using pinned HRX source and a newer native toolchain;
 ArbiterAI and installed consumers remain C++17. Normal builds do not fetch
 Loom dependencies or model assets. Setup, version diagnostics, installation,
-notices and the currently verified host-only boundary are described in
-[`native/loom/README.md`](../native/loom/README.md). Provider registration and
-modality support are still subsequent implementation steps.
+notices and verified package selections are described in
+[`native/loom/README.md`](../native/loom/README.md). The provider currently supports
+native text/streaming, image-conditioned chat and NPU embeddings. Speech and
+image generation remain subsequent implementation steps; the complete feature
+has not yet passed all-modality qualification.
 
 ### Testing Provider
 
