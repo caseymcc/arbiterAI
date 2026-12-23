@@ -2,8 +2,10 @@
 
 This optional package isolates HRX's private source interfaces and C++20/23
 tooling from ArbiterAI and its C++17 consumers. It currently exports identity
-and native host creation/join only. It does **not** yet implement an ArbiterAI
-provider or any inference operation. The native feasibility proof and the
+and native host creation/join only. ArbiterAI now accepts Loom configuration
+and registers the optional provider, whose inference methods currently return
+`NotImplemented`. Native package ownership and inference remain unimplemented.
+The native feasibility proof and the
 separate remaining modality work are described in
 `docs/loom-native-feasibility.md`.
 
@@ -106,3 +108,74 @@ The host functions start at most 64 workers and join them before release.
 Compiler-enabled hosts, devices, packages, callbacks and requests remain later
 implementation steps; no claim of device or modality support follows from this
 package's host smoke test.
+
+## Prepared package configuration (step 3)
+
+Model configuration is readable in both enabled and disabled builds. Only an
+enabled build registers the factory; a disabled build returns
+`UnsupportedProvider` when dispatching to Loom. Config sync should be disabled
+for local prepared-package runs. This configuration performs no fetching and
+needs no cloud key:
+
+```json
+{
+  "schema_version": "1.2.0",
+  "models": [{
+    "model": "local-loom-embedding",
+    "provider": "loom",
+    "mode": "embedding",
+    "loom_options": {
+      "package_path": "/absolute/prepared/qwen3-embedding",
+      "card_path": "model.json",
+      "service": "embed",
+      "preset": "embedding",
+      "variant": "bfp16ebs8",
+      "programs": "source",
+      "device": "xdna://0?columns=8",
+      "bounds": {
+        "context_tokens": 128,
+        "max_concurrency": 1,
+        "max_queue": 2,
+        "max_resident_packages": 1,
+        "workers": 2,
+        "host_memory_mb": 2048,
+        "device_memory_mb": 1024
+      }
+    }
+  }]
+}
+```
+
+These are example configuration values, **not** facade qualification or an
+allocation guarantee. The separate step-1 probe used different native bounds.
+`service`, `variant` and `programs` are explicit resolved card keys. `preset`
+is optional and, when supplied, must later be cross-checked with that selection.
+Use separate prepared configurations for text and vision; an image-capable Loom
+model can declare `input_modalities: ["text", "image"]` without a GGUF projector.
+
+`package_path` must be absolute. `card_path` stays relative to that directory,
+without traversal, empty segments, backslashes or NULs. Configuration validation
+does not read the card, require that assets exist on the configuring machine,
+or probe devices. The native load path must still check real files and symlink
+containment, card/package/preset agreement, service/modality compatibility,
+native device availability and package-specific limits before accepting work.
+The accepted device URI families are `amdgpu://N` and `xdna://N`, with optional
+native query parameters. There is no automatic target selection or fallback.
+
+Every bound is explicit. Context and memory budgets are positive signed
+32-bit integers; memory uses MiB. Worker and concurrent request limits are
+1–64, queue capacity is 0–1024 (zero means no waiting queue), and residency
+is restricted to one package. These are configuration ceilings; native execution
+must enforce any tighter package/device limits. A workspace budget is not a
+total-memory bound. No default GGUF fit estimate applies to these budgets.
+
+An update omitting `loom_options` keeps the current selection. Supplying it
+replaces the complete object, including all bounds; incomplete replacement is
+rejected before model/revision/persistence changes. Layered model files follow
+the same rule and skip invalid entries without losing valid siblings. Changing
+away from Loom clears its selection. Loom settings on other providers, llama
+`runtime_options`, GGUF `variants`, `file_path`, download metadata, adapters,
+backend preferences and other engines' option blocks on Loom are rejected.
+Inherited incompatible settings also prevent a transition into Loom; remove and
+re-add such an entry with a clean Loom config. The existing schema version and
+legacy configuration behavior are unchanged.

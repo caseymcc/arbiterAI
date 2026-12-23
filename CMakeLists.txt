@@ -265,6 +265,13 @@ if(ARBITERAI_ENABLE_VIBEVOICE)
     )
 endif()
 
+if(ARBITERAI_ENABLE_LOOM)
+    list(APPEND arbiterai_src
+        ./src/arbiterAI/providers/loom.h
+        ./src/arbiterAI/providers/loom.cpp
+    )
+endif()
+
 if(ARBITERAI_ENABLE_ORPHEUS)
     # dlopen-based: needs only libdl (already linked via CMAKE_DL_LIBS).
     list(APPEND arbiterai_src
@@ -413,6 +420,7 @@ endif()
         tests/configIsolationTests.cpp
         tests/modelConfigHandlerTests.cpp
         tests/modelManagerTests.cpp
+        tests/loomConfigTests.cpp
         tests/modelConfigSchemaTests.cpp
         tests/modelDownloaderTests.cpp
         tests/configDownloaderTests.cpp
