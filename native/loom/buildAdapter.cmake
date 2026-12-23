@@ -12,10 +12,18 @@ endif()
 set(_adapter_binary "${CMAKE_BINARY_DIR}/arbiter-loom")
 file(MAKE_DIRECTORY "${_adapter_binary}")
 configure_file("${ARBITER_LOOM_ADAPTER_DIR}/identity.h.in" "${_adapter_binary}/identity.h" @ONLY)
-add_library(arbiter_loom_native SHARED "${ARBITER_LOOM_ADAPTER_DIR}/adapter.c")
+add_library(arbiter_loom_native SHARED
+    "${ARBITER_LOOM_ADAPTER_DIR}/adapter.c"
+    "${ARBITER_LOOM_ADAPTER_DIR}/session.c")
 target_include_directories(arbiter_loom_native PRIVATE
     "${ARBITER_LOOM_ADAPTER_DIR}" "${_adapter_binary}")
-target_link_libraries(arbiter_loom_native PRIVATE loom::runtime::host)
+target_link_libraries(arbiter_loom_native PRIVATE loom::runtime::host
+    loom::runtime::driver loom::runtime::device
+    loom::serve::server::model_registration
+    loom::service::finite::registration loom::service::finite::embedding::protocol
+    loom_binding_c_target_amd_xdna_xdna loom_binding_c_target_amd_xdna_iree_hal
+    loom_binding_c_target_amdgpu_amdgpu loom_binding_c_target_amdgpu_iree_hal
+    iree::hal::driver::amd::registration)
 set_target_properties(arbiter_loom_native PROPERTIES
     VERSION "${ARBITER_LOOM_NATIVE_VERSION}" SOVERSION "${ARBITER_LOOM_NATIVE_ABI}"
     C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden

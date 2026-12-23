@@ -1,15 +1,17 @@
 # Private native Loom adapter setup (in development)
 
 This optional package isolates HRX's private source interfaces and C++20/23
-tooling from ArbiterAI and its C++17 consumers. It currently exports identity
-and native host creation/join only. ArbiterAI now accepts Loom configuration
-and registers the optional provider, whose inference methods currently return
-`NotImplemented`. Native package ownership and inference remain unimplemented.
+tooling from ArbiterAI and its C++17 consumers. It exports identity, host
+creation/join and a private serialized native session with explicit retirement.
+The internal C++17 owner now prepares device/package registrations and executes
+finite native calls. ArbiterAI's facade still registers a configuration stub
+whose inference methods return `NotImplemented`; lifecycle routing and modality
+translations are subsequent steps.
 The native feasibility proof and the
 separate remaining modality work are described in
 `docs/loom-native-feasibility.md`.
 
-The adapter version is `0.1.0`, private ABI `1`. The native runtime source is
+The adapter version is `0.2.0`, private ABI `1` (additive exports). The native runtime source is
 `ROCm/hrx-system@0c6717c6e97a6c8a319599f48f15f7f888c1558f`, the system revision
 declared by `ROCm/hrx-loom-library@8966651c36f2895cd53ac904e32954f9213a4c55`.
 The library revision identifies the package contracts, not a separately linked
@@ -55,7 +57,11 @@ file or symlink is an error (Git metadata is ignored). `--cc`, `--cxx`,
 The launcher requires `ARBITER_LOOM_PARSER_CXX` in the environment for manual
 rebuilds; `setup.py` supplies it. No source-overlay files or broad Bazel
 visibility exceptions are needed for the currently exported host boundary.
-Future service interfaces will need separate, narrow review.
+The session links existing CMake targets for source resolution, native compiler
+targets, the device group, finite registration and the modality registration
+factory. The factory links upstream's HTTP projection implementations, but this
+adapter never creates a transport, socket, server or HTTP claim. No upstream
+file, visibility rule or compiler warning is changed.
 
 ArbiterAI configures by linking and executing an identity probe against the
 installed shared library. Missing package, incompatible metadata, missing
@@ -105,9 +111,81 @@ assets have separate publisher terms and are never acquired by this script.
 ArbiterAI owns this private boundary, its error translation and maintenance on
 pin changes; upstream provides no versioned modality SDK compatibility promise.
 The host functions start at most 64 workers and join them before release.
-Compiler-enabled hosts, devices, packages, callbacks and requests remain later
-implementation steps; no claim of device or modality support follows from this
-package's host smoke test.
+The native session adds libstdc++ and libgcc_s to the host-only package's libc
+and libm dependency closure. These are runtime dependencies, not consumer
+compiler/header requirements.
+
+## Private ownership (step 4)
+
+`LoomOwner` is an internal serialized worker, not a new public facade. It owns
+one backend, host, explicit device group and prepared package. Its one execution
+slot satisfies any configured positive `max_concurrency` ceiling; this version
+does not promise parallel native requests. At most `max_queue` other commands
+wait FIFO. Zero permits one executing command with no waiter. Accepted input
+bytes, including the active command, cannot exceed `host_memory_mb` MiB.
+That bound covers retained request input, **not** total process memory, compiler
+allocations, decoded media, response buffers or user callback captures. Modality
+translation must add its own input/output limits before exposing this owner.
+No second package is admitted: switching requires successful retirement first.
+
+The native session retains copied descriptor strings, resolved source/card
+ownership and the factory configuration through registration retirement.
+Upstream owns moved request builders/receipts. A result callback receives a
+temporary copied chunk on the serialized owner. The outer command retains its
+input, callback and cancellation storage until the call has collected its CPU
+borrowers. Native model/device captures can outlive terminal request status and
+are joined separately during retirement. Wake callbacks only post a notification;
+their storage survives observer detachment and the final native callback access.
+Internal callers must retain the owner through each operation; callbacks cannot
+destroy it or synchronously wait on it. Reentrant submit/close returns an error.
+
+Shutdown atomically seals admission, drains accepted commands and then retires
+the service, model, group and host in that order. A release error preserves all
+remaining owners and diagnostics for explicit `close()` retry. Destruction
+retries rather than freeing a live owner; a persistent platform release failure
+can therefore make final destruction wait indefinitely. There is no unsafe
+timeout, detached cleanup thread or preserve-by-leaking path. No reporting entry
+should be removed before close succeeds (facade integration remains step 5).
+
+Cancellation is sampled at owner turns with a 10 ms notification timeout.
+Already accepted CPU/JIT/device segments cannot be interrupted; collection and
+native capture retirement remain mandatory. Cancellation after native submission
+stops that session; reload is required before new work. Terminal backend failures
+seal outer admission, and queued commands receive errors. A throwing user output
+callback is contained, requests cancellation, and receives a failed result after
+collection. Native failures after output are never converted to success.
+
+AMDGPU selects elastic pool backing with the configured native physical
+allowance. XDNA selects fixed backing explicitly: this pinned driver cannot
+qualify the elastic mapping-source route (`UNAVAILABLE: no native memory route
+supports the complete pool scope and placement`). For fixed backing, committed
+managed bytes are checked at owner turns and excess stops further execution;
+allocation may overshoot between checks. This is an observed admission/stop
+threshold, **not** a hard allocation or total-memory guarantee. Native pool
+statistics exclude compiler/host snapshots, HAL/driver overhead and potentially
+native padding. The optional observation reports only measured managed backing,
+never total/free device memory. Further package-specific preflight and modality
+bounds remain necessary.
+
+The internal finite-call transport is exercised by an opt-in native owner check:
+
+```sh
+mm run --lock gpu --lock mem_gb:4 -- env \
+  ARBITERAI_LOOM_OWNER_PACKAGE=/absolute/prepared/qwen3-embedding \
+  ARBITERAI_LOOM_OWNER_REFERENCE=/absolute/step1-native-reference.json \
+  ./build/linux_x64_debug/arbiterai_tests --gtest_also_run_disabled_tests \
+  --gtest_filter='LoomNativeOwnerQualification.DISABLED_PreparedEmbeddingRetires'
+```
+
+Run that suite alone: it denies socket/connect/exec syscalls in the test process
+before native host creation. Missing requested assets fail, rather than skip.
+It compares all three 1024-dimensional rows with the independent step-1 native
+reference (maximum element error 2e-6, norm error 2e-6, exact indices and 23 input
+tokens), repeats the request, then requires full retirement in each of two
+sequential residency cycles. It is an owner
+integration check, not facade embeddings support or the final all-modality
+qualification. The default deterministic `LoomOwnerTests.*` needs no devices,
+weights, network, credentials or subprocess inference.
 
 ## Prepared package configuration (step 3)
 

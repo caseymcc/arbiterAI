@@ -269,6 +269,8 @@ if(ARBITERAI_ENABLE_LOOM)
     list(APPEND arbiterai_src
         ./src/arbiterAI/providers/loom.h
         ./src/arbiterAI/providers/loom.cpp
+        ./src/arbiterAI/providers/loomOwner.cpp
+        ./src/arbiterAI/providers/loomNative.cpp
     )
 endif()
 
@@ -521,7 +523,8 @@ endif()
     endif()
 
     if(ARBITERAI_ENABLE_LOOM)
-        target_sources(arbiterai_tests PRIVATE tests/loomNativeTests.cpp)
+        target_sources(arbiterai_tests PRIVATE tests/loomNativeTests.cpp
+            tests/loomProviderTests.cpp tests/loomNativeOwnerTests.cpp)
         target_link_libraries(arbiterai_tests PRIVATE ArbiterLoomNative::Adapter)
     endif()
     
@@ -662,6 +665,7 @@ install(
     DIRECTORY src/arbiterAI/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/arbiterAI
     FILES_MATCHING PATTERN "*.h"
+    PATTERN "loomOwner.h" EXCLUDE
 )
 
 if(ARBITERAI_ENABLE_LLAMA)
