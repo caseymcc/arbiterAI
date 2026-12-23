@@ -68,8 +68,12 @@ ARBITER_LOOM_API int arbiter_loom_session_prepare_controlled(
 ARBITER_LOOM_API int arbiter_loom_session_release(
     arbiter_loom_session **session, char *error, size_t error_capacity);
 
-/* Internal finite-call transport, without HTTP framing. Input is copied by the
- * native call. Output is borrowed only during this callback, on the outer
+/* Internal native transport, without HTTP framing. Input is copied by the
+ * native call. Finite services publish one JSON response. Text services publish
+ * ordered {"delta":{"content":...}} / {"delta":{"reasoning_content":...}}
+ * records when stream=true, followed by one upstream chat-response JSON record
+ * after successful execution retirement. Callback boundaries delimit records;
+ * no final record is delivered on failure. Output is borrowed during callback, on the outer
  * owner. Cancellation is sampled at owner turns; accepted CPU/device work is
  * collected before return. A cancelled session stops admission until release.
  * Other modality transports are added alongside their facade translations. */

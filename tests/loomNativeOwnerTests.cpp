@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 #include "configTestSupport.h"
+#include "arbiterAI/chatClient.h"
+#include "arbiterAI/providers/loom.h"
 #include "arbiterAI/providers/loomController.h"
 #include <adapter.h>
 #include "arbiterAI/providers/loomOwner.h"
@@ -166,5 +168,133 @@ TEST(LoomNativeLifecycleQualification, DISABLED_PreparedFacadeLoadUnloadAndCance
         arbiterAI::ModelManager::modelInfoToJson(model), configError))<<configError;
     EXPECT_EQ(ai.loadModel(model.model), arbiterAI::ErrorCode::InvalidRequest);
     EXPECT_TRUE(ai.getLoadedModels().empty());
+    EXPECT_EQ(ai.shutdown(), arbiterAI::ErrorCode::Success);
+}
+
+TEST(LoomNativeTextQualification, DISABLED_PreparedFacadeCompletionChatAndStreaming)
+{
+    const char *package=std::getenv("ARBITERAI_LOOM_TEXT_PACKAGE");
+    const char *reference=std::getenv("ARBITERAI_LOOM_TEXT_REFERENCE");
+    ASSERT_NE(package, nullptr)<<"Set ARBITERAI_LOOM_TEXT_PACKAGE to the prepared target-only Qwen3.8 package";
+    ASSERT_NE(reference, nullptr)<<"Set ARBITERAI_LOOM_TEXT_REFERENCE to its pinned test/reference.json";
+    std::ifstream file(reference);
+    ASSERT_TRUE(file.good());
+    const nlohmann::json expected=nlohmann::json::parse(file).at("responses");
+    struct sock_filter filter[]={
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 4, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_connect, 3, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execve, 2, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execveat, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+    };
+    struct sock_fprog policy={sizeof(filter) / sizeof(filter[0]), filter};
+    ASSERT_EQ(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+    ASSERT_EQ(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &policy), 0);
+    arbiterAI::ArbiterAI ai;
+    ASSERT_EQ(ai.initialize({arbiterAI::test::emptyLocalConfig()}), arbiterAI::ErrorCode::Success);
+    struct Shutdown {
+        arbiterAI::ArbiterAI &ai;
+        ~Shutdown() { ai.shutdown(); }
+    } shutdown{ai};
+    arbiterAI::ModelInfo model;
+    model.model="loom-native-text";
+    model.provider="loom";
+    model.mode="chat";
+    arbiterAI::LoomOptions options;
+    options.packagePath=package;
+    options.cardPath="model.json";
+    options.preset="target-only";
+    options.service="chat";
+    options.variant="ud-q5-k-xl";
+    options.programs="text-source";
+    options.device="amdgpu://0";
+    options.bounds={512, 1, 1, 1, 4, 16, 32768};
+    model.loomOptions=options;
+    std::string error;
+    ASSERT_TRUE(arbiterAI::ModelManager::instance().addModelFromJson(
+        arbiterAI::ModelManager::modelInfoToJson(model), error))<<error;
+    arbiterAI::CompletionRequest request;
+    request.model=model.model;
+    request.temperature=0;
+    request.top_p=1;
+    request.top_k=0;
+    request.seed=-42;
+    request.enable_thinking=false;
+    request.max_tokens=16;
+    const auto provider=std::dynamic_pointer_cast<arbiterAI::Loom>(ai.getSharedProvider("loom"));
+    ASSERT_NE(provider, nullptr);
+    auto check=[&](const arbiterAI::CompletionResponse &response, const char *label)
+    {
+        const nlohmann::json &target=expected.at(label).at(0);
+        EXPECT_EQ(response.text, target.at("text").get<std::string>());
+        EXPECT_TRUE(response.reasoningContent.empty());
+        EXPECT_EQ(response.finishReason, target.at("finish_reason").get<std::string>());
+        EXPECT_EQ(nlohmann::json(response.usage), nlohmann::json({
+            {"prompt_tokens", target.at("usage").at("prompt_tokens")},
+            {"completion_tokens", target.at("usage").at("completion_tokens")},
+            {"total_tokens", target.at("usage").at("total_tokens")}}));
+        EXPECT_EQ(response.provider, "loom");
+        EXPECT_FALSE(response.fromCache);
+        std::cout<<label<<": "<<nlohmann::json(response).dump()<<'\n';
+    };
+    arbiterAI::CompletionResponse response;
+    request.messages={{"user", "What is 2+2? Reply with only the number."}};
+    ASSERT_EQ(ai.completion(request, response), arbiterAI::ErrorCode::Success)<<provider->lastErrorDetail();
+    check(response, "arithmetic");
+    std::shared_ptr<arbiterAI::ChatClient> client=ai.createChatClient(model.model);
+    ASSERT_NE(client, nullptr);
+    request.messages={{"user", "Reply with exactly the word COBALT."}};
+    ASSERT_EQ(client->completion(request, response), arbiterAI::ErrorCode::Success);
+    check(response, "instruction");
+    std::string streamed;
+    int chunks=0;
+    ASSERT_EQ(ai.streamingCompletion(request, [&](const std::string &chunk)
+        { streamed+=chunk; ++chunks; }), arbiterAI::ErrorCode::Success);
+    EXPECT_EQ(streamed, expected.at("instruction").at(0).at("text").get<std::string>());
+    EXPECT_GE(chunks, 2)<<"Require incremental native publication, not a single collected answer";
+    std::cout<<"facade streaming: "<<streamed<<" in "<<chunks<<" ordered chunks\n";
+    client=ai.createChatClient(model.model);
+    streamed.clear();
+    int terminal=0;
+    ASSERT_EQ(client->streamingCompletion(request, [&](const std::string &chunk, bool done)
+        { streamed+=chunk; terminal+=done; }), arbiterAI::ErrorCode::Success);
+    EXPECT_EQ(streamed, "COBALT");
+    EXPECT_EQ(terminal, 1);
+    request.messages={{"user", "What is 2+2? Reply with only the number."}};
+    request.temperature=0.7;
+    request.top_p=0.9;
+    request.top_k=1;
+    ASSERT_EQ(ai.completion(request, response), arbiterAI::ErrorCode::Success)<<provider->lastErrorDetail();
+    check(response, "arithmetic");
+    request.max_tokens=1;
+    ASSERT_EQ(ai.completion(request, response), arbiterAI::ErrorCode::Success)<<provider->lastErrorDetail();
+    EXPECT_EQ(response.finishReason, "length");
+    EXPECT_EQ(response.usage.completion_tokens, 1);
+    EXPECT_EQ(response.text, "4");
+    EXPECT_EQ(ai.getLoadedModels().size(), 1u);
+    ASSERT_EQ(ai.unloadModel(model.model), arbiterAI::ErrorCode::Success);
+    EXPECT_TRUE(ai.getLoadedModels().empty());
+    std::string declaration;
+    ASSERT_EQ(arbiterAI::detail::loomDeclaration(model, declaration).code, arbiterAI::ErrorCode::Success);
+    arbiterAI::detail::LoomOwner owner(options.bounds,
+        arbiterAI::detail::makeLoomNativeBackend(options, declaration));
+    const arbiterAI::detail::LoomResult prepared=owner.ready();
+    ASSERT_EQ(prepared.code, arbiterAI::ErrorCode::Success)<<prepared.diagnostic;
+    nlohmann::json direct;
+    const arbiterAI::detail::LoomResult called=owner.submit(nlohmann::json{
+        {"model", model.model}, {"messages", request.messages},
+        {"enable_thinking", false}, {"temperature", 0}, {"max_tokens", 16}, {"stream", false}}.dump(),
+        [&direct](const std::string &bytes) { direct=nlohmann::json::parse(bytes); }).get();
+    ASSERT_EQ(called.code, arbiterAI::ErrorCode::Success)<<called.diagnostic;
+    EXPECT_EQ(direct.at("choices").at(0).at("message").at("content"), "4");
+    const arbiterAI::detail::LoomMemory memory=owner.snapshot().memory;
+    ASSERT_TRUE(memory.managedPeakBytes.has_value());
+    EXPECT_GT(*memory.managedPeakBytes, 0u);
+    EXPECT_LE(*memory.managedPeakBytes, uint64_t{32768} * 1024 * 1024);
+    EXPECT_EQ(memory.elasticBacking, std::optional<bool>{true});
+    std::cout<<"native AMDGPU managed elastic backing peak: "<<*memory.managedPeakBytes<<" bytes\n";
+    EXPECT_EQ(owner.close().code, arbiterAI::ErrorCode::Success);
     EXPECT_EQ(ai.shutdown(), arbiterAI::ErrorCode::Success);
 }

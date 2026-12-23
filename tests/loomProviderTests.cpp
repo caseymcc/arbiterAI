@@ -4,6 +4,7 @@
 #include "arbiterAI/providers/loom.h"
 #include "arbiterAI/providers/loomController.h"
 #include "arbiterAI/chatClient.h"
+#include "arbiterAI/cacheManager.h"
 #ifdef ARBITERAI_ENABLE_LLAMA
 #include "routes.h"
 #endif
@@ -603,7 +604,7 @@ TEST_F(LoomLifecycleTests, FacadeRoutesOwnershipRejectsLlamaOverridesAndDirectCl
     EXPECT_TRUE(waiting.load());
     EXPECT_EQ(facade.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
     arbiterAI::ComputeGate::instance().open();
-    EXPECT_EQ(facade.get(), ErrorCode::NotImplemented);
+    EXPECT_EQ(facade.get(), ErrorCode::InvalidRequest);
     request.cache_prompt=false;
     EXPECT_EQ(ai.completion(request, response), ErrorCode::InvalidRequest);
     EXPECT_EQ(client->completion(request, response), ErrorCode::InvalidRequest);
@@ -624,4 +625,322 @@ TEST(LoomOwnerTests, ControlledPreparationCancelsBeforeHostCreation)
     EXPECT_NE(std::string(error).find("before admission"), std::string::npos);
     EXPECT_EQ(arbiter_loom_session_release(&session, error, sizeof(error)), ARBITER_LOOM_OK);
     EXPECT_EQ(session, nullptr);
+}
+
+namespace
+{
+struct TextProbe {
+    nlohmann::json request;
+    std::vector<std::string> events;
+    LoomResult result;
+    int calls=0;
+    bool delay=false;
+    bool cancelled=false;
+};
+
+class TextBackend : public LoomBackend
+{
+public:
+    explicit TextBackend(std::shared_ptr<TextProbe> probe):m_probe(std::move(probe)) {}
+    LoomResult prepare() override { return {}; }
+    LoomResult retire() override { return {}; }
+    LoomResult call(const std::string &input, const Output &output, const Cancel &cancel) override
+    {
+        m_probe->request=nlohmann::json::parse(input);
+        ++m_probe->calls;
+        if(m_probe->delay) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if(cancel())
+        {
+            m_probe->cancelled=true;
+            return {ErrorCode::Cancelled, "accepted text borrower retired after cancellation"};
+        }
+        for(const std::string &event:m_probe->events) output(event);
+        return m_probe->result;
+    }
+private:
+    std::shared_ptr<TextProbe> m_probe;
+};
+
+class LoomTextTests : public LoomLifecycleTests
+{
+protected:
+    void SetUp() override
+    {
+        LoomLifecycleTests::SetUp();
+        model.model="text";
+        model.mode="chat";
+        model.loomOptions->device="amdgpu://0";
+        card["services"]["embed"]["kind"]="text";
+        writeCard();
+        text=std::make_shared<TextProbe>();
+        text->events={final().dump()};
+        arbiterAI::detail::LoomController &controller=arbiterAI::detail::LoomController::instance();
+        ASSERT_EQ(controller.shutdown().code, ErrorCode::Success);
+        original=arbiterAI::detail::LoomControllerTestAccess::replace(controller,
+            [probe=text](const arbiterAI::LoomOptions &, std::string)
+            { return std::make_unique<TextBackend>(probe); });
+        ASSERT_EQ(ai.initialize({arbiterAI::test::emptyLocalConfig()}), ErrorCode::Success);
+        std::string error;
+        ASSERT_TRUE(arbiterAI::ModelManager::instance().addModelFromJson(
+            arbiterAI::ModelManager::modelInfoToJson(model), error))<<error;
+        request.model=model.model;
+        request.messages={{"system", "Answer briefly."}, {"user", "Two plus two?"}};
+        request.temperature=0;
+        request.top_p=1;
+        request.top_k=0;
+        request.seed=-42;
+        request.enable_thinking=false;
+        request.max_tokens=16;
+    }
+    void TearDown() override
+    {
+        ai.shutdown();
+        arbiterAI::detail::LoomController &controller=arbiterAI::detail::LoomController::instance();
+        controller.shutdown();
+        arbiterAI::detail::LoomControllerTestAccess::replace(controller, std::move(original));
+        controller.start();
+        LoomLifecycleTests::TearDown();
+    }
+    nlohmann::json final()
+    {
+        return {{"model", "text"}, {"choices", {{{"message", {{"content", "4"},
+            {"reasoning_content", "calculation"}}}, {"finish_reason", "stop"}}}},
+            {"usage", {{"prompt_tokens", 25}, {"completion_tokens", 2}, {"total_tokens", 27}}}};
+    }
+    arbiterAI::ArbiterAI ai;
+    arbiterAI::CompletionRequest request;
+    std::shared_ptr<TextProbe> text;
+    arbiterAI::detail::LoomController::Factory original;
+};
+}
+
+TEST_F(LoomTextTests, TranslatesMessagesSamplingAndCommittedResult)
+{
+    arbiterAI::Loom provider;
+    arbiterAI::CompletionResponse response;
+    ASSERT_EQ(provider.completion(request, model, response), ErrorCode::Success);
+    EXPECT_EQ(text->request.at("messages"), nlohmann::json(request.messages));
+    EXPECT_EQ(text->request.at("temperature"), 0);
+    EXPECT_EQ(text->request.at("top_p"), 1);
+    EXPECT_EQ(text->request.at("top_k"), 0);
+    EXPECT_EQ(text->request.at("seed"), -42);
+    EXPECT_EQ(text->request.at("enable_thinking"), false);
+    EXPECT_EQ(text->request.at("max_tokens"), 16);
+    EXPECT_EQ(text->request.at("stream"), false);
+    EXPECT_FALSE(text->request.contains("api_key"));
+    EXPECT_EQ(response.text, "4");
+    EXPECT_EQ(response.reasoningContent, "calculation");
+    EXPECT_EQ(response.finishReason, "stop");
+    EXPECT_EQ(response.provider, "loom");
+    EXPECT_EQ(response.model, model.model);
+    EXPECT_EQ(response.usage.prompt_tokens, 25);
+    EXPECT_EQ(response.usage.completion_tokens, 2);
+    EXPECT_EQ(response.usage.total_tokens, 27);
+    text->events[0]=final().dump();
+    nlohmann::json tool=final();
+    tool["choices"][0]["message"]["tool_calls"]={{{"id", "call-1"}, {"type", "function"},
+        {"function", {{"name", "lookup"}, {"arguments", "{\"x\":1}"}}}}};
+    tool["choices"][0]["finish_reason"]="tool_calls";
+    text->events={tool.dump()};
+    ASSERT_EQ(provider.completion(request, model, response), ErrorCode::Success);
+    ASSERT_EQ(response.toolCalls.size(), 1u);
+    EXPECT_EQ(response.toolCalls[0].name, "lookup");
+    EXPECT_EQ(response.toolCalls[0].arguments, (nlohmann::json{{"x", 1}}));
+    EXPECT_EQ(response.finishReason, "tool_calls");
+    arbiterAI::ToolDefinition definition;
+    definition.name="lookup";
+    arbiterAI::ToolParameter parameter;
+    parameter.name="x";
+    parameter.type="integer";
+    parameter.required=true;
+    definition.parameters={parameter};
+    request.tools=std::vector<arbiterAI::ToolDefinition>{definition};
+    request.tool_choice="auto";
+    arbiterAI::Message previous{"assistant", ""};
+    previous.toolCalls=response.toolCalls;
+    request.messages.push_back(previous);
+    arbiterAI::Message toolResult{"tool", "found"};
+    toolResult.toolCallId="call-1";
+    request.messages.push_back(toolResult);
+    ASSERT_EQ(provider.completion(request, model, response), ErrorCode::Success);
+    EXPECT_EQ(text->request.at("tools").at(0).at("function").at("name"), "lookup");
+    EXPECT_EQ(text->request.at("tools").at(0).at("function").at("parameters").at("required"),
+        nlohmann::json::array({"x"}));
+    EXPECT_EQ(text->request.at("tool_choice"), "auto");
+    EXPECT_EQ(text->request.at("messages").at(2).at("tool_calls").at(0).at("function").at("arguments"), "{\"x\":1}");
+    EXPECT_EQ(text->request.at("messages").at(3).at("tool_call_id"), "call-1");
+}
+
+TEST_F(LoomTextTests, RejectsUnsupportedControlsAndInvalidBoundsBeforeAdmission)
+{
+    arbiterAI::Loom provider;
+    arbiterAI::CompletionResponse response;
+    const arbiterAI::CompletionRequest valid=request;
+    for(const std::string &field:{"min_p", "presence", "frequency", "stop", "format", "priority", "grammar",
+        "temperature", "subnormal", "infinite", "top_p", "top_k", "max_tokens", "context", "image", "role", "utf8"})
+    {
+        SCOPED_TRACE(field);
+        request=valid;
+        if(field == "min_p") request.min_p=0;
+        if(field == "presence") request.presence_penalty=0;
+        if(field == "frequency") request.frequency_penalty=0;
+        if(field == "stop") request.stop=std::vector<std::string>{};
+        if(field == "format") request.response_format=nlohmann::json{{"type", "text"}};
+        if(field == "priority") request.priority=0;
+        if(field == "grammar") request.grammar="";
+        if(field == "temperature") request.temperature=-1;
+        if(field == "subnormal") request.temperature=1e-45;
+        if(field == "infinite") request.temperature=std::numeric_limits<double>::infinity();
+        if(field == "top_p") request.top_p=0;
+        if(field == "top_k") request.top_k=-1;
+        if(field == "max_tokens") request.max_tokens=0;
+        if(field == "context") request.max_tokens=129;
+        if(field == "image") { arbiterAI::ContentPart part; part.type="image"; request.messages[1].parts={part}; }
+        if(field == "role") request.messages[1].role="unknown";
+        if(field == "utf8") request.messages[1].content="\xff";
+        EXPECT_EQ(provider.completion(request, model, response), ErrorCode::InvalidRequest);
+        EXPECT_EQ(provider.streamingCompletion(request, [](const std::string &) {}), ErrorCode::InvalidRequest);
+    }
+    EXPECT_EQ(text->calls, 0);
+    EXPECT_TRUE(ai.getLoadedModels().empty());
+    request=valid;
+    request.min_p=0;
+    EXPECT_EQ(ai.completion(request, response), ErrorCode::InvalidRequest);
+    std::shared_ptr<arbiterAI::ChatClient> client=ai.createChatClient(model.model);
+    ASSERT_NE(client, nullptr);
+    EXPECT_EQ(client->completion(request, response), ErrorCode::InvalidRequest);
+    request=valid;
+    request.messages[1].content.assign(1024 * 1024, 'x');
+    EXPECT_EQ(provider.completion(request, model, response), ErrorCode::ServerOverloaded);
+    EXPECT_EQ(text->calls, 0);
+    EXPECT_TRUE(ai.getLoadedModels().empty());
+}
+
+TEST_F(LoomTextTests, StreamsInOrderAndPreservesTerminalFailures)
+{
+    arbiterAI::Loom provider;
+    text->events={R"({"delta":{"content":"first"}})", R"({"delta":{"reasoning_content":"hidden"}})",
+        R"({"delta":{"content":" second"}})", final().dump()};
+    std::vector<std::string> chunks;
+    ASSERT_EQ(provider.streamingCompletion(request, [&chunks](const std::string &chunk) { chunks.push_back(chunk); }),
+        ErrorCode::Success);
+    EXPECT_EQ(chunks, (std::vector<std::string>{"first", " second"}));
+    EXPECT_EQ(text->request.at("stream"), true);
+    text->events={R"({"delta":{"content":"partial"}})"};
+    text->result={ErrorCode::ServerOverloaded, "native capacity failure after partial output"};
+    chunks.clear();
+    EXPECT_EQ(provider.streamingCompletion(request, [&chunks](const std::string &chunk) { chunks.push_back(chunk); }),
+        ErrorCode::ServerOverloaded);
+    EXPECT_EQ(chunks, (std::vector<std::string>{"partial"}));
+    text->events.clear();
+    EXPECT_EQ(provider.streamingCompletion(request, [](const std::string &) {}), ErrorCode::ServerOverloaded);
+    text->result={};
+    EXPECT_EQ(provider.streamingCompletion(request, [](const std::string &) {}), ErrorCode::GenerationError);
+    text->events={"malformed"};
+    EXPECT_EQ(provider.streamingCompletion(request, [](const std::string &) {}), ErrorCode::GenerationError);
+    text->events={R"({"delta":{"content":"callback"}})", final().dump()};
+    EXPECT_EQ(provider.streamingCompletion(request, [](const std::string &) { throw std::runtime_error("callback"); }),
+        ErrorCode::GenerationError);
+}
+
+TEST_F(LoomTextTests, FacadeAndChatClientCompleteAndSignalStreamEnd)
+{
+    arbiterAI::CompletionResponse response;
+    ASSERT_EQ(ai.completion(request, response), ErrorCode::Success);
+    EXPECT_EQ(response.text, "4");
+    EXPECT_EQ(ai.getLoadedModels().size(), 1u);
+    std::shared_ptr<arbiterAI::ChatClient> client=ai.createChatClient(model.model);
+    ASSERT_NE(client, nullptr);
+    ASSERT_EQ(client->completion(request, response), ErrorCode::Success);
+    EXPECT_EQ(response.text, "4");
+    text->events={R"({"delta":{"content":"4"}})", final().dump()};
+    std::string streamed;
+    ASSERT_EQ(ai.streamingCompletion(request, [&streamed](const std::string &chunk) { streamed+=chunk; }), ErrorCode::Success);
+    EXPECT_EQ(streamed, "4");
+    int finished=0;
+    streamed.clear();
+    EXPECT_EQ(client->streamingCompletion(request, [&streamed, &finished](const std::string &chunk, bool done)
+        { streamed+=chunk; finished+=done; }), ErrorCode::Success);
+    EXPECT_EQ(streamed, "4");
+    EXPECT_EQ(finished, 1);
+    EXPECT_EQ(ai.unloadModel(model.model), ErrorCode::Success);
+    EXPECT_TRUE(ai.getLoadedModels().empty());
+}
+
+TEST_F(LoomTextTests, WaitCallbackFailureDrainsAcceptedTextBeforeReturn)
+{
+    arbiterAI::Loom provider;
+    text->delay=true;
+    bool notified=false;
+    EXPECT_EQ(provider.streamingCompletion(request, [](const std::string &) {}, [&notified]
+        { notified=true; throw std::runtime_error("wait"); }), ErrorCode::GenerationError);
+    EXPECT_TRUE(notified);
+    EXPECT_TRUE(text->cancelled);
+    EXPECT_EQ(text->calls, 1);
+    EXPECT_EQ(provider.lastErrorDetail(), "Loom wait callback failed; accepted work drained");
+    EXPECT_EQ(ai.unloadModel(model.model), ErrorCode::Success);
+}
+
+TEST_F(LoomTextTests, CachedResponseCannotBypassConfiguredContextBound)
+{
+    const std::filesystem::path cachePath=arbiterAI::test::configTestRoot()/"loom-text-cache";
+    request.max_tokens=129;
+    request.enable_thinking.reset();
+    arbiterAI::CompletionResponse stored{};
+    stored.model="cached-invalid-output-limit";
+    stored.text="stale";
+    arbiterAI::CacheManager cache(cachePath, std::chrono::hours(1));
+    cache.put(request, stored);
+    ASSERT_TRUE(cache.get(request).has_value());
+    arbiterAI::ArbiterAI cached(true, cachePath, std::chrono::hours(1));
+    ASSERT_EQ(cached.initialize({arbiterAI::test::emptyLocalConfig()}), ErrorCode::Success);
+    std::string error;
+    ASSERT_TRUE(arbiterAI::ModelManager::instance().addModelFromJson(
+        arbiterAI::ModelManager::modelInfoToJson(model), error))<<error;
+    arbiterAI::CompletionResponse response;
+    EXPECT_EQ(cached.completion(request, response), ErrorCode::InvalidRequest);
+    EXPECT_NE(response.model, stored.model);
+    EXPECT_TRUE(cached.batchCompletion({request}).front().model.empty());
+    EXPECT_EQ(cached.streamingCompletion(request, [](const std::string &) {}), ErrorCode::InvalidRequest);
+    EXPECT_EQ(text->calls, 0);
+    EXPECT_EQ(cached.shutdown(), ErrorCode::Success);
+}
+
+TEST_F(LoomTextTests, CachedSourceThinkingDoesNotInvokeLlamaValidation)
+{
+    const std::filesystem::path cachePath=arbiterAI::test::configTestRoot()/"loom-thinking-cache";
+    arbiterAI::CompletionResponse stored{};
+    stored.model=model.model;
+    stored.provider="loom";
+    stored.text="cached source answer";
+    arbiterAI::CacheManager cache(cachePath, std::chrono::hours(1));
+    cache.put(request, stored);
+    ASSERT_TRUE(cache.get(request).has_value());
+    arbiterAI::ArbiterAI cached(true, cachePath, std::chrono::hours(1));
+    ASSERT_EQ(cached.initialize({arbiterAI::test::emptyLocalConfig()}), ErrorCode::Success);
+    std::string error;
+    ASSERT_TRUE(arbiterAI::ModelManager::instance().addModelFromJson(
+        arbiterAI::ModelManager::modelInfoToJson(model), error))<<error;
+    arbiterAI::CompletionResponse response;
+    EXPECT_EQ(cached.completion(request, response), ErrorCode::Success);
+    EXPECT_EQ(response.text, stored.text);
+    EXPECT_EQ(cached.batchCompletion({request}).front().text, stored.text);
+    arbiterAI::ChatConfig config;
+    config.model=model.model;
+    config.enableCache=true;
+    std::shared_ptr<arbiterAI::ChatClient> client=cached.createChatClient(config);
+    ASSERT_NE(client, nullptr);
+    const std::filesystem::path clientCachePath=std::filesystem::temp_directory_path()/"arbiterai_cache"/client->getSessionId();
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() { std::filesystem::remove_all(path); }
+    } cleanup{clientCachePath};
+    arbiterAI::CacheManager clientCache(clientCachePath, std::chrono::hours(1));
+    clientCache.put(request, stored);
+    ASSERT_TRUE(clientCache.get(request).has_value());
+    EXPECT_EQ(client->completion(request, response), ErrorCode::Success);
+    EXPECT_EQ(response.text, stored.text);
+    EXPECT_EQ(text->calls, 0);
+    EXPECT_TRUE(cached.getLoadedModels().empty());
+    EXPECT_EQ(cached.shutdown(), ErrorCode::Success);
 }
