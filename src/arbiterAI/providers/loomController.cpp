@@ -75,6 +75,10 @@ LoomResult loomDeclaration(const ModelInfo &model, std::string &declaration)
             {"speech", "speech"}, {"image", "image"}};
         if(modes.find(model.mode) == modes.end() || modes.at(model.mode) != kind)
             return {ErrorCode::InvalidRequest, "Loom service kind does not match model mode"};
+        if(model.supportsImageInput() && (kind != "text" || !service.contains("components") ||
+            !service.at("components").contains("image") ||
+            service.at("components").at("image").value("version", 0) != 1))
+            return {ErrorCode::InvalidRequest, "Loom advertised image input requires a native image component v1"};
         const std::string prefix="xdna://";
         const std::string suffix="?columns=8";
         const size_t selectorSize=options.device.size() > prefix.size() + suffix.size() ?

@@ -7,6 +7,10 @@
 namespace arbiterAI
 {
 
+// CPU-only prepared capability and codec checks, also used before cache lookup.
+bool checkLoomImageParts(const CompletionRequest &request, const ModelInfo &model,
+    std::string &error);
+
 class Loom : public BaseProvider
 {
 public:

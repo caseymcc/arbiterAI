@@ -5,6 +5,9 @@ endif()
 if(NOT LOOM_IMPORT_CXX)
     message(FATAL_ERROR "The Loom adapter requires LOOM_IMPORT_CXX=ON for source packages")
 endif()
+if(NOT LOOM_MEDIA_IMAGE_INPUT)
+    message(FATAL_ERROR "The Loom adapter requires LOOM_MEDIA_IMAGE_INPUT=ON for native vision codecs")
+endif()
 if(BUILD_SHARED_LIBS)
     message(FATAL_ERROR "Build the adapter with BUILD_SHARED_LIBS=OFF; its private dependencies must be static")
 endif()
@@ -21,6 +24,7 @@ target_link_libraries(arbiter_loom_native PRIVATE loom::runtime::host
     loom::runtime::driver loom::runtime::device
     loom::serve::server::model_registration
     loom::service::finite::registration loom::service::finite::embedding::protocol
+    loom::service::media::image
     loom_binding_c_target_amd_xdna_xdna loom_binding_c_target_amd_xdna_iree_hal
     loom_binding_c_target_amdgpu_amdgpu loom_binding_c_target_amdgpu_iree_hal
     loom_binding_c_target_spirv_spirv

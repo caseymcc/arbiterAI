@@ -50,6 +50,14 @@ typedef struct arbiter_loom_session_memory {
 ARBITER_LOOM_API arbiter_loom_session_memory arbiter_loom_session_memory_observation(
     const arbiter_loom_session *session);
 
+/* CPU-only upstream codec inspection; no host/device, fetch or pixel decoding.
+ * Input is a complete base64 data URL. Geometry and MIME/signature agreement
+ * use the same immutable codec table as native vision admission. */
+ARBITER_LOOM_API int arbiter_loom_image_inspect(
+    const char *url, size_t size, uint32_t maximum_width, uint32_t maximum_height,
+    uint64_t maximum_bytes, uint32_t *width, uint32_t *height,
+    char *error, size_t error_capacity);
+
 /* All session methods use one serialized outer owner, never a native worker.
  * allocate copies its input and submits no work. A failed prepare still owns
  * a session and MUST be followed by release. release drains accepted work;

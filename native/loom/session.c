@@ -18,6 +18,7 @@
 #include "loom/serve/service/text/stream.h"
 #include "loom/service/finite/embedding/protocol.h"
 #include "loom/service/finite/registration.h"
+#include "loom/service/media/image.h"
 #include "loom/util/json.h"
 
 struct arbiter_loom_session {
@@ -70,6 +71,33 @@ static int diagnostic(iree_status_t status, char *error, size_t capacity)
     }
     iree_status_free(status);
     return result;
+}
+
+int arbiter_loom_image_inspect(const char *url, size_t size,
+    uint32_t maximum_width, uint32_t maximum_height, uint64_t maximum_bytes,
+    uint32_t *width, uint32_t *height, char *error, size_t capacity)
+{
+    if(width) *width=0;
+    if(height) *height=0;
+    if(!url || !size || !width || !height || !maximum_width ||
+        !maximum_height || !maximum_bytes || maximum_bytes > SIZE_MAX)
+        return diagnostic(iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+            "Loom image inspection requires input and explicit bounds"), error, capacity);
+    const loom_service_media_image_limits_t limits={
+        .compressed_bytes=(size_t)maximum_bytes,
+        .width=maximum_width, .height=maximum_height,
+        .pixels=(uint64_t)maximum_width * maximum_height,
+    };
+    loom_service_media_image_info_t info={0};
+    iree_status_t status=loom_service_media_image_inspect(
+        loom_service_media_image_source_from_data_url(iree_make_string_view(url, size)),
+        &limits, iree_allocator_system(), &info);
+    if(iree_status_is_ok(status))
+    {
+        *width=info.display_width;
+        *height=info.display_height;
+    }
+    return diagnostic(status, error, capacity);
 }
 
 static void wake(void *self)

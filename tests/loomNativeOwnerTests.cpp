@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "configTestSupport.h"
+#include "loomVisionTestSupport.h"
 #include "arbiterAI/chatClient.h"
 #include "arbiterAI/providers/loom.h"
 #include "arbiterAI/providers/loomController.h"
@@ -296,5 +297,113 @@ TEST(LoomNativeTextQualification, DISABLED_PreparedFacadeCompletionChatAndStream
     EXPECT_EQ(memory.elasticBacking, std::optional<bool>{true});
     std::cout<<"native AMDGPU managed elastic backing peak: "<<*memory.managedPeakBytes<<" bytes\n";
     EXPECT_EQ(owner.close().code, arbiterAI::ErrorCode::Success);
+    EXPECT_EQ(ai.shutdown(), arbiterAI::ErrorCode::Success);
+}
+
+TEST(LoomNativeVisionQualification, DISABLED_PreparedImagesChangeFacadeAndChatResults)
+{
+    const char *package=std::getenv("ARBITERAI_LOOM_VISION_PACKAGE");
+    const char *reference=std::getenv("ARBITERAI_LOOM_TEXT_REFERENCE");
+    ASSERT_NE(package, nullptr)<<"Set ARBITERAI_LOOM_VISION_PACKAGE to the prepared vision Qwen3.8 package";
+    ASSERT_NE(reference, nullptr)<<"Set ARBITERAI_LOOM_TEXT_REFERENCE to its pinned test/reference.json";
+    std::ifstream file(reference);
+    ASSERT_TRUE(file.good());
+    const nlohmann::json expected=nlohmann::json::parse(file).at("responses");
+    struct sock_filter filter[]={
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 4, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_connect, 3, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execve, 2, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execveat, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+    };
+    struct sock_fprog policy={sizeof(filter) / sizeof(filter[0]), filter};
+    ASSERT_EQ(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+    ASSERT_EQ(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &policy), 0);
+    arbiterAI::ArbiterAI ai;
+    ASSERT_EQ(ai.initialize({arbiterAI::test::emptyLocalConfig()}), arbiterAI::ErrorCode::Success);
+    struct Shutdown {
+        arbiterAI::ArbiterAI &ai;
+        ~Shutdown() { ai.shutdown(); }
+    } shutdown{ai};
+    arbiterAI::ModelInfo model;
+    model.model="loom-native-vision";
+    model.provider="loom";
+    model.mode="chat";
+    model.inputModalities={"text", "image"};
+    arbiterAI::LoomOptions options;
+    options.packagePath=package;
+    options.cardPath="model.json";
+    options.preset="vision";
+    options.service="vision-chat";
+    options.variant="ud-q5-k-xl-vision";
+    options.programs="vision-source";
+    options.device="amdgpu://0";
+    options.bounds={1024, 1, 1, 1, 4, 16, 32768};
+    model.loomOptions=options;
+    std::string error;
+    ASSERT_TRUE(arbiterAI::ModelManager::instance().addModelFromJson(
+        arbiterAI::ModelManager::modelInfoToJson(model), error))<<error;
+    const auto provider=std::dynamic_pointer_cast<arbiterAI::Loom>(ai.getSharedProvider("loom"));
+    ASSERT_NE(provider, nullptr);
+    arbiterAI::CompletionRequest request;
+    request.model=model.model;
+    request.temperature=0;
+    request.enable_thinking=false;
+    request.max_tokens=32;
+    arbiterAI::ContentPart question;
+    question.type="text";
+    question.text="What color fills this image? Reply with only the color name.";
+    auto images=[&](std::vector<size_t> colors)
+    {
+        arbiterAI::Message message;
+        message.role="user";
+        for(size_t color:colors) message.parts.push_back(arbiterAI::test::loomColorImage(color));
+        message.parts.push_back(question);
+        request.messages={message};
+    };
+    auto check=[&](const arbiterAI::CompletionResponse &response, const char *label)
+    {
+        const nlohmann::json &target=expected.at(label).at(0);
+        EXPECT_EQ(response.text, target.at("text").get<std::string>());
+        EXPECT_EQ(response.finishReason, target.at("finish_reason").get<std::string>());
+        EXPECT_EQ(response.usage.prompt_tokens, target.at("usage").at("prompt_tokens"));
+        EXPECT_EQ(response.usage.completion_tokens, target.at("usage").at("completion_tokens"));
+        EXPECT_EQ(response.usage.total_tokens, target.at("usage").at("total_tokens"));
+        EXPECT_FALSE(response.fromCache);
+        std::cout<<label<<": "<<nlohmann::json(response).dump()<<'\n';
+    };
+    arbiterAI::CompletionResponse response;
+    images({0});
+    ASSERT_EQ(ai.completion(request, response), arbiterAI::ErrorCode::Success)<<provider->lastErrorDetail();
+    check(response, "image-red");
+    const std::string red=response.text;
+    images({1});
+    std::shared_ptr<arbiterAI::ChatClient> client=ai.createChatClient(model.model);
+    ASSERT_NE(client, nullptr);
+    ASSERT_EQ(client->completion(request, response), arbiterAI::ErrorCode::Success)<<provider->lastErrorDetail();
+    check(response, "image-blue");
+    EXPECT_NE(response.text, red);
+    images({0});
+    request.messages[0].parts[0]=arbiterAI::test::loomRedJpeg();
+    ASSERT_EQ(ai.completion(request, response), arbiterAI::ErrorCode::Success)<<provider->lastErrorDetail();
+    check(response, "image-red");
+    images({0});
+    std::string streamed;
+    ASSERT_EQ(ai.streamingCompletion(request, [&](const std::string &chunk) { streamed+=chunk; }),
+        arbiterAI::ErrorCode::Success)<<provider->lastErrorDetail();
+    EXPECT_EQ(streamed, red);
+    request.messages={{"user", question.text}};
+    ASSERT_EQ(ai.completion(request, response), arbiterAI::ErrorCode::Success)<<provider->lastErrorDetail();
+    EXPECT_NE(response.text, red)<<"Removing the image must change the relevant answer";
+    std::cout<<"no image: "<<nlohmann::json(response).dump()<<'\n';
+    question.text="Name the colors of the four images, in order. Reply with only the four color names.";
+    images({0, 1, 2, 3});
+    ASSERT_EQ(ai.completion(request, response), arbiterAI::ErrorCode::Success)<<provider->lastErrorDetail();
+    check(response, "image-order");
+    EXPECT_EQ(ai.getLoadedModels().size(), 1u);
+    EXPECT_EQ(ai.unloadModel(model.model), arbiterAI::ErrorCode::Success);
+    EXPECT_TRUE(ai.getLoadedModels().empty());
     EXPECT_EQ(ai.shutdown(), arbiterAI::ErrorCode::Success);
 }

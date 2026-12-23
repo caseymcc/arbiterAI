@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "configTestSupport.h"
+#include "loomVisionTestSupport.h"
 #include "arbiterAI/computeGate.h"
 #include "arbiterAI/providers/loom.h"
 #include "arbiterAI/providers/loomController.h"
@@ -942,5 +943,132 @@ TEST_F(LoomTextTests, CachedSourceThinkingDoesNotInvokeLlamaValidation)
     EXPECT_EQ(response.text, stored.text);
     EXPECT_EQ(text->calls, 0);
     EXPECT_TRUE(cached.getLoadedModels().empty());
+    EXPECT_EQ(cached.shutdown(), ErrorCode::Success);
+}
+
+namespace
+{
+class LoomVisionTests : public LoomTextTests
+{
+protected:
+    void SetUp() override
+    {
+        LoomTextTests::SetUp();
+        model.inputModalities={"text", "image"};
+        card["services"]["embed"]["components"]["image"]={{"version", 1},
+            {"constraints", {{"images_per_conversation", 4}, {"maximum_width", 4096},
+                {"maximum_height", 4096}, {"maximum_compressed_bytes", 67108864},
+                {"maximum_aspect_ratio", 200}}}};
+        writeCard();
+        std::string error;
+        ASSERT_TRUE(arbiterAI::ModelManager::instance().updateModelFromJson(
+            arbiterAI::ModelManager::modelInfoToJson(model), error))<<error;
+        arbiterAI::ContentPart before;
+        before.type="text";
+        before.text="Before";
+        arbiterAI::ContentPart after=before;
+        after.text="After";
+        request.messages[1].parts={before, arbiterAI::test::loomColorImage(0), after,
+            arbiterAI::test::loomColorImage(1)};
+    }
+};
+}
+
+TEST_F(LoomVisionTests, PreservesOrderedImageBytesThroughCompleteAndStreamRetirement)
+{
+    arbiterAI::Loom provider;
+    arbiterAI::CompletionResponse response;
+    ASSERT_EQ(provider.completion(request, model, response), ErrorCode::Success)<<provider.lastErrorDetail();
+    const nlohmann::json expected=nlohmann::json(request.messages).at(1).at("content");
+    EXPECT_EQ(text->request.at("messages").at(1).at("content"), expected);
+    EXPECT_EQ(response.text, "4");
+    request.messages[1].parts.push_back(arbiterAI::test::loomRedJpeg());
+    ASSERT_EQ(provider.completion(request, model, response), ErrorCode::Success)<<provider.lastErrorDetail();
+    EXPECT_EQ(text->request.at("messages").at(1).at("content"),
+        nlohmann::json(request.messages).at(1).at("content"));
+    request.messages[1].parts.pop_back();
+    text->events={R"({"delta":{"content":"Red"}})", final().dump()};
+    std::string chunks;
+    ASSERT_EQ(ai.streamingCompletion(request, [&chunks](const std::string &chunk) { chunks+=chunk; }), ErrorCode::Success);
+    EXPECT_EQ(chunks, "Red");
+    EXPECT_EQ(text->request.at("messages").at(1).at("content"), expected);
+    EXPECT_EQ(ai.unloadModel(model.model), ErrorCode::Success);
+    EXPECT_TRUE(ai.getLoadedModels().empty());
+}
+
+TEST_F(LoomVisionTests, RejectsInvalidImagesAndUnpreparedCapabilitiesBeforeAdmission)
+{
+    arbiterAI::Loom provider;
+    arbiterAI::CompletionResponse response;
+    const arbiterAI::CompletionRequest valid=request;
+    for(const std::string &change:{"mime", "bytes", "count", "role", "type", "size", "geometry", "aspect", "capability", "component"})
+    {
+        SCOPED_TRACE(change);
+        request=valid;
+        arbiterAI::ModelInfo selected=model;
+        arbiterAI::ContentPart &image=request.messages[1].parts[1];
+        if(change == "mime") image.mimeType="image/jpeg";
+        if(change == "bytes") image.imageData={1, 2, 3};
+        if(change == "count") request.messages[1].parts.assign(5, image);
+        if(change == "role") request.messages[1].role="assistant";
+        if(change == "type") image.type="video";
+        if(change == "size") image.imageData.resize(20 * 1024 * 1024 + 1);
+        if(change == "geometry") card["services"]["embed"]["components"]["image"]["constraints"]["maximum_width"]=16;
+        if(change == "aspect") card["services"]["embed"]["components"]["image"]["constraints"]["maximum_aspect_ratio"]=1;
+        if(change == "capability") selected.inputModalities={"text"};
+        if(change == "component") card["services"]["embed"]["components"].erase("image");
+        writeCard();
+        EXPECT_EQ(provider.completion(request, selected, response), ErrorCode::InvalidRequest);
+        EXPECT_FALSE(provider.lastErrorDetail().empty());
+        card["services"]["embed"]["components"]["image"]={{"version", 1},
+            {"constraints", {{"images_per_conversation", 4}, {"maximum_width", 4096},
+                {"maximum_height", 4096}, {"maximum_compressed_bytes", 67108864},
+                {"maximum_aspect_ratio", 200}}}};
+    }
+    EXPECT_EQ(text->calls, 0);
+    EXPECT_TRUE(ai.getLoadedModels().empty());
+}
+
+TEST_F(LoomVisionTests, CachedFacadeAndChatHistoryCannotBypassImageValidation)
+{
+    const std::filesystem::path cachePath=arbiterAI::test::configTestRoot()/"loom-vision-cache";
+    request.messages[1].parts[1].mimeType="image/jpeg";
+    arbiterAI::CompletionResponse stored{};
+    stored.text="forbidden cached image";
+    arbiterAI::CacheManager cache(cachePath, std::chrono::hours(1));
+    cache.put(request, stored);
+    ASSERT_TRUE(cache.get(request).has_value());
+    arbiterAI::ArbiterAI cached(true, cachePath, std::chrono::hours(1));
+    ASSERT_EQ(cached.initialize({arbiterAI::test::emptyLocalConfig()}), ErrorCode::Success);
+    std::string error;
+    ASSERT_TRUE(arbiterAI::ModelManager::instance().addModelFromJson(
+        arbiterAI::ModelManager::modelInfoToJson(model), error))<<error;
+    arbiterAI::CompletionResponse response;
+    EXPECT_EQ(cached.completion(request, response), ErrorCode::InvalidRequest);
+    EXPECT_NE(response.text, stored.text);
+    EXPECT_NE(cached.batchCompletion({request})[0].text, stored.text);
+    EXPECT_EQ(cached.streamingCompletion(request, [](const std::string &) {}), ErrorCode::InvalidRequest);
+    arbiterAI::ChatConfig config;
+    config.model=model.model;
+    config.enableCache=true;
+    std::shared_ptr<arbiterAI::ChatClient> client=cached.createChatClient(config);
+    ASSERT_NE(client, nullptr);
+    client->addMessage(request.messages[1]);
+    request.messages={{"user", "Recall the image"}};
+    arbiterAI::CompletionRequest full=request;
+    full.messages=client->getHistory();
+    full.messages.push_back(request.messages[0]);
+    const std::filesystem::path clientCachePath=std::filesystem::temp_directory_path()/"arbiterai_cache"/client->getSessionId();
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() { std::filesystem::remove_all(path); }
+    } cleanup{clientCachePath};
+    arbiterAI::CacheManager clientCache(clientCachePath, std::chrono::hours(1));
+    clientCache.put(full, stored);
+    ASSERT_TRUE(clientCache.get(full).has_value());
+    EXPECT_EQ(client->completion(request, response), ErrorCode::InvalidRequest);
+    EXPECT_NE(response.text, stored.text);
+    EXPECT_EQ(client->streamingCompletion(request, [](const std::string &, bool) {}), ErrorCode::InvalidRequest);
+    EXPECT_EQ(text->calls, 0);
     EXPECT_EQ(cached.shutdown(), ErrorCode::Success);
 }

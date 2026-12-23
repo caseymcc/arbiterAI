@@ -11,5 +11,6 @@ ARBITER_LOOM_1 {
         arbiter_loom_session_release;
         arbiter_loom_session_call;
         arbiter_loom_session_memory_observation;
+        arbiter_loom_image_inspect;
     local: *;
 };
