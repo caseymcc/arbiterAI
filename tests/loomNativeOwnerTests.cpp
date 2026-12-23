@@ -2,6 +2,7 @@
 #include "configTestSupport.h"
 #include "loomVisionTestSupport.h"
 #include "loomEmbeddingQualification.h"
+#include "loomRecognitionQualification.h"
 #include "arbiterAI/chatClient.h"
 #include "arbiterAI/providers/loom.h"
 #include "arbiterAI/providers/loomController.h"
@@ -432,5 +433,29 @@ TEST(LoomNativeVisionQualification, DISABLED_PreparedImagesChangeFacadeAndChatRe
     EXPECT_EQ(ai.getLoadedModels().size(), 1u);
     EXPECT_EQ(ai.unloadModel(model.model), arbiterAI::ErrorCode::Success);
     EXPECT_TRUE(ai.getLoadedModels().empty());
+    EXPECT_EQ(ai.shutdown(), arbiterAI::ErrorCode::Success);
+}
+
+TEST(LoomNativeRecognitionQualification, DISABLED_PreparedFacadeRecognition)
+{
+    const char *package=std::getenv("ARBITERAI_LOOM_RECOGNITION_PACKAGE");
+    const char *nativeReference=std::getenv("ARBITERAI_LOOM_RECOGNITION_REFERENCE");
+    ASSERT_NE(package, nullptr)<<"Set ARBITERAI_LOOM_RECOGNITION_PACKAGE";
+    ASSERT_NE(nativeReference, nullptr)<<"Set ARBITERAI_LOOM_RECOGNITION_REFERENCE";
+    struct sock_filter filter[]={
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 4, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_connect, 3, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execve, 2, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execveat, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+    };
+    struct sock_fprog program={sizeof(filter) / sizeof(filter[0]), filter};
+    ASSERT_EQ(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+    ASSERT_EQ(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program), 0);
+    arbiterAI::ArbiterAI ai;
+    ASSERT_EQ(ai.initialize({arbiterAI::test::emptyLocalConfig()}), arbiterAI::ErrorCode::Success);
+    EXPECT_NO_THROW(arbiterAI::test::qualifyLoomRecognition(ai, package, nativeReference));
     EXPECT_EQ(ai.shutdown(), arbiterAI::ErrorCode::Success);
 }

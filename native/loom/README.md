@@ -11,13 +11,15 @@ through the upstream text policy and independently owned image component.
 CPU-only image inspection uses the native codec table even without llama.
 Text embeddings use the upstream finite-call service on the eight-column NPU,
 including source tokenization and normalized prefixes.
+Speech recognition uses the native continuing-input service, consumes revisions
+internally and publishes only a finalized transcript after successful retirement.
 The remaining modality
 translations remain subsequent steps.
 The native feasibility proof and the
 separate remaining modality work are described in
 `docs/loom-native-feasibility.md`.
 
-The adapter version is `0.5.0`, private ABI `1` (additive exports). The native runtime source is
+The adapter version is `0.6.0`, private ABI `1` (additive exports). The native runtime source is
 `ROCm/hrx-system@0c6717c6e97a6c8a319599f48f15f7f888c1558f`, the system revision
 declared by `ROCm/hrx-loom-library@8966651c36f2895cd53ac904e32954f9213a4c55`.
 The library revision identifies the package contracts, not a separately linked
@@ -408,3 +410,73 @@ a real private owner's managed elastic peak. The ordinary deterministic
 `LoomTextTests.*` suite needs no weights or accelerator. Detailed commands,
 qualification boundaries and per-test falsification records are in
 [`docs/loom-text-evidence.md`](../../docs/loom-text-evidence.md).
+
+### Native speech recognition
+
+The measured package is `moonshine-ai/moonshine-streaming-tiny`, prepared from
+library `8966651c36f2895cd53ac904e32954f9213a4c55`, `streaming` / `transcription` /
+`original` / `source`, on `amdgpu://0`. Weights/tokenizer origin is
+`f8e9dfd8c562c257c151a907b7b7f2fe8ff8511a`, MIT. Use the pinned setup fetcher as
+shown in `docs/loom-recognition-evidence.md`; no fetcher runs during inference.
+Source/bytecode interchangeability is not claimed: this adapter accepts the
+qualified `source` representation for recognition.
+
+Configure mode `transcription`, context 512 (the immutable source decoder bound),
+concurrency 1, queue 1, residency 1, workers 4, retained-input 4 MiB and managed device
+backing 2048 MiB. The source has four fixed histories; the outer owner admits only
+one native call at a time. Internal histories are not simultaneous package
+residency. Backing limits exclude compiler/driver/codec/host/output allocations;
+4 MiB bounds retained serialized requests, not total process memory.
+
+The facade accepts `.pcm` PCM16LE mono 16 kHz and RIFF `.wav` with that same PCM
+geometry (case-insensitive filename extension). Input must contain 1–655360 whole
+samples (40.96 s); the complete file must be at most 2 MiB. WAV parsing checks exact
+container/chunk lengths, padding, one PCM fmt/data chunk, sample rate, channels,
+alignment and byte rate; ancillary chunks may be skipped. No resampling, channel
+mixing, RF64, float WAV, MP3 or FLAC is advertised. Samples are converted exactly
+as the publisher reference: signed PCM16 divided by 32768. Native input credit
+controls chunking, with explicit EOF after the last real sample, without padding
+the input clock. The upstream model alone handles its 320-sample encoder quanta.
+
+Only absent/`en` language, absent/empty prompt, absent/zero temperature,
+absent/false word timestamps/diarization, and absent/`json`/`text` response format
+are accepted. Both formats return the existing complete-result struct. The
+source is greedy English; it reports neither detected language nor word/speech
+alignment. `language` and `segments` stay empty. `duration` is the real input
+sample count / 16000, with -1 on provider failure. Local cost defaults to 0; facade
+pricing may estimate cost when explicitly configured. No native usage/timing
+measurements are invented. Invalid controls fail before native load/inference.
+
+The internal C transport is `ASR1` followed by owned PCM16LE bytes. It introduces
+no public C++ API or upstream dependency headers. The adapter opens the native
+recognition stream, feeds only granted F32 frame credit, consumes every revision,
+waits for execution and event retirement, and uses upstream's finalized-document
+serializer. Only a successful final native receipt becomes a facade result;
+malformed/multiple/missing output, terminal failure and gate cancellation publish
+no transcript. The owner keeps input, callbacks and dependent resources alive
+through collection; unload/shutdown drains accepted work. Compute-gate closure
+is sampled on preparation/request owner turns. Already submitted device segments
+and compiler work cannot be preempted; they must drain before release.
+
+Opt-in native and separately installed C++17 facade checks require both assets:
+
+```sh
+export ARBITERAI_LOOM_RECOGNITION_PACKAGE=/absolute/prepared/moonshine
+export ARBITERAI_LOOM_RECOGNITION_REFERENCE=/absolute/library/model/moonshine-ai/moonshine-streaming-tiny/test/reference.json
+mm run --lock gpu --lock mem_gb:4 -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_also_run_disabled_tests --gtest_filter='LoomNativeRecognitionQualification.*'
+mm run --lock gpu --lock mem_gb:4 -- /absolute/consumer/installed_loom_recognition \
+  "$ARBITERAI_LOOM_RECOGNITION_PACKAGE" "$ARBITERAI_LOOM_RECOGNITION_REFERENCE"
+```
+
+Both checks disable config sync, deny socket/connect/exec syscalls before native
+host creation, and require exact publisher transcript equality (including
+punctuation) for PCM and WAV. They exercise repeated requests/residency, a 321-frame
+EOF tail, exact 655360-sample maximum, rejection/replay, unavailable GPU/recovery
+and actual unload. Missing
+assets/devices fail; requesting the opt-in test never skips. The reference audio
+is the publisher's synthesized short fixture; its reference JSON preserves Alba
+MacKenna — Casual / CC-BY-4.0 attribution and upstream provenance. No recording,
+weights or voices are bundled. See the evidence document for observed results,
+limits and falsification commands. Synthesis and image generation remain later
+steps and are not claimed as facade support here.

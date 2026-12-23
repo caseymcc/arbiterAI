@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cctype>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -445,9 +446,141 @@ ErrorCode Loom::getEmbeddings(const EmbeddingRequest &request, EmbeddingResponse
     return result(ErrorCode::Success);
 }
 
-ErrorCode Loom::transcribe(const AudioTranscriptionRequest &, const ModelInfo &, AudioTranscriptionResponse &)
+namespace
 {
-    return ComputeGate::instance().isClosed() ? ErrorCode::ServerOverloaded : ErrorCode::NotImplemented;
+std::vector<uint8_t> recognitionPcm(const AudioTranscriptionRequest &request)
+{
+    // A deliberately bounded codec subset; no inference-time conversion tools.
+    if(request.audio.empty() || request.audio.size() > 2 * 1024 * 1024)
+        throw std::runtime_error("expected a nonempty recording of at most 2 MiB");
+    std::string extension=std::filesystem::path(request.filename).extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    std::vector<uint8_t> pcm;
+    if(extension == ".pcm") pcm=request.audio;
+    else if(extension == ".wav")
+    {
+        const std::vector<uint8_t> &bytes=request.audio;
+        auto integer=[&bytes](size_t offset, size_t count) -> uint32_t
+        {
+            if(offset > bytes.size() || count > bytes.size() - offset)
+                throw std::runtime_error("truncated WAV field");
+            uint32_t value=0;
+            for(size_t i=0; i < count; ++i) value|=static_cast<uint32_t>(bytes[offset+i]) << (8*i);
+            return value;
+        };
+        auto tag=[&bytes](size_t offset, const char *text)
+        {
+            return offset <= bytes.size() && bytes.size() - offset >= 4 &&
+                std::equal(text, text + 4, bytes.begin() + offset);
+        };
+        if(bytes.size() < 12 || !tag(0, "RIFF") || !tag(8, "WAVE") || integer(4, 4) != bytes.size() - 8)
+            throw std::runtime_error("expected an exact RIFF/WAVE container");
+        bool format=false, data=false;
+        for(size_t offset=12; offset < bytes.size();)
+        {
+            if(bytes.size() - offset < 8) throw std::runtime_error("truncated WAV chunk header");
+            const size_t size=integer(offset+4, 4);
+            const size_t payload=offset+8;
+            if(size > bytes.size() - payload || (size & 1) > bytes.size() - payload - size)
+                throw std::runtime_error("truncated WAV chunk or padding");
+            if(tag(offset, "fmt "))
+            {
+                if(format || size < 16 || integer(payload, 2) != 1 || integer(payload+2, 2) != 1 ||
+                    integer(payload+4, 4) != 16000 || integer(payload+8, 4) != 32000 ||
+                    integer(payload+12, 2) != 2 || integer(payload+14, 2) != 16)
+                    throw std::runtime_error("WAV must declare PCM16LE mono 16000 Hz, with one fmt chunk");
+                format=true;
+            }
+            if(tag(offset, "data"))
+            {
+                if(data) throw std::runtime_error("WAV must contain exactly one data chunk");
+                pcm.assign(bytes.begin()+payload, bytes.begin()+payload+size);
+                data=true;
+            }
+            offset=payload+size+(size & 1);
+        }
+        if(!format || !data) throw std::runtime_error("WAV requires fmt and data chunks");
+    }
+    else throw std::runtime_error("supported audio filenames are .pcm (PCM16LE mono 16kHz) and .wav");
+    if(pcm.empty() || pcm.size() % 2 || pcm.size() / 2 > 655360)
+        throw std::runtime_error("recognition requires 1-655360 whole PCM16 samples (at most 40.96 seconds)");
+    return pcm;
+}
+}
+
+ErrorCode Loom::transcribe(const AudioTranscriptionRequest &request, const ModelInfo &model,
+    AudioTranscriptionResponse &response)
+{
+    response={};
+    response.duration=-1;
+    if(ComputeGate::instance().isClosed())
+        return result(ErrorCode::ServerOverloaded, "Loom compute gate is closed");
+    if(model.provider != "loom" || model.mode != "transcription" || !model.loomOptions || request.model != model.model)
+        return result(ErrorCode::InvalidRequest, "Loom recognition requires a matching configured transcription service");
+    if((request.language && *request.language != "en") || (request.prompt && !request.prompt->empty()) ||
+        (request.temperature && *request.temperature != 0) || request.wordTimestamps.value_or(false) ||
+        request.diarize.value_or(false) ||
+        (request.responseFormat && *request.responseFormat != "json" && *request.responseFormat != "text") ||
+        (request.provider && *request.provider != "loom") || (request.api_key && !request.api_key->empty()))
+        return result(ErrorCode::InvalidRequest,
+            "Loom Moonshine accepts greedy English, empty prompt, json/text and no word timestamps or diarization");
+    const LoomOptions &options=*model.loomOptions;
+    std::string declaration;
+    const detail::LoomResult selected=detail::loomDeclaration(model, declaration);
+    if(selected.code != ErrorCode::Success) return result(selected.code, selected.diagnostic);
+    std::vector<uint8_t> pcm;
+    try
+    {
+        std::ifstream file(std::filesystem::path(options.packagePath) / options.cardPath);
+        const nlohmann::json card=nlohmann::json::parse(file);
+        const nlohmann::json &service=card.at("services").at(options.service);
+        const nlohmann::json &geometry=service.at("interface").at("input");
+        const nlohmann::json &limits=service.at("constraints");
+        if(card.at("model").at("id") != "moonshine-ai/moonshine-streaming-tiny" ||
+            options.variant != "original" || options.programs != "source" || service.at("version") != 1 ||
+            geometry.at("encoding") != "f32" || geometry.at("sample_rate") != 16000 || geometry.at("channels") != 1 ||
+            service.at("interface").at("output") != "revisable-transcript" ||
+            limits.at("input_samples") != 655360 || limits.at("encoder_positions") != 2048 ||
+            limits.at("decoder_tokens") != 512 || limits.at("resident_requests") != 4)
+            return result(ErrorCode::InvalidRequest, "Loom recognition card differs from the qualified Moonshine original contract");
+        pcm=recognitionPcm(request);
+    }
+    catch(const std::exception &failure)
+    {
+        return result(ErrorCode::InvalidRequest, std::string("Invalid prepared Loom recognition/audio: ") + failure.what());
+    }
+    const size_t frames=pcm.size()/2;
+    std::string input="ASR1";
+    input.append(reinterpret_cast<const char *>(pcm.data()), pcm.size());
+    if(input.size() > static_cast<uint64_t>(options.bounds.hostMemoryMb) * 1024 * 1024)
+        return result(ErrorCode::ServerOverloaded, "Loom recording exceeds the retained-input allowance");
+    detail::LoomController &controller=detail::LoomController::instance();
+    const detail::LoomResult loaded=controller.load(model);
+    if(loaded.code != ErrorCode::Success) return result(loaded.code, loaded.diagnostic);
+    AudioTranscriptionResponse parsed{};
+    bool complete=false;
+    const detail::LoomResult finished=controller.submit(model.model, std::move(input),
+        [&](const std::string &bytes)
+        {
+            if(complete) throw std::runtime_error("Loom emitted multiple final recognition documents");
+            const nlohmann::json event=nlohmann::json::parse(bytes);
+            if(!event.at("complete").is_boolean() || event.at("complete") != true ||
+                !event.at("input_frames").is_number_unsigned() || event.at("input_frames") != frames ||
+                event.at("sample_rate") != 16000 || event.at("channels") != 1)
+                throw std::runtime_error("Loom recognition final document/input clock mismatch");
+            parsed.text=event.at("text").get<std::string>();
+            parsed.model=model.model;
+            parsed.provider="loom";
+            // This is the real input clock, not speech/word alignment. The
+            // model reports no detected language or timestamped segments.
+            parsed.duration=static_cast<double>(frames)/16000;
+            complete=true;
+        }).get();
+    if(finished.code != ErrorCode::Success) return result(finished.code, finished.diagnostic);
+    if(!complete) return result(ErrorCode::GenerationError, "Loom retired without a finalized recognition document");
+    response=std::move(parsed);
+    return result(ErrorCode::Success);
 }
 
 ErrorCode Loom::synthesizeSpeech(const SpeechRequest &, const ModelInfo &, SpeechResponse &)
