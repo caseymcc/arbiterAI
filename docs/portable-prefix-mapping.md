@@ -31,11 +31,11 @@ automatic candidate, following whole-conversation validation.
 ## Supported sources and inputs
 
 `chatBoundaryTemplates.h` holds exact audited llama-common template source
-values for the explicit simple ChatML template and the pinned Qwen2.5, Qwen3 and
-Qwen3.5 templates. This is an equality check over the complete selected source,
+values for the explicit simple ChatML template, the pinned Qwen2.5, Qwen3 and
+Qwen3.5 templates, and the template in Qwen4-35B-A3B's GGUF. This is an equality check over the complete selected source,
 not a check for ChatML substrings, a model name or a parser format. The pinned
-llama-common lexer removes Qwen2.5's final source newline; its audited constant
-therefore matches `source()` after that transformation. No template is rewritten.
+llama-common lexer removes Qwen2.5's and Qwen4's final source newline; their audited constants
+therefore match `source()` after that transformation. No template is rewritten.
 When effective tools are present, the audit checks the `tool_use` source if
 llama-common has that variant, otherwise the default source.
 
@@ -47,11 +47,17 @@ The audit covers these sources' actual message-order and delimiter semantics:
 | Qwen2.5 | Tools follow initial system content; absent system uses a synthetic default | Consecutive tool results share one user turn |
 | Qwen3 | Tools follow initial system content; no default system without tools | Consecutive tool results share one user turn |
 | Qwen3.5 | Tools precede trimmed initial system content | Consecutive tool results share one user turn |
+| Qwen4 | A system turn of the template's own (the reasoning effort, then the tools) precedes every message; the initial system message is the next turn | Each tool result is a turn; a run of them is sorted by the calls they answer |
 
 The mapper scans the full rendered turns in the audited order and verifies
 their roles, closures and generation suffix. It does not reconstruct prompts by
 independently rendering truncated histories. An endpoint internal to a grouped
-tool turn is skipped; the last tool result in that group can map normally.
+tool turn is skipped; the last tool result in that group can map normally. The
+same holds for a run of Qwen4's tool turns: sorted, a result's own place in the
+run is not where its message was, and only the run's end is the same boundary.
+Qwen4's own prologue is not a message, so a conversation without a system message
+has no automatic endpoint; its content (the reasoning effort, the tools) is part
+of what a later request must match.
 Assistant reasoning is scanned as actually rendered, including Qwen's dependence
 on later user messages. Cross-request stability is subsequently determined by
 actual token-prefix matching, not by assuming reasoning text is stable.

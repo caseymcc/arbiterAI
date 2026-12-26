@@ -145,6 +145,88 @@ TEST(ChatFormatCheckpointTest, AuditedSourcesMapSystemHintsToolsAndGroupedResult
     }
 }
 
+// Qwen4 writes a system turn of its own before the messages, so the first turn's end is not the system message's,
+// and each tool result as a turn, in the order of the calls rather than of the messages.
+TEST(ChatFormatCheckpointTest, Qwen4MapsPastItsOwnPrologueAndOnlyTheEndOfARunOfToolResults)
+{
+    // (as the GGUF has it: llama-common drops the final newline)
+    std::string error;
+    std::unique_ptr<ChatFormat> format=ChatFormat::fromTemplate(std::string(boundaryTemplates::Qwen4)+"\n", error);
+    ASSERT_NE(format, nullptr)<<error;
+    EXPECT_EQ(format->source(), boundaryTemplates::Qwen4);
+
+    auto call=[](const std::string &id)
+    {
+        ToolCall made;
+        made.id=id;
+        made.name="get_weather";
+        made.arguments={{"city", id}};
+        return made;
+    };
+    auto endOf=[](const std::string &prompt, const std::string &text)
+    {
+        size_t at=prompt.find(text);
+        EXPECT_NE(at, std::string::npos)<<text;
+        return prompt.find("<|im_end|>\n", at)+11;
+    };
+    for(bool withTools:{true, false})
+    {
+        ChatInputs inputs;
+        if(withTools)
+            inputs.tools={weatherTool()};
+        inputs.messages={{"system", "stable guidelines"}, {"user", "first task"}, {"assistant", "checking"},
+            {"tool", "result of second"}, {"tool", "result of first"}, {"user", "changed task"}};
+        inputs.messages[2].toolCalls=std::vector<ToolCall>{call("call_first"), call("call_second")};
+        inputs.messages[3].toolCallId="call_second";
+        inputs.messages[4].toolCallId="call_first";
+
+        std::unique_ptr<ChatSession> unmarked=startSession(*format, inputs);
+        ASSERT_NE(unmarked, nullptr);
+        ASSERT_EQ(unmarked->checkpoints().endpoints.size(), 1u)
+            <<nlohmann::json(unmarked->checkpoints().skipped).dump()<<unmarked->prompt();
+        EXPECT_TRUE(unmarked->checkpoints().endpoints[0].initialSystem);
+        const std::string &prompt=unmarked->prompt();
+        EXPECT_EQ(unmarked->checkpoints().endpoints[0].offset, endOf(prompt, "stable guidelines"));
+        EXPECT_GT(unmarked->checkpoints().endpoints[0].offset, prompt.find("<|im_end|>\n")+11);
+        // the template sorts the results: a message's own place in the run is not where it was rendered
+        EXPECT_LT(prompt.find("result of first"), prompt.find("result of second"));
+
+        for(size_t i:{0u, 1u, 3u, 4u})
+            inputs.messages[i].cacheCheckpoint=true;
+        std::unique_ptr<ChatSession> marked=startSession(*format, inputs);
+        ASSERT_NE(marked, nullptr);
+        EXPECT_EQ(marked->prompt(), prompt);
+        const PromptCheckpointPlan &plan=marked->checkpoints();
+        ASSERT_EQ(plan.endpoints.size(), 3u)<<nlohmann::json(plan.skipped).dump();
+        EXPECT_EQ(plan.endpoints[1].offset, endOf(prompt, "first task"));
+        EXPECT_EQ(plan.endpoints[2].messageIndex, 4u);
+        EXPECT_EQ(plan.endpoints[2].offset, endOf(prompt, "result of second"));
+        ASSERT_EQ(plan.skipped.size(), 1u);
+        EXPECT_NE(plan.skipped[0].find("messages[3]"), std::string::npos);
+
+        // thinking off changes the prologue and the generation header, and both still map
+        inputs.enableThinking=false;
+        std::unique_ptr<ChatSession> thinkingOff=startSession(*format, inputs);
+        ASSERT_NE(thinkingOff, nullptr);
+        ASSERT_EQ(thinkingOff->checkpoints().endpoints.size(), 3u)
+            <<nlohmann::json(thinkingOff->checkpoints().skipped).dump();
+        EXPECT_EQ(thinkingOff->checkpoints().endpoints[0].offset,
+            endOf(thinkingOff->prompt(), "stable guidelines"));
+    }
+
+    // no system message: the template's prologue is not one, so nothing is marked by itself
+    ChatInputs inputs;
+    inputs.messages={{"user", "guidelines"}, {"user", "task"}};
+    std::unique_ptr<ChatSession> noSystem=startSession(*format, inputs);
+    ASSERT_NE(noSystem, nullptr);
+    EXPECT_TRUE(noSystem->checkpoints().endpoints.empty());
+    inputs.messages[0].cacheCheckpoint=true;
+    std::unique_ptr<ChatSession> marked=startSession(*format, inputs);
+    ASSERT_NE(marked, nullptr);
+    ASSERT_EQ(marked->checkpoints().endpoints.size(), 1u)<<nlohmann::json(marked->checkpoints().skipped).dump();
+    EXPECT_EQ(marked->checkpoints().endpoints[0].offset, endOf(marked->prompt(), "guidelines"));
+}
+
 TEST(ChatFormatCheckpointTest, UnsupportedSourcesAndAmbiguousFieldsReportSkips)
 {
     for(const std::string &source:{

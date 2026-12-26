@@ -8,6 +8,7 @@
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/chatClient.h"
 #include "arbiterAI/cacheManager.h"
+#include "arbiterAI/chatBoundaryTemplates.h"
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/providers/llama.h"
 #include "arbiterAI/telemetryCollector.h"
@@ -7021,7 +7022,7 @@ protected:
 
 class LlamaPortableMappingTest : public LlamaReasoningBudgetTest {
 protected:
-    void verify(const char *variable)
+    void verify(const char *variable, const char *chatTemplate=nullptr)
     {
         const std::filesystem::path file=modelFileFromEnv(variable);
         ASSERT_FALSE(file.empty());
@@ -7040,6 +7041,8 @@ protected:
             options.flashAttn=false;
             options.ctxCheckpoints=0;
             options.specTypes=std::vector<std::string>{"none"};
+            if(chatTemplate)
+                options.chatTemplate=chatTemplate;
             ASSERT_EQ(ArbiterAI::instance().loadModel(name, "test", 1024, &options), ErrorCode::Success);
             const std::shared_ptr<SlotEngine> engine=ModelRuntime::instance().getSlotEngine(name);
             ASSERT_NE(engine, nullptr);
@@ -7152,6 +7155,14 @@ TEST_F(LlamaPortableMappingTest, HybridEndpointsReachLibraryAndSchedulerSlots)
     if(modelFileFromEnv("MTP_MODEL_PATH").empty())
         GTEST_SKIP()<<"MTP_MODEL_PATH required";
     verify("MTP_MODEL_PATH");
+}
+
+// Qwen4's template opens with a system turn of its own, ahead of the message whose end is the automatic endpoint.
+TEST_F(LlamaPortableMappingTest, Qwen4EndpointsReachLibraryAndSchedulerSlots)
+{
+    if(modelFileFromEnv("MTP_MODEL_PATH").empty())
+        GTEST_SKIP()<<"MTP_MODEL_PATH required";
+    verify("MTP_MODEL_PATH", boundaryTemplates::Qwen4);
 }
 
 TEST_F(LlamaPortableMappingTest, HarmonyReportsUnsupportedHintsWithoutChangingTokens)

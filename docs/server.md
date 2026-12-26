@@ -1088,7 +1088,7 @@ split/copy. Unmarked requests can reuse previously captured entries.
 Mapping audits the exact effective full template source and the actual sanitized
 rendering, tools and generation header, then resolves through the complete
 prompt's token pieces. Supported sources are the audited Simple ChatML and pinned
-Qwen2.5/Qwen3/Qwen3.5 templates, including effective `tool_use` selection.
+Qwen2.5/Qwen3/Qwen3.5/Qwen4 templates, including effective `tool_use` selection.
 Custom/unsupported sources, Harmony's custom renderer, ambiguous delimiters,
 content parts, endpoints inside grouped tool-result turns, failed token-piece
 round trips and byte boundaries inside a token are skipped. Debug logs identify

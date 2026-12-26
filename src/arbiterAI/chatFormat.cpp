@@ -159,7 +159,10 @@ PromptCheckpointPlan renderedCheckpoints(const ChatInputs &inputs, const std::st
     bool simple=source==boundaryTemplates::SimpleChatML;
     bool qwen25=source==boundaryTemplates::Qwen25;
     bool qwen=qwen25||source==boundaryTemplates::Qwen35||source==boundaryTemplates::Qwen3;
-    if(!simple&&!qwen)
+    // Qwen4 opens with a system turn of its own (the reasoning effort and the tools) and writes every message,
+    // tool results included, as a turn. It may sort a run of tool results, so only the run's end is a boundary.
+    bool qwen4=source==boundaryTemplates::Qwen4;
+    if(!simple&&!qwen&&!qwen4)
         return skip("template source has no audited message mapping");
 
     auto ambiguous=[](const std::string &text)
@@ -218,10 +221,21 @@ PromptCheckpointPlan renderedCheckpoints(const ChatInputs &inputs, const std::st
             begin=1;
         }
     }
+    if(qwen4&&!consume("system"))
+        return skip("rendered system prologue does not match audited structure");
     for(size_t i=begin; i<inputs.messages.size(); ++i)
     {
         size_t last=i;
         std::string role=inputs.messages[i].role;
+        if(qwen4&&role=="tool")
+        {
+            while(last+1<inputs.messages.size()&&inputs.messages[last+1].role=="tool")
+            {
+                if(!consume(role))
+                    return skip("rendered message order does not match audited structure");
+                ++last;
+            }
+        }
         if(qwen&&role=="tool")
         {
             role="user";
@@ -235,7 +249,8 @@ PromptCheckpointPlan renderedCheckpoints(const ChatInputs &inputs, const std::st
     }
     std::string tail=prompt.substr(at);
     if(tail!="<|im_start|>assistant\n"&&tail!="<|im_start|>assistant\n<think>\n"
-        &&tail!="<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        &&tail!="<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        &&!(qwen4&&(tail=="<|im_start|>assistant\n<think>"||tail=="<|im_start|>assistant\n<think></think>")))
         return skip("unsupported generation header");
 
     std::vector<PromptCheckpoint> mapped;
