@@ -13,13 +13,14 @@ Text embeddings use the upstream finite-call service on the eight-column NPU,
 including source tokenization and normalized prefixes.
 Speech recognition uses the native continuing-input service, consumes revisions
 internally and publishes only a finalized transcript after successful retirement.
-The remaining modality
-translations remain subsequent steps.
+Speech synthesis consumes independently owned native F32 blocks, encodes bounded
+24 kHz mono PCM16/WAV and publishes only after a successful final receipt.
+Image generation and final cross-modality qualification remain subsequent steps.
 The native feasibility proof and the
 separate remaining modality work are described in
 `docs/loom-native-feasibility.md`.
 
-The adapter version is `0.6.0`, private ABI `1` (additive exports). The native runtime source is
+The adapter version is `0.7.0`, private ABI `1` (additive exports). The native runtime source is
 `ROCm/hrx-system@0c6717c6e97a6c8a319599f48f15f7f888c1558f`, the system revision
 declared by `ROCm/hrx-loom-library@8966651c36f2895cd53ac904e32954f9213a4c55`.
 The library revision identifies the package contracts, not a separately linked
@@ -480,3 +481,75 @@ MacKenna — Casual / CC-BY-4.0 attribution and upstream provenance. No recordin
 weights or voices are bundled. See the evidence document for observed results,
 limits and falsification commands. Synthesis and image generation remain later
 steps and are not claimed as facade support here.
+
+### Native speech synthesis
+
+The measured selection is `kyutai/pocket-tts`, `streaming` / `speech` /
+`english-three-voices` / `source` on `amdgpu://0`. Setup-only acquisition uses
+that preset; publisher-approved access may be required. A prepared installation
+is sufficient for inference. No fetcher runs inside the application. Checkpoint
+CC-BY-4.0 and Alba's CC-BY-4.0 attribution obligations apply; preserve the
+publisher license and voice provenance. Jean and the noncommercial fourth-voice
+selection are excluded. Marius and Anna are acquired by the selected preset but
+are not advertised as qualified facade voices in this revision.
+
+Use a `mode="speech"` Loom model with `context_tokens=512`, concurrency, queue
+and residency each 1. The measured example uses four workers, 8 MiB retained
+input/output allowance and 2048 MiB managed elastic backing allowance. The latter
+is not total application/device/compiler/driver memory. Source options explicitly
+bound resident requests/batches to 1, context 512, rotary 4096, input 4096 tokens,
+chunks 50 tokens, three voice slots, voice frames 192 and reference audio 16 MiB.
+The upstream tokenizer and sentence splitting enforce token/chunk limits; source
+rejections return errors rather than truncating the text.
+
+```cpp
+arbiterAI::SpeechRequest request;
+request.model="local-pocket-tts";
+request.input="The library is open on Saturday.";
+request.voice="alba";               // Required: default "alloy" is unsupported.
+request.speed=1;                    // Only natural speed is qualified.
+request.responseFormat="wav";       // Default WAV; explicit "pcm" also works.
+arbiterAI::SpeechResponse response;
+const auto code=ai.synthesizeSpeech(request, response);
+```
+
+Text accepts 1–16384 UTF-8 bytes without NUL, additionally constrained by native
+4096-input-token / 50-token-per-chunk policies. Output is mono 24 kHz signed
+PCM16LE, either raw (`format="pcm"`) or in a canonical RIFF/WAVE container
+(`format="wav"`). No resampling, external codec, subprocess, HTTP or Python
+inference is used. Other voices, speed values, formats and nonempty credentials
+are rejected explicitly. The native seed is fixed at zero because the existing
+speech facade has no seed field. No instructions or voice upload is exposed.
+
+The complete-result API collects copied blocks (at most 1920 frames each),
+checks monotonically contiguous playback positions, and requires terminal native
+success with an exact final frame clock before publishing any response. Audio
+is bounded to the smaller of 120 seconds and `host_memory_mb * 1048576 - 44`
+bytes, including the possible WAV header. This allowance does not describe all
+host allocations or caller-owned copies. Overflow or callback failure cancels
+interest and drains accepted work before releasing buffers. Gate epochs are
+sampled on native owner turns; an already submitted device segment must finish
+before safe collection/retirement. Unload/shutdown use the existing owner drain.
+
+The isolated opt-in test requires both prepared synthesis and recognition
+packages (missing packages/devices fail; there are no skips):
+
+```sh
+export ARBITERAI_LOOM_SYNTHESIS_PACKAGE=/absolute/pocket-tts
+export ARBITERAI_LOOM_RECOGNITION_PACKAGE=/absolute/moonshine
+mm run --lock gpu --lock mem_gb:4 -- \
+  ./build/linux_x64_debug/arbiterai_tests --gtest_also_run_disabled_tests \
+  --gtest_filter='LoomNativeSynthesisQualification.*'
+# Public headers only, GCC C++17 installed-library consumer:
+mm run --lock gpu --lock mem_gb:4 -- /absolute/consumer/installed_loom_synthesis \
+  "$ARBITERAI_LOOM_SYNTHESIS_PACKAGE" "$ARBITERAI_LOOM_RECOGNITION_PACKAGE"
+```
+
+The test decodes the declared WAV, checks acoustic tolerances and seeded replay
+across two residencies, validates PCM equivalence, rejected controls and device
+recovery, then independently recognizes two sentences through native Moonshine.
+This is a bounded English intelligibility/reference check, not a general human
+listening evaluation, speaker-similarity claim or performance claim. Full pins,
+commands, measured tolerances and test falsification are in
+`docs/loom-synthesis-evidence.md`. Remaining modalities and all-row qualification
+are still separate open steps of task 1141.

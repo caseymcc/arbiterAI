@@ -87,6 +87,10 @@ ARBITER_LOOM_API int arbiter_loom_session_release(
  * Recognition input is ASR1 followed by 1-655360 PCM16LE mono 16kHz samples;
  * output is finalized upstream transcript JSON plus complete/input_frames/
  * sample_rate/channels receipt facts. Internal revisions are consumed in order.
+ * Speech input is native speech-request JSON. Each PCM1 output record contains
+ * an eight-byte little-endian playback-frame position followed by mono 24kHz
+ * PCM16LE samples. Successful retirement publishes one JSON receipt containing
+ * complete/output_frames/sample_rate/channels; partial audio is not a receipt.
  * Other modality transports are added alongside their facade translations. */
 typedef void (*arbiter_loom_output_fn)(void *user, const char *data, size_t size);
 ARBITER_LOOM_API int arbiter_loom_session_call(

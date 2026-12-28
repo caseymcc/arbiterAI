@@ -3,6 +3,7 @@
 #include "loomVisionTestSupport.h"
 #include "loomEmbeddingQualification.h"
 #include "loomRecognitionQualification.h"
+#include "loomSynthesisQualification.h"
 #include "arbiterAI/chatClient.h"
 #include "arbiterAI/providers/loom.h"
 #include "arbiterAI/providers/loomController.h"
@@ -457,5 +458,47 @@ TEST(LoomNativeRecognitionQualification, DISABLED_PreparedFacadeRecognition)
     arbiterAI::ArbiterAI ai;
     ASSERT_EQ(ai.initialize({arbiterAI::test::emptyLocalConfig()}), arbiterAI::ErrorCode::Success);
     EXPECT_NO_THROW(arbiterAI::test::qualifyLoomRecognition(ai, package, nativeReference));
+    EXPECT_EQ(ai.shutdown(), arbiterAI::ErrorCode::Success);
+}
+
+TEST(LoomNativeSynthesisQualification, DISABLED_PreparedFacadeSynthesis)
+{
+    const char *package=std::getenv("ARBITERAI_LOOM_SYNTHESIS_PACKAGE");
+    const char *nativeReference=std::getenv("ARBITERAI_LOOM_RECOGNITION_PACKAGE");
+    ASSERT_NE(package, nullptr)<<"Set ARBITERAI_LOOM_SYNTHESIS_PACKAGE";
+    ASSERT_NE(nativeReference, nullptr)<<"Set ARBITERAI_LOOM_RECOGNITION_PACKAGE";
+    struct sock_filter filter[]={
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 4, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_connect, 3, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execve, 2, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execveat, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+    };
+    struct sock_fprog program={sizeof(filter) / sizeof(filter[0]), filter};
+    ASSERT_EQ(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+    ASSERT_EQ(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program), 0);
+    arbiterAI::ArbiterAI ai;
+    ASSERT_EQ(ai.initialize({arbiterAI::test::emptyLocalConfig()}), arbiterAI::ErrorCode::Success);
+    EXPECT_NO_THROW(arbiterAI::test::qualifyLoomSynthesis(ai, package, nativeReference));
+    ASSERT_FALSE(HasFailure());
+    const auto model=arbiterAI::ModelManager::instance().getModelInfo("loom-synthesis-qualification");
+    ASSERT_TRUE(model.has_value());
+    std::string declaration;
+    ASSERT_EQ(arbiterAI::detail::loomDeclaration(*model, declaration).code, arbiterAI::ErrorCode::Success);
+    arbiterAI::detail::LoomOwner owner(model->loomOptions->bounds,
+        arbiterAI::detail::makeLoomNativeBackend(*model->loomOptions, declaration));
+    ASSERT_EQ(owner.ready().code, arbiterAI::ErrorCode::Success);
+    const std::string input=nlohmann::json{{"model", model->model}, {"input", "Good day."},
+        {"voice", "alba"}, {"response_format", "pcm"}, {"seed", 0}}.dump();
+    ASSERT_EQ(owner.submit(input, [](const std::string &) {}).get().code, arbiterAI::ErrorCode::Success);
+    const arbiterAI::detail::LoomMemory memory=owner.snapshot().memory;
+    ASSERT_TRUE(memory.managedPeakBytes.has_value());
+    EXPECT_GT(*memory.managedPeakBytes, 0u);
+    EXPECT_LE(*memory.managedPeakBytes, uint64_t{2048} * 1024 * 1024);
+    EXPECT_EQ(memory.elasticBacking, std::optional<bool>{true});
+    EXPECT_EQ(owner.close().code, arbiterAI::ErrorCode::Success);
+    std::cout<<"native speech managed elastic backing peak: "<<*memory.managedPeakBytes<<" bytes\n";
     EXPECT_EQ(ai.shutdown(), arbiterAI::ErrorCode::Success);
 }

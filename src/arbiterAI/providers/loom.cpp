@@ -583,9 +583,97 @@ ErrorCode Loom::transcribe(const AudioTranscriptionRequest &request, const Model
     return result(ErrorCode::Success);
 }
 
-ErrorCode Loom::synthesizeSpeech(const SpeechRequest &, const ModelInfo &, SpeechResponse &)
+ErrorCode Loom::synthesizeSpeech(const SpeechRequest &request, const ModelInfo &model, SpeechResponse &response)
 {
-    return ComputeGate::instance().isClosed() ? ErrorCode::ServerOverloaded : ErrorCode::NotImplemented;
+    response={};
+    if(ComputeGate::instance().isClosed())
+        return result(ErrorCode::ServerOverloaded, "Loom compute gate is closed");
+    if(model.provider != "loom" || model.mode != "speech" || !model.loomOptions || request.model != model.model)
+        return result(ErrorCode::InvalidRequest, "Loom synthesis requires a matching configured speech service");
+    if(request.voice != "alba" || request.input.empty() || request.input.size() > 16384 ||
+        request.input.find('\0') != std::string::npos || (request.speed && *request.speed != 1) ||
+        (request.responseFormat && *request.responseFormat != "wav" && *request.responseFormat != "pcm") ||
+        (request.provider && *request.provider != "loom") || (request.api_key && !request.api_key->empty()))
+        return result(ErrorCode::InvalidRequest,
+            "Loom Pocket TTS accepts explicit voice alba (alloy is unsupported), speed 1, wav/pcm and 1-16384 UTF-8 bytes");
+    const LoomOptions &options=*model.loomOptions;
+    std::string declaration;
+    const detail::LoomResult selected=detail::loomDeclaration(model, declaration);
+    if(selected.code != ErrorCode::Success) return result(selected.code, selected.diagnostic);
+    std::string input;
+    try
+    {
+        std::ifstream file(std::filesystem::path(options.packagePath) / options.cardPath);
+        const nlohmann::json card=nlohmann::json::parse(file);
+        const nlohmann::json &service=card.at("services").at(options.service);
+        const nlohmann::json &geometry=service.at("interface").at("output");
+        const nlohmann::json &voices=card.at("variants").at(options.variant).at("services").at(options.service).at("voices");
+        if(card.at("model").at("id") != "kyutai/pocket-tts" || options.variant != "english-three-voices" ||
+            options.programs != "source" || service.at("version") != 2 ||
+            geometry.at("sample_rate") != 24000 || geometry.at("channels") != 1 ||
+            geometry.at("block_samples") != 1920 || geometry.at("internal_dtype") != "f32" ||
+            geometry.at("pcm_dtype") != "s16le" || !voices.contains(request.voice) || voices.contains("jean"))
+            return result(ErrorCode::InvalidRequest, "Loom synthesis card differs from the qualified Pocket TTS three-voice contract");
+        input=nlohmann::json{{"model", model.model}, {"input", request.input}, {"voice", request.voice},
+            {"speed", 1}, {"seed", 0}, {"response_format", "pcm"}}.dump();
+    }
+    catch(const std::exception &failure)
+    {
+        return result(ErrorCode::InvalidRequest, std::string("Invalid prepared Loom speech/text: ") + failure.what());
+    }
+    const uint64_t allowance=static_cast<uint64_t>(options.bounds.hostMemoryMb) * 1024 * 1024;
+    if(input.size() > allowance)
+        return result(ErrorCode::ServerOverloaded, "Loom speech text exceeds retained-input allowance");
+    // Bound the complete-result API independently of native block credit. The
+    // same allowance includes the WAV header; 120s is an additional hard limit.
+    const uint64_t maximumBytes=std::min<uint64_t>(allowance > 44 ? allowance - 44 : 0, 24000 * 120 * 2);
+    detail::LoomController &controller=detail::LoomController::instance();
+    const detail::LoomResult loaded=controller.load(model);
+    if(loaded.code != ErrorCode::Success) return result(loaded.code, loaded.diagnostic);
+    std::vector<uint8_t> pcm;
+    bool complete=false;
+    const detail::LoomResult finished=controller.submit(model.model, std::move(input),
+        [&](const std::string &bytes)
+        {
+            if(complete) throw std::runtime_error("Loom emitted output after final speech receipt");
+            if(bytes.compare(0, 4, "PCM1") == 0)
+            {
+                if(bytes.size() < 14 || (bytes.size() - 12) % 2 || bytes.size() - 12 > 1920 * 2)
+                    throw std::runtime_error("Loom returned invalid PCM16 block geometry");
+                uint64_t position=0;
+                for(int i=0; i < 8; ++i) position|=static_cast<uint64_t>(static_cast<uint8_t>(bytes[4+i])) << (8*i);
+                if(position != pcm.size()/2)
+                    throw std::runtime_error("Loom returned out-of-order speech frames");
+                if(bytes.size() - 12 > maximumBytes - pcm.size())
+                    throw std::runtime_error("Loom speech exceeds bounded complete-result audio allowance");
+                pcm.insert(pcm.end(), bytes.begin()+12, bytes.end());
+                return;
+            }
+            const nlohmann::json event=nlohmann::json::parse(bytes);
+            if(!event.at("complete").is_boolean() || event.at("complete") != true || pcm.empty() ||
+                !event.at("output_frames").is_number_unsigned() || event.at("output_frames") != pcm.size()/2 ||
+                event.at("sample_rate") != 24000 || event.at("channels") != 1)
+                throw std::runtime_error("Loom final speech receipt/frame clock mismatch");
+            complete=true;
+        }).get();
+    if(finished.code != ErrorCode::Success) return result(finished.code, finished.diagnostic);
+    if(!complete) return result(ErrorCode::GenerationError, "Loom retired without finalized speech audio");
+    SpeechResponse parsed{};
+    parsed.format=request.responseFormat.value_or("wav");
+    if(parsed.format == "wav")
+    {
+        auto tag=[&](const char *s) { parsed.audio.insert(parsed.audio.end(), s, s+4); };
+        auto integer=[&](uint32_t value, int count)
+        { for(int i=0; i < count; ++i) parsed.audio.push_back((value >> (8*i)) & 255); };
+        tag("RIFF"); integer(36 + pcm.size(), 4); tag("WAVE");
+        tag("fmt "); integer(16, 4); integer(1, 2); integer(1, 2);
+        integer(24000, 4); integer(48000, 4); integer(2, 2); integer(16, 2);
+        tag("data"); integer(pcm.size(), 4);
+    }
+    parsed.audio.insert(parsed.audio.end(), pcm.begin(), pcm.end());
+    parsed.model=model.model; parsed.provider="loom";
+    response=std::move(parsed);
+    return result(ErrorCode::Success);
 }
 
 ErrorCode Loom::generateImage(const ImageGenerationRequest &, const ModelInfo &, ImageGenerationResponse &)

@@ -1434,3 +1434,174 @@ TEST_F(LoomRecognitionTests, DirectGateRejectsAndDurationBoundaryIsExact)
     EXPECT_EQ(provider.transcribe(audio, model, response), ErrorCode::InvalidRequest);
     EXPECT_EQ(text->calls, 1);
 }
+
+namespace
+{
+class LoomSynthesisTests : public LoomTextTests
+{
+protected:
+    void SetUp() override
+    {
+        LoomTextTests::SetUp();
+        model.mode="speech";
+        model.loomOptions->bounds.contextTokens=512;
+        model.loomOptions->bounds.hostMemoryMb=1;
+        model.loomOptions->variant="english-three-voices";
+        card["model"]["id"]="kyutai/pocket-tts";
+        card["services"]["embed"]={{"kind", "speech"}, {"version", 2},
+            {"interface", {{"output", {{"sample_rate", 24000}, {"channels", 1},
+                {"block_samples", 1920}, {"internal_dtype", "f32"}, {"pcm_dtype", "s16le"}}}}}};
+        card["variants"]["english-three-voices"]=card["variants"]["bfp16ebs8"];
+        card["variants"]["english-three-voices"]["services"]["embed"]["voices"]=
+            {{"alba", {{"file", {{"path", "alba.wav"}}}}}};
+        std::ofstream(root/"alba.wav")<<"prepared fixture voice";
+        card["presets"]["embedding"]["variant"]="english-three-voices";
+        writeCard();
+        std::string error;
+        ASSERT_TRUE(arbiterAI::ModelManager::instance().updateModelFromJson(
+            arbiterAI::ModelManager::modelInfoToJson(model), error))<<error;
+        speech.model=model.model; speech.input="Good day."; speech.voice="alba";
+        text->events={block(0), block(3), receipt().dump()};
+    }
+    std::string block(uint64_t position)
+    {
+        std::string bytes="PCM1";
+        for(int i=0; i < 8; ++i) bytes.push_back((position >> (8*i)) & 255);
+        bytes.append("\0\x80\0\0\xff\x7f", 6);
+        return bytes;
+    }
+    nlohmann::json receipt()
+    {
+        return {{"complete", true}, {"output_frames", 6}, {"sample_rate", 24000}, {"channels", 1}};
+    }
+    arbiterAI::SpeechRequest speech;
+};
+}
+
+TEST_F(LoomSynthesisTests, MapsStockVoiceAndOrderedPcmToDeclaredWavOrPcm)
+{
+    arbiterAI::SpeechResponse response;
+    ASSERT_EQ(ai.synthesizeSpeech(speech, response), ErrorCode::Success);
+    ASSERT_EQ(response.format, "wav");
+    ASSERT_EQ(response.audio.size(), 56u);
+    EXPECT_EQ(std::string(response.audio.begin(), response.audio.begin()+4), "RIFF");
+    EXPECT_EQ(response.audio[24], 192); EXPECT_EQ(response.audio[25], 93);
+    EXPECT_EQ(response.model, model.model); EXPECT_EQ(response.provider, "loom");
+    EXPECT_DOUBLE_EQ(response.cost, 0);
+    EXPECT_EQ(text->request.at("voice"), "alba");
+    EXPECT_EQ(text->request.at("input"), "Good day.");
+    EXPECT_EQ(text->request.at("speed"), 1); EXPECT_EQ(text->request.at("seed"), 0);
+    EXPECT_EQ(text->request.at("response_format"), "pcm");
+    const std::vector<uint8_t> pcm(response.audio.begin()+44, response.audio.end());
+    EXPECT_EQ(pcm, (std::vector<uint8_t>{0,128,0,0,255,127,0,128,0,0,255,127}));
+    speech.responseFormat="pcm"; speech.speed=1;
+    ASSERT_EQ(ai.synthesizeSpeech(speech, response), ErrorCode::Success);
+    EXPECT_EQ(response.format, "pcm"); EXPECT_EQ(response.audio, pcm);
+    speech.responseFormat="wav";
+    ASSERT_EQ(ai.synthesizeSpeech(speech, response), ErrorCode::Success);
+    EXPECT_EQ(response.audio.size(), 56u);
+    EXPECT_EQ(ai.getLoadedModels().size(), 1u);
+    EXPECT_EQ(ai.unloadModel(model.model), ErrorCode::Success);
+    EXPECT_TRUE(ai.getLoadedModels().empty());
+    // The actual declaration is checked separately through the same builder.
+    std::string built;
+    ASSERT_EQ(arbiterAI::detail::loomDeclaration(model, built).code, ErrorCode::Success);
+    const auto options=nlohmann::json::parse(built).at("definition").at("options");
+    EXPECT_EQ(options.at("request_capacity"), 1); EXPECT_EQ(options.at("batch_capacity"), 1);
+    EXPECT_EQ(options.at("context_capacity"), 512); EXPECT_EQ(options.at("input_tokens"), 4096);
+}
+
+TEST_F(LoomSynthesisTests, RejectsDefaultVoiceUnsupportedControlsAndUnqualifiedCards)
+{
+    arbiterAI::Loom provider;
+    arbiterAI::SpeechResponse response;
+    const auto valid=speech;
+    for(const std::string &change:{"alloy", "jean", "marius", "emptyvoice", "empty", "nul", "utf8", "long",
+        "speed", "nan", "format", "provider", "key", "model"})
+    {
+        SCOPED_TRACE(change); speech=valid;
+        if(change == "alloy") speech.voice=arbiterAI::SpeechRequest{}.voice;
+        if(change == "jean" || change == "marius") speech.voice=change;
+        if(change == "emptyvoice") speech.voice="";
+        if(change == "empty") speech.input="";
+        if(change == "nul") speech.input=std::string("hi\0there", 8);
+        if(change == "utf8") speech.input="\xff";
+        if(change == "long") speech.input.assign(16385, 'a');
+        if(change == "speed") speech.speed=1.1;
+        if(change == "nan") speech.speed=std::numeric_limits<double>::quiet_NaN();
+        if(change == "format") speech.responseFormat="mp3";
+        if(change == "provider") speech.provider="openai";
+        if(change == "key") speech.api_key="unexpected";
+        if(change == "model") speech.model="other";
+        EXPECT_EQ(provider.synthesizeSpeech(speech, model, response), ErrorCode::InvalidRequest);
+        EXPECT_FALSE(provider.lastErrorDetail().empty());
+    }
+    speech=valid;
+    const auto originalCard=card;
+    for(const std::string &change:{"identity", "version", "geometry", "variant", "device", "context", "voice"})
+    {
+        SCOPED_TRACE(change); card=originalCard; auto selected=model;
+        if(change == "identity") card["model"]["id"]="other";
+        if(change == "version") card["services"]["embed"]["version"]=1;
+        if(change == "geometry") card["services"]["embed"]["interface"]["output"]["sample_rate"]=16000;
+        if(change == "variant") selected.loomOptions->variant="bfp16ebs8";
+        if(change == "device") selected.loomOptions->device="xdna://0?columns=8";
+        if(change == "context") selected.loomOptions->bounds.contextTokens=511;
+        if(change == "voice") card["variants"]["english-three-voices"]["services"]["embed"]["voices"]=nlohmann::json::object();
+        writeCard();
+        EXPECT_EQ(provider.synthesizeSpeech(speech, selected, response), ErrorCode::InvalidRequest);
+    }
+    EXPECT_EQ(text->calls, 0); EXPECT_TRUE(ai.getLoadedModels().empty());
+}
+
+TEST_F(LoomSynthesisTests, PublishesOnlyBoundedOrderedSuccessfullyRetiredAudio)
+{
+    arbiterAI::Loom provider;
+    arbiterAI::SpeechResponse response;
+    for(const std::string &change:{"missing", "duplicate", "position", "odd", "oversized", "complete", "frames", "rate", "terminal", "overflow"})
+    {
+        SCOPED_TRACE(change);
+        auto event=receipt(); text->result={};
+        text->events={block(0), block(3)};
+        if(change == "position") text->events[1]=block(2);
+        if(change == "odd") text->events[0].push_back('a');
+        if(change == "oversized") text->events[0].append(3840, 'a');
+        if(change == "overflow")
+        {
+            text->events.clear();
+            for(int i=0; i < 274; ++i)
+            {
+                std::string b=block(i*1920); b.resize(12+3840, 0); text->events.push_back(b);
+            }
+        }
+        if(change == "complete") event["complete"]=false;
+        if(change == "frames") event["output_frames"]=5;
+        if(change == "rate") event["sample_rate"]=16000;
+        if(change != "missing") text->events.push_back(event.dump());
+        if(change == "duplicate") text->events.push_back(event.dump());
+        if(change == "terminal") text->result={ErrorCode::GenerationError, "terminal synthesis failure", true};
+        response.audio={1,2,3}; response.format="stale";
+        EXPECT_NE(provider.synthesizeSpeech(speech, model, response), ErrorCode::Success);
+        EXPECT_TRUE(response.audio.empty()); EXPECT_TRUE(response.format.empty());
+        EXPECT_FALSE(provider.lastErrorDetail().empty());
+        EXPECT_EQ(ai.unloadModel(model.model), ErrorCode::Success);
+    }
+}
+
+TEST_F(LoomSynthesisTests, DirectGateAndInputAllowanceRejectBeforeNativeAdmission)
+{
+    arbiterAI::Loom provider;
+    arbiterAI::SpeechResponse response;
+    speech.input.clear();
+    arbiterAI::ComputeGate::instance().close("synthesis admission");
+    EXPECT_EQ(provider.synthesizeSpeech(speech, model, response), ErrorCode::ServerOverloaded);
+    EXPECT_EQ(text->calls, 0);
+    arbiterAI::ComputeGate::instance().open();
+    speech.input.assign(16384, 'a');
+    ASSERT_EQ(provider.synthesizeSpeech(speech, model, response), ErrorCode::Success);
+    EXPECT_EQ(text->request.at("input").get<std::string>().size(), 16384u);
+    EXPECT_EQ(text->calls, 1);
+    speech.input.push_back('a');
+    EXPECT_EQ(provider.synthesizeSpeech(speech, model, response), ErrorCode::InvalidRequest);
+    EXPECT_EQ(text->calls, 1);
+}

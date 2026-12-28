@@ -1,4 +1,11 @@
-# Step 10: Pocket TTS setup access required
+# Step 10: historical Pocket TTS setup access prerequisite
+
+**Resolved locally on 2026-12-28:** the prepared three-voice installation now
+exists and all selected assets match the pinned lock. Inference needs no
+publisher credentials. The online planner still reports a gate; no new terms
+were accepted or access controls bypassed. See
+[the native synthesis evidence](loom-synthesis-evidence.md) for implementation
+and measured results. The diagnostic below records the earlier blocked run.
 
 On 2026-12-23, step 10's setup prerequisite was rechecked before adding
 synthesis mappings. The pinned acquisition planner still exits **1**:

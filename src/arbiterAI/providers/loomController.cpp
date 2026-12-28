@@ -93,6 +93,8 @@ LoomResult loomDeclaration(const ModelInfo &model, std::string &declaration)
             return {ErrorCode::InvalidRequest, "Loom embedding context must equal the fixed 128-token-slot cohort"};
         if(kind == "recognition" && options.bounds.contextTokens != 512)
             return {ErrorCode::InvalidRequest, "Loom Moonshine context must equal its fixed 512-token decoder bound"};
+        if(kind == "speech" && options.bounds.contextTokens != 512)
+            return {ErrorCode::InvalidRequest, "Loom Pocket TTS context must equal its bounded 512-token preset"};
         const nlohmann::json &variant=contents.at("variants").at(options.variant)
             .at("services").at(options.service);
         const nlohmann::json &programs=variant.at("programs");
@@ -112,8 +114,14 @@ LoomResult loomDeclaration(const ModelInfo &model, std::string &declaration)
             {"variant", options.variant}, {"programs", options.programs}};
         if(options.preset)
             selection["preset"]=*options.preset;
+        nlohmann::json definition={{"kind", kind}, {"pending_requests", 1}};
+        if(kind == "speech")
+            definition["options"]={{"context_capacity", 512}, {"rotary_capacity", 4096},
+                {"chunk_tokens", 50}, {"input_tokens", 4096}, {"request_capacity", 1}, {"batch_capacity", 1},
+                {"threads", options.bounds.workers}, {"voice_capacity", 3}, {"voice_frame_capacity", 192},
+                {"voice_audio_capacity", 16777216}};
         declaration=nlohmann::json{{"name", model.model}, {"model", selection},
-            {"definition", {{"kind", kind}, {"pending_requests", 1}}}}.dump();
+            {"definition", definition}}.dump();
         return {};
     }
     catch(const std::exception &error)

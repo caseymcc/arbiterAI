@@ -16,6 +16,8 @@
 #include "loom/runtime/driver.h"
 #include "loom/serve/server/model_registration.h"
 #include "loom/serve/service/text/stream.h"
+#include "loom/serve/service/speech/stream.h"
+#include "loom/serve/service/speech/output.h"
 #include "loom/serve/service/recognition/http.h"
 #include "loom/serve/service/recognition/stream.h"
 #include "loom/service/finite/embedding/protocol.h"
@@ -617,6 +619,113 @@ static iree_status_t recognition_call(arbiter_loom_session *session,
     return status;
 }
 
+/* Native F32 blocks are borrowed only until consume. Convert with the upstream
+ * finite/saturating encoder; the outer owner copies every callback immediately. */
+static iree_status_t speech_call(arbiter_loom_session *session,
+    const char *data, size_t size, arbiter_loom_output_fn output,
+    arbiter_loom_cancel_fn cancelled, void *user)
+{
+    loom_serve_speech_request_t request={0};
+    iree_status_t status=loom_serve_speech_request_initialize(
+        iree_make_string_view(data, size), session->configuration.name,
+        iree_allocator_system(), &request);
+    loom_serve_speech_stream_t *call=NULL;
+    if(iree_status_is_ok(status))
+        status=session->service.try_open_speech(session->service.runtime.self, &request, &call);
+    loom_serve_speech_request_deinitialize(&request);
+    if(iree_status_is_ok(status) && !call)
+        status=iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+            "Loom native speech request capacity exhausted");
+    if(call)
+    {
+        const loom_serve_speech_format_t format=loom_serve_speech_stream_format(call);
+        if(format.sample_rate != 24000 || format.channels != 1)
+            status=iree_status_join(status, iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                "Loom speech format differs from prepared 24kHz mono contract"));
+    }
+    bool aborted=false;
+    uint64_t frames=0;
+    iree_string_builder_t body;
+    iree_string_builder_initialize(iree_allocator_system(), &body);
+    while(call && !loom_serve_speech_stream_is_complete(call))
+    {
+        const int32_t ticket=iree_notification_prepare_wait(&session->notification);
+        aborted |= cancelled && cancelled(user);
+        session->driver.stopping |= aborted || !iree_status_is_ok(status);
+        session->driver.status=iree_status_join(session->driver.status,
+            loom_runtime_device_group_advance(session->group));
+        session->driver.status=iree_status_join(session->driver.status, check_budget(session));
+        bool progress=false;
+        loom_runtime_driver_advance(&session->driver, &progress);
+        loom_runtime_driver_collect(&session->driver, &progress);
+        const loom_serve_speech_block_t *block=loom_serve_speech_stream_peek(call);
+        if(block)
+        {
+            if(!aborted && iree_status_is_ok(status) && iree_status_is_ok(session->driver.status))
+            {
+                if(block->position != frames || block->frame_count > 1920 ||
+                    block->samples.data_length != block->frame_count * 4 ||
+                    frames + block->frame_count > 24000 * 120)
+                    status=iree_make_status(IREE_STATUS_DATA_LOSS,
+                        "Loom speech block clock, geometry or 120s bound violated");
+                if(iree_status_is_ok(status) && block->frame_count)
+                {
+                    uint8_t header[12]={'P','C','M','1'};
+                    for(int i=0; i < 8; ++i) header[4+i]=(uint8_t)(frames >> (8*i));
+                    iree_string_builder_reset(&body);
+                    status=iree_string_builder_append_string(&body,
+                        iree_make_string_view((const char *)header, sizeof(header)));
+                    if(iree_status_is_ok(status))
+                        status=loom_serve_speech_encode_pcm16(block->samples, &body);
+                    if(iree_status_is_ok(status))
+                    {
+                        const iree_string_view_t bytes=iree_string_builder_view(&body);
+                        output(user, bytes.data, bytes.size);
+                        frames+=block->frame_count;
+                        aborted |= cancelled && cancelled(user);
+                    }
+                }
+            }
+            loom_serve_speech_stream_consume(call);
+            progress=true;
+        }
+        wait_turn(session, ticket, progress || loom_serve_speech_stream_is_complete(call));
+    }
+    if(call)
+    {
+        status=iree_status_join(status, loom_serve_speech_stream_status(call));
+        status=iree_status_join(status, iree_status_clone(session->driver.status));
+        const loom_serve_speech_request_statistics_t *statistics=loom_serve_speech_stream_statistics(call);
+        if(iree_status_is_ok(status) && !aborted)
+        {
+            if(!statistics || !statistics->has_first_audio || !frames || statistics->output_frames != frames ||
+                statistics->sample_rate != 24000 || statistics->channels != 1)
+                status=iree_make_status(IREE_STATUS_DATA_LOSS,
+                    "Loom speech retired without complete audio and exact frame clock");
+            else
+            {
+                iree_string_builder_reset(&body);
+                status=iree_string_builder_append_format(&body,
+                    "{\"complete\":true,\"output_frames\":%" PRIu64 ",\"sample_rate\":24000,\"channels\":1}", frames);
+                if(iree_status_is_ok(status))
+                {
+                    const iree_string_view_t bytes=iree_string_builder_view(&body);
+                    output(user, bytes.data, bytes.size);
+                    aborted |= cancelled && cancelled(user);
+                }
+            }
+        }
+        /* Completion joins the consumer encoder and source-release borrowers. */
+        loom_serve_speech_stream_close(call);
+    }
+    iree_string_builder_deinitialize(&body);
+    if(aborted)
+        status=iree_status_join(status, iree_make_status(IREE_STATUS_CANCELLED,
+            "Loom speech cancelled; accepted work collected"));
+    session->driver.stopping |= aborted || !iree_status_is_ok(session->driver.status);
+    return status;
+}
+
 int arbiter_loom_session_call(arbiter_loom_session *session,
     const char *data, size_t size, arbiter_loom_output_fn output,
     arbiter_loom_cancel_fn cancelled, void *user, char *error, size_t capacity)
@@ -628,7 +737,7 @@ int arbiter_loom_session_call(arbiter_loom_session *session,
             "Loom call requires a ready session, input and output"), error, capacity);
     }
     if(!session->finite_service && !session->service.try_open_text &&
-        !session->service.try_open_recognition)
+        !session->service.try_open_recognition && !session->service.try_open_speech)
     {
         return diagnostic(iree_make_status(IREE_STATUS_UNIMPLEMENTED,
             "This service needs its modality-specific native transport"), error, capacity);
@@ -637,6 +746,10 @@ int arbiter_loom_session_call(arbiter_loom_session *session,
     {
         return diagnostic(iree_make_status(IREE_STATUS_CANCELLED,
             "Loom call cancelled before submission"), error, capacity);
+    }
+    if(session->service.try_open_speech)
+    {
+        return diagnostic(speech_call(session, data, size, output, cancelled, user), error, capacity);
     }
     if(session->service.try_open_recognition)
     {
