@@ -676,9 +676,74 @@ ErrorCode Loom::synthesizeSpeech(const SpeechRequest &request, const ModelInfo &
     return result(ErrorCode::Success);
 }
 
-ErrorCode Loom::generateImage(const ImageGenerationRequest &, const ModelInfo &, ImageGenerationResponse &)
+ErrorCode Loom::generateImage(const ImageGenerationRequest &request, const ModelInfo &model, ImageGenerationResponse &response)
 {
-    return ComputeGate::instance().isClosed() ? ErrorCode::ServerOverloaded : ErrorCode::NotImplemented;
+    response={};
+    if(ComputeGate::instance().isClosed())
+        return result(ErrorCode::ServerOverloaded, "Loom compute gate is closed");
+    if(model.provider != "loom" || model.mode != "image" || !model.loomOptions || request.model != model.model)
+        return result(ErrorCode::InvalidRequest, "Loom image generation requires a matching configured image service");
+    if(request.prompt.empty() || request.prompt.size() > 16384 || request.prompt.find('\0') != std::string::npos ||
+        request.negativePrompt || (request.n && *request.n != 1) || (request.steps && *request.steps != 8) ||
+        (request.seed && *request.seed < 0) ||
+        (request.size && *request.size != "384x384" && *request.size != "1024x1024") ||
+        (request.responseFormat && *request.responseFormat != "url" && *request.responseFormat != "b64_json") ||
+        (request.provider && *request.provider != "loom") || (request.api_key && !request.api_key->empty()))
+        return result(ErrorCode::InvalidRequest,
+            "Loom Krea accepts 1-16384 UTF-8 prompt bytes, no negative prompt, n=1, steps=8, nonnegative seed, "
+            "384x384/1024x1024 and b64_json or PNG data URL");
+    const LoomOptions &options=*model.loomOptions;
+    std::string declaration;
+    const detail::LoomResult selected=detail::loomDeclaration(model, declaration);
+    if(selected.code != ErrorCode::Success) return result(selected.code, selected.diagnostic);
+    std::string input;
+    try
+    {
+        input=nlohmann::json{{"model", model.model}, {"prompt", request.prompt}, {"n", 1},
+            {"size", request.size.value_or("1024x1024")}, {"seed", request.seed.value_or(0)},
+            {"response_format", "b64_json"}}.dump();
+    }
+    catch(const std::exception &failure)
+    {
+        return result(ErrorCode::InvalidRequest, std::string("Invalid Loom image prompt: ") + failure.what());
+    }
+    const uint32_t extent=request.size == std::optional<std::string>{"384x384"} ? 384 : 1024;
+    const uint64_t maximumPng=static_cast<uint64_t>(extent) * extent * 4 + extent + 65536;
+    const uint64_t allowance=static_cast<uint64_t>(options.bounds.hostMemoryMb) * 1024 * 1024;
+    if(input.size() > allowance || 4 * ((maximumPng + 2) / 3) + 22 > allowance)
+        return result(ErrorCode::ServerOverloaded, "Loom image exceeds retained-input/encoded-output allowance");
+    detail::LoomController &controller=detail::LoomController::instance();
+    const detail::LoomResult loaded=controller.load(model);
+    if(loaded.code != ErrorCode::Success) return result(loaded.code, loaded.diagnostic);
+    std::string encoded;
+    bool received=false;
+    const detail::LoomResult finished=controller.submit(model.model, std::move(input),
+        [&](const std::string &png)
+        {
+            if(received || png.size() < 33 || png.size() > maximumPng ||
+                png.compare(0, 8, "\x89PNG\r\n\x1a\n", 8))
+                throw std::runtime_error("Loom returned duplicate, oversized or invalid PNG output");
+            received=true;
+            encoded=base64Encode(std::vector<uint8_t>(png.begin(), png.end()));
+            const std::string url="data:image/png;base64," + encoded;
+            uint32_t width=0, height=0;
+            char error[512]={};
+            if(arbiter_loom_image_inspect(url.data(), url.size(), extent, extent, maximumPng,
+                &width, &height, error, sizeof(error)) != ARBITER_LOOM_OK ||
+                width != extent || height != extent)
+                throw std::runtime_error(std::string("Loom PNG geometry/codec mismatch: ") + error);
+        }).get();
+    if(finished.code != ErrorCode::Success) return result(finished.code, finished.diagnostic);
+    if(!received) return result(ErrorCode::GenerationError, "Loom retired without an image");
+    GeneratedImage image;
+    if(request.responseFormat.value_or("b64_json") == "url")
+        image.url="data:image/png;base64," + encoded;
+    else
+        image.b64Json=std::move(encoded);
+    response.images.push_back(std::move(image));
+    response.model=model.model;
+    response.provider="loom";
+    return result(ErrorCode::Success);
 }
 
 }

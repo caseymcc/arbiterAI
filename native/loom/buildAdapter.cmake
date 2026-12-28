@@ -15,6 +15,18 @@ endif()
 set(_adapter_binary "${CMAKE_BINARY_DIR}/arbiter-loom")
 file(MAKE_DIRECTORY "${_adapter_binary}")
 configure_file("${ARBITER_LOOM_ADAPTER_DIR}/identity.h.in" "${_adapter_binary}/identity.h" @ONLY)
+# Keep upstream files byte-identical. Extend only its image implementation TU
+# with a checked private native binding; no header ABI or visibility changes.
+get_target_property(_image_sources loom_serve_service_image_service SOURCES)
+set(_image_source "${PROJECT_SOURCE_DIR}/loom/src/loom/serve/service/image/service.c")
+if(NOT "${_image_sources}" STREQUAL "${_image_source};${PROJECT_SOURCE_DIR}/loom/src/loom/serve/service/image/service.h")
+    message(FATAL_ERROR "Pinned Loom image implementation sources changed: ${_image_sources}")
+endif()
+file(WRITE "${_adapter_binary}/imageService.c"
+    "#include \"${_image_source}\"\n#include \"${ARBITER_LOOM_ADAPTER_DIR}/imageBridge.inc\"\n")
+set_property(TARGET loom_serve_service_image_service PROPERTY SOURCES
+    "${_adapter_binary}/imageService.c" "${PROJECT_SOURCE_DIR}/loom/src/loom/serve/service/image/service.h")
+target_include_directories(loom_serve_service_image_service PRIVATE "${ARBITER_LOOM_ADAPTER_DIR}")
 add_library(arbiter_loom_native SHARED
     "${ARBITER_LOOM_ADAPTER_DIR}/adapter.c"
     "${ARBITER_LOOM_ADAPTER_DIR}/session.c")

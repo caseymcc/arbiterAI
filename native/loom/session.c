@@ -1,4 +1,5 @@
 #include "adapter.h"
+#include "imageBridge.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,7 @@
 #include "loom/serve/service/speech/output.h"
 #include "loom/serve/service/recognition/http.h"
 #include "loom/serve/service/recognition/stream.h"
+#include "loom/serve/service/image/http.h"
 #include "loom/service/finite/embedding/protocol.h"
 #include "loom/service/finite/registration.h"
 #include "loom/service/media/image.h"
@@ -37,6 +39,7 @@ struct arbiter_loom_session {
     loom_service_finite_registration_t *finite_registration;
     loom_service_finite_service_t *finite_service;
     loom_serve_service_t service;
+    loom_serve_image_service_t *image_service;
     loom_runtime_service_t runtime;
     loom_runtime_driver_t driver;
     bool attempted;
@@ -360,6 +363,10 @@ static iree_status_t prepare(arbiter_loom_session *session,
     status=iree_status_join(status, check_budget(session));
     if(iree_status_is_ok(status))
     {
+        if(session->configuration.kind == LOOM_SERVICE_KIND_IMAGE)
+        {
+            IREE_RETURN_IF_ERROR(arbiter_loom_image_bind(&session->service, &session->image_service));
+        }
         session->runtime=session->finite_service ?
             loom_service_finite_service_interface(session->finite_service).runtime :
             session->service.runtime;
@@ -726,6 +733,115 @@ static iree_status_t speech_call(arbiter_loom_session *session,
     return status;
 }
 
+typedef struct image_delivery {
+    arbiter_loom_output_fn output;
+    void *user;
+    bool open;
+    bool done;
+    iree_status_t status;
+} image_delivery;
+
+static bool image_open(void *self)
+{
+    return ((image_delivery *)self)->open;
+}
+
+static iree_status_t image_encode(const loom_serve_image_request_t *request,
+    iree_const_byte_span_t png, iree_host_size_t batch_size,
+    uint64_t submission_count, iree_time_t arrival_time,
+    loom_service_image_work_t *work, iree_string_builder_t *output)
+{
+    (void)request; (void)batch_size; (void)submission_count; (void)arrival_time; (void)work;
+    if(png.data_length > 5 * 1024 * 1024)
+        return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+            "Loom image exceeds bounded native PNG output");
+    return iree_string_builder_append_string(output,
+        iree_make_string_view((const char *)png.data, png.data_length));
+}
+
+static iree_status_t image_end(void *self, loom_serve_image_result_t result,
+    const iree_status_t status, iree_string_builder_t *output, bool *delivered)
+{
+    image_delivery *receipt=self;
+    receipt->status=iree_status_clone(status);
+    *delivered=false;
+    if(result == LOOM_SERVE_IMAGE_RESULT_COMPLETED && iree_status_is_ok(status) && receipt->open)
+    {
+        const iree_string_view_t png=iree_string_builder_view(output);
+        receipt->output(receipt->user, png.data, png.size);
+        *delivered=true;
+    }
+    else if(iree_status_is_ok(receipt->status))
+        receipt->status=iree_make_status(result == LOOM_SERVE_IMAGE_RESULT_CANCELLED ?
+            IREE_STATUS_CANCELLED : IREE_STATUS_INTERNAL,
+            "Loom image retired without completed delivery (result %d)", (int)result);
+    receipt->done=true;
+    return iree_ok_status();
+}
+
+static void image_discard(void *self)
+{
+    image_delivery *receipt=self;
+    receipt->open=false;
+    receipt->done=true;
+    receipt->status=iree_make_status(IREE_STATUS_CANCELLED, "Loom image destination discarded");
+}
+
+static iree_status_t image_call(arbiter_loom_session *session,
+    const char *data, size_t size, arbiter_loom_output_fn output,
+    arbiter_loom_cancel_fn cancelled, void *user)
+{
+    const loom_serve_image_request_options_t options=
+        loom_serve_image_service_request_options(session->image_service);
+    loom_serve_image_request_t request={0};
+    iree_status_t status=loom_serve_image_http_parse(iree_make_string_view(data, size),
+        &options, &request);
+    if(iree_status_is_ok(status) &&
+        (request.prompt.size > 16384 || request.loras.size ||
+        !((request.width == 384 && request.height == 384) ||
+        (request.width == 1024 && request.height == 1024))))
+        status=iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+            "Loom native image requires <=16384 prompt bytes, no adapters and 384x384 or 1024x1024");
+    image_delivery receipt={.output=output, .user=user, .open=true};
+    static const loom_serve_image_consumer_vtable_t vtable={
+        .is_open=image_open, .encode=image_encode, .end=image_end, .discard=image_discard,
+    };
+    loom_serve_image_consumer_t consumer={.self=&receipt, .vtable=&vtable};
+    bool accepted=false;
+    if(iree_status_is_ok(status))
+        status=loom_serve_image_service_try_accept(session->image_service,
+            &request, iree_time_now(), &consumer, &accepted);
+    /* Only acceptance moves request and consumer. A nonaccepted stack receipt
+     * has no asynchronous borrower; its values are simply deinitialized. */
+    loom_serve_image_request_deinitialize(&request);
+    if(iree_status_is_ok(status) && !accepted)
+        status=iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED, "Loom native image admission is full");
+    bool aborted=false;
+    while(accepted && (!receipt.done || session->runtime.vtable->is_pending(session->runtime.self)))
+    {
+        const int32_t ticket=iree_notification_prepare_wait(&session->notification);
+        aborted |= cancelled && cancelled(user);
+        receipt.open &= !aborted && iree_status_is_ok(status);
+        session->driver.stopping |= aborted || !iree_status_is_ok(status);
+        session->driver.status=iree_status_join(session->driver.status,
+            loom_runtime_device_group_advance(session->group));
+        session->driver.status=iree_status_join(session->driver.status, check_budget(session));
+        bool progress=false;
+        loom_runtime_driver_advance(&session->driver, &progress);
+        loom_runtime_driver_collect(&session->driver, &progress);
+        wait_turn(session, ticket, progress ||
+            (receipt.done && !session->runtime.vtable->is_pending(session->runtime.self)));
+    }
+    status=iree_status_join(status, receipt.status);
+    status=iree_status_join(status, iree_status_clone(session->driver.status));
+    aborted |= cancelled && cancelled(user);
+    if(aborted)
+        status=iree_status_join(status, iree_make_status(IREE_STATUS_CANCELLED,
+            "Loom image cancelled; accepted CPU/device/encoder work retired"));
+    session->driver.stopping |= aborted || !iree_status_is_ok(session->driver.status);
+    return status;
+}
+
 int arbiter_loom_session_call(arbiter_loom_session *session,
     const char *data, size_t size, arbiter_loom_output_fn output,
     arbiter_loom_cancel_fn cancelled, void *user, char *error, size_t capacity)
@@ -737,7 +853,8 @@ int arbiter_loom_session_call(arbiter_loom_session *session,
             "Loom call requires a ready session, input and output"), error, capacity);
     }
     if(!session->finite_service && !session->service.try_open_text &&
-        !session->service.try_open_recognition && !session->service.try_open_speech)
+        !session->service.try_open_recognition && !session->service.try_open_speech &&
+        !session->image_service)
     {
         return diagnostic(iree_make_status(IREE_STATUS_UNIMPLEMENTED,
             "This service needs its modality-specific native transport"), error, capacity);
@@ -746,6 +863,10 @@ int arbiter_loom_session_call(arbiter_loom_session *session,
     {
         return diagnostic(iree_make_status(IREE_STATUS_CANCELLED,
             "Loom call cancelled before submission"), error, capacity);
+    }
+    if(session->image_service)
+    {
+        return diagnostic(image_call(session, data, size, output, cancelled, user), error, capacity);
     }
     if(session->service.try_open_speech)
     {

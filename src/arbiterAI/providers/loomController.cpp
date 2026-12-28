@@ -120,6 +120,25 @@ LoomResult loomDeclaration(const ModelInfo &model, std::string &declaration)
                 {"chunk_tokens", 50}, {"input_tokens", 4096}, {"request_capacity", 1}, {"batch_capacity", 1},
                 {"threads", options.bounds.workers}, {"voice_capacity", 3}, {"voice_frame_capacity", 192},
                 {"voice_audio_capacity", 16777216}};
+        if(kind == "image")
+        {
+            if(contents.at("model").at("id") != "krea/Krea-2-Turbo" ||
+                service.at("version") != 1 || service.at("interface").at("denoising_steps") != 8 ||
+                options.variant != "int8-convrot" || options.programs != "source" ||
+                options.preset != std::optional<std::string>{"image-bounded-workspace"} ||
+                options.bounds.contextTokens != 512)
+                return {ErrorCode::InvalidRequest, "Loom image requires the bounded Krea int8-convrot/source preset and 512 text slots"};
+            const nlohmann::json &preset=contents.at("presets").at(*options.preset);
+            const nlohmann::json &execution=preset.at("execution");
+            if(execution.at("width") != 1024 || execution.at("height") != 1024 ||
+                execution.at("text_tokens") != 512 ||
+                preset.at("options").at("workspace_limit_bytes") != 805306368)
+                return {ErrorCode::InvalidRequest, "Loom image preset differs from the prepared geometry/workspace contract"};
+            definition["width"]=1024;
+            definition["height"]=1024;
+            definition["text_tokens"]=512;
+            definition["options"]={{"workspace_limit_bytes", 805306368}};
+        }
         declaration=nlohmann::json{{"name", model.model}, {"model", selection},
             {"definition", definition}}.dump();
         return {};

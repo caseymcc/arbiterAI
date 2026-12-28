@@ -1605,3 +1605,150 @@ TEST_F(LoomSynthesisTests, DirectGateAndInputAllowanceRejectBeforeNativeAdmissio
     EXPECT_EQ(provider.synthesizeSpeech(speech, model, response), ErrorCode::InvalidRequest);
     EXPECT_EQ(text->calls, 1);
 }
+
+namespace
+{
+class LoomImageTests : public LoomTextTests
+{
+protected:
+    void SetUp() override
+    {
+        LoomTextTests::SetUp();
+        model.mode="image";
+        model.loomOptions->bounds.contextTokens=512;
+        model.loomOptions->bounds.hostMemoryMb=8;
+        model.loomOptions->variant="int8-convrot";
+        model.loomOptions->preset="image-bounded-workspace";
+        card["model"]["id"]="krea/Krea-2-Turbo";
+        card["services"]["embed"]={{"kind", "image"}, {"version", 1},
+            {"interface", {{"denoising_steps", 8}}}};
+        card["variants"]["int8-convrot"]=card["variants"]["bfp16ebs8"];
+        card["presets"]["image-bounded-workspace"]={{"service", "embed"}, {"variant", "int8-convrot"},
+            {"programs", "source"}, {"execution", {{"width", 1024}, {"height", 1024}, {"text_tokens", 512}}},
+            {"options", {{"workspace_limit_bytes", 805306368}}}};
+        writeCard();
+        std::string error;
+        ASSERT_TRUE(arbiterAI::ModelManager::instance().updateModelFromJson(
+            arbiterAI::ModelManager::modelInfoToJson(model), error))<<error;
+        bitmap.model=model.model; bitmap.prompt="a red fox in the snow";
+        bitmap.size="384x384"; bitmap.seed=42; bitmap.steps=8; bitmap.n=1;
+        std::vector<uint8_t> bytes;
+        ASSERT_TRUE(arbiterAI::base64Decode("iVBORw0KGgoAAAANSUhEUgAAAYAAAAGACAIAAAArpSLoAAAFWklEQVR4nO3OQQ0AMBAEofNvupUxjyVBAPfuABL9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmNUPgFn9AJjVD4BZ/QCY1Q+AWf0AmPUBmfbhlHRPnSIAAAAASUVORK5CYII=", bytes));
+        png.assign(bytes.begin(), bytes.end());
+        text->events={png};
+    }
+    arbiterAI::ImageGenerationRequest bitmap;
+    std::string png;
+};
+}
+
+TEST_F(LoomImageTests, MapsBoundedGeometrySeedAndPngResponseAfterRetirement)
+{
+    arbiterAI::ImageGenerationResponse response;
+    ASSERT_EQ(ai.generateImage(bitmap, response), ErrorCode::Success);
+    ASSERT_EQ(response.images.size(), 1u);
+    EXPECT_EQ(text->request.at("prompt"), bitmap.prompt);
+    EXPECT_EQ(text->request.at("size"), "384x384");
+    EXPECT_EQ(text->request.at("seed"), 42);
+    EXPECT_EQ(text->request.at("n"), 1);
+    EXPECT_EQ(text->request.at("response_format"), "b64_json");
+    EXPECT_FALSE(text->request.contains("steps"));
+    EXPECT_EQ(response.images[0].b64Json, arbiterAI::base64Encode(std::vector<uint8_t>(png.begin(), png.end())));
+    EXPECT_TRUE(response.images[0].url.empty()); EXPECT_TRUE(response.images[0].revisedPrompt.empty());
+    EXPECT_EQ(response.model, model.model); EXPECT_EQ(response.provider, "loom");
+    EXPECT_EQ(response.cost, 0);
+    bitmap.responseFormat="url";
+    ASSERT_EQ(ai.generateImage(bitmap, response), ErrorCode::Success);
+    EXPECT_TRUE(response.images[0].b64Json.empty());
+    EXPECT_EQ(response.images[0].url, "data:image/png;base64," + arbiterAI::base64Encode(std::vector<uint8_t>(png.begin(), png.end())));
+    EXPECT_EQ(ai.unloadModel(model.model), ErrorCode::Success);
+    EXPECT_TRUE(ai.getLoadedModels().empty());
+    std::string built;
+    ASSERT_EQ(arbiterAI::detail::loomDeclaration(model, built).code, ErrorCode::Success);
+    const auto definition=nlohmann::json::parse(built).at("definition");
+    EXPECT_EQ(definition.at("options").at("workspace_limit_bytes"), 805306368);
+}
+
+TEST_F(LoomImageTests, RejectsUnsupportedControlsAndUnqualifiedPackagesBeforeAdmission)
+{
+    arbiterAI::Loom provider;
+    arbiterAI::ImageGenerationResponse response;
+    const auto valid=bitmap;
+    for(const std::string &change:{"empty", "nul", "utf8", "long", "negative", "count", "steps", "seed", "size", "format", "provider", "key", "model"})
+    {
+        SCOPED_TRACE(change); bitmap=valid;
+        if(change == "empty") bitmap.prompt="";
+        if(change == "nul") bitmap.prompt=std::string("a\0b",3);
+        if(change == "utf8") bitmap.prompt="\xff";
+        if(change == "long") bitmap.prompt.assign(16385, 'a');
+        if(change == "negative") bitmap.negativePrompt="";
+        if(change == "count") bitmap.n=2;
+        if(change == "steps") bitmap.steps=7;
+        if(change == "seed") bitmap.seed=-1;
+        if(change == "size") bitmap.size="1024x384";
+        if(change == "format") bitmap.responseFormat="jpeg";
+        if(change == "provider") bitmap.provider="openai";
+        if(change == "key") bitmap.api_key="unexpected";
+        if(change == "model") bitmap.model="other";
+        EXPECT_EQ(provider.generateImage(bitmap, model, response), ErrorCode::InvalidRequest);
+        EXPECT_FALSE(provider.lastErrorDetail().empty());
+    }
+    bitmap=valid; const auto originalCard=card;
+    for(const std::string &change:{"identity", "version", "steps", "workspace", "context", "variant", "preset", "device"})
+    {
+        SCOPED_TRACE(change); card=originalCard; auto selected=model;
+        if(change == "identity") card["model"]["id"]="other";
+        if(change == "version") card["services"]["embed"]["version"]=2;
+        if(change == "steps") card["services"]["embed"]["interface"]["denoising_steps"]=7;
+        if(change == "workspace") card["presets"]["image-bounded-workspace"]["options"]["workspace_limit_bytes"]=0;
+        if(change == "context") selected.loomOptions->bounds.contextTokens=511;
+        if(change == "variant") selected.loomOptions->variant="bfp16ebs8";
+        if(change == "preset") selected.loomOptions->preset.reset();
+        if(change == "device") selected.loomOptions->device="xdna://0?columns=8";
+        writeCard();
+        EXPECT_EQ(provider.generateImage(bitmap, selected, response), ErrorCode::InvalidRequest);
+    }
+    EXPECT_EQ(text->calls, 0); EXPECT_TRUE(ai.getLoadedModels().empty());
+}
+
+TEST_F(LoomImageTests, PublishesOnlyOneBoundedValidatedSuccessfullyRetiredPng)
+{
+    arbiterAI::Loom provider;
+    arbiterAI::ImageGenerationResponse response;
+    for(const std::string &change:{"missing", "duplicate", "signature", "geometry", "oversized", "terminal"})
+    {
+        SCOPED_TRACE(change); text->events={png}; text->result={};
+        if(change == "missing") text->events.clear();
+        if(change == "duplicate") text->events.push_back(png);
+        if(change == "signature") text->events[0][0]='x';
+        if(change == "geometry") { const auto image=arbiterAI::test::loomColorImage(0); text->events[0].assign(image.imageData.begin(), image.imageData.end()); }
+        if(change == "oversized") text->events[0].resize(8*1024*1024, 'a');
+        if(change == "terminal") text->result={ErrorCode::GenerationError, "terminal image failure", true};
+        response.images.resize(1); response.images[0].url="stale";
+        EXPECT_NE(provider.generateImage(bitmap, model, response), ErrorCode::Success);
+        EXPECT_TRUE(response.images.empty()); EXPECT_TRUE(response.model.empty());
+        EXPECT_FALSE(provider.lastErrorDetail().empty());
+        EXPECT_EQ(ai.unloadModel(model.model), ErrorCode::Success);
+    }
+}
+
+TEST_F(LoomImageTests, DirectGateAndDefaultControlsAreDeliberate)
+{
+    arbiterAI::Loom provider;
+    arbiterAI::ImageGenerationResponse response;
+    bitmap.prompt.clear();
+    arbiterAI::ComputeGate::instance().close("image admission");
+    EXPECT_EQ(provider.generateImage(bitmap, model, response), ErrorCode::ServerOverloaded);
+    EXPECT_EQ(text->calls, 0);
+    arbiterAI::ComputeGate::instance().open();
+    bitmap.prompt="a red fox in the snow";
+    bitmap.seed.reset(); bitmap.steps.reset(); bitmap.n.reset(); bitmap.responseFormat.reset();
+    ASSERT_EQ(provider.generateImage(bitmap, model, response), ErrorCode::Success);
+    EXPECT_EQ(text->request.at("seed"), 0);
+    EXPECT_EQ(text->request.at("response_format"), "b64_json");
+    bitmap.prompt.assign(16384, 'a');
+    EXPECT_EQ(provider.generateImage(bitmap, model, response), ErrorCode::Success);
+    bitmap.prompt.push_back('a');
+    EXPECT_EQ(provider.generateImage(bitmap, model, response), ErrorCode::InvalidRequest);
+    EXPECT_EQ(text->calls, 2);
+}

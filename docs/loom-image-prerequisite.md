@@ -1,5 +1,12 @@
 # Step 11: Krea image package setup prerequisite
 
+This historical setup blocker was resolved later on 2026-12-28: the user
+provided the verified prepared package at
+`/mm/task/feasibility/packages/krea-2-turbo`. The current blocker is the real
+native decoded RGB reference mismatch documented in
+`loom-image-evidence.md`; the earlier access diagnostic below is retained
+as evidence, not the current package state.
+
 On 2026-12-28, the pinned setup acquisition planner exited **1** for the
 required `image-bounded-workspace` selection:
 

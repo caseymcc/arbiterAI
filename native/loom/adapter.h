@@ -91,7 +91,10 @@ ARBITER_LOOM_API int arbiter_loom_session_release(
  * an eight-byte little-endian playback-frame position followed by mono 24kHz
  * PCM16LE samples. Successful retirement publishes one JSON receipt containing
  * complete/output_frames/sample_rate/channels; partial audio is not a receipt.
- * Other modality transports are added alongside their facade translations. */
+ * Image input is bounded image-request JSON. One raw PNG is copied from the
+ * native consumer; the call joins CPU/device/encoder retirement before return.
+ * Terminal failures can follow that callback, so callers publish atomically
+ * only after a successful call. No network transport is used. */
 typedef void (*arbiter_loom_output_fn)(void *user, const char *data, size_t size);
 ARBITER_LOOM_API int arbiter_loom_session_call(
     arbiter_loom_session *session, const char *data, size_t size,
