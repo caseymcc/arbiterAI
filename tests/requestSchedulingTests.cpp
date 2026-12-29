@@ -13,6 +13,7 @@
 namespace arbiterAI
 {
 
+#ifdef ARBITERAI_ENABLE_LLAMA
 class SchedulingSlotEngineTestAccess {
 public:
     static void expectRetiredSlotIsClean()
@@ -54,6 +55,8 @@ public:
         EXPECT_EQ(slot.service.last(), 2u);
     }
 };
+
+#endif
 
 namespace
 {
@@ -695,7 +698,9 @@ TEST(RequestSchedulingTest, CompatibleSpeculativePrefillsPreserveMixedFairnessBo
 
 TEST(RequestSchedulingTest, UsefulBatchChargesPeersAndClearsLifecycle)
 {
+#ifdef ARBITERAI_ENABLE_LLAMA
     SchedulingSlotEngineTestAccess::expectRetiredSlotIsClean();
+#endif
     detail::ActiveRequestCycle cycle;
     std::vector<detail::ActiveService> services(3);
     for(detail::ActiveService &service:services)

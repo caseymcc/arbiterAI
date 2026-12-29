@@ -5,6 +5,16 @@ on:
     branches: [ main, 'release/**' ]
   pull_request:
     branches: [ main, 'release/**' ]
+  workflow_dispatch:
+    inputs:
+      loom_native:
+        description: Build the pinned native adapter and test Loom ON with llama ON/OFF
+        type: boolean
+        default: false
+      loom_models:
+        description: Also require every prepared GPU/NPU model row (no skips)
+        type: boolean
+        default: false
 
 jobs:
   build-and-test:
@@ -109,6 +119,12 @@ jobs:
       env:
         VCPKG_CACHE_PATH: ${{ github.workspace }}/vcpkg_cache
 
+    - name: Run Loom-disabled configuration, facade and provider regressions
+      run: ./runDocker.sh --ci ./scripts/checkLoomBuild.sh disabled
+
+    - name: Test strict Loom qualification result checks (no weights or devices)
+      run: ./runDocker.sh --ci python3 scripts/loomQualificationTests.py -v
+
     - name: Run host-session cache, prefix mapping and sequence-state contract tests
       # Real-model cases skip unless their documented GGUF fixture variables are set.
       # Set SESSION_CACHE_BENCHMARK=1 or PORTABLE_PREFIX_BENCHMARK=1 to opt in.
@@ -149,3 +165,67 @@ jobs:
         docker exec arbiterai-dev-container cat /app/build/linux_x64_debug/vcpkg-manifest-install.log 2>/dev/null || true
         echo "=== vcpkg build logs ==="
         docker exec arbiterai-dev-container bash -c 'for f in /opt/vcpkg/buildtrees/*/install-*-out.log; do echo "--- $f ---"; tail -80 "$f"; done' 2>/dev/null || true
+
+  # Protected, explicitly dispatched only: never execute PR code on the shared
+  # accelerator worker. The label promises the project container, pinned
+  # compiler prerequisites, device access and an active mm compute-lock context.
+  loom-native:
+    if: github.event_name == 'workflow_dispatch' && (inputs.loom_native || inputs.loom_models)
+    runs-on: [self-hosted, linux, x64, loom-native-mm]
+    environment: loom-native
+    concurrency:
+      group: loom-native-worker
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+    - name: Build and install the exact pinned source adapter (setup only)
+      run: |
+        mm run --lock gpu -- python3 native/loom/setup.py \
+          --work-dir "$RUNNER_TEMP/loom-sdk" --prefix "$RUNNER_TEMP/loom-native"
+    - name: Build Loom ON with llama ON and run deterministic regressions
+      run: mm run --lock gpu -- ./scripts/checkLoomBuild.sh enabled "$RUNNER_TEMP/loom-native"
+    - name: Install and check C++17 exported consumption
+      run: |
+        mm run --lock gpu -- ./scripts/checkLoomInstalled.sh \
+          "$RUNNER_TEMP/loom-native" "$RUNNER_TEMP/loom-installed-on"
+    - name: Require complete real-package matrix
+      if: inputs.loom_models
+      run: |
+        python3 scripts/runLoomQualification.py --mm-lock gpu \
+          --assets "${ARBITERAI_LOOM_CI_ASSETS:?Runner must provide the prepared asset manifest}" \
+          --output "$RUNNER_TEMP/loom-qualification"
+    - name: Build Loom ON with llama OFF and run deterministic regressions
+      run: |
+        # VibeVoice's separate static ggml closure currently relies on llama.
+        mm run --lock gpu -- cmake -S . -B build/linux_x64_debug -DARBITERAI_ENABLE_VIBEVOICE=OFF
+        mm run --lock gpu -- ./scripts/checkLoomBuild.sh no-llama "$RUNNER_TEMP/loom-native"
+    - name: Install and check C++17 exported consumption without llama
+      run: |
+        mm run --lock gpu -- ./scripts/checkLoomInstalled.sh \
+          "$RUNNER_TEMP/loom-native" "$RUNNER_TEMP/loom-installed-off"
+    - name: Invoke a real package through both installed C++17 consumers
+      if: inputs.loom_models
+      run: |
+        python3 - "$ARBITERAI_LOOM_CI_ASSETS" "$RUNNER_TEMP" <<'PY'
+        import json, pathlib, subprocess, sys
+        assets = json.loads(pathlib.Path(sys.argv[1]).read_text())
+        for variant in ("on", "off"):
+            consumer = pathlib.Path(sys.argv[2]) / f"loom-installed-{variant}/consumer/installed_loom_embedding"
+            subprocess.run(["mm", "run", "--lock", "gpu", "--", str(consumer),
+                assets["ARBITERAI_LOOM_OWNER_PACKAGE"], assets["ARBITERAI_LOOM_OWNER_REFERENCE"],
+                assets["ARBITERAI_LOOM_EMBEDDING_REFERENCE"]], check=True)
+        PY
+    - name: Archive strict qualification results and installed build records
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: loom-native-results
+        path: |
+          ${{ runner.temp }}/loom-qualification
+          ${{ runner.temp }}/loom-native/share/arbiter-loom-native/provenance.json
+          ${{ runner.temp }}/loom-installed-*/consumer/compile_commands.json
+        if-no-files-found: warn

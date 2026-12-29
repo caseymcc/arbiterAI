@@ -1,7 +1,9 @@
 #include "configTestSupport.h"
 #include "arbiterAI/runtimeOptions.h"
 #include "arbiterAI/modelManager.h"
+#ifdef ARBITERAI_TEST_SERVER_ROUTES
 #include "routes.h"
+#endif
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <filesystem>
@@ -14,6 +16,7 @@
 namespace arbiterAI
 {
 
+#ifdef ARBITERAI_TEST_SERVER_ROUTES
 class RuntimeOptionsHttpTest : public ::testing::Test
 {
 protected:
@@ -79,6 +82,8 @@ TEST_F(RuntimeOptionsHttpTest, InvalidAffinityProtectionIsRejectedBeforeModelLoa
             "prompt_cache_affinity_protection_seconds"), std::string::npos);
     }
 }
+
+#endif
 
 namespace
 {

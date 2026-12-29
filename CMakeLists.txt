@@ -16,6 +16,10 @@ option(ARBITERAI_ENABLE_ORPHEUS "Enable local Orpheus TTS via a dlopen'd chatllm
 option(ARBITERAI_ENABLE_SHERPA "Enable local audio (STT / speaker embedding / audio tagging) via sherpa-onnx" ON)
 option(ARBITERAI_ENABLE_ONNX_GENAI "Enable local inference via ONNX Runtime GenAI (CPU/GPU now, Ryzen AI NPU when its execution provider is available)" OFF)
 option(ARBITERAI_ENABLE_LOOM "Enable the pinned private in-process HRX Loom adapter" OFF)
+option(ARBITERAI_BUILD_SERVER "Build the llama-backed HTTP server and route integration tests" ${ARBITERAI_ENABLE_LLAMA})
+if(ARBITERAI_BUILD_SERVER AND NOT ARBITERAI_ENABLE_LLAMA)
+    message(FATAL_ERROR "The HTTP server requires ARBITERAI_ENABLE_LLAMA=ON. For a native Loom-only library and tests, set ARBITERAI_BUILD_SERVER=OFF.")
+endif()
 if(ARBITERAI_ENABLE_LOOM)
     include(native/loom/pins.cmake)
 endif()
@@ -421,7 +425,6 @@ endif()
         tests/main.cpp
         tests/configTestSupport.cpp
         tests/configIsolationTests.cpp
-        tests/modelConfigHandlerTests.cpp
         tests/modelManagerTests.cpp
         tests/loomConfigTests.cpp
         tests/modelConfigSchemaTests.cpp
@@ -459,22 +462,27 @@ endif()
         tests/cacheReusePolicyTests.cpp
         tests/cacheObservationTests.cpp
         tests/cacheLookupTests.cpp
-        tests/cacheLookupHttpTests.cpp
-        tests/serverSessionCacheTests.cpp
         tests/imagePartsTests.cpp
-        tests/chatRequestTests.cpp
         src/server/drainController.cpp
         src/server/originGuard.cpp
         src/server/requestLimits.cpp
         src/server/sessionCacheConfig.cpp
         src/server/serverSettings.cpp
         src/server/chatRequest.cpp
-        src/server/routes.cpp
     )
+
+    if(ARBITERAI_BUILD_SERVER)
+        target_sources(arbiterai_tests PRIVATE
+            tests/modelConfigHandlerTests.cpp
+            tests/cacheLookupHttpTests.cpp
+            tests/serverSessionCacheTests.cpp
+            tests/chatRequestTests.cpp
+            src/server/routes.cpp)
+        target_compile_definitions(arbiterai_tests PRIVATE ARBITERAI_TEST_SERVER_ROUTES=1)
+    endif()
 
     if(ARBITERAI_ENABLE_LLAMA)
         target_sources(arbiterai_tests PRIVATE
-            src/server/routes.cpp
             tests/localImageEntryTests.cpp
             tests/chatCompletionUsageTests.cpp
             tests/modelRuntimeTests.cpp
@@ -617,6 +625,7 @@ target_link_libraries(arbiterai_server_updates
 # never a runtime setting
 set(ARBITERAI_UPDATE_REPO "caseymcc/arbiterAI" CACHE STRING "GitHub owner/name the server checks for releases")
 
+if(ARBITERAI_BUILD_SERVER)
 add_executable(arbiterAI-server
     src/server/main.cpp
     src/server/routes.h
@@ -654,6 +663,7 @@ if(TARGET arbiterai_tests)
     target_compile_definitions(arbiterai_tests PRIVATE
         ARBITERAI_SERVER_TEST_BINARY="$<TARGET_FILE:arbiterAI-server>")
     add_dependencies(arbiterai_tests arbiterAI-server)
+endif()
 endif()
 
 install(

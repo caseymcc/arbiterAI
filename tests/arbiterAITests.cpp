@@ -707,7 +707,11 @@ TEST_F(ArbiterAITest, SupportModelDownload)
     remoteModel.provider = "openai"; // OpenAI provider does not support downloads
     mm.addModel(remoteModel);
 
+#ifdef ARBITERAI_ENABLE_LLAMA
     EXPECT_TRUE(ai.supportModelDownload("llama"));
+#else
+    EXPECT_FALSE(ai.supportModelDownload("llama"));
+#endif
     EXPECT_FALSE(ai.supportModelDownload("openai"));
     EXPECT_FALSE(ai.supportModelDownload("unknown-provider"));
 }

@@ -189,15 +189,22 @@ Tests deny sockets and process execution before native host creation and
 disable config sync. See [step 8 evidence](../../docs/loom-embedding-evidence.md)
 for exact references, tolerances, host prerequisites and falsification recipes.
 
-For an isolated library build without other native engines, configure
+For a Loom-only library, examples and test build, configure
 `ARBITERAI_ENABLE_LOOM=ON`, `ARBITERAI_ENABLE_LLAMA=OFF`,
-`ARBITERAI_ENABLE_VIBEVOICE=OFF`, `ARBITERAI_ENABLE_SHERPA=OFF` and
-`BUILD_TESTING=OFF`, then build `--target arbiterai`, install and run the same
-C++17 consumer and installed native tests above. This checks Loom's independence
-from llama. The existing server and main test executable still have llama
-coupling (including duplicate telemetry/runtime types); a full server build
-with llama disabled is not yet qualified. That integration remains part of the
-subsequent lifecycle/build steps, rather than a claim of this host-only package.
+`ARBITERAI_BUILD_SERVER=OFF`, `ARBITERAI_ENABLE_VIBEVOICE=OFF` and
+`BUILD_TESTING=ON`, then run `./build.sh`.
+The existing HTTP server requires llama; enabling it with llama disabled fails
+at configure time with instructions. `ARBITERAI_BUILD_SERVER` defaults to the
+llama setting in a fresh build. A reused cache must set it explicitly when
+switching modes. Route integration tests compile with the server, and
+llama-runtime tests compile with llama. The Loom tests, including deterministic
+six-service ownership checks and opt-in native cases, remain available without
+either. Other optional engines keep their own settings.
+VibeVoice's existing separate static ggml linkage relies on llama (issue 1143);
+this qualification disables it explicitly rather than changing that provider.
+
+See [build/CI checks](../../docs/loom-build-ci.md) for reproducible mode switching,
+relocated C++17 consumption and the strict all-row qualification runner.
 
 Redistribution must preserve the native source and transitive notices. HRX is
 Apache-2.0 WITH LLVM-exception; its CXX parser is MIT. Setup installs the upstream

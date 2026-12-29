@@ -1,6 +1,8 @@
 #include "configTestSupport.h"
 #include "arbiterAI/telemetryCollector.h"
+#ifdef ARBITERAI_ENABLE_LLAMA
 #include "arbiterAI/modelRuntime.h"
+#endif
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/hardwareDetector.h"
 #include <gtest/gtest.h>
@@ -17,7 +19,9 @@ protected:
     void SetUp() override
     {
         TelemetryCollector::reset();
+#ifdef ARBITERAI_ENABLE_LLAMA
         ModelRuntime::reset();
+#endif
         ModelManager::reset();
 
         // Set up minimal config for ModelRuntime tests that need it
@@ -267,6 +271,7 @@ TEST_F(TelemetryCollectorTest, SnapshotContainsHardwareInfo)
     EXPECT_GT(snapshot.hardware.cpuCores, 0);
 }
 
+#ifdef ARBITERAI_ENABLE_LLAMA
 TEST_F(TelemetryCollectorTest, SnapshotContainsLoadedModels)
 {
     TelemetryCollector &tc=TelemetryCollector::instance();
@@ -296,6 +301,8 @@ TEST_F(TelemetryCollectorTest, SnapshotActiveRequests)
     SystemSnapshot snapshot3=tc.getSnapshot();
     EXPECT_EQ(snapshot3.activeRequests, 0);
 }
+
+#endif
 
 TEST_F(TelemetryCollectorTest, SnapshotAvgTokensPerSecond)
 {
@@ -329,6 +336,7 @@ TEST_F(TelemetryCollectorTest, ResetClearsAll)
 
 // --- Integration: ModelRuntime swap records telemetry ---
 
+#ifdef ARBITERAI_ENABLE_LLAMA
 TEST_F(TelemetryCollectorTest, SwapModelRecordsTelemetry)
 {
     TelemetryCollector &tc=TelemetryCollector::instance();
@@ -344,6 +352,8 @@ TEST_F(TelemetryCollectorTest, SwapModelRecordsTelemetry)
     EXPECT_EQ(swaps[0].to, "tel-mock-2");
     EXPECT_GT(swaps[0].timeMs, 0.0);
 }
+
+#endif
 
 // --- Modality-aware telemetry ---
 

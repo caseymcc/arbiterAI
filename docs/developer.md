@@ -2,6 +2,9 @@
 
 Technical reference for the ArbiterAI library.
 
+For optional in-process Loom builds, deterministic CI, strict prepared-model
+qualification and installed C++17 consumers, see [Loom build/CI checks](loom-build-ci.md).
+
 ## Table of Contents
 
 1. [Architecture](#1-architecture)

@@ -6,7 +6,7 @@
 #include "arbiterAI/providers/loomController.h"
 #include "arbiterAI/chatClient.h"
 #include "arbiterAI/cacheManager.h"
-#ifdef ARBITERAI_ENABLE_LLAMA
+#ifdef ARBITERAI_TEST_SERVER_ROUTES
 #include "routes.h"
 #endif
 
@@ -478,7 +478,7 @@ TEST_F(LoomLifecycleTests, ResidencyReportsOnlySuccessfulLoadAndRealRetirement)
     EXPECT_FALSE(controller.loaded()[0].memoryUsageAvailable);
     EXPECT_EQ(controller.loaded()[0].ramUsageMb, -1);
     EXPECT_EQ(controller.loaded()[0].vramUsageMb, -1);
-#ifdef ARBITERAI_ENABLE_LLAMA
+#ifdef ARBITERAI_TEST_SERVER_ROUTES
     const nlohmann::json report=arbiterAI::server::loadedModelToJson(controller.loaded()[0]);
     EXPECT_TRUE(report.at("ram_usage_mb").is_null());
     EXPECT_TRUE(report.at("vram_usage_mb").is_null());

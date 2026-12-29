@@ -259,7 +259,7 @@ TEST(RequestLimitsConfigTest, RejectsNonpositiveNonintegerAndOverflowValues)
     }
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && defined(ARBITERAI_SERVER_TEST_BINARY)
 TEST(RequestLimitsStartupTest, InvalidConfigFailsNormalAndSelfTestBeforeInitialization)
 {
     std::filesystem::path root=arbiterAI::test::configTestRoot();
