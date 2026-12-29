@@ -1,6 +1,11 @@
-# Step 11: native image implementation, unresolved Krea qualification
+# Step 11: archived development-runtime Krea qualification failure
 
-**Step 11 is not done. Krea is not qualified.** The native bridge and facade
+Historical adapter 0.8.0 implementation result. Status and next-action statements
+below refer to that development-runtime pin. Current stable-runtime control and
+native qualification are recorded in
+[the stable-runtime evidence](loom-image-stable-control.md).
+
+**At this development-runtime pin, step 11 was blocked and Krea unqualified.** The native bridge and facade
 mapping are implemented, but real execution fails the pinned publisher's first
 decoded RGB reference. Do not replace that reference with an observed local
 hash, accept nonempty output as qualification, or advance to step 12.

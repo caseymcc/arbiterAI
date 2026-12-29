@@ -15,20 +15,24 @@ Speech recognition uses the native continuing-input service, consumes revisions
 internally and publishes only a finalized transcript after successful retirement.
 Speech synthesis consumes independently owned native F32 blocks, encodes bounded
 24 kHz mono PCM16/WAV and publishes only after a successful final receipt.
-An experimental native image consumer now maps the bounded Krea preset. Its
-first real image fails the publisher's decoded RGB reference, including when
-called below the facade. **Krea is not qualified**; step 11 and final
-cross-modality qualification remain open. See `docs/loom-image-evidence.md`.
+Image generation maps the bounded Krea preset through its existing native
+generator with upstream workspace-aware waits and consumer-retirement drain.
+This stable-runtime boundary passes the original publisher RGB references
+through the facade and installed C++17 consumers with llama enabled and disabled.
+See `docs/loom-image-stable-control.md` for the measured combination, the earlier
+raw-polling candidate's intermittent failure, and test evidence.
 The native feasibility proof and the
-separate remaining modality work are described in
+remaining integration and full qualification work are described in
 `docs/loom-native-feasibility.md`.
 
-The adapter version is `0.8.0`, private ABI `1`. The native runtime source is
-`ROCm/hrx-system@0c6717c6e97a6c8a319599f48f15f7f888c1558f`, the system revision
-declared by `ROCm/hrx-loom-library@8966651c36f2895cd53ac904e32954f9213a4c55`.
-The library revision identifies the package contracts, not a separately linked
-library. The system archive SHA256 is
-`491d35ed527399bbab8dff7942da65b4e0d93230994921540310f2da45da12ec`.
+The adapter version is `0.9.0`, private ABI `1`. The native runtime source is
+stable `ROCm/hrx-system@e2c41a720363911c04606ce0f4417e2d55630352`, paired with
+`ROCm/hrx-loom-library@8966651c36f2895cd53ac904e32954f9213a4c55`.
+This measured source/library combination retains the existing prepared program
+bytes; it is not a publisher-declared SDK compatibility pair. The library
+revision identifies package contracts, not a separately linked library.
+The system archive SHA256 is
+`3b02486d07d32d03901f41915605a21840211db4e93b040dfa55283d68d27fd8`.
 Original source bytes are checked against that archive on each setup run.
 GitHub changing archive bytes is an explicit setup failure requiring review,
 not permission to bypass the hash.
@@ -53,12 +57,12 @@ Do not add upstream includes or toolchain flags to ArbiterAI's public targets.
 Inside the supplied project container:
 
 ```sh
-mm run --lock builder -- python3 native/loom/setup.py \
+mm run --lock gpu -- python3 native/loom/setup.py \
   --work-dir "$MM_TASK_DIR/loom-sdk" --prefix "$MM_TASK_DIR/loom-prefix"
-cmake -S . -B build/linux_x64_debug \
+mm run --lock gpu -- cmake -S . -B build/linux_x64_debug \
   -DARBITERAI_ENABLE_LOOM=ON \
   -DArbiterLoomNative_DIR="$MM_TASK_DIR/loom-prefix/lib/cmake/ArbiterLoomNative"
-mm run --lock builder -- ./build.sh
+mm run --lock gpu -- ./build.sh
 ./build/linux_x64_debug/arbiterai_tests --gtest_filter='LoomNativePackagingTests.*'
 ```
 
@@ -68,16 +72,26 @@ file or symlink is an error (Git metadata is ignored). `--cc`, `--cxx`,
 `--parser-cxx` and `--jobs` are explicit overrides.
 The launcher requires `ARBITER_LOOM_PARSER_CXX` in the environment for manual
 rebuilds; `setup.py` supplies it. No Bazel visibility exceptions are used.
-For image admission only, `buildAdapter.cmake` substitutes one generated
-translation unit for the pinned image `service.c`: it includes the unchanged
-original, then `imageBridge.inc`. The extension binds the native image service
+For image admission, `buildAdapter.cmake` substitutes a generated translation
+unit for the pinned image `service.c`: it includes the unchanged original, then
+`imageBridge.inc`. The extension binds the native image service
 only after checking its kind, context and private advance/pending/snapshot
 callback identities inside the owning implementation. The adapter never casts
 an arbitrary generic runtime context to an image service. This narrowly scoped
 extension adds no public/header ABI and changes no upstream behavior. Updating
 the source pin requires reviewing this pairing, target sources and callbacks;
 changed source lists fail setup explicitly and renamed callbacks fail compilation.
-The original source and dependency notices are retained by setup.
+The binding borrows the idle service's native generator and default request
+parameters. Stable v0.3.0 predates the newer native image-consumer API, so the
+adapter drives its existing preparation, residency and split-submission
+interfaces directly. A second checked source overlay pairs the exact model
+callbacks with their native execution owner. Upstream workspace-aware waits
+advance shared capacity work; both frontiers retire before continuation, and
+an explicit execution drain joins consumer retirement before releasing pins.
+This second translation unit includes unchanged `model.c` and
+`imageModelBridge.inc`; both target source lists are checked. No numerical or
+runtime implementation is backported. The original source and dependency notices are
+retained by setup.
 The session links existing CMake targets for source resolution, native compiler
 targets, the device group, finite registration and the modality registration
 factory. The factory links upstream's HTTP projection implementations, but this
@@ -98,10 +112,10 @@ Install/consume after building:
 
 ```sh
 cmake --install build/linux_x64_debug --prefix "$MM_TASK_DIR/arbiter-prefix"
-cmake -S tests/installedLoom -B "$MM_TASK_DIR/installed-loom-consumer" \
+mm run --lock gpu -- cmake -S tests/installedLoom -B "$MM_TASK_DIR/installed-loom-consumer" \
   -DBUILD_TESTING=ON \
   -DCMAKE_PREFIX_PATH="$MM_TASK_DIR/arbiter-prefix;$MM_TASK_DIR/loom-prefix;$(pwd)/build/linux_x64_debug/vcpkg_installed/x64-linux"
-mm run --lock builder -- cmake --build "$MM_TASK_DIR/installed-loom-consumer"
+mm run --lock gpu -- cmake --build "$MM_TASK_DIR/installed-loom-consumer"
 "$MM_TASK_DIR/installed-loom-consumer/installed_loom_consumer"
 "$MM_TASK_DIR/installed-loom-consumer/installed_loom_tests"
 ```
@@ -492,7 +506,7 @@ is the publisher's synthesized short fixture; its reference JSON preserves Alba
 MacKenna — Casual / CC-BY-4.0 attribution and upstream provenance. No recording,
 weights or voices are bundled. See the evidence document for observed results,
 limits and falsification commands. The sections below describe synthesis and
-the unresolved image qualification.
+native image generation.
 
 ### Native speech synthesis
 
@@ -563,10 +577,10 @@ recovery, then independently recognizes two sentences through native Moonshine.
 This is a bounded English intelligibility/reference check, not a general human
 listening evaluation, speaker-similarity claim or performance claim. Full pins,
 commands, measured tolerances and test falsification are in
-`docs/loom-synthesis-evidence.md`. Image qualification and all-row qualification
-remain open steps of task 1141.
+`docs/loom-synthesis-evidence.md`. See the image qualification below; all-row
+qualification remains a later step of task 1141.
 
-### Experimental native image generation: qualification blocked
+### Native image generation
 
 Setup access is resolved: the publisher-approved prepared Krea package was
 provided separately. No inference-time fetch or publisher login is used.
@@ -589,20 +603,25 @@ encoded-output allowance 16 MiB and managed elastic backing allowance 28672 MiB.
 The prepared preset's **805306368-byte workspace bound is not a total-memory
 guarantee**. The 28 GiB managed allowance excludes compiler, application, caller
 copies and driver allocations. Native available memory remains unavailable.
-The first 384x384 call observed 21793722368 managed backing bytes.
+See the evidence document for the measured stable-runtime managed peak.
 
-The adapter uses the upstream semantic image JSON parser as a utility, creates
-no HTTP claim/transport, moves the request and consumer only on accepted
-admission, and waits for consumer completion **and** native pending work to
-retire before returning. It copies the upstream PNG, limits native encoded
+The adapter uses the upstream semantic image JSON parser as a utility and
+creates no HTTP claim/transport. Its checked private binding borrows the
+existing stable generator from an idle service. Owned preparation bytes remain
+live through batch capture; accepted compilation and both device frontiers
+retire before completion. It encodes native RGBA with the upstream PNG encoder,
+copies the PNG, limits native encoded
 output to 5 MiB, and applies a stricter geometry-derived facade bound plus the
 configured encoded-output allowance. Duplicate, missing, oversized, invalid
-signature/geometry and terminal failures publish no result. Callback interest,
-gate epochs, native stop/drain and actual unload use the existing owner.
-An in-flight device segment and CPU encoder must retire even after cancellation.
+signature/geometry and terminal failures publish no result. Gate epochs,
+stop/drain and actual unload use the existing owner. A submitted device segment,
+synchronous source preparation and CPU encoder must retire even after
+cancellation. Upstream workspace-aware waits advance shared capacity work;
+cancellation is checked again before the next source part. The final native
+drain precedes completion and pin release.
 
-The opt-in test and separately installed public-header C++17 consumer deliberately
-fail today on the first reference image:
+The opt-in test and separately installed public-header C++17 consumer enforce
+the original publisher references on the measured worker:
 
 ```sh
 export ARBITERAI_LOOM_IMAGE_PACKAGE=/absolute/krea-2-turbo
@@ -616,10 +635,10 @@ mm run --lock gpu --lock mem_gb:32 -- /absolute/consumer/installed_loom_image \
 ```
 
 The runner independently verifies PNG chunks/CRC/DEFLATE/Adler, opaque RGBA,
-requested geometry and decoded RGB SHA256 against the publisher. Once the
-initial mismatch is resolved, subsequent assertions cover both geometries,
+requested geometry and decoded RGB SHA256 against the publisher. Assertions
+cover both geometries,
 long/changed prompts, changed seed, data URL/replay, two residencies, unsupported
-controls, unavailable device and recovery. Those subsequent cases have **not**
-executed successfully and are not support claims. Missing assets/devices fail
-rather than skip. See `docs/loom-image-evidence.md` for the exact mismatch,
-direct native reproduction, test-first failures and remaining work.
+controls, unavailable device and recovery. Missing assets/devices fail rather
+than skip. See `docs/loom-image-stable-control.md` for measured native and
+installed-consumer results, bounds and failure evidence. The earlier mismatch
+and test-first deterministic failures remain in `docs/loom-image-evidence.md`.

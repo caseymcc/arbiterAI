@@ -1,6 +1,11 @@
 # Step 11: publisher Release SDK diagnostic control
 
-**Step 11 remains open.** On 2026-12-29 the exact upstream Krea
+Historical development-SDK result. Status and next-action statements below
+refer to that pin. The later user-requested stable control and native
+qualification are recorded in
+[the stable-runtime evidence](loom-image-stable-control.md).
+
+**At this development-SDK pin, step 11 remained blocked.** On 2026-12-29 the exact upstream Krea
 `image_source_bounded_workspace_test` failed its first learned RGB assertion
 on `localworker-native`. A separate same-input 384x384 control using that
 SDK produced a PNG byte-identical to the preceding direct native adapter

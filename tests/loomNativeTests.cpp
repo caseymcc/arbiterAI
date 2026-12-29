@@ -5,7 +5,7 @@
 TEST(LoomNativePackagingTests, ReportsPinnedIdentity)
 {
     EXPECT_EQ(arbiter_loom_abi_version(), 1u);
-    EXPECT_STREQ(arbiter_loom_system_revision(), "0c6717c6e97a6c8a319599f48f15f7f888c1558f");
+    EXPECT_STREQ(arbiter_loom_system_revision(), "e2c41a720363911c04606ce0f4417e2d55630352");
     EXPECT_STREQ(arbiter_loom_library_revision(), "8966651c36f2895cd53ac904e32954f9213a4c55");
 }
 

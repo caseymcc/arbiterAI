@@ -19,12 +19,13 @@
 #include "loom/serve/service/text/stream.h"
 #include "loom/serve/service/speech/stream.h"
 #include "loom/serve/service/speech/output.h"
-#include "loom/serve/service/recognition/http.h"
+#include "loom/serve/service/recognition/transcription.h"
 #include "loom/serve/service/recognition/stream.h"
-#include "loom/serve/service/image/http.h"
+#include "loom/serve/service/image/output.h"
+#include "iree/vm/buffer.h"
 #include "loom/service/finite/embedding/protocol.h"
 #include "loom/service/finite/registration.h"
-#include "loom/service/media/image.h"
+#include "loom/serve/media/image.h"
 #include "loom/util/json.h"
 
 struct arbiter_loom_session {
@@ -90,14 +91,14 @@ int arbiter_loom_image_inspect(const char *url, size_t size,
         !maximum_height || !maximum_bytes || maximum_bytes > SIZE_MAX)
         return diagnostic(iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
             "Loom image inspection requires input and explicit bounds"), error, capacity);
-    const loom_service_media_image_limits_t limits={
+    const loom_serve_media_image_limits_t limits={
         .compressed_bytes=(size_t)maximum_bytes,
         .width=maximum_width, .height=maximum_height,
         .pixels=(uint64_t)maximum_width * maximum_height,
     };
-    loom_service_media_image_info_t info={0};
-    iree_status_t status=loom_service_media_image_inspect(
-        loom_service_media_image_source_from_data_url(iree_make_string_view(url, size)),
+    loom_serve_media_image_info_t info={0};
+    iree_status_t status=loom_serve_media_image_inspect(
+        loom_serve_media_image_source_from_data_url(iree_make_string_view(url, size)),
         &limits, iree_allocator_system(), &info);
     if(iree_status_is_ok(status))
     {
@@ -585,20 +586,21 @@ static iree_status_t recognition_call(arbiter_loom_session *session,
         status=iree_status_join(status, iree_status_clone(session->driver.status));
         const loom_serve_recognition_document_t *document=
             loom_serve_recognition_stream_document(call);
-        const loom_serve_recognition_stream_statistics_t *statistics=
-            loom_serve_recognition_stream_statistics(call);
         if(iree_status_is_ok(status) && !aborted)
         {
-            if(!document || !statistics || !statistics->has_recognition_complete ||
-                statistics->input_frames != frames || sent != frames)
+            /* Stable stream completion joins execution and the final event.
+             * Count accepted writes directly; stable has no statistics API.
+             * The finalized-document API is valid only after native success. */
+            if(!document || sent != frames)
                 status=iree_make_status(IREE_STATUS_DATA_LOSS,
                     "Recognition retired without a finalized document and exact input clock");
             else
             {
                 iree_string_builder_t body;
                 iree_string_builder_initialize(iree_allocator_system(), &body);
-                status=loom_serve_transcription_format(document,
-                    LOOM_SERVE_TRANSCRIPTION_RESPONSE_FORMAT_JSON, &body);
+                status=loom_serve_recognition_document_complete(document);
+                if(iree_status_is_ok(status))
+                    status=loom_serve_transcription_format(document, false, &body);
                 if(iree_status_is_ok(status))
                 {
                     /* Append receipt facts to the upstream semantic JSON. */
@@ -652,6 +654,7 @@ static iree_status_t speech_call(arbiter_loom_session *session,
     }
     bool aborted=false;
     uint64_t frames=0;
+    bool finalBlock=false;
     iree_string_builder_t body;
     iree_string_builder_initialize(iree_allocator_system(), &body);
     while(call && !loom_serve_speech_stream_is_complete(call))
@@ -670,7 +673,7 @@ static iree_status_t speech_call(arbiter_loom_session *session,
         {
             if(!aborted && iree_status_is_ok(status) && iree_status_is_ok(session->driver.status))
             {
-                if(block->position != frames || block->frame_count > 1920 ||
+                if(finalBlock || block->position != frames || block->frame_count > 1920 ||
                     block->samples.data_length != block->frame_count * 4 ||
                     frames + block->frame_count > 24000 * 120)
                     status=iree_make_status(IREE_STATUS_DATA_LOSS,
@@ -692,6 +695,7 @@ static iree_status_t speech_call(arbiter_loom_session *session,
                         aborted |= cancelled && cancelled(user);
                     }
                 }
+                if(iree_status_is_ok(status)) finalBlock=block->complete;
             }
             loom_serve_speech_stream_consume(call);
             progress=true;
@@ -702,11 +706,11 @@ static iree_status_t speech_call(arbiter_loom_session *session,
     {
         status=iree_status_join(status, loom_serve_speech_stream_status(call));
         status=iree_status_join(status, iree_status_clone(session->driver.status));
-        const loom_serve_speech_request_statistics_t *statistics=loom_serve_speech_stream_statistics(call);
         if(iree_status_is_ok(status) && !aborted)
         {
-            if(!statistics || !statistics->has_first_audio || !frames || statistics->output_frames != frames ||
-                statistics->sample_rate != 24000 || statistics->channels != 1)
+            /* Stable publishes source finality on the last block. Geometry
+             * was checked at admission; frames sums contiguous copied blocks. */
+            if(!finalBlock || !frames)
                 status=iree_make_status(IREE_STATUS_DATA_LOSS,
                     "Loom speech retired without complete audio and exact frame clock");
             else
@@ -733,112 +737,139 @@ static iree_status_t speech_call(arbiter_loom_session *session,
     return status;
 }
 
-typedef struct image_delivery {
-    arbiter_loom_output_fn output;
-    void *user;
-    bool open;
-    bool done;
-    iree_status_t status;
-} image_delivery;
-
-static bool image_open(void *self)
+/* Stable v0.3.0 exposes a native generator but no native image consumer.
+ * Borrow only the checked idle service's generator, and retire each of its
+ * two frontiers before continuation. The outer owner serializes every call. */
+static iree_status_t image_checkpoint(arbiter_loom_session *session,
+    arbiter_loom_cancel_fn cancelled, void *user)
 {
-    return ((image_delivery *)self)->open;
-}
-
-static iree_status_t image_encode(const loom_serve_image_request_t *request,
-    iree_const_byte_span_t png, iree_host_size_t batch_size,
-    uint64_t submission_count, iree_time_t arrival_time,
-    loom_service_image_work_t *work, iree_string_builder_t *output)
-{
-    (void)request; (void)batch_size; (void)submission_count; (void)arrival_time; (void)work;
-    if(png.data_length > 5 * 1024 * 1024)
-        return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
-            "Loom image exceeds bounded native PNG output");
-    return iree_string_builder_append_string(output,
-        iree_make_string_view((const char *)png.data, png.data_length));
-}
-
-static iree_status_t image_end(void *self, loom_serve_image_result_t result,
-    const iree_status_t status, iree_string_builder_t *output, bool *delivered)
-{
-    image_delivery *receipt=self;
-    receipt->status=iree_status_clone(status);
-    *delivered=false;
-    if(result == LOOM_SERVE_IMAGE_RESULT_COMPLETED && iree_status_is_ok(status) && receipt->open)
-    {
-        const iree_string_view_t png=iree_string_builder_view(output);
-        receipt->output(receipt->user, png.data, png.size);
-        *delivered=true;
-    }
-    else if(iree_status_is_ok(receipt->status))
-        receipt->status=iree_make_status(result == LOOM_SERVE_IMAGE_RESULT_CANCELLED ?
-            IREE_STATUS_CANCELLED : IREE_STATUS_INTERNAL,
-            "Loom image retired without completed delivery (result %d)", (int)result);
-    receipt->done=true;
-    return iree_ok_status();
-}
-
-static void image_discard(void *self)
-{
-    image_delivery *receipt=self;
-    receipt->open=false;
-    receipt->done=true;
-    receipt->status=iree_make_status(IREE_STATUS_CANCELLED, "Loom image destination discarded");
+    iree_status_t status=loom_runtime_device_group_advance(session->group);
+    status=iree_status_join(status, check_budget(session));
+    if(cancelled && cancelled(user))
+        status=iree_status_join(status, iree_make_status(IREE_STATUS_CANCELLED,
+            "Loom image cancelled at native owner checkpoint"));
+    return status;
 }
 
 static iree_status_t image_call(arbiter_loom_session *session,
     const char *data, size_t size, arbiter_loom_output_fn output,
     arbiter_loom_cancel_fn cancelled, void *user)
 {
-    const loom_serve_image_request_options_t options=
-        loom_serve_image_service_request_options(session->image_service);
     loom_serve_image_request_t request={0};
-    iree_status_t status=loom_serve_image_http_parse(iree_make_string_view(data, size),
-        &options, &request);
+    iree_status_t status=arbiter_loom_image_parse(session->image_service,
+        iree_make_string_view(data, size), &request);
     if(iree_status_is_ok(status) &&
         (request.prompt.size > 16384 || request.loras.size ||
         !((request.width == 384 && request.height == 384) ||
         (request.width == 1024 && request.height == 1024))))
         status=iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
             "Loom native image requires <=16384 prompt bytes, no adapters and 384x384 or 1024x1024");
-    image_delivery receipt={.output=output, .user=user, .open=true};
-    static const loom_serve_image_consumer_vtable_t vtable={
-        .is_open=image_open, .encode=image_encode, .end=image_end, .discard=image_discard,
-    };
-    loom_serve_image_consumer_t consumer={.self=&receipt, .vtable=&vtable};
-    bool accepted=false;
+    const loom_serve_image_generator_t generator=
+        arbiter_loom_image_generator(session->image_service);
+    loom_service_prepared_request_t prepared={0};
     if(iree_status_is_ok(status))
-        status=loom_serve_image_service_try_accept(session->image_service,
-            &request, iree_time_now(), &consumer, &accepted);
-    /* Only acceptance moves request and consumer. A nonaccepted stack receipt
-     * has no asynchronous borrower; its values are simply deinitialized. */
+        status=generator.prepare(generator.self, &request, &prepared);
+    const uint32_t width=request.width, height=request.height;
+    const iree_host_size_t length=(iree_host_size_t)width * height * 4;
+    loom_service_image_prepared_t batch={0};
+    if(iree_status_is_ok(status))
+        status=generator.prepare_batch(generator.self, 1, &prepared, &length, &batch);
+    iree_vm_buffer_release(prepared.bytes);
     loom_serve_image_request_deinitialize(&request);
-    if(iree_status_is_ok(status) && !accepted)
-        status=iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED, "Loom native image admission is full");
-    bool aborted=false;
-    while(accepted && (!receipt.done || session->runtime.vtable->is_pending(session->runtime.self)))
+    /* Both preparation functions reject without retaining caller buffers.
+     * A failed batch captures no invocation, so request errors are reusable. */
+    if(!iree_status_is_ok(status)) return status;
+
+    bool resolved=false;
+    while(!resolved)
     {
         const int32_t ticket=iree_notification_prepare_wait(&session->notification);
-        aborted |= cancelled && cancelled(user);
-        receipt.open &= !aborted && iree_status_is_ok(status);
-        session->driver.stopping |= aborted || !iree_status_is_ok(status);
-        session->driver.status=iree_status_join(session->driver.status,
-            loom_runtime_device_group_advance(session->group));
-        session->driver.status=iree_status_join(session->driver.status, check_budget(session));
-        bool progress=false;
-        loom_runtime_driver_advance(&session->driver, &progress);
-        loom_runtime_driver_collect(&session->driver, &progress);
-        wait_turn(session, ticket, progress ||
-            (receipt.done && !session->runtime.vtable->is_pending(session->runtime.self)));
+        status=iree_status_join(status, image_checkpoint(session, cancelled, user));
+        iree_status_t next=generator.advance_batch(generator.self,
+            !iree_status_is_ok(status), &resolved);
+        const bool failed=!iree_status_is_ok(next);
+        status=iree_status_join(status, next);
+        wait_turn(session, ticket, resolved || failed);
+        if(failed)
+        {
+            /* Match the stable service's preparation-error path: discard
+             * unsubmitted capture. Cached producers remain model-owned and
+             * model retirement joins them; no device invocation was issued. */
+            generator.discard_batch(generator.self);
+            return status;
+        }
     }
-    status=iree_status_join(status, receipt.status);
-    status=iree_status_join(status, iree_status_clone(session->driver.status));
-    aborted |= cancelled && cancelled(user);
-    if(aborted)
-        status=iree_status_join(status, iree_make_status(IREE_STATUS_CANCELLED,
-            "Loom image cancelled; accepted CPU/device/encoder work retired"));
-    session->driver.stopping |= aborted || !iree_status_is_ok(session->driver.status);
+    if(!iree_status_is_ok(status))
+    {
+        generator.discard_batch(generator.self);
+        return status;
+    }
+    loom_runtime_residency_admission_t admission=LOOM_RUNTIME_RESIDENCY_ADMISSION_DEFERRED;
+    while(admission == LOOM_RUNTIME_RESIDENCY_ADMISSION_DEFERRED)
+    {
+        const int32_t ticket=iree_notification_prepare_wait(&session->notification);
+        status=iree_status_join(status, image_checkpoint(session, cancelled, user));
+        if(iree_status_is_ok(status)) status=generator.try_admit(generator.self, &admission);
+        wait_turn(session, ticket, !iree_status_is_ok(status) ||
+            admission != LOOM_RUNTIME_RESIDENCY_ADMISSION_DEFERRED);
+        if(!iree_status_is_ok(status)) break;
+    }
+    if(iree_status_is_ok(status) && admission != LOOM_RUNTIME_RESIDENCY_ADMISSION_ACQUIRED)
+        status=iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+            "Loom image parameters exceed native capacity");
+    if(!iree_status_is_ok(status))
+    {
+        generator.discard_batch(generator.self);
+        return status;
+    }
+
+    bool complete=false;
+    iree_status_t execution=iree_ok_status();
+    while(!complete && iree_status_is_ok(execution))
+    {
+        status=iree_status_join(status, image_checkpoint(session, cancelled, user));
+        loom_runtime_execution_frontier_t frontier={0};
+        execution=generator.submit(generator.self, iree_status_is_ok(status) ? 0 :
+            LOOM_SERVE_IMAGE_SUBMIT_FLAG_CANCEL, &frontier, &complete);
+        if(iree_status_is_ok(execution))
+        {
+            /* A submitted segment is noninterruptible. Use the upstream
+             * workspace-aware waits: shared capacity and memory notifications
+             * must progress along with both execution frontiers. */
+            execution=arbiter_loom_image_wait(generator, &frontier);
+        }
+    }
+    /* Frontier readiness alone is not the native invocation's full consumer
+     * retirement. Match model_generate's final drain before releasing pins. */
+    if(iree_status_is_ok(execution)) execution=arbiter_loom_image_drain(generator);
+    status=iree_status_join(status, iree_status_clone(execution));
+    if(iree_status_is_ok(execution))
+    {
+        const iree_const_byte_span_t rgba=generator.complete(generator.self);
+        status=iree_status_join(status, image_checkpoint(session, cancelled, user));
+        if(iree_status_is_ok(status) && rgba.data_length != length)
+            status=iree_make_status(IREE_STATUS_DATA_LOSS, "Loom native image RGBA extent mismatch");
+        iree_byte_span_t png=iree_byte_span_empty();
+        if(iree_status_is_ok(status))
+            status=loom_serve_image_encode_rgba8_png(width, height, rgba,
+                iree_allocator_system(), &png);
+        status=iree_status_join(status, image_checkpoint(session, cancelled, user));
+        if(iree_status_is_ok(status) && png.data_length > 5 * 1024 * 1024)
+            status=iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                "Loom image exceeds bounded native PNG output");
+        if(iree_status_is_ok(status)) output(user, (const char *)png.data, png.data_length);
+        iree_allocator_free(iree_allocator_system(), png.data);
+        status=iree_status_join(status, image_checkpoint(session, cancelled, user));
+    }
+    else
+    {
+        /* Failure readiness is not queue retirement. Preserve model-owned
+         * payload/pins for the existing registration retirement/teardown. */
+        session->driver.stopping=true;
+        status=iree_status_join(iree_make_status(IREE_STATUS_INTERNAL,
+            "Loom image native execution failed; model retirement required"), status);
+    }
+    iree_status_free(execution);
     return status;
 }
 

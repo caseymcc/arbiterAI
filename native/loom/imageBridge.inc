@@ -15,5 +15,24 @@ iree_status_t arbiter_loom_image_bind(const loom_serve_service_t *interface,
      * loom_serve_image_service_interface above. Callback identity establishes
      * that pairing without relying on a generic service layout convention. */
     *out=interface->runtime.self;
+    if((*out)->count || (*out)->phase != IMAGE_PHASE_IDLE || (*out)->stopping)
+    {
+        *out=NULL;
+        return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+            "Native image bridge requires an idle exclusively owned service");
+    }
     return iree_ok_status();
+}
+
+loom_serve_image_generator_t arbiter_loom_image_generator(
+    loom_serve_image_service_t *service)
+{
+    return service->generator;
+}
+
+iree_status_t arbiter_loom_image_parse(loom_serve_image_service_t *service,
+    iree_string_view_t body, loom_serve_image_request_t *out)
+{
+    return loom_serve_image_request_initialize(body, service->options.name,
+        service->options.width, service->options.height, service->host_allocator, out);
 }

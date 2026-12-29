@@ -5,8 +5,8 @@ endif()
 if(NOT LOOM_IMPORT_CXX)
     message(FATAL_ERROR "The Loom adapter requires LOOM_IMPORT_CXX=ON for source packages")
 endif()
-if(NOT LOOM_MEDIA_IMAGE_INPUT)
-    message(FATAL_ERROR "The Loom adapter requires LOOM_MEDIA_IMAGE_INPUT=ON for native vision codecs")
+if(NOT LOOM_SERVE_IMAGE_INPUT)
+    message(FATAL_ERROR "The Loom adapter requires LOOM_SERVE_IMAGE_INPUT=ON for native vision codecs")
 endif()
 if(BUILD_SHARED_LIBS)
     message(FATAL_ERROR "Build the adapter with BUILD_SHARED_LIBS=OFF; its private dependencies must be static")
@@ -27,6 +27,16 @@ file(WRITE "${_adapter_binary}/imageService.c"
 set_property(TARGET loom_serve_service_image_service PROPERTY SOURCES
     "${_adapter_binary}/imageService.c" "${PROJECT_SOURCE_DIR}/loom/src/loom/serve/service/image/service.h")
 target_include_directories(loom_serve_service_image_service PRIVATE "${ARBITER_LOOM_ADAPTER_DIR}")
+get_target_property(_image_model_sources loom_serve_service_image_model SOURCES)
+set(_image_model_source "${PROJECT_SOURCE_DIR}/loom/src/loom/serve/service/image/model.c")
+if(NOT "${_image_model_sources}" STREQUAL "${_image_model_source};${PROJECT_SOURCE_DIR}/loom/src/loom/serve/service/image/model.h")
+    message(FATAL_ERROR "Pinned Loom image model sources changed: ${_image_model_sources}")
+endif()
+file(WRITE "${_adapter_binary}/imageModel.c"
+    "#include \"${_image_model_source}\"\n#include \"${ARBITER_LOOM_ADAPTER_DIR}/imageModelBridge.inc\"\n")
+set_property(TARGET loom_serve_service_image_model PROPERTY SOURCES
+    "${_adapter_binary}/imageModel.c" "${PROJECT_SOURCE_DIR}/loom/src/loom/serve/service/image/model.h")
+target_include_directories(loom_serve_service_image_model PRIVATE "${ARBITER_LOOM_ADAPTER_DIR}")
 add_library(arbiter_loom_native SHARED
     "${ARBITER_LOOM_ADAPTER_DIR}/adapter.c"
     "${ARBITER_LOOM_ADAPTER_DIR}/session.c")
@@ -36,7 +46,7 @@ target_link_libraries(arbiter_loom_native PRIVATE loom::runtime::host
     loom::runtime::driver loom::runtime::device
     loom::serve::server::model_registration
     loom::service::finite::registration loom::service::finite::embedding::protocol
-    loom::service::media::image
+    loom::serve::media::image
     loom_binding_c_target_amd_xdna_xdna loom_binding_c_target_amd_xdna_iree_hal
     loom_binding_c_target_amdgpu_amdgpu loom_binding_c_target_amdgpu_iree_hal
     loom_binding_c_target_spirv_spirv
