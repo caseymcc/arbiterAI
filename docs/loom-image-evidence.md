@@ -243,6 +243,10 @@ commands, manifests, source/input hashes, consultation and actual PNG are
 retained in the task's step-11 evidence archive. No learned-image pass or
 complete-feature pass is claimed.
 
+The subsequent [publisher Release SDK control](loom-image-upstream-control.md)
+also fails on this worker. Its supplemental 384x384 request returns a PNG
+byte-identical to the direct native result above. Step 11 remains open.
+
 An unrelated `mm run --lock builder` wrapper stalled before starting its
 command, with no recorded holder or waiter. Only that wrapper was cancelled;
 a fresh acquisition explicitly returned `ignored=["builder"]`, and remaining
