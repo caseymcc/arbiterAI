@@ -12,6 +12,9 @@ A modern, high-performance C++17 library that provides a unified, embeddable int
 - **Response Caching** — TTL-based caching to reduce costs and latency
 - **Tool/Function Calling** — Define tools with JSON schemas for LLM function calling
 - **Mock Provider** — Deterministic testing with `<echo>` tags — no API keys or network required
+- **Optional in-process Loom** — Prepared local packages for text/streaming, vision,
+  NPU embeddings, recognition, synthesis and image generation through the existing
+  C++17 facade; [setup, measured combinations and limits](docs/loom.md)
 
 ## Quick Start
 
@@ -109,6 +112,7 @@ See the [Server Guide](docs/server.md) for the full API reference and configurat
 | [Testing Guide](docs/testing.md) | Mock provider, echo tags, and testing strategies |
 | [Development Process](docs/development.md) | Workflow and task tracking |
 | [Examples](examples/README.md) | CLI, proxy, and mock provider examples |
+| [Native Loom](docs/loom.md) | Optional local multimodal provider, package setup, controls and qualification |
 
 ## Mock Provider
 

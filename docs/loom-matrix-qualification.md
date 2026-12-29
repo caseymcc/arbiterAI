@@ -1,8 +1,12 @@
 # Native Loom package matrix qualification
 
 Task #1141, step 13, on `localworker-native`, 2026-12-29. This report
-qualifies prepared packages through the existing C++ facade. Build/CI
-integration and the final setup/API documentation remain steps 14 and 15.
+qualifies prepared packages through the existing C++ facade. It preserves
+step-13 observations and failure history. Subsequent completed
+[build/CI verification](loom-build-ci-evidence.md), the current
+[setup/API guide](loom.md) and the [test evidence index](loom-evidence-index.md)
+record the final feature; references below to later steps describe the state
+at this measurement.
 
 ## Boundary and assets
 

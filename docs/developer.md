@@ -2,8 +2,10 @@
 
 Technical reference for the ArbiterAI library.
 
-For optional in-process Loom builds, deterministic CI, strict prepared-model
-qualification and installed C++17 consumers, see [Loom build/CI checks](loom-build-ci.md).
+For the optional in-process Loom provider, package preparation, all six
+modalities, controls and lifecycle, see [Native Loom](loom.md).
+[Build/CI checks](loom-build-ci.md) cover deterministic tests, strict
+prepared-model qualification and installed C++17 consumers.
 
 ## Table of Contents
 
@@ -1422,17 +1424,26 @@ with a warning; `ignore_eos` adds a -inf bias on every end-of-generation token. 
 harmony stop token or a stop sequence; `completion()` returns it and the scheduler copies it to
 `InferenceJob::finishReason`.
 
-#### Optional native Loom adapter (in development)
+#### Optional native Loom provider
 
 `ARBITERAI_ENABLE_LOOM` defaults to OFF. Its private adapter is prepared
 separately from vcpkg, using pinned HRX source and a newer native toolchain;
 ArbiterAI and installed consumers remain C++17. Normal builds do not fetch
 Loom dependencies or model assets. Setup, version diagnostics, installation,
-notices and verified package selections are described in
-[`native/loom/README.md`](../native/loom/README.md). The provider currently supports
-native text/streaming, image-conditioned chat and NPU embeddings. Speech and
-image generation remain subsequent implementation steps; the complete feature
-has not yet passed all-modality qualification.
+notices and the private source boundary are described in
+[`native/loom/README.md`](../native/loom/README.md). The provider supports native
+text/streaming and ChatClient, image-conditioned chat, NPU text embeddings,
+speech recognition, speech synthesis and image generation through the existing
+facade. [The user guide](loom.md) provides prepared configurations and a
+standalone installed-library C++17 example for every modality.
+
+All nine required native cases pass for the pinned Ubuntu Radeon 8060S/XDNA
+worker, with original package-specific quality checks and sequential residency.
+The [qualification report](loom-matrix-qualification.md) records host/driver,
+package/device, memory, context and tolerance evidence. The initial native text
+`UNAVAILABLE` and an earlier unlocalized GPU delay remain unresolved; passing
+repeats do not establish guaranteed readiness or latency. No broader package,
+driver, hardware or simultaneous-residency qualification is claimed.
 
 ### Testing Provider
 

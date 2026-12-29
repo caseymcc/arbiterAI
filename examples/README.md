@@ -30,6 +30,21 @@ Demonstrates the Mock provider for testing without actual LLM calls. Shows echo 
 
 **Build target:** `arbiterAI-mock`
 
+### Native Loom (`loom/`)
+
+An independently built C++17 `find_package(arbiterAI)` example for local
+completion, ChatClient, streaming, image-conditioned chat, NPU embeddings,
+recognition, Alba speech and Krea image generation. It uses explicit prepared
+packages, disabled config sync, checked terminal errors and native unload/shutdown.
+Copy [`loom/models.json`](loom/models.json) into your own config directory's
+`models/` subdirectory and replace the absolute package paths.
+
+Build this example separately against an installed Loom-enabled library using
+[`loom/CMakeLists.txt`](loom/CMakeLists.txt). The complete commands, device/package
+prerequisites, controls and measured limits are in the
+[Native Loom guide](../docs/loom.md). It is not part of the default example build
+and does not fetch packages or start an inference service.
+
 ## Mock Provider Usage
 
 The Mock provider enables testing without network calls or API keys. Use `<echo>` tags to control responses:
@@ -83,7 +98,9 @@ JSON files. To use either reference file, copy it into your own config directory
 
 ## Building
 
-All examples are built as part of the main ArbiterAI build:
+The CLI, proxy and mock examples are built as part of the main ArbiterAI build.
+The standalone Loom example uses the separate installed-consumer commands in
+the Native Loom guide.
 
 ```bash
 # Inside Docker container

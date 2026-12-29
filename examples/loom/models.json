@@ -1,0 +1,147 @@
+{
+  "schema_version": "1.2.0",
+  "models": [
+    {
+      "model": "loom-text",
+      "provider": "loom",
+      "mode": "chat",
+      "loom_options": {
+        "package_path": "/absolute/prepared/qwen38-text",
+        "card_path": "model.json",
+        "service": "chat",
+        "preset": "target-only",
+        "variant": "ud-q5-k-xl",
+        "programs": "text-source",
+        "device": "amdgpu://0",
+        "bounds": {
+          "context_tokens": 512,
+          "max_concurrency": 1,
+          "max_queue": 1,
+          "max_resident_packages": 1,
+          "workers": 4,
+          "host_memory_mb": 16,
+          "device_memory_mb": 32768
+        }
+      }
+    },
+    {
+      "model": "loom-vision",
+      "provider": "loom",
+      "mode": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "loom_options": {
+        "package_path": "/absolute/prepared/qwen38-vision",
+        "card_path": "model.json",
+        "service": "vision-chat",
+        "preset": "vision",
+        "variant": "ud-q5-k-xl-vision",
+        "programs": "vision-source",
+        "device": "amdgpu://0",
+        "bounds": {
+          "context_tokens": 1024,
+          "max_concurrency": 1,
+          "max_queue": 1,
+          "max_resident_packages": 1,
+          "workers": 4,
+          "host_memory_mb": 16,
+          "device_memory_mb": 32768
+        }
+      }
+    },
+    {
+      "model": "loom-embedding",
+      "provider": "loom",
+      "mode": "embedding",
+      "loom_options": {
+        "package_path": "/absolute/prepared/qwen3-embedding",
+        "card_path": "model.json",
+        "service": "embed",
+        "preset": "embedding",
+        "variant": "bfp16ebs8",
+        "programs": "source",
+        "device": "xdna://0?columns=8",
+        "bounds": {
+          "context_tokens": 128,
+          "max_concurrency": 1,
+          "max_queue": 1,
+          "max_resident_packages": 1,
+          "workers": 4,
+          "host_memory_mb": 2048,
+          "device_memory_mb": 2048
+        }
+      }
+    },
+    {
+      "model": "loom-recognition",
+      "provider": "loom",
+      "mode": "transcription",
+      "loom_options": {
+        "package_path": "/absolute/prepared/moonshine",
+        "card_path": "model.json",
+        "service": "transcription",
+        "preset": "streaming",
+        "variant": "original",
+        "programs": "source",
+        "device": "amdgpu://0",
+        "bounds": {
+          "context_tokens": 512,
+          "max_concurrency": 1,
+          "max_queue": 1,
+          "max_resident_packages": 1,
+          "workers": 4,
+          "host_memory_mb": 4,
+          "device_memory_mb": 2048
+        }
+      }
+    },
+    {
+      "model": "loom-speech",
+      "provider": "loom",
+      "mode": "speech",
+      "loom_options": {
+        "package_path": "/absolute/prepared/pocket-tts",
+        "card_path": "model.json",
+        "service": "speech",
+        "preset": "streaming",
+        "variant": "english-three-voices",
+        "programs": "source",
+        "device": "amdgpu://0",
+        "bounds": {
+          "context_tokens": 512,
+          "max_concurrency": 1,
+          "max_queue": 1,
+          "max_resident_packages": 1,
+          "workers": 4,
+          "host_memory_mb": 8,
+          "device_memory_mb": 2048
+        }
+      }
+    },
+    {
+      "model": "loom-image",
+      "provider": "loom",
+      "mode": "image",
+      "loom_options": {
+        "package_path": "/absolute/prepared/krea-2-turbo",
+        "card_path": "model.json",
+        "service": "image",
+        "preset": "image-bounded-workspace",
+        "variant": "int8-convrot",
+        "programs": "source",
+        "device": "amdgpu://0",
+        "bounds": {
+          "context_tokens": 512,
+          "max_concurrency": 1,
+          "max_queue": 1,
+          "max_resident_packages": 1,
+          "workers": 4,
+          "host_memory_mb": 16,
+          "device_memory_mb": 28672
+        }
+      }
+    }
+  ]
+}

@@ -1,4 +1,11 @@
-# Private native Loom adapter setup (in development)
+# Private native Loom adapter setup
+
+For the complete user-facing setup, prepared package matrix, configuration,
+all-modality C++17 example and measured limits, start with
+[Native Loom](../../docs/loom.md). This document describes the private adapter.
+Historical step reports below preserve their original measurements; the
+[complete matrix](../../docs/loom-matrix-qualification.md) and
+[build/CI evidence](../../docs/loom-build-ci-evidence.md) record final qualification.
 
 This optional package isolates HRX's private source interfaces and C++20/23
 tooling from ArbiterAI and its C++17 consumers. It exports identity, host
@@ -21,9 +28,9 @@ This stable-runtime boundary passes the original publisher RGB references
 through the facade and installed C++17 consumers with llama enabled and disabled.
 See `docs/loom-image-stable-control.md` for the measured combination, the earlier
 raw-polling candidate's intermittent failure, and test evidence.
-The native feasibility proof and the
-remaining integration and full qualification work are described in
-`docs/loom-native-feasibility.md`.
+The original feasibility proof is recorded in
+`docs/loom-native-feasibility.md`; the complete matrix and build checks linked
+above now cover all required modalities.
 
 The adapter version is `0.9.0`, private ABI `1`. The native runtime source is
 stable `ROCm/hrx-system@e2c41a720363911c04606ce0f4417e2d55630352`, paired with
@@ -121,8 +128,9 @@ mm run --lock gpu -- cmake --build "$MM_TASK_DIR/installed-loom-consumer"
 ```
 
 This consumer uses `find_package(arbiterAI)` and invokes the private adapter
-explicitly to prove packaging before provider implementation. It is a native
-host smoke check, **not** the later installed-consumer real-package acceptance.
+explicitly to check packaging. It is a native host smoke check. The same
+directory also contains public-header C++17 facade consumers for actual
+packages; their executions are recorded in the modality and build reports.
 The package remains relocatable with its headers/library under one prefix.
 
 ### Native NPU facade embeddings
@@ -344,8 +352,9 @@ needs no cloud key:
 }
 ```
 
-These are example configuration values, **not** facade qualification or an
-allocation guarantee. The separate step-1 probe used different native bounds.
+These are historical configuration examples, **not** an allocation guarantee.
+Use the complete guide's six-model configuration for the measured matrix bounds.
+The separate step-1 probe used different native bounds.
 `service`, `variant` and `programs` are explicit resolved card keys. `preset`
 is optional and, when supplied, must later be cross-checked with that selection.
 Use separate prepared configurations for text and vision; an image-capable Loom
@@ -421,7 +430,7 @@ source defaults when omitted. `enable_thinking` goes to the source chat policy.
 Positive explicit output limits must fit context; native prompt counting bounds
 the combined input/output. Unsupported explicit controls fail InvalidRequest
 before dispatch rather than silently falling through the parser. Image parts
-remain unsupported until the vision step. Output callbacks receive content,
+require the separately prepared vision selection. Output callbacks receive content,
 while complete results additionally expose reasoning and validated tool calls.
 Native status after partial output is always returned to the caller. A failed
 residency can require explicit unload before another request.
@@ -584,8 +593,8 @@ recovery, then independently recognizes two sentences through native Moonshine.
 This is a bounded English intelligibility/reference check, not a general human
 listening evaluation, speaker-similarity claim or performance claim. Full pins,
 commands, measured tolerances and test falsification are in
-`docs/loom-synthesis-evidence.md`. See the image qualification below; all-row
-qualification remains a later step of task 1141.
+`docs/loom-synthesis-evidence.md`. See the image qualification below and the
+complete matrix report linked at the top.
 
 ### Native image generation
 
