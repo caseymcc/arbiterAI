@@ -279,6 +279,7 @@ ErrorCode Loom::text(const CompletionRequest &request, const ModelInfo &model,
     const detail::LoomResult loaded=controller.load(model);
     if(loaded.code != ErrorCode::Success) return result(loaded.code, loaded.diagnostic);
     bool complete=false;
+    CompletionResponse parsed{};
     std::atomic<bool> outputStarted{false};
     auto cancelled=std::make_shared<std::atomic<bool>>(false);
     std::future<detail::LoomResult> call=controller.submit(model.model, std::move(input),
@@ -297,7 +298,7 @@ ErrorCode Loom::text(const CompletionRequest &request, const ModelInfo &model,
             }
             else
             {
-                finalResponse(event, model, response);
+                finalResponse(event, model, parsed);
                 complete=true;
             }
         }, cancelled);
@@ -314,6 +315,7 @@ ErrorCode Loom::text(const CompletionRequest &request, const ModelInfo &model,
     if(waitFailed) return result(ErrorCode::GenerationError, "Loom wait callback failed; accepted work drained");
     if(finished.code != ErrorCode::Success) return result(finished.code, finished.diagnostic);
     if(!complete) return result(ErrorCode::GenerationError, "Loom retired without a committed final text response");
+    response=std::move(parsed);
     return result(ErrorCode::Success);
 }
 

@@ -76,6 +76,9 @@ ArbiterAI::ArbiterAI(
     double spendingLimit,
     const std::filesystem::path &costStateFile)
 {
+#ifdef ARBITERAI_ENABLE_LOOM
+    m_loomProvider=std::make_shared<Loom>();
+#endif
     if(enableCache)
     {
         m_cacheManager=std::make_unique<CacheManager>(cacheDir, ttl);
@@ -225,8 +228,12 @@ std::unique_ptr<BaseProvider> createProvider(const std::string &provider)
 
 namespace
 {
-BaseProvider *getProvider(ArbiterAI &arbiter, const std::string &providerName, const std::string &modelName = "")
+std::shared_ptr<BaseProvider> getProvider(ArbiterAI &arbiter, const std::string &providerName, const std::string &modelName = "")
 {
+#ifdef ARBITERAI_ENABLE_LOOM
+    if(providerName == "loom")
+        return arbiter.getSharedProvider(providerName);
+#endif
     // First check if this model is registered to a specific connection
     if(!modelName.empty())
     {
@@ -237,7 +244,7 @@ BaseProvider *getProvider(ArbiterAI &arbiter, const std::string &providerName, c
             auto providerIt = arbiter.providers.find(connectionIt->second);
             if(providerIt != arbiter.providers.end())
             {
-                return providerIt->second.get();
+                return std::shared_ptr<BaseProvider>(std::shared_ptr<void>{}, providerIt->second.get());
             }
         }
     }
@@ -259,7 +266,7 @@ BaseProvider *getProvider(ArbiterAI &arbiter, const std::string &providerName, c
         it=arbiter.providers.emplace(providerName, std::move(provider)).first;
     }
 
-    return it->second.get();
+    return std::shared_ptr<BaseProvider>(std::shared_ptr<void>{}, it->second.get());
 }
 
 // Providers that run on this machine's CPU/GPU, and so wait while the
@@ -346,7 +353,7 @@ ErrorCode ArbiterAI::completion(const CompletionRequest &request, CompletionResp
         }
     }
 
-    BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
+    std::shared_ptr<BaseProvider> provider=getProvider(*this, modelInfo->provider, request.model);
 
     if(!provider)
     {
@@ -410,7 +417,7 @@ ErrorCode ArbiterAI::streamingCompletion(const CompletionRequest &request,
     if(modelInfo->provider=="llama" && !checkImageParts(request.messages, imageError))
         return ErrorCode::InvalidRequest;
 
-    BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
+    std::shared_ptr<BaseProvider> provider=getProvider(*this, modelInfo->provider, request.model);
 
     if(!provider)
     {
@@ -535,7 +542,7 @@ std::vector<CompletionResponse> ArbiterAI::batchCompletion(const std::vector<Com
             continue;
         }
 
-        BaseProvider *provider=getProvider(*this, modelInfo->provider, modelName);
+        std::shared_ptr<BaseProvider> provider=getProvider(*this, modelInfo->provider, modelName);
         if(!provider)
         {
             // Handle unsupported provider
@@ -588,7 +595,7 @@ ErrorCode ArbiterAI::getEmbeddings(const EmbeddingRequest &request, EmbeddingRes
     if(request.dimensions && modelInfo->provider != "loom")
         return ErrorCode::InvalidRequest;
 
-    BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
+    std::shared_ptr<BaseProvider> provider=getProvider(*this, modelInfo->provider, request.model);
 
     if(!provider)
     {
@@ -612,7 +619,7 @@ ErrorCode ArbiterAI::transcribe(const AudioTranscriptionRequest &request, AudioT
         return ErrorCode::UnknownModel;
     }
 
-    BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
+    std::shared_ptr<BaseProvider> provider=getProvider(*this, modelInfo->provider, request.model);
     if(!provider)
     {
         return ErrorCode::UnsupportedProvider;
@@ -658,7 +665,7 @@ ErrorCode ArbiterAI::embedAudio(const AudioEmbeddingRequest &request, AudioEmbed
         return ErrorCode::UnknownModel;
     }
 
-    BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
+    std::shared_ptr<BaseProvider> provider=getProvider(*this, modelInfo->provider, request.model);
     if(!provider)
     {
         return ErrorCode::UnsupportedProvider;
@@ -695,7 +702,7 @@ ErrorCode ArbiterAI::classifyAudio(const AudioClassificationRequest &request, Au
         return ErrorCode::UnknownModel;
     }
 
-    BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
+    std::shared_ptr<BaseProvider> provider=getProvider(*this, modelInfo->provider, request.model);
     if(!provider)
     {
         return ErrorCode::UnsupportedProvider;
@@ -732,7 +739,7 @@ ErrorCode ArbiterAI::synthesizeSpeech(const SpeechRequest &request, SpeechRespon
         return ErrorCode::UnknownModel;
     }
 
-    BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
+    std::shared_ptr<BaseProvider> provider=getProvider(*this, modelInfo->provider, request.model);
     if(!provider)
     {
         return ErrorCode::UnsupportedProvider;
@@ -776,7 +783,7 @@ ErrorCode ArbiterAI::generateImage(const ImageGenerationRequest &request, ImageG
         return ErrorCode::UnknownModel;
     }
 
-    BaseProvider *provider=getProvider(*this, modelInfo->provider, request.model);
+    std::shared_ptr<BaseProvider> provider=getProvider(*this, modelInfo->provider, request.model);
     if(!provider)
     {
         return ErrorCode::UnsupportedProvider;
@@ -820,7 +827,7 @@ ErrorCode ArbiterAI::getDownloadStatus(const std::string &modelName, std::string
         return ErrorCode::UnknownModel;
     }
 
-    BaseProvider *provider=getProvider(*this, modelInfo->provider, modelName);
+    std::shared_ptr<BaseProvider> provider=getProvider(*this, modelInfo->provider, modelName);
 
     if(provider)
     {
@@ -878,6 +885,12 @@ std::shared_ptr<ChatClient> ArbiterAI::createChatClient(const std::string& model
 
 std::shared_ptr<BaseProvider> ArbiterAI::getSharedProvider(const std::string& providerName)
 {
+#ifdef ARBITERAI_ENABLE_LOOM
+    // Retain the same translator for diagnostics, with owning request/client
+    // handles through native drain and result delivery.
+    if(providerName == "loom")
+        return m_loomProvider;
+#endif
     // Check if we already have a provider instance
     auto it = providers.find(providerName);
 

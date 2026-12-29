@@ -1593,6 +1593,10 @@ public:
     std::shared_ptr<BaseProvider> getSharedProvider(const std::string& providerName);
 
 private:
+    // Stateless Loom translations can outlive facade shutdown while the
+    // process-wide controller independently drains the native residency.
+    std::shared_ptr<BaseProvider> m_loomProvider;
+
     /**
      * @brief Load provider configuration from a JSON file
      * @param configPath Path to providers.json configuration file

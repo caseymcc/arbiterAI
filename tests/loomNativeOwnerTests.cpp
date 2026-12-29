@@ -6,6 +6,7 @@
 #include "loomSynthesisQualification.h"
 #include "loomImageQualification.h"
 #include "arbiterAI/chatClient.h"
+#include "arbiterAI/computeGate.h"
 #include "arbiterAI/providers/loom.h"
 #include "arbiterAI/providers/loomController.h"
 #include <adapter.h>
@@ -526,4 +527,189 @@ TEST(LoomNativeImageQualification, DISABLED_PreparedFacadeImage)
     ASSERT_EQ(ai.initialize({arbiterAI::test::emptyLocalConfig()}), arbiterAI::ErrorCode::Success);
     EXPECT_NO_THROW(arbiterAI::test::qualifyLoomImage(ai, package, nativeReference));
     EXPECT_EQ(ai.shutdown(), arbiterAI::ErrorCode::Success);
+}
+
+// Supplements the learned-reference suites: deliberately holds a real native
+// callback while the facade changes admission and retires the resident package.
+TEST(LoomNativeCrossModalityQualification, DISABLED_QueuedCancellationSwitchingAndShutdown)
+{
+    using arbiterAI::ErrorCode;
+    using arbiterAI::detail::LoomResult;
+    struct Row {
+        const char *name;
+        const char *environment;
+        const char *mode;
+        const char *service;
+        const char *preset;
+        const char *variant;
+        const char *programs;
+        int context;
+        int deviceMemory;
+    };
+    const Row rows[]={
+        {"text", "ARBITERAI_LOOM_TEXT_PACKAGE", "chat", "chat", "target-only", "ud-q5-k-xl", "text-source", 512, 32768},
+        {"embedding", "ARBITERAI_LOOM_OWNER_PACKAGE", "embedding", "embed", "embedding", "bfp16ebs8", "source", 128, 2048},
+        {"vision", "ARBITERAI_LOOM_VISION_PACKAGE", "chat", "vision-chat", "vision", "ud-q5-k-xl-vision", "vision-source", 1024, 32768},
+        {"recognition", "ARBITERAI_LOOM_RECOGNITION_PACKAGE", "transcription", "transcription", "streaming", "original", "source", 512, 2048},
+        {"speech", "ARBITERAI_LOOM_SYNTHESIS_PACKAGE", "speech", "speech", "streaming", "english-three-voices", "source", 512, 2048},
+        {"image", "ARBITERAI_LOOM_IMAGE_PACKAGE", "image", "image", "image-bounded-workspace", "int8-convrot", "source", 512, 28672},
+        {"embedding-return", "ARBITERAI_LOOM_OWNER_PACKAGE", "embedding", "embed", "embedding", "bfp16ebs8", "source", 128, 2048}
+    };
+    for(const Row &row:rows)
+        ASSERT_NE(std::getenv(row.environment), nullptr)<<row.environment;
+    const char *recognitionReference=std::getenv("ARBITERAI_LOOM_RECOGNITION_REFERENCE");
+    ASSERT_NE(recognitionReference, nullptr);
+    std::ifstream referenceFile(recognitionReference);
+    ASSERT_TRUE(referenceFile.good());
+    const nlohmann::json reference=nlohmann::json::parse(referenceFile);
+    std::ifstream audioFile(std::filesystem::path(recognitionReference).parent_path()/
+        reference.at("audio").at("path").get<std::string>(), std::ios::binary);
+    const std::string pcm((std::istreambuf_iterator<char>(audioFile)), {});
+    ASSERT_EQ(pcm.size(), 122880u);
+    struct sock_filter filter[]={
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 4, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_connect, 3, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execve, 2, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execveat, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+    };
+    struct sock_fprog policy={sizeof(filter) / sizeof(filter[0]), filter};
+    ASSERT_EQ(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+    ASSERT_EQ(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &policy), 0);
+    arbiterAI::ArbiterAI ai;
+    ASSERT_EQ(ai.initialize({arbiterAI::test::emptyLocalConfig()}), ErrorCode::Success);
+    struct Shutdown {
+        arbiterAI::ArbiterAI &ai;
+        ~Shutdown() { arbiterAI::ComputeGate::instance().open(); ai.shutdown(); }
+    } shutdown{ai};
+    arbiterAI::detail::LoomController &controller=arbiterAI::detail::LoomController::instance();
+    int cycle=0;
+    for(const Row &row:rows)
+    {
+        SCOPED_TRACE(row.name);
+        arbiterAI::ModelInfo model;
+        model.model=std::string("cross-native-") + row.name;
+        model.provider="loom";
+        model.mode=row.mode;
+        if(std::string(row.name) == "vision") model.inputModalities={"text", "image"};
+        arbiterAI::LoomOptions options;
+        options.packagePath=std::getenv(row.environment);
+        options.cardPath="model.json"; options.service=row.service; options.preset=row.preset;
+        options.variant=row.variant; options.programs=row.programs;
+        options.device=model.mode == "embedding" ? "xdna://0?columns=8" : "amdgpu://0";
+        options.bounds={row.context, 1, 1, 1, 4, 16, row.deviceMemory};
+        model.loomOptions=options;
+        std::string error;
+        ASSERT_TRUE(arbiterAI::ModelManager::instance().addModelFromJson(
+            arbiterAI::ModelManager::modelInfoToJson(model), error))<<error;
+        std::cout<<"native lifecycle loading row="<<row.name<<std::endl;
+        ASSERT_EQ(ai.loadModel(model.model), ErrorCode::Success);
+        std::cout<<"native lifecycle prepared row="<<row.name<<std::endl;
+        nlohmann::json body={{"model", model.model}};
+        if(model.mode == "chat")
+        {
+            body["messages"]={{{"role", "user"}, {"content", "What is 2 + 2? Reply with only the number."}}};
+            body["stream"]=true; body["temperature"]=0; body["enable_thinking"]=false; body["max_tokens"]=16;
+            if(std::string(row.name) == "vision")
+            {
+                const arbiterAI::ContentPart image=arbiterAI::test::loomColorImage(0);
+                body["messages"][0]["content"]={
+                    {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64," + arbiterAI::base64Encode(image.imageData)}}}},
+                    {{"type", "text"}, {"text", "What color fills this image? Reply with only the color name."}}};
+            }
+        }
+        else if(model.mode == "embedding")
+        {
+            body["input"]={"The library is open on Saturday."};
+            body["dimensions"]=2; body["encoding_format"]="float";
+        }
+        else if(model.mode == "speech")
+        {
+            body["input"]="Good day."; body["voice"]="alba"; body["response_format"]="pcm"; body["seed"]=0;
+        }
+        else if(model.mode == "image")
+        {
+            body["prompt"]="a red fox in the snow"; body["size"]="384x384";
+            body["seed"]=0; body["n"]=1; body["response_format"]="b64_json";
+        }
+        const std::string input=model.mode == "transcription" ? "ASR1" + pcm : body.dump();
+        struct Borrower {
+            std::mutex mutex;
+            std::condition_variable changed;
+            bool entered=false;
+            bool release=false;
+            bool timedOut=false;
+        };
+        const std::shared_ptr<Borrower> borrower=std::make_shared<Borrower>();
+        const std::weak_ptr<Borrower> lifetime=borrower;
+        std::future<LoomResult> active=controller.submit(model.model, input,
+            [borrower](const std::string &)
+            {
+                std::unique_lock<std::mutex> lock(borrower->mutex);
+                borrower->entered=true;
+                borrower->changed.notify_all();
+                if(!borrower->changed.wait_for(lock, std::chrono::seconds(10),
+                    [&borrower] { return borrower->release; }))
+                    borrower->timedOut=true;
+            });
+        bool entered=false;
+        {
+            std::unique_lock<std::mutex> lock(borrower->mutex);
+            entered=borrower->changed.wait_for(lock, std::chrono::seconds(180),
+                [&borrower] { return borrower->entered; });
+        }
+        if(!entered)
+        {
+            const LoomResult failed=active.get();
+            FAIL()<<"No native callback: "<<static_cast<int>(failed.code)<<' '<<failed.diagnostic;
+        }
+        std::cout<<"native lifecycle callback row="<<row.name<<std::endl;
+        std::atomic<int> queuedCallbacks{0};
+        std::future<LoomResult> queued=controller.submit(model.model, input,
+            [&queuedCallbacks](const std::string &) { ++queuedCallbacks; },
+            std::make_shared<std::atomic<bool>>(true));
+        std::future<LoomResult> overflow=controller.submit(model.model, input, {});
+        EXPECT_EQ(overflow.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
+        arbiterAI::ComputeGate::instance().close("native cross-modality accepted borrower");
+        EXPECT_EQ(controller.submit(model.model, input, {}).get().code, ErrorCode::ServerOverloaded);
+        arbiterAI::ComputeGate::instance().open();
+        const bool stop=(cycle++ % 2) != 0;
+        std::future<ErrorCode> retiring=std::async(std::launch::async,
+            [&ai, &model, stop] { return stop ? ai.shutdown() : ai.unloadModel(model.model); });
+        ErrorCode admission=ErrorCode::Success;
+        for(int attempt=0; attempt < 5000 && admission == ErrorCode::Success; ++attempt)
+        {
+            admission=controller.load(model).code;
+            if(admission == ErrorCode::Success) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_EQ(admission, ErrorCode::ServerOverloaded);
+        EXPECT_EQ(ai.getLoadedModels().size(), 1u);
+        EXPECT_EQ(retiring.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+        {
+            std::lock_guard<std::mutex> lock(borrower->mutex);
+            EXPECT_FALSE(borrower->timedOut);
+            borrower->release=true;
+            borrower->changed.notify_all();
+        }
+        const LoomResult result=active.get();
+        // A final callback may already be beyond the last native cancel point.
+        EXPECT_TRUE(result.code == ErrorCode::Success || result.code == ErrorCode::Cancelled)<<result.diagnostic;
+        const LoomResult cancelled=queued.get();
+        EXPECT_TRUE(cancelled.code == ErrorCode::Cancelled || cancelled.code == ErrorCode::ModelNotLoaded);
+        EXPECT_EQ(queuedCallbacks.load(), 0);
+        EXPECT_EQ(overflow.get().code, ErrorCode::ServerOverloaded);
+        EXPECT_EQ(retiring.get(), ErrorCode::Success);
+        EXPECT_TRUE(ai.getLoadedModels().empty());
+        EXPECT_TRUE(ai.getTelemetrySnapshot().models.empty());
+        // Only this local shared_ptr remains; all native callback captures retired.
+        EXPECT_EQ(borrower.use_count(), 1);
+        EXPECT_FALSE(lifetime.expired());
+        if(stop)
+            ASSERT_EQ(ai.initialize({arbiterAI::test::emptyLocalConfig()}), ErrorCode::Success);
+        std::cout<<"native lifecycle row="<<row.name<<" result="<<static_cast<int>(result.code)
+            <<" queued="<<static_cast<int>(cancelled.code)<<" retired=true\n";
+    }
+    EXPECT_EQ(ai.shutdown(), ErrorCode::Success);
 }

@@ -508,6 +508,33 @@ TEST_F(LoomLifecycleTests, ResidencyReportsOnlySuccessfulLoadAndRealRetirement)
     EXPECT_EQ(controller.shutdown().code, ErrorCode::Success);
 }
 
+TEST_F(LoomLifecycleTests, FailedPreparationRetainsUnreportedResidencyUntilReleaseRetry)
+{
+    probe->failPrepare=true;
+    probe->releaseFailures=1;
+    arbiterAI::detail::LoomController controller(factory());
+    const LoomResult failed=controller.load(model);
+    EXPECT_EQ(failed.code, ErrorCode::GenerationError);
+    EXPECT_NE(failed.diagnostic.find("preparation failure"), std::string::npos);
+    EXPECT_NE(failed.diagnostic.find("retirement: injected platform release failure"), std::string::npos);
+    EXPECT_TRUE(controller.loaded().empty());
+    EXPECT_FALSE(probe->destroyed);
+    EXPECT_EQ(probe->retirements, 1);
+    arbiterAI::ModelInfo replacement=model;
+    replacement.model="replacement";
+    EXPECT_EQ(controller.load(replacement).code, ErrorCode::ServerOverloaded);
+    EXPECT_EQ(controller.submit(model.model, "unprepared", {}).get().code, ErrorCode::ModelNotLoaded);
+    EXPECT_EQ(controller.shutdown().code, ErrorCode::Success);
+    EXPECT_TRUE(probe->destroyed);
+    EXPECT_EQ(probe->retirements, 2);
+    EXPECT_TRUE(controller.loaded().empty());
+    EXPECT_EQ(controller.start().code, ErrorCode::Success);
+    probe=std::make_shared<Probe>();
+    probe->block=false;
+    EXPECT_EQ(controller.load(replacement).code, ErrorCode::Success);
+    EXPECT_EQ(controller.unload(replacement.model).code, ErrorCode::Success);
+}
+
 TEST_F(LoomLifecycleTests, ShutdownSealsAdmissionDrainsAndCanRestart)
 {
     probe->block=true;
@@ -544,6 +571,134 @@ TEST_F(LoomLifecycleTests, ShutdownSealsAdmissionDrainsAndCanRestart)
     EXPECT_EQ(controller.load(model).code, ErrorCode::Success);
     EXPECT_EQ(controller.shutdown().code, ErrorCode::Success);
 }
+
+namespace
+{
+class LoomCrossModalityTests : public LoomLifecycleTests,
+    public ::testing::WithParamInterface<std::string>
+{
+protected:
+    void SetUp() override
+    {
+        LoomLifecycleTests::SetUp();
+        const std::string kind=GetParam();
+        model.model="cross-" + kind;
+        model.mode=kind == "text" || kind == "vision" ? "chat" :
+            kind == "recognition" ? "transcription" : kind;
+        model.loomOptions->device=kind == "embedding" ? "xdna://0?columns=8" : "amdgpu://0";
+        model.loomOptions->bounds.contextTokens=kind == "embedding" ? 128 : 512;
+        card["services"]["embed"]["kind"]=kind == "vision" ? "text" : kind;
+        if(kind == "vision")
+        {
+            model.inputModalities={"text", "image"};
+            card["services"]["embed"]["components"]["image"]["version"]=1;
+        }
+        if(kind == "image")
+        {
+            card["model"]["id"]="krea/Krea-2-Turbo";
+            card["services"]["embed"]["version"]=1;
+            card["services"]["embed"]["interface"]["denoising_steps"]=8;
+            card["variants"]["int8-convrot"]=card["variants"]["bfp16ebs8"];
+            card["presets"]["image-bounded-workspace"]={{"service", "embed"}, {"variant", "int8-convrot"},
+                {"programs", "source"}, {"execution", {{"width", 1024}, {"height", 1024}, {"text_tokens", 512}}},
+                {"options", {{"workspace_limit_bytes", 805306368}}}};
+            model.loomOptions->variant="int8-convrot";
+            model.loomOptions->preset="image-bounded-workspace";
+        }
+        writeCard();
+        probe->block=true;
+    }
+};
+}
+
+TEST_P(LoomCrossModalityTests, BoundsQueuedWorkAcrossGateEpochAndReleaseFailure)
+{
+    arbiterAI::detail::LoomController controller(factory());
+    ASSERT_EQ(controller.load(model).code, ErrorCode::Success);
+    const std::shared_ptr<Probe> firstOwner=probe;
+    std::future<LoomResult> active=controller.submit(model.model, "active", {});
+    entered(probe);
+    std::future<LoomResult> queued=controller.submit(model.model, "queued", {});
+    std::future<LoomResult> overflow=controller.submit(model.model, "overflow", {});
+    // Never wait on an erroneously accepted overflow before releasing the borrower.
+    EXPECT_EQ(overflow.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
+    arbiterAI::ModelInfo next=model;
+    next.model+="-next";
+    EXPECT_EQ(controller.load(next).code, ErrorCode::ServerOverloaded);
+    arbiterAI::ComputeGate::instance().close("cross-modality queued gate epoch");
+    EXPECT_EQ(controller.submit(model.model, "closed", {}).get().code, ErrorCode::ServerOverloaded);
+    arbiterAI::ComputeGate::instance().open();
+    probe->releaseFailures=1;
+    release(probe);
+    EXPECT_EQ(active.get().code, ErrorCode::Cancelled);
+    EXPECT_EQ(queued.get().code, ErrorCode::Cancelled);
+    EXPECT_EQ(overflow.get().code, ErrorCode::ServerOverloaded);
+    EXPECT_EQ(probe->calls, 1);
+    EXPECT_EQ(controller.unload(model.model).code, ErrorCode::GenerationError);
+    EXPECT_EQ(controller.loaded().size(), 1u);
+    EXPECT_FALSE(probe->destroyed);
+    EXPECT_EQ(controller.load(next).code, ErrorCode::ServerOverloaded);
+    EXPECT_EQ(controller.unload(model.model).code, ErrorCode::Success);
+    EXPECT_TRUE(controller.loaded().empty());
+    EXPECT_TRUE(firstOwner->destroyed);
+    EXPECT_EQ(firstOwner->retirements, 2);
+    probe=std::make_shared<Probe>();
+    probe->block=false;
+    ASSERT_EQ(controller.load(next).code, ErrorCode::Success);
+    EXPECT_EQ(controller.submit(next.model, "recovered", {}).get().code, ErrorCode::Success);
+    ASSERT_EQ(controller.loaded().size(), 1u);
+    EXPECT_EQ(controller.loaded()[0].modelName, next.model);
+    EXPECT_EQ(controller.unload(next.model).code, ErrorCode::Success);
+    EXPECT_TRUE(controller.loaded().empty());
+}
+
+TEST_P(LoomCrossModalityTests, ShutdownRetainsReportAndCallbacksUntilQueuedBorrowersRetire)
+{
+    arbiterAI::detail::LoomController controller(factory());
+    ASSERT_EQ(controller.load(model).code, ErrorCode::Success);
+    std::shared_ptr<int> borrowed=std::make_shared<int>(42);
+    const std::weak_ptr<int> lifetime=borrowed;
+    std::future<LoomResult> active=controller.submit(model.model, "active", {});
+    entered(probe);
+    std::future<LoomResult> queued=controller.submit(model.model, "queued",
+        [borrowed, &controller, this](const std::string &)
+        {
+            EXPECT_EQ(*borrowed, 42);
+            EXPECT_EQ(controller.unload(model.model).code, ErrorCode::ServerOverloaded);
+            EXPECT_EQ(controller.shutdown().code, ErrorCode::InvalidRequest);
+        });
+    borrowed.reset();
+    std::future<LoomResult> stopped=std::async(std::launch::async,
+        [&controller] { return controller.shutdown(); });
+    LoomResult admission;
+    for(int attempt=0; attempt < 5000; ++attempt)
+    {
+        admission=controller.load(model);
+        if(admission.code != ErrorCode::Success) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(admission.code, ErrorCode::ServerOverloaded);
+    EXPECT_EQ(controller.submit(model.model, "late", {}).get().code, ErrorCode::ModelNotLoaded);
+    EXPECT_EQ(stopped.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    EXPECT_EQ(controller.loaded().size(), 1u);
+    EXPECT_FALSE(lifetime.expired());
+    EXPECT_FALSE(probe->destroyed);
+    release(probe);
+    EXPECT_EQ(active.get().code, ErrorCode::Success);
+    EXPECT_EQ(queued.get().code, ErrorCode::Success);
+    EXPECT_EQ(stopped.get().code, ErrorCode::Success);
+    EXPECT_TRUE(lifetime.expired());
+    EXPECT_TRUE(probe->destroyed);
+    EXPECT_EQ(probe->events, (std::vector<std::string>{
+        "begin:active", "collected:active", "begin:queued", "collected:queued", "retire"}));
+    EXPECT_TRUE(controller.loaded().empty());
+    EXPECT_EQ(controller.load(model).code, ErrorCode::ServerOverloaded);
+    EXPECT_EQ(controller.start().code, ErrorCode::Success);
+}
+
+INSTANTIATE_TEST_SUITE_P(AllServices, LoomCrossModalityTests,
+    ::testing::Values("text", "vision", "embedding", "recognition", "speech", "image"),
+    [](const ::testing::TestParamInfo<std::string> &info) { return info.param; });
 
 TEST_F(LoomLifecycleTests, FacadeRoutesOwnershipRejectsLlamaOverridesAndDirectClientGate)
 {
@@ -882,6 +1037,53 @@ TEST_F(LoomTextTests, WaitCallbackFailureDrainsAcceptedTextBeforeReturn)
     EXPECT_EQ(text->calls, 1);
     EXPECT_EQ(provider.lastErrorDetail(), "Loom wait callback failed; accepted work drained");
     EXPECT_EQ(ai.unloadModel(model.model), ErrorCode::Success);
+}
+
+TEST_F(LoomTextTests, OwnsProviderHandlesThroughShutdownAndRestart)
+{
+    const std::shared_ptr<arbiterAI::BaseProvider> provider=ai.getSharedProvider("loom");
+    EXPECT_GT(provider.use_count(), 0);
+    // An alias with no owner cannot safely be invoked after shutdown.
+    if(provider.use_count() == 0) return;
+    EXPECT_EQ(ai.getSharedProvider("loom"), provider);
+    const std::weak_ptr<arbiterAI::BaseProvider> lifetime=provider;
+    const std::shared_ptr<arbiterAI::ChatClient> client=ai.createChatClient(model.model);
+    ASSERT_NE(client, nullptr);
+    arbiterAI::CompletionResponse response;
+    ASSERT_EQ(client->completion(request, response), ErrorCode::Success);
+    ASSERT_EQ(ai.shutdown(), ErrorCode::Success);
+    EXPECT_FALSE(lifetime.expired());
+    EXPECT_TRUE(ai.getLoadedModels().empty());
+    EXPECT_EQ(provider->completion(request, model, response), ErrorCode::ServerOverloaded);
+    EXPECT_EQ(client->completion(request, response), ErrorCode::ServerOverloaded);
+    ASSERT_EQ(ai.initialize({arbiterAI::test::emptyLocalConfig()}), ErrorCode::Success);
+    std::string error;
+    ASSERT_TRUE(arbiterAI::ModelManager::instance().addModelFromJson(
+        arbiterAI::ModelManager::modelInfoToJson(model), error))<<error;
+    EXPECT_EQ(client->completion(request, response), ErrorCode::Success);
+    EXPECT_EQ(response.text, "4");
+    EXPECT_EQ(ai.unloadModel(model.model), ErrorCode::Success);
+}
+
+TEST_F(LoomTextTests, FailedRetirementDoesNotPublishCommittedTextOrUsage)
+{
+    arbiterAI::Loom provider;
+    text->result={ErrorCode::GenerationError, "device failure after final callback", true};
+    arbiterAI::CompletionResponse response;
+    EXPECT_EQ(provider.completion(request, model, response), ErrorCode::GenerationError);
+    EXPECT_TRUE(response.text.empty());
+    EXPECT_TRUE(response.reasoningContent.empty());
+    EXPECT_TRUE(response.finishReason.empty());
+    EXPECT_EQ(response.usage.prompt_tokens, -1);
+    EXPECT_EQ(response.usage.completion_tokens, -1);
+    EXPECT_EQ(response.usage.total_tokens, -1);
+    EXPECT_EQ(provider.lastErrorDetail(), "device failure after final callback");
+    EXPECT_EQ(ai.getLoadedModels().size(), 1u);
+    EXPECT_EQ(ai.unloadModel(model.model), ErrorCode::Success);
+    text->result={};
+    EXPECT_EQ(provider.completion(request, model, response), ErrorCode::Success);
+    EXPECT_EQ(response.text, "4");
+    EXPECT_EQ(response.usage.total_tokens, 27);
 }
 
 TEST_F(LoomTextTests, CachedResponseCannotBypassConfiguredContextBound)
