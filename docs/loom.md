@@ -14,11 +14,13 @@ establish guaranteed readiness, coexistence capacity or a latency bound.
 Read the [matrix report](loom-matrix-qualification.md) and
 [final build results](loom-build-ci-evidence.md) with that limitation.
 
-The latest [review requalification](loom-server-disabled-review-evidence.md)
-is incomplete: text `UNAVAILABLE` recurred with llama enabled and disabled,
-and an image request failed with `GenerationError` in a second residency.
-The earlier full passes remain historical evidence; task 1141 step 19 must
-resolve these failures and restore a complete strict pass before final delivery.
+The [review requalification](loom-server-disabled-review-evidence.md) recorded
+recurring text `UNAVAILABLE` with llama enabled and disabled, and an image
+`GenerationError` in a second residency. Fresh uninstrumented strict matrices
+now pass **9/9 with llama ON and OFF**, using the unchanged qualified adapter
+and original oracles. The [diagnostic report](loom-native-requalification-diagnostics.md)
+retains both outcomes. Their cause remains unresolved; task 1141 step 19 is
+still open, and these passes do not establish a runtime fix.
 
 ## Native dependency and host prerequisites
 

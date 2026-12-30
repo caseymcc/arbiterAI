@@ -3,6 +3,7 @@
 
 #include <arbiterAI/arbiterAI.h>
 #include <arbiterAI/modelManager.h>
+#include <arbiterAI/providers/loom.h>
 #include <arbiterAI/telemetryCollector.h>
 #include <openssl/sha.h>
 #include <zlib.h>
@@ -117,7 +118,10 @@ inline void qualifyLoomImage(ArbiterAI &ai, const std::filesystem::path &package
     {
         ImageGenerationResponse response;
         const ErrorCode code=ai.generateImage(request, response);
-        imageRequire(code == ErrorCode::Success, "native image facade returned " + std::to_string(static_cast<int>(code)));
+        const std::shared_ptr<Loom> provider=std::dynamic_pointer_cast<Loom>(ai.getSharedProvider("loom"));
+        imageRequire(code == ErrorCode::Success, name + ": native image facade returned " +
+            std::to_string(static_cast<int>(code)) + ": " +
+            (provider ? provider->lastErrorDetail() : "Loom provider unavailable"));
         imageRequire(response.images.size() == 1 && response.model == model.model && response.provider == "loom",
             "image count/identity mismatch");
         const GeneratedImage &image=response.images[0];

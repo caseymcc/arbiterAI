@@ -56,6 +56,7 @@ build/run logs, XML, mutation scripts and source hashes.
 | 16 Review: atomic residency selection admission | [Residency review fix](loom-residency-review-evidence.md) | See step-16 task comment |
 | 17 Review: explicit completion credentials and provider | [Completion controls review fix](loom-completion-controls-review-evidence.md) | See step-17 task comment |
 | 18 Review: llama-enabled/server-disabled test linkage and final matrix | [Server-disabled build review fix](loom-server-disabled-review-evidence.md) | See step-18 task comment |
+| 19 Native requalification diagnostics (open) | [Native diagnostic report](loom-native-requalification-diagnostics.md) | See step-19 task comment |
 
 For example, retrieve a raw archive with `mm attachment 4529`; attachments are
 not repository test dependencies. Step 14's complete generated-image evidence
@@ -70,12 +71,14 @@ step-16 incremental verification, including the new test-first regression.
 The [completion controls review fix](loom-completion-controls-review-evidence.md)
 records step 17's test-first admission/cache regressions and verification.
 The [server-disabled build review fix](loom-server-disabled-review-evidence.md)
-records step 18's linkage reproduction and final verification.
-Its current native requalification attempts are **incomplete**, with repeated
-text `UNAVAILABLE` and a second-residency image `GenerationError`; step 19 is
-open to diagnose these failures and restore a complete strict pass.
-The complete pre-review matrix below remains historical evidence and does not
-replace that outstanding verification.
+records step 18's linkage reproduction and final verification, including
+incomplete native attempts with repeated text `UNAVAILABLE` and a
+second-residency image `GenerationError`.
+The [native diagnostic report](loom-native-requalification-diagnostics.md)
+records fresh uninstrumented **9/9** strict passes with llama ON and OFF
+using the original adapter and oracles. Those passes restore execution
+evidence; the earlier failures remain undiagnosed and step 19 remains open.
+The complete pre-review matrix below remains historical evidence.
 
 The pre-review build/CI verification passed selected suites **418/418** with
 Loom/llama ON, **305/305** with Loom ON / llama OFF and server/VibeVoice OFF,
