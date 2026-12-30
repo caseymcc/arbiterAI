@@ -84,6 +84,43 @@ supported. The observer records no request payload, so the logs alone
 do not identify the call site. These responses are not evidence of the
 GPU `UNAVAILABLE` cause.
 
+After the host-journal answer, a further **diagnostic-only** adapter adds
+status-origin observation to the device-event sink. Its CMake overlay
+replaces only the `iree_base_base` target's `status.c` source with a wrapper
+that includes the unchanged original file. The wrapper forwards errno
+conversion, status allocation, cloning and joining to the original
+implementations. For `UNAVAILABLE` it records the operation, source
+location where available, and up to 32 stack frames, limited to 64 records
+per process. It preserves `errno` around logging. This is task-local
+instrumentation, not an upstream patch or a shipped adapter change.
+Its separate DSO SHA256 is
+`7141eb58196e6a3379cfee9a0357d7146900a9d65aaaaa8c67d4b3318917519a`.
+
+Unlike failed-syscall observation alone, this can also observe errors
+converted from asynchronous completion records. It does not instrument
+every integer-only status creation, and instrumentation can alter timing.
+The constructor deliberately converts `EAGAIN` (11) to native
+`UNAVAILABLE` (14), bracketed by explicit `selfcheck begin/end` messages.
+That synthetic diagnostic is neither an inference failure nor test
+falsification evidence.
+
+The text capture also records a real, **handled** `UNAVAILABLE` at
+`runtime/src/iree/async/platform/io_uring/uring.c:93`: setup was rejected
+with `EPERM`. Symbolized frames identify ring initialization, platform
+proactor creation and GPU device creation. The pinned
+`async/proactor_platform.c` explicitly discards that setup status and
+falls back to the POSIX proactor. Text inference then passes. This
+baseline demonstrates that the observer sees an actual status path; it
+does not identify the origin of the earlier terminal inference failures.
+
+After installing the diagnostic copy to its separate prefix, the native
+source build cache was reconfigured to `/app/native/loom/inject.cmake`
+and rebuilt with the pinned parser compiler. Its DSO is byte-for-byte
+identical to the original qualified `412ae08…` binary. The upstream
+`status.c` hash also remains unchanged. The earlier warning about that
+cache pointing at a diagnostic overlay is therefore resolved; the
+separate diagnostic prefix remains available for a recurrence.
+
 Every learned fixture retains its network/process-execution restrictions,
 disabled configuration sync, prepared local assets, original controls,
 retirement checks and publisher oracles. Hardware work takes `gpu`
@@ -111,8 +148,28 @@ journal query covering the original failure window and this investigation
 returned no matching AMDGPU/KFD/XDNA/OOM/allocation/fault entries. That
 does not prove the absence of a native error. Reading the actual-host
 kernel buffer with `dmesg` is denied (`Operation not permitted`);
-`sudo -n dmesg` requires interactive authentication. Kernel records for
-the failing 15:25–15:34 UTC window have been requested from the user.
+`sudo -n dmesg` requires interactive authentication.
+
+The user subsequently checked the persistent kernel journal directly on
+`ai-minisforum`, the actual worker host, and supplied the result in answer
+74110. The exact query was:
+
+```sh
+journalctl -k -b --since '2026-12-30 15:25:00 UTC' \
+  --until '2026-12-30 15:34:59 UTC' --utc --no-pager
+```
+
+It returned 30 records, all UFW firewall entries. The user also found
+zero AMDGPU, KFD, XDNA, DRM, IOMMU, GPU-reset or ring-timeout matches
+between 15:15 and 16:51:05 UTC. These are attributed user observations;
+the agent did not receive the raw journal bytes.
+
+The same journal retained an AMDGPU compute-ring timeout for
+`arbiterAI-serve` on `0000:f4:00.0` at **December 29, 18:29:42 UTC**,
+with a device coredump and successful `comp_1.2.0` ring reset. That event
+is outside the December 30 native-failure window; its relationship to
+these failures is unknown. The host-journal request is answered, but
+there is no driver event to correlate with either native failure.
 
 ## Observed executions
 
@@ -133,6 +190,10 @@ the failing 15:25–15:34 UTC window have been requested from the user.
 | Fresh relocated llama-OFF C++17 consumers | Host lifecycle, ABI **4/4**, six facade-only compile checks and real NPU embeddings across two residencies pass |
 | Device-event adapter plus syscall observer, text after task-parameter file-cache advice | **1/1**, original references and retirement checks pass |
 | Device-event adapter plus syscall observer, image after task-parameter file-cache advice | **1/1**, all original references, interventions and two residencies pass |
+| Follow-up device-event adapter, current llama-OFF strict all-row runner | **9/9**, zero missing/skipped rows, original quality and retirement checks; diagnostic execution |
+| Follow-up status-origin/device-event adapter plus syscall observer, text and image | **2/2**, original references, controls and both image residencies pass; only synthetic self-checks and handled setup fallbacks recorded |
+| Follow-up native build-cache restoration | Original repository overlay rebuilt; DSO byte-identical to qualified `412ae08…`; installed qualified prefix and upstream source unchanged |
+| Follow-up unchanged portable-runner contract suite | **5/5** |
 
 The status-mode diagnostic did not change the original effective status
 mode. Instrumented results are diagnostic observations and are not
@@ -256,6 +317,45 @@ redistributed in that archive.
 The strict all-row pass requirement is restored. Step 19 remains open
 because the earlier native failures have no established cause or fix.
 The bounded diagnostic runs did not reproduce either failure, and the
-available original records do not identify its origin. Host kernel
-records or a failing diagnostic window are needed to continue this
-investigation without a speculative runtime change.
+available original records do not identify its origin. The supplied
+host-journal findings do not resolve that uncertainty. A failing
+diagnostic capture is needed to continue without a speculative runtime
+change.
+
+The follow-up evidence bundle is `step19-followup-evidence.tar.gz` on
+the task. It retains the attributed host-journal answer, fresh host and
+container observations, exact commands, all nine XML/log pairs, the
+two status-instrumented fixture results, observer source and source
+overlays, symbolization data, binary hashes and restoration checks.
+Each captured fixture has one synthetic constructor record; text has
+two and image has three handled `io_uring` setup fallback records.
+There are no other status-origin records or failed `ioctl`/`mmap`
+records in those two executions. The first diagnostic build attempt
+omitted the parser launcher's required environment variable; its
+build failure and successful corrected command are retained and are
+not model-failure or falsification evidence.
+
+No repository runtime, test, assertion, quality oracle, package or
+control changed in this follow-up. Earlier test-falsification records
+continue to apply; no new product test is claimed. The original
+terminal failures remain in attachment 4537, and the earlier
+uninstrumented original-SDK all-row passes remain in attachment 4539.
+The new diagnostic passes do not explain those failures.
+
+For a recurrence, retain the deployment and select a **new** output
+directory with the prepared status/device/syscall capture:
+
+```sh
+env LD_LIBRARY_PATH=/mm/task/step19-followup-native-prefix/lib \
+  LD_PRELOAD=/mm/task/step19-evidence/syscallTrace.so \
+  python3 scripts/runLoomQualification.py \
+  --binary /mm/task/step5-no-llama-build/arbiterai_tests \
+  --assets /mm/task/step14-evidence/assets.json --mm-lock gpu \
+  --output /mm/task/step19-next-capture
+```
+
+These remain task-local worker paths, not installation defaults.
+The runner stops at the first failure and preserves its logs.
+Another successful repeat cannot establish a fix; the unresolved
+requirement needs a failing capture or an explicit change to the
+task's acceptance scope.
