@@ -403,7 +403,7 @@ TEST(ServerSlotTelemetryTest, IdleAgesAdvanceOnReadsWithoutChangingPublishedEven
     EXPECT_FALSE(model.slots[0].reuse->hostSession.lastSuccess);
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && defined(ARBITERAI_SERVER_TEST_BINARY)
 namespace
 {
 

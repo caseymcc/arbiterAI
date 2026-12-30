@@ -16,7 +16,7 @@ option(ARBITERAI_ENABLE_ORPHEUS "Enable local Orpheus TTS via a dlopen'd chatllm
 option(ARBITERAI_ENABLE_SHERPA "Enable local audio (STT / speaker embedding / audio tagging) via sherpa-onnx" ON)
 option(ARBITERAI_ENABLE_ONNX_GENAI "Enable local inference via ONNX Runtime GenAI (CPU/GPU now, Ryzen AI NPU when its execution provider is available)" OFF)
 option(ARBITERAI_ENABLE_LOOM "Enable the pinned private in-process HRX Loom adapter" OFF)
-option(ARBITERAI_BUILD_SERVER "Build the llama-backed HTTP server and route integration tests" ${ARBITERAI_ENABLE_LLAMA})
+option(ARBITERAI_BUILD_SERVER "Build the llama-backed HTTP server executable" ${ARBITERAI_ENABLE_LLAMA})
 if(ARBITERAI_BUILD_SERVER AND NOT ARBITERAI_ENABLE_LLAMA)
     message(FATAL_ERROR "The HTTP server requires ARBITERAI_ENABLE_LLAMA=ON. For a native Loom-only library and tests, set ARBITERAI_BUILD_SERVER=OFF.")
 endif()
@@ -471,7 +471,8 @@ endif()
         src/server/chatRequest.cpp
     )
 
-    if(ARBITERAI_BUILD_SERVER)
+    # Llama tests call route/accounting helpers even without the server executable.
+    if(ARBITERAI_ENABLE_LLAMA)
         target_sources(arbiterai_tests PRIVATE
             tests/modelConfigHandlerTests.cpp
             tests/cacheLookupHttpTests.cpp

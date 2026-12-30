@@ -55,6 +55,7 @@ build/run logs, XML, mutation scripts and source hashes.
 | 15 Documentation and standalone example | [Documentation verification](loom-documentation-evidence.md) (no tests added/changed) | See final task comment |
 | 16 Review: atomic residency selection admission | [Residency review fix](loom-residency-review-evidence.md) | See step-16 task comment |
 | 17 Review: explicit completion credentials and provider | [Completion controls review fix](loom-completion-controls-review-evidence.md) | See step-17 task comment |
+| 18 Review: llama-enabled/server-disabled test linkage and final matrix | [Server-disabled build review fix](loom-server-disabled-review-evidence.md) | See step-18 task comment |
 
 For example, retrieve a raw archive with `mm attachment 4529`; attachments are
 not repository test dependencies. Step 14's complete generated-image evidence
@@ -68,8 +69,13 @@ The [residency review fix](loom-residency-review-evidence.md) records the later
 step-16 incremental verification, including the new test-first regression.
 The [completion controls review fix](loom-completion-controls-review-evidence.md)
 records step 17's test-first admission/cache regressions and verification.
-The complete pre-review matrix below remains historical evidence; the
-server-disabled build review fix remains open as step 18.
+The [server-disabled build review fix](loom-server-disabled-review-evidence.md)
+records step 18's linkage reproduction and final verification.
+Its current native requalification attempts are **incomplete**, with repeated
+text `UNAVAILABLE` and a second-residency image `GenerationError`; step 19 is
+open to diagnose these failures and restore a complete strict pass.
+The complete pre-review matrix below remains historical evidence and does not
+replace that outstanding verification.
 
 The pre-review build/CI verification passed selected suites **418/418** with
 Loom/llama ON, **305/305** with Loom ON / llama OFF and server/VibeVoice OFF,

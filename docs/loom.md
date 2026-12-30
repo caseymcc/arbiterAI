@@ -14,6 +14,12 @@ establish guaranteed readiness, coexistence capacity or a latency bound.
 Read the [matrix report](loom-matrix-qualification.md) and
 [final build results](loom-build-ci-evidence.md) with that limitation.
 
+The latest [review requalification](loom-server-disabled-review-evidence.md)
+is incomplete: text `UNAVAILABLE` recurred with llama enabled and disabled,
+and an image request failed with `GenerationError` in a second residency.
+The earlier full passes remain historical evidence; task 1141 step 19 must
+resolve these failures and restore a complete strict pass before final delivery.
+
 ## Native dependency and host prerequisites
 
 ArbiterAI and installed applications remain C++17. A separately built private

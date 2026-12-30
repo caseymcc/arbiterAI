@@ -122,6 +122,14 @@ jobs:
     - name: Run Loom-disabled configuration, facade and provider regressions
       run: ./runDocker.sh --ci ./scripts/checkLoomBuild.sh disabled
 
+    - name: Build and test with llama enabled and server executable disabled
+      run: ./runDocker.sh --ci ./scripts/checkLoomBuild.sh no-server
+
+    - name: Restore server-enabled build for remaining checks and packaging
+      run: |
+        ./runDocker.sh --ci cmake -S . -B build/linux_x64_debug -DARBITERAI_BUILD_SERVER=ON
+        ./runDocker.sh --ci ./build.sh
+
     - name: Test strict Loom qualification result checks (no weights or devices)
       run: ./runDocker.sh --ci python3 scripts/loomQualificationTests.py -v
 

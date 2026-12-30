@@ -9,6 +9,7 @@ acquire the worker's locks as shown; the scripts do not stop other deployments.
 ```sh
 python3 scripts/loomQualificationTests.py -v
 mm run --lock gpu -- ./scripts/checkLoomBuild.sh disabled
+mm run --lock gpu -- ./scripts/checkLoomBuild.sh no-server
 mm run --lock gpu -- ./scripts/checkLoomBuild.sh enabled /absolute/native-prefix
 mm run --lock gpu -- ./scripts/checkLoomInstalled.sh \
   /absolute/native-prefix "$MM_TASK_DIR/installed-on"
@@ -33,8 +34,12 @@ toolchain and vcpkg configuration.
 `ARBITERAI_BUILD_SERVER=OFF`, `BUILD_TESTING=ON`. The HTTP server's existing
 runtime/route integration remains llama-dependent and is excluded explicitly.
 An explicit server-ON/llama-OFF combination fails during configuration.
-Llama runtime tests require llama; HTTP route tests require the server. Neither
-condition removes Loom's native or deterministic tests. A fresh configuration
+Llama runtime and HTTP route tests require llama. With llama enabled,
+the test target retains the route implementation and integration tests even
+when the server executable is disabled (`no-server`); this preserves library,
+accounting and HTTP coverage without building the application. Startup tests
+that execute the server binary still require `ARBITERAI_BUILD_SERVER=ON`.
+Neither condition removes Loom's native or deterministic tests. A fresh configuration
 defaults the server option to the llama setting; reused caches must select it
 explicitly.
 
@@ -121,7 +126,9 @@ remain. Ordinary disabled learned tests are not proof of qualification.
 ## CI provisioning
 
 The regular GitHub workflow runs the CPU-only runner-contract tests and
-Loom-OFF regressions on pull requests/pushes, preserving its existing build,
+Loom-OFF regressions with the server executable enabled and disabled on
+pull requests/pushes, restoring the server build before the remaining checks
+and packaging, preserving its existing build,
 dashboard and provider checks. Enabled native coverage is explicitly dispatched
 using `loom_native`; `loom_models` additionally requires the complete matrix and
 real NPU execution through both installed consumers.
