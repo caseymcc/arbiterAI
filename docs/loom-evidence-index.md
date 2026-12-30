@@ -54,6 +54,7 @@ build/run logs, XML, mutation scripts and source hashes.
 | 14 CI runner, mode-dependent assertion, no-llama guards and installed artifact checks | [Build/CI](loom-build-ci-evidence.md) | 4529 |
 | 15 Documentation and standalone example | [Documentation verification](loom-documentation-evidence.md) (no tests added/changed) | See final task comment |
 | 16 Review: atomic residency selection admission | [Residency review fix](loom-residency-review-evidence.md) | See step-16 task comment |
+| 17 Review: explicit completion credentials and provider | [Completion controls review fix](loom-completion-controls-review-evidence.md) | See step-17 task comment |
 
 For example, retrieve a raw archive with `mm attachment 4529`; attachments are
 not repository test dependencies. Step 14's complete generated-image evidence
@@ -65,10 +66,12 @@ committed in these reports.
 
 The [residency review fix](loom-residency-review-evidence.md) records the later
 step-16 incremental verification, including the new test-first regression.
-The complete pre-review matrix below remains historical evidence; the other
-required review fixes are still open.
+The [completion controls review fix](loom-completion-controls-review-evidence.md)
+records step 17's test-first admission/cache regressions and verification.
+The complete pre-review matrix below remains historical evidence; the
+server-disabled build review fix remains open as step 18.
 
-The last full build/CI verification passed selected suites **418/418** with
+The pre-review build/CI verification passed selected suites **418/418** with
 Loom/llama ON, **305/305** with Loom ON / llama OFF and server/VibeVoice OFF,
 and **358/358** with Loom OFF. The runner-contract suite passed **5/5**.
 The complete native runner passed **9/9**, with zero missing/skipped rows.

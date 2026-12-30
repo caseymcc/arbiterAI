@@ -281,6 +281,10 @@ facade/ChatClient cache lookup and inside the provider. Native text tools are
 translated through the upstream policy; general tool-use quality is not part of
 the measured learned-reference claim. Unsupported modality operations and
 nonempty credentials fail; this provider uses no cloud key.
+Completion accepts an omitted provider or explicit `provider="loom"`; other
+explicit provider values fail before cache lookup or native admission.
+Omitted/empty `api_key` is accepted; nonempty request or ChatClient session
+credentials fail. See the [completion controls review evidence](loom-completion-controls-review-evidence.md).
 
 ## Lifecycle, cancellation and diagnostics
 

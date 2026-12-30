@@ -737,7 +737,9 @@ inline bool validCompletionProviderControls(const CompletionRequest &request, co
 {
     if(provider != "loom")
         return true;
-    if(request.priority || request.typical_p || request.top_n_sigma ||
+    if((request.api_key && !request.api_key->empty()) ||
+        (request.provider && *request.provider != "loom") ||
+        request.priority || request.typical_p || request.top_n_sigma ||
         request.min_keep || request.repeat_penalty || request.repeat_last_n || request.ignore_eos ||
         request.dry_multiplier || request.dry_base || request.dry_allowed_length ||
         request.dry_penalty_last_n || request.dry_sequence_breakers || request.xtc_probability ||

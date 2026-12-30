@@ -260,6 +260,7 @@ CompletionRequest ChatClient::buildRequest(const CompletionRequest& userRequest)
 
     // Set model
     fullRequest.model = m_config.model;
+    fullRequest.provider=userRequest.provider;
 
     // Build message list: history + new messages
     fullRequest.messages = m_history;

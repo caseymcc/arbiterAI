@@ -1003,6 +1003,135 @@ TEST_F(LoomTextTests, RejectsUnsupportedControlsAndInvalidBoundsBeforeAdmission)
     EXPECT_TRUE(ai.getLoadedModels().empty());
 }
 
+TEST_F(LoomTextTests, RejectsCredentialsAndConflictingProviderAcrossCompletionPaths)
+{
+    arbiterAI::Loom provider;
+    arbiterAI::CompletionResponse response;
+    const arbiterAI::CompletionRequest valid=request;
+    for(const std::string &field:{"api_key", "provider"})
+    {
+        SCOPED_TRACE(field);
+        request=valid;
+        if(field == "api_key") request.api_key="unsupported-secret";
+        else request.provider="openai";
+        std::shared_ptr<arbiterAI::ChatClient> client=ai.createChatClient(model.model);
+        ASSERT_NE(client, nullptr);
+        int callbacks=0;
+        EXPECT_EQ(provider.completion(request, model, response), ErrorCode::InvalidRequest);
+        EXPECT_EQ(provider.streamingCompletion(request, [&callbacks](const std::string &) { ++callbacks; }),
+            ErrorCode::InvalidRequest);
+        EXPECT_EQ(ai.completion(request, response), ErrorCode::InvalidRequest);
+        EXPECT_EQ(ai.streamingCompletion(request, [&callbacks](const std::string &) { ++callbacks; }),
+            ErrorCode::InvalidRequest);
+        EXPECT_TRUE(ai.batchCompletion({request}).front().model.empty());
+        EXPECT_EQ(client->completion(request, response), ErrorCode::InvalidRequest);
+        EXPECT_EQ(client->streamingCompletion(request,
+            [&callbacks](const std::string &, bool) { ++callbacks; }), ErrorCode::InvalidRequest);
+        EXPECT_EQ(client->getHistorySize(), 0u);
+        EXPECT_EQ(callbacks, 0);
+        EXPECT_EQ(text->calls, 0);
+        EXPECT_TRUE(ai.getLoadedModels().empty());
+    }
+    // Session credentials must be validated after assembling the full request too.
+    arbiterAI::ChatConfig config;
+    config.model=model.model;
+    config.apiKey="unsupported-session-secret";
+    std::shared_ptr<arbiterAI::ChatClient> client=ai.createChatClient(config);
+    ASSERT_NE(client, nullptr);
+    request=valid;
+    EXPECT_EQ(client->completion(request, response), ErrorCode::InvalidRequest);
+    EXPECT_EQ(client->streamingCompletion(request, [](const std::string &, bool) {}), ErrorCode::InvalidRequest);
+    EXPECT_EQ(text->calls, 0);
+    EXPECT_TRUE(ai.getLoadedModels().empty());
+
+    for(const bool explicitProvider:{false, true})
+    {
+        request=valid;
+        request.api_key="";
+        if(explicitProvider) request.provider="loom";
+        client=ai.createChatClient(model.model);
+        ASSERT_NE(client, nullptr);
+        const int before=text->calls;
+        EXPECT_EQ(provider.completion(request, model, response), ErrorCode::Success);
+        EXPECT_EQ(provider.streamingCompletion(request, [](const std::string &) {}), ErrorCode::Success);
+        EXPECT_EQ(ai.completion(request, response), ErrorCode::Success);
+        EXPECT_EQ(ai.streamingCompletion(request, [](const std::string &) {}), ErrorCode::Success);
+        EXPECT_EQ(ai.batchCompletion({request}).front().text, "4");
+        EXPECT_EQ(client->completion(request, response), ErrorCode::Success);
+        EXPECT_EQ(client->streamingCompletion(request, [](const std::string &, bool) {}), ErrorCode::Success);
+        EXPECT_EQ(text->calls, before + 7);
+    }
+}
+
+TEST_F(LoomTextTests, CachedCredentialsAndConflictingProviderCannotBypassValidation)
+{
+    const std::filesystem::path cachePath=arbiterAI::test::configTestRoot()/"loom-controls-cache";
+    arbiterAI::CacheManager cache(cachePath, std::chrono::hours(1));
+    arbiterAI::ArbiterAI cached(true, cachePath, std::chrono::hours(1));
+    ASSERT_EQ(cached.initialize({arbiterAI::test::emptyLocalConfig()}), ErrorCode::Success);
+    std::string error;
+    ASSERT_TRUE(arbiterAI::ModelManager::instance().addModelFromJson(
+        arbiterAI::ModelManager::modelInfoToJson(model), error))<<error;
+    arbiterAI::CompletionResponse stored{};
+    stored.model=model.model;
+    stored.provider="loom";
+    stored.text="stale cached answer";
+    const arbiterAI::CompletionRequest valid=request;
+    for(const std::string &field:{"api_key", "provider"})
+    {
+        SCOPED_TRACE(field);
+        request=valid;
+        if(field == "api_key") request.api_key="unsupported-secret";
+        else request.provider="openai";
+        cache.put(request, stored);
+        ASSERT_TRUE(cache.get(request).has_value());
+        arbiterAI::ChatConfig config;
+        config.model=model.model;
+        config.enableCache=true;
+        std::shared_ptr<arbiterAI::ChatClient> client=cached.createChatClient(config);
+        ASSERT_NE(client, nullptr);
+        const std::filesystem::path clientCachePath=std::filesystem::temp_directory_path()/
+            "arbiterai_cache"/client->getSessionId();
+        struct Cleanup {
+            std::filesystem::path path;
+            ~Cleanup() { std::filesystem::remove_all(path); }
+        } cleanup{clientCachePath};
+        arbiterAI::CacheManager clientCache(clientCachePath, std::chrono::hours(1));
+        clientCache.put(request, stored);
+        // Seed the former ChatClient key too: it used to discard the provider control.
+        arbiterAI::CompletionRequest discarded=request;
+        discarded.provider.reset();
+        clientCache.put(discarded, stored);
+        ASSERT_TRUE(clientCache.get(request).has_value());
+        arbiterAI::CompletionResponse response{};
+        EXPECT_EQ(cached.completion(request, response), ErrorCode::InvalidRequest);
+        EXPECT_NE(response.text, stored.text);
+        EXPECT_TRUE(cached.batchCompletion({request}).front().model.empty());
+        EXPECT_EQ(client->completion(request, response), ErrorCode::InvalidRequest);
+        EXPECT_NE(response.text, stored.text);
+        EXPECT_EQ(client->getCachedResponseCount(), 0u);
+        EXPECT_EQ(client->getHistorySize(), 0u);
+        EXPECT_EQ(text->calls, 0);
+        EXPECT_TRUE(cached.getLoadedModels().empty());
+
+        request=valid;
+        request.api_key="";
+        request.provider="loom";
+        cache.put(request, stored);
+        clientCache.put(request, stored);
+        ASSERT_TRUE(clientCache.get(request).has_value());
+        EXPECT_EQ(cached.completion(request, response), ErrorCode::Success);
+        EXPECT_EQ(response.text, stored.text);
+        EXPECT_EQ(cached.batchCompletion({request}).front().text, stored.text);
+        EXPECT_EQ(client->completion(request, response), ErrorCode::Success);
+        EXPECT_EQ(response.text, stored.text);
+        EXPECT_EQ(client->getCachedResponseCount(), 1u);
+        EXPECT_EQ(text->calls, 0);
+        EXPECT_TRUE(cached.getLoadedModels().empty());
+    }
+    EXPECT_EQ(cached.shutdown(), ErrorCode::Success);
+}
+
 TEST_F(LoomTextTests, StreamsInOrderAndPreservesTerminalFailures)
 {
     arbiterAI::Loom provider;
