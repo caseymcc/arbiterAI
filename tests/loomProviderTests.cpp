@@ -468,6 +468,35 @@ TEST_F(LoomLifecycleTests, ValidatesPreparedPathsSelectionAndDevicePolicy)
     EXPECT_EQ(arbiterAI::detail::loomDeclaration(model, declaration).code, ErrorCode::InvalidRequest);
 }
 
+TEST_F(LoomLifecycleTests, StaleSelectionCannotReachReplacementResidency)
+{
+    for(const std::string &change:{"device", "bounds"})
+    {
+        SCOPED_TRACE(change);
+        probe=std::make_shared<Probe>();
+        probe->block=false;
+        arbiterAI::detail::LoomController controller(factory());
+        ASSERT_EQ(controller.load(model).code, ErrorCode::Success);
+        ASSERT_EQ(controller.unload(model.model).code, ErrorCode::Success);
+        arbiterAI::ModelInfo replacement=model;
+        if(change == "device")
+            replacement.loomOptions->device="xdna://1?columns=8";
+        else
+            replacement.loomOptions->bounds.maxQueue=0;
+        ASSERT_EQ(controller.load(replacement).code, ErrorCode::Success);
+        int callbacks=0;
+        const LoomResult stale=controller.submit(model, "stale",
+            [&callbacks](const std::string &) { ++callbacks; }).get();
+        EXPECT_EQ(stale.code, ErrorCode::ModelNotLoaded);
+        EXPECT_FALSE(stale.diagnostic.empty());
+        EXPECT_EQ(callbacks, 0);
+        EXPECT_EQ(probe->calls, 0);
+        EXPECT_EQ(controller.submit(replacement, "current", {}).get().code, ErrorCode::Success);
+        EXPECT_EQ(probe->calls, 1);
+        EXPECT_EQ(controller.unload(replacement.model).code, ErrorCode::Success);
+    }
+}
+
 TEST_F(LoomLifecycleTests, ResidencyReportsOnlySuccessfulLoadAndRealRetirement)
 {
     arbiterAI::detail::LoomController controller(factory());
@@ -495,7 +524,7 @@ TEST_F(LoomLifecycleTests, ResidencyReportsOnlySuccessfulLoadAndRealRetirement)
     EXPECT_EQ(controller.unload(model.model).code, ErrorCode::GenerationError);
     EXPECT_EQ(controller.loaded().size(), 1u);
     EXPECT_FALSE(probe->destroyed);
-    EXPECT_EQ(controller.submit(model.model, "closed", {}).get().code, ErrorCode::ModelNotLoaded);
+    EXPECT_EQ(controller.submit(model, "closed", {}).get().code, ErrorCode::ModelNotLoaded);
     EXPECT_EQ(controller.unload(model.model).code, ErrorCode::Success);
     EXPECT_TRUE(controller.loaded().empty());
     EXPECT_TRUE(probe->destroyed);
@@ -523,7 +552,7 @@ TEST_F(LoomLifecycleTests, FailedPreparationRetainsUnreportedResidencyUntilRelea
     arbiterAI::ModelInfo replacement=model;
     replacement.model="replacement";
     EXPECT_EQ(controller.load(replacement).code, ErrorCode::ServerOverloaded);
-    EXPECT_EQ(controller.submit(model.model, "unprepared", {}).get().code, ErrorCode::ModelNotLoaded);
+    EXPECT_EQ(controller.submit(model, "unprepared", {}).get().code, ErrorCode::ModelNotLoaded);
     EXPECT_EQ(controller.shutdown().code, ErrorCode::Success);
     EXPECT_TRUE(probe->destroyed);
     EXPECT_EQ(probe->retirements, 2);
@@ -540,7 +569,7 @@ TEST_F(LoomLifecycleTests, ShutdownSealsAdmissionDrainsAndCanRestart)
     probe->block=true;
     arbiterAI::detail::LoomController controller(factory());
     ASSERT_EQ(controller.load(model).code, ErrorCode::Success);
-    std::future<LoomResult> call=controller.submit(model.model, "borrowed",
+    std::future<LoomResult> call=controller.submit(model, "borrowed",
         [&controller](const std::string &)
         {
             EXPECT_EQ(controller.shutdown().code, ErrorCode::InvalidRequest);
@@ -557,7 +586,7 @@ TEST_F(LoomLifecycleTests, ShutdownSealsAdmissionDrainsAndCanRestart)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_EQ(admission.code, ErrorCode::ServerOverloaded);
-    EXPECT_EQ(controller.submit(model.model, "late", {}).get().code, ErrorCode::ModelNotLoaded);
+    EXPECT_EQ(controller.submit(model, "late", {}).get().code, ErrorCode::ModelNotLoaded);
     EXPECT_EQ(stopped.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
     EXPECT_EQ(controller.loaded().size(), 1u);
     release(probe);
@@ -616,17 +645,17 @@ TEST_P(LoomCrossModalityTests, BoundsQueuedWorkAcrossGateEpochAndReleaseFailure)
     arbiterAI::detail::LoomController controller(factory());
     ASSERT_EQ(controller.load(model).code, ErrorCode::Success);
     const std::shared_ptr<Probe> firstOwner=probe;
-    std::future<LoomResult> active=controller.submit(model.model, "active", {});
+    std::future<LoomResult> active=controller.submit(model, "active", {});
     entered(probe);
-    std::future<LoomResult> queued=controller.submit(model.model, "queued", {});
-    std::future<LoomResult> overflow=controller.submit(model.model, "overflow", {});
+    std::future<LoomResult> queued=controller.submit(model, "queued", {});
+    std::future<LoomResult> overflow=controller.submit(model, "overflow", {});
     // Never wait on an erroneously accepted overflow before releasing the borrower.
     EXPECT_EQ(overflow.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
     arbiterAI::ModelInfo next=model;
     next.model+="-next";
     EXPECT_EQ(controller.load(next).code, ErrorCode::ServerOverloaded);
     arbiterAI::ComputeGate::instance().close("cross-modality queued gate epoch");
-    EXPECT_EQ(controller.submit(model.model, "closed", {}).get().code, ErrorCode::ServerOverloaded);
+    EXPECT_EQ(controller.submit(model, "closed", {}).get().code, ErrorCode::ServerOverloaded);
     arbiterAI::ComputeGate::instance().open();
     probe->releaseFailures=1;
     release(probe);
@@ -645,7 +674,7 @@ TEST_P(LoomCrossModalityTests, BoundsQueuedWorkAcrossGateEpochAndReleaseFailure)
     probe=std::make_shared<Probe>();
     probe->block=false;
     ASSERT_EQ(controller.load(next).code, ErrorCode::Success);
-    EXPECT_EQ(controller.submit(next.model, "recovered", {}).get().code, ErrorCode::Success);
+    EXPECT_EQ(controller.submit(next, "recovered", {}).get().code, ErrorCode::Success);
     ASSERT_EQ(controller.loaded().size(), 1u);
     EXPECT_EQ(controller.loaded()[0].modelName, next.model);
     EXPECT_EQ(controller.unload(next.model).code, ErrorCode::Success);
@@ -658,9 +687,9 @@ TEST_P(LoomCrossModalityTests, ShutdownRetainsReportAndCallbacksUntilQueuedBorro
     ASSERT_EQ(controller.load(model).code, ErrorCode::Success);
     std::shared_ptr<int> borrowed=std::make_shared<int>(42);
     const std::weak_ptr<int> lifetime=borrowed;
-    std::future<LoomResult> active=controller.submit(model.model, "active", {});
+    std::future<LoomResult> active=controller.submit(model, "active", {});
     entered(probe);
-    std::future<LoomResult> queued=controller.submit(model.model, "queued",
+    std::future<LoomResult> queued=controller.submit(model, "queued",
         [borrowed, &controller, this](const std::string &)
         {
             EXPECT_EQ(*borrowed, 42);
@@ -678,7 +707,7 @@ TEST_P(LoomCrossModalityTests, ShutdownRetainsReportAndCallbacksUntilQueuedBorro
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_EQ(admission.code, ErrorCode::ServerOverloaded);
-    EXPECT_EQ(controller.submit(model.model, "late", {}).get().code, ErrorCode::ModelNotLoaded);
+    EXPECT_EQ(controller.submit(model, "late", {}).get().code, ErrorCode::ModelNotLoaded);
     EXPECT_EQ(stopped.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
     EXPECT_EQ(controller.loaded().size(), 1u);
     EXPECT_FALSE(lifetime.expired());

@@ -644,7 +644,7 @@ TEST(LoomNativeCrossModalityQualification, DISABLED_QueuedCancellationSwitchingA
         };
         const std::shared_ptr<Borrower> borrower=std::make_shared<Borrower>();
         const std::weak_ptr<Borrower> lifetime=borrower;
-        std::future<LoomResult> active=controller.submit(model.model, input,
+        std::future<LoomResult> active=controller.submit(model, input,
             [borrower](const std::string &)
             {
                 std::unique_lock<std::mutex> lock(borrower->mutex);
@@ -667,13 +667,13 @@ TEST(LoomNativeCrossModalityQualification, DISABLED_QueuedCancellationSwitchingA
         }
         std::cout<<"native lifecycle callback row="<<row.name<<std::endl;
         std::atomic<int> queuedCallbacks{0};
-        std::future<LoomResult> queued=controller.submit(model.model, input,
+        std::future<LoomResult> queued=controller.submit(model, input,
             [&queuedCallbacks](const std::string &) { ++queuedCallbacks; },
             std::make_shared<std::atomic<bool>>(true));
-        std::future<LoomResult> overflow=controller.submit(model.model, input, {});
+        std::future<LoomResult> overflow=controller.submit(model, input, {});
         EXPECT_EQ(overflow.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
         arbiterAI::ComputeGate::instance().close("native cross-modality accepted borrower");
-        EXPECT_EQ(controller.submit(model.model, input, {}).get().code, ErrorCode::ServerOverloaded);
+        EXPECT_EQ(controller.submit(model, input, {}).get().code, ErrorCode::ServerOverloaded);
         arbiterAI::ComputeGate::instance().open();
         const bool stop=(cycle++ % 2) != 0;
         std::future<ErrorCode> retiring=std::async(std::launch::async,

@@ -291,14 +291,17 @@ std::vector<LoadedModel> LoomController::loaded() const
     return m_loaded ? std::vector<LoadedModel>{m_report} : std::vector<LoadedModel>{};
 }
 
-std::future<LoomResult> LoomController::submit(const std::string &model, std::string input,
+std::future<LoomResult> LoomController::submit(const ModelInfo &model, std::string input,
     LoomBackend::Output output, std::shared_ptr<std::atomic<bool>> cancelled)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     if(ComputeGate::instance().isClosed())
         return refusal(ErrorCode::ServerOverloaded, "Loom compute gate is closed");
-    if(m_stopping || m_transition || !m_loaded || m_model != model)
+    if(m_stopping || m_transition || !m_loaded || m_model != model.model)
         return refusal(ErrorCode::ModelNotLoaded, "Loom model admission is closed");
+    if(model.provider != "loom" || !model.loomOptions || m_report.mode != model.mode ||
+        m_selection != loomOptionsToJson(*model.loomOptions).dump())
+        return refusal(ErrorCode::ModelNotLoaded, "Loom resident selection changed before request admission");
     return m_owner->submit(std::move(input), std::move(output), std::move(cancelled));
 }
 

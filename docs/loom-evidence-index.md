@@ -53,6 +53,7 @@ build/run logs, XML, mutation scripts and source hashes.
 | 13 Fresh all-row qualification | [Matrix](loom-matrix-qualification.md) (unchanged tests; prior recipes apply) | 4526 |
 | 14 CI runner, mode-dependent assertion, no-llama guards and installed artifact checks | [Build/CI](loom-build-ci-evidence.md) | 4529 |
 | 15 Documentation and standalone example | [Documentation verification](loom-documentation-evidence.md) (no tests added/changed) | See final task comment |
+| 16 Review: atomic residency selection admission | [Residency review fix](loom-residency-review-evidence.md) | See step-16 task comment |
 
 For example, retrieve a raw archive with `mm attachment 4529`; attachments are
 not repository test dependencies. Step 14's complete generated-image evidence
@@ -61,6 +62,11 @@ is also available as reference `arbiterai-loom-step14-images` using
 committed in these reports.
 
 ## Observed results and retained limitations
+
+The [residency review fix](loom-residency-review-evidence.md) records the later
+step-16 incremental verification, including the new test-first regression.
+The complete pre-review matrix below remains historical evidence; the other
+required review fixes are still open.
 
 The last full build/CI verification passed selected suites **418/418** with
 Loom/llama ON, **305/305** with Loom ON / llama OFF and server/VibeVoice OFF,

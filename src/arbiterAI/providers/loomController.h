@@ -22,7 +22,8 @@ public:
     LoomResult shutdown();
     LoomResult start();
     std::vector<LoadedModel> loaded() const;
-    std::future<LoomResult> submit(const std::string &model, std::string input,
+    // Compare the validated selection and enqueue under the same lifecycle lock.
+    std::future<LoomResult> submit(const ModelInfo &model, std::string input,
         LoomBackend::Output output, std::shared_ptr<std::atomic<bool>> cancelled={});
 
 private:

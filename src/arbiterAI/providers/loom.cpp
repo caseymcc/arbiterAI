@@ -282,7 +282,7 @@ ErrorCode Loom::text(const CompletionRequest &request, const ModelInfo &model,
     CompletionResponse parsed{};
     std::atomic<bool> outputStarted{false};
     auto cancelled=std::make_shared<std::atomic<bool>>(false);
-    std::future<detail::LoomResult> call=controller.submit(model.model, std::move(input),
+    std::future<detail::LoomResult> call=controller.submit(model, std::move(input),
         [&](const std::string &bytes)
         {
             const nlohmann::json event=nlohmann::json::parse(bytes);
@@ -404,7 +404,7 @@ ErrorCode Loom::getEmbeddings(const EmbeddingRequest &request, EmbeddingResponse
     EmbeddingResponse parsed{};
     // Only publish after the finite call has retired successfully. A final JSON
     // callback can precede a terminal device failure or gate cancellation.
-    const detail::LoomResult finished=controller.submit(request.model, std::move(input),
+    const detail::LoomResult finished=controller.submit(*model, std::move(input),
         [&](const std::string &bytes)
         {
             if(complete) throw std::runtime_error("Loom emitted multiple finite embedding responses");
@@ -562,7 +562,7 @@ ErrorCode Loom::transcribe(const AudioTranscriptionRequest &request, const Model
     if(loaded.code != ErrorCode::Success) return result(loaded.code, loaded.diagnostic);
     AudioTranscriptionResponse parsed{};
     bool complete=false;
-    const detail::LoomResult finished=controller.submit(model.model, std::move(input),
+    const detail::LoomResult finished=controller.submit(model, std::move(input),
         [&](const std::string &bytes)
         {
             if(complete) throw std::runtime_error("Loom emitted multiple final recognition documents");
@@ -634,7 +634,7 @@ ErrorCode Loom::synthesizeSpeech(const SpeechRequest &request, const ModelInfo &
     if(loaded.code != ErrorCode::Success) return result(loaded.code, loaded.diagnostic);
     std::vector<uint8_t> pcm;
     bool complete=false;
-    const detail::LoomResult finished=controller.submit(model.model, std::move(input),
+    const detail::LoomResult finished=controller.submit(model, std::move(input),
         [&](const std::string &bytes)
         {
             if(complete) throw std::runtime_error("Loom emitted output after final speech receipt");
@@ -719,7 +719,7 @@ ErrorCode Loom::generateImage(const ImageGenerationRequest &request, const Model
     if(loaded.code != ErrorCode::Success) return result(loaded.code, loaded.diagnostic);
     std::string encoded;
     bool received=false;
-    const detail::LoomResult finished=controller.submit(model.model, std::move(input),
+    const detail::LoomResult finished=controller.submit(model, std::move(input),
         [&](const std::string &png)
         {
             if(received || png.size() < 33 || png.size() > maximumPng ||

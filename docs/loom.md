@@ -313,6 +313,11 @@ the owner/report for retry; persistent platform release failure can make final
 destruction wait indefinitely rather than free borrowed storage. Keep the native
 DSO available until all ArbiterAI/provider handles have retired.
 
+Submission atomically compares the request's validated model mode and complete
+Loom selection with the resident package before enqueueing. Unloading and loading
+the same model ID with different package/card/device/bounds cannot redirect an
+older request; it returns `ModelNotLoaded` without invoking the replacement.
+
 For failures, retain the returned `ErrorCode` and native diagnostic in the log.
 Invalid paths/selections return useful non-success results; unavailable devices
 do not fall back. Capacity/gate refusal is explicit, and terminal errors after
