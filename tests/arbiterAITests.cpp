@@ -15,9 +15,182 @@
 #endif
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
+#include <fstream>
+#include <type_traits>
 
 namespace arbiterAI
 {
+
+namespace
+{
+
+void expectUsage(const Usage &usage, int prompt, int completion, int total,
+    int draft=0, int accepted=0)
+{
+    EXPECT_EQ(usage.prompt_tokens, prompt);
+    EXPECT_EQ(usage.completion_tokens, completion);
+    EXPECT_EQ(usage.total_tokens, total);
+    EXPECT_EQ(usage.draft_tokens, draft);
+    EXPECT_EQ(usage.draft_accepted_tokens, accepted);
+}
+
+void expectBasicUsageJson(const nlohmann::json &encoded, int prompt, int completion, int total)
+{
+    for(const char *key:{"prompt_tokens", "completion_tokens", "total_tokens"})
+    {
+        ASSERT_TRUE(encoded.contains(key))<<key;
+        EXPECT_TRUE(encoded.at(key).is_number_integer())<<key;
+    }
+    EXPECT_EQ(encoded.at("prompt_tokens"), prompt);
+    EXPECT_EQ(encoded.at("completion_tokens"), completion);
+    EXPECT_EQ(encoded.at("total_tokens"), total);
+}
+
+void expectStoredUsage(const std::filesystem::path &cacheDir, int prompt, int completion, int total)
+{
+    std::vector<std::filesystem::path> entries;
+    for(const std::filesystem::directory_entry &entry:std::filesystem::directory_iterator(cacheDir))
+        entries.push_back(entry.path());
+    ASSERT_EQ(entries.size(), 1u);
+    std::ifstream file(entries.front());
+    ASSERT_TRUE(file.is_open());
+    nlohmann::json stored;
+    file>>stored;
+    ASSERT_TRUE(stored.contains("response"));
+    ASSERT_TRUE(stored.at("response").contains("usage"));
+    expectBasicUsageJson(stored.at("response").at("usage"), prompt, completion, total);
+}
+
+}
+
+TEST(UsageTest, OrdinaryDefaultConstructionZerosAllCounters)
+{
+    Usage usage;
+    CompletionResponse completion;
+    EmbeddingResponse embedding;
+    {
+        SCOPED_TRACE("Usage usage;");
+        expectUsage(usage, 0, 0, 0);
+    }
+    {
+        SCOPED_TRACE("CompletionResponse completion;");
+        expectUsage(completion.usage, 0, 0, 0);
+    }
+    {
+        SCOPED_TRACE("EmbeddingResponse embedding;");
+        expectUsage(embedding.usage, 0, 0, 0);
+    }
+}
+
+TEST(UsageTest, FreshJsonContainsIntegerZeros)
+{
+    Usage usage;
+    CompletionResponse response;
+    const nlohmann::json usageJson=usage;
+    const nlohmann::json responseJson=response;
+    expectBasicUsageJson(usageJson, 0, 0, 0);
+    expectBasicUsageJson(responseJson.at("usage"), 0, 0, 0);
+    EXPECT_EQ(usageJson.size(), 3u);
+    EXPECT_EQ(responseJson.at("usage"), usageJson);
+}
+
+TEST(UsageTest, SpeculativeJsonFieldsFollowDraftTokens)
+{
+    Usage usage{11, 7, 18};
+    usage.draft_accepted_tokens=5;
+    const nlohmann::json withoutDrafts=usage;
+    EXPECT_FALSE(withoutDrafts.contains("draft_tokens"));
+    EXPECT_FALSE(withoutDrafts.contains("draft_accepted_tokens"));
+    EXPECT_EQ(withoutDrafts.size(), 3u);
+
+    usage.draft_tokens=9;
+    const nlohmann::json withDrafts=usage;
+    EXPECT_EQ(withDrafts, (nlohmann::json{{"prompt_tokens", 11}, {"completion_tokens", 7},
+        {"total_tokens", 18}, {"draft_tokens", 9}, {"draft_accepted_tokens", 5}}));
+    expectUsage(withDrafts.get<Usage>(), 11, 7, 18, 9, 5);
+}
+
+TEST(UsageTest, ExplicitCountsSurviveJsonRoundTripsAndAggregateInitialization)
+{
+    static_assert(std::is_aggregate<Usage>::value, "Usage must remain a C++17 aggregate");
+    Usage usage{11, 7, 18};
+    expectUsage(usage, 11, 7, 18);
+    const nlohmann::json usageJson=usage;
+    expectBasicUsageJson(usageJson, 11, 7, 18);
+    expectUsage(usageJson.get<Usage>(), 11, 7, 18);
+
+    CompletionResponse response;
+    response.usage=usage;
+    const nlohmann::json responseJson=response;
+    expectBasicUsageJson(responseJson.at("usage"), 11, 7, 18);
+    expectUsage(responseJson.get<CompletionResponse>().usage, 11, 7, 18);
+}
+
+TEST(UsageTest, JsonRequiresEachBasicCounter)
+{
+    const nlohmann::json valid={{"prompt_tokens", 11}, {"completion_tokens", 7}, {"total_tokens", 18}};
+    for(const char *key:{"prompt_tokens", "completion_tokens", "total_tokens"})
+    {
+        SCOPED_TRACE(key);
+        nlohmann::json missing=valid;
+        missing.erase(key);
+        EXPECT_THROW(missing.get<Usage>(), nlohmann::json::out_of_range);
+    }
+}
+
+TEST(UsageTest, FreshCompletionCachePersistsIntegerZeros)
+{
+    const std::filesystem::path cacheDir=test::configTestRoot()/"fresh-usage-cache";
+    CompletionRequest request;
+    request.model="owned-usage";
+    request.messages={{"user", "offline cache fixture"}};
+    CompletionResponse response;
+    response.text="cached text";
+    response.model=request.model;
+    response.provider="mock";
+    response.finishReason="stop";
+    {
+        CacheManager writer(cacheDir, std::chrono::hours(1));
+        writer.put(request, response);
+    }
+    expectStoredUsage(cacheDir, 0, 0, 0);
+    CacheManager reader(cacheDir, std::chrono::hours(1));
+    const std::optional<CompletionResponse> restored=reader.get(request);
+    ASSERT_TRUE(restored.has_value());
+    expectUsage(restored->usage, 0, 0, 0);
+    EXPECT_EQ(restored->text, response.text);
+    EXPECT_EQ(restored->model, response.model);
+    EXPECT_EQ(restored->provider, response.provider);
+    EXPECT_EQ(restored->finishReason, response.finishReason);
+}
+
+TEST(UsageTest, ExplicitCompletionCachePreservesCounts)
+{
+    const std::filesystem::path cacheDir=test::configTestRoot()/"explicit-usage-cache";
+    CompletionRequest request;
+    request.model="owned-explicit-usage";
+    CompletionResponse response;
+    response.usage=Usage{23, 13, 36};
+    {
+        CacheManager writer(cacheDir, std::chrono::hours(1));
+        writer.put(request, response);
+    }
+    expectStoredUsage(cacheDir, 23, 13, 36);
+    CacheManager reader(cacheDir, std::chrono::hours(1));
+    const std::optional<CompletionResponse> restored=reader.get(request);
+    ASSERT_TRUE(restored.has_value());
+    expectUsage(restored->usage, 23, 13, 36);
+}
+
+TEST(UsageTest, UninitializedCompletionFailureLeavesFreshZeroUsage)
+{
+    ArbiterAI ai(false);
+    CompletionRequest request;
+    request.model="unused-offline-model";
+    CompletionResponse response;
+    ASSERT_EQ(ai.completion(request, response), ErrorCode::InvalidRequest);
+    expectUsage(response.usage, 0, 0, 0);
+}
 
 TEST(MessageCheckpointTest, JsonRoundTripsExplicitHintsWithoutChangingMessageData)
 {
