@@ -944,9 +944,9 @@ inline void from_json(const nlohmann::json &j, CompletionRequest &r)
 */
 struct Usage
 {
-    int prompt_tokens;
-    int completion_tokens;
-    int total_tokens;
+    int prompt_tokens=0;
+    int completion_tokens=0;
+    int total_tokens=0;
     int draft_tokens=0;             ///< speculative decoding (local models): the tokens drafted
     int draft_accepted_tokens=0;    ///< and those of them the model kept
 };
