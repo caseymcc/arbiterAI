@@ -15,6 +15,7 @@
 #include <gguf.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <cstdio>
 #include <future>
 #include <limits>
 #include <thread>
@@ -200,6 +201,43 @@ struct SchedulingTestAccess {
         entry.engine=engine;
     }
 
+    static void ownResources(const std::string &model, llama_model *vocabulary,
+        std::shared_ptr<ChatFormat> format)
+    {
+        ModelRuntime &runtime=ModelRuntime::instance();
+        std::lock_guard<std::mutex> lock(runtime.m_mutex);
+        LoadedModel &entry=runtime.m_models.at(model);
+        entry.llamaModel=vocabulary;
+        entry.chatFormat=std::move(format);
+        entry.variant="Q4_K_M";
+        entry.contextSize=128;
+        entry.requestedContextSize=128;
+    }
+
+    static AcceleratorQueue &acceleratorWithoutWorker()
+    {
+        InferenceScheduler &scheduler=InferenceScheduler::instance();
+        scheduler.m_accelerators.push_back(std::make_unique<AcceleratorQueue>());
+        return *scheduler.m_accelerators.back();
+    }
+
+    static bool tokenizeNow(const std::shared_ptr<InferenceJob> &job)
+    {
+        leaveTokenizer(job);
+        return InferenceScheduler::instance().tokenize(job);
+    }
+
+    static void handOffPrepared(AcceleratorQueue &queue, const std::shared_ptr<InferenceJob> &job)
+    {
+        {
+            std::lock_guard<std::mutex> lock(queue.mutex);
+            queue.jobs.erase(std::find(queue.jobs.begin(), queue.jobs.end(), job));
+        }
+        InferenceScheduler::instance().handOff(queue, job);
+    }
+
+    static bool stopped(const SlotEngine &engine) { return engine.m_stopping.load(); }
+
     static void publish(SlotEngine &engine) { engine.publishStatus(); }
 
     static void finishScheduler(const std::shared_ptr<InferenceJob> &job, ErrorCode result)
@@ -232,7 +270,8 @@ struct StopScheduler {
 };
 
 // A generated vocabulary only: real sampler/preparation, no weights or decode.
-std::unique_ptr<llama_model, decltype(&llama_model_free)> schedulingVocabulary(bool progress=false)
+std::unique_ptr<llama_model, decltype(&llama_model_free)> schedulingVocabulary(
+    bool progress=false, bool byteFallback=false)
 {
     std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(gguf_init_empty(), gguf_free);
     gguf_set_val_str(metadata.get(), "general.architecture", "llama");
@@ -259,6 +298,27 @@ std::unique_ptr<llama_model, decltype(&llama_model_free)> schedulingVocabulary(b
         gguf_set_arr_data(metadata.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, pieceScores, 13);
         gguf_set_arr_data(metadata.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, pieceTypes, 13);
     }
+    if(byteFallback)
+    {
+        std::vector<std::string> pieces(tokens, tokens+7);
+        for(int i=0; i<256; ++i)
+        {
+            char byte[7];
+            std::snprintf(byte, sizeof(byte), "<0x%02X>", i);
+            pieces.emplace_back(byte);
+        }
+        std::vector<const char *> pointers;
+        for(const auto &piece:pieces)
+            pointers.push_back(piece.c_str());
+        std::vector<float> byteScores(pieces.size(), 0);
+        std::vector<int32_t> byteTypes(types, types+7);
+        byteTypes.resize(pieces.size(), 6); // SentencePiece byte fallback tokens
+        gguf_set_arr_str(metadata.get(), "tokenizer.ggml.tokens", pointers.data(), pointers.size());
+        gguf_set_arr_data(metadata.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32,
+            byteScores.data(), byteScores.size());
+        gguf_set_arr_data(metadata.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32,
+            byteTypes.data(), byteTypes.size());
+    }
     gguf_set_val_u32(metadata.get(), "tokenizer.ggml.bos_token_id", 1);
     gguf_set_val_u32(metadata.get(), "tokenizer.ggml.eos_token_id", 2);
     const std::string path=test::configPath("scheduling-vocabulary.gguf");
@@ -273,6 +333,183 @@ std::unique_ptr<llama_model, decltype(&llama_model_free)> schedulingVocabulary(b
         llama_model_load_from_file(path.c_str(), params), llama_model_free);
     std::filesystem::remove(path);
     return model;
+}
+
+// These regressions use a real vocabulary, template/parser and sampler, but no
+// context, tensors, backend execution or external GGUF. The runtime owns them.
+class RequestLifetimeRegressionTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        InferenceScheduler::instance().shutdown();
+        ModelRuntime::reset();
+        ModelManager::reset();
+        std::string error;
+        ASSERT_TRUE(ModelManager::instance().addModelFromJson({
+            {"model", name}, {"provider", "llama"}, {"mode", "chat"}, {"ranking", 1},
+            {"context_window", 128}, {"max_tokens", 8},
+            {"variants", nlohmann::json::array({{{"quantization", "Q4_K_M"}, {"file_size_mb", 1}}})}
+        }, error))<<error;
+        auto vocabulary=schedulingVocabulary(false, true);
+        ASSERT_TRUE(vocabulary);
+        std::shared_ptr<ChatFormat> format=ChatFormat::create(vocabulary.get(), "", error);
+        ASSERT_TRUE(format)<<error;
+        modelIdentity=vocabulary.get();
+        formatIdentity=format;
+        engine=SchedulingTestAccess::engine(1, gpu, name);
+        SchedulingTestAccess::vocabulary(*engine, vocabulary.get());
+        SchedulingTestAccess::install(name, engine);
+        SchedulingTestAccess::ownResources(name, vocabulary.release(), std::move(format));
+        SchedulingTestAccess::acceptWithoutWorkers();
+        queue=&SchedulingTestAccess::acceleratorWithoutWorker();
+    }
+
+    void TearDown() override
+    {
+        // No workers run in this fixture; finish accepted jobs explicitly.
+        if(queue)
+            for(const auto &job:queue->jobs)
+                SchedulingTestAccess::finishScheduler(job, ErrorCode::Cancelled);
+        InferenceScheduler::instance().shutdown();
+        ModelRuntime::reset();
+        engine.reset();
+        ModelManager::reset();
+    }
+
+    std::shared_ptr<InferenceJob> prepare(bool streaming=false)
+    {
+        CompletionRequest request;
+        request.model=name;
+        request.messages={{"user", "a"}};
+        request.max_tokens=8;
+        request.cache_prompt=false;
+        auto job=InferenceScheduler::instance().submit(request, streaming);
+        if(!SchedulingTestAccess::tokenizeNow(job))
+        {
+            ADD_FAILURE()<<job->errorDetail;
+            return nullptr;
+        }
+        EXPECT_EQ(job->stage.load(), InferenceStage::WaitingAccelerator);
+        EXPECT_FALSE(job->tokens.empty());
+        EXPECT_TRUE(job->chatSession);
+        return job;
+    }
+
+    void expectSameLoad()
+    {
+        EXPECT_EQ(ModelRuntime::instance().getLlamaModel(name), modelIdentity);
+        EXPECT_EQ(ModelRuntime::instance().getSlotEngine(name), engine);
+        EXPECT_FALSE(formatIdentity.expired());
+        EXPECT_FALSE(SchedulingTestAccess::stopped(*engine));
+    }
+
+    void checkBusyUnload(bool pinned)
+    {
+        ModelRuntime &runtime=ModelRuntime::instance();
+        if(pinned)
+            ASSERT_EQ(runtime.pinModel(name), ErrorCode::Success);
+        runtime.beginInference(name);
+        runtime.beginInference(name);
+        EXPECT_EQ(runtime.unloadModel(name), ErrorCode::ServerOverloaded);
+        expectSameLoad();
+        EXPECT_EQ(runtime.getModelState(name)->state, ModelState::Loaded);
+        EXPECT_EQ(runtime.getModelState(name)->pinned, pinned);
+        runtime.endInference(name);
+        EXPECT_EQ(runtime.unloadModel(name), ErrorCode::ServerOverloaded);
+        expectSameLoad();
+        runtime.endInference(name);
+        // Ending a request must not perform the refused unload automatically.
+        expectSameLoad();
+        EXPECT_EQ(runtime.unloadModel(name), ErrorCode::Success);
+        EXPECT_EQ(runtime.getModelState(name)->state, pinned?ModelState::Ready:ModelState::Unloaded);
+    }
+
+    const std::string name="request-lifetime";
+    std::timed_mutex gpu;
+    std::shared_ptr<SlotEngine> engine;
+    AcceleratorQueue *queue=nullptr;
+    llama_model *modelIdentity=nullptr; // compare only; never dereference after a failing unload
+    std::weak_ptr<ChatFormat> formatIdentity;
+};
+
+TEST_F(RequestLifetimeRegressionTest, UnpinnedUnloadRefusesTwoBorrowersUntilExplicitRetry)
+{
+    checkBusyUnload(false);
+}
+
+TEST_F(RequestLifetimeRegressionTest, PinnedUnloadRefusesTwoBorrowersUntilExplicitRetry)
+{
+    checkBusyUnload(true);
+}
+
+TEST_F(RequestLifetimeRegressionTest, TokenizedWaitingJobPreservesItsExactLoad)
+{
+    auto job=prepare();
+    ASSERT_TRUE(job);
+    ASSERT_FALSE(job->complete.load());
+    EXPECT_EQ(ModelRuntime::instance().getActiveInferenceCount(), 0);
+    EXPECT_EQ(ModelRuntime::instance().unloadModel(name), ErrorCode::ServerOverloaded);
+    expectSameLoad();
+    EXPECT_EQ(ModelRuntime::instance().getModelState(name)->state, ModelState::Loaded);
+}
+
+TEST_F(RequestLifetimeRegressionTest, FinalizationDestroysParserDespiteRetainedHttpJob)
+{
+    auto job=prepare(true);
+    ASSERT_TRUE(job);
+    std::weak_ptr<ChatSession> parser=job->chatSession;
+    // Drive the existing failure/cancellation finalizer without a worker.
+    SchedulingTestAccess::finishScheduler(job, ErrorCode::Cancelled);
+    EXPECT_TRUE(job->complete.load());
+    EXPECT_TRUE(job->channel->isDone());
+    EXPECT_EQ(job->channel->getResult(), ErrorCode::Cancelled);
+    EXPECT_TRUE(parser.expired())<<"HTTP retaining a completed job must not retain its parser";
+    EXPECT_FALSE(job->chatSession);
+}
+
+TEST_F(RequestLifetimeRegressionTest, EngineCompletionSignalDoesNotEndDependentOwnership)
+{
+    auto job=prepare();
+    ASSERT_TRUE(job);
+    SchedulingTestAccess::handOffPrepared(*queue, job);
+    ASSERT_EQ(queue->handed.size(), 1u)<<job->errorDetail;
+    auto generation=queue->handed.front().generation;
+    ASSERT_EQ(SchedulingTestAccess::dequeue(*engine), generation);
+    SchedulingTestAccess::occupy(*engine, generation);
+    generation->onStart();
+    std::weak_ptr<LlamaGeneration> remaining=generation;
+    std::promise<void> signalled;
+    auto signal=signalled.get_future();
+    std::promise<void> resume;
+    auto resumed=resume.get_future();
+    auto notify=std::move(generation->onFinish);
+    generation->onFinish=[&, notify=std::move(notify)](ErrorCode code)
+    {
+        notify(code);
+        signalled.set_value();
+        resumed.wait();
+    };
+    generation.reset();
+    std::thread engineTurn([&]() { SchedulingTestAccess::release(*engine, ErrorCode::Cancelled); });
+    const auto ready=signal.wait_for(std::chrono::seconds(5));
+    EXPECT_EQ(ready, std::future_status::ready);
+    if(ready==std::future_status::ready)
+    {
+        SchedulingTestAccess::completeHanded(*queue);
+        EXPECT_TRUE(queue->handed.empty());
+        EXPECT_FALSE(remaining.expired())<<"the engine's finish frame still owns the sampler";
+        // The baseline uses this execution map as its only lifetime guard.
+        // Replace this observation with the lease count when that API lands;
+        // executing-request telemetry should end at the slot boundary.
+        EXPECT_TRUE(ModelRuntime::instance().isInferenceActive(name))
+            <<"protection ended while the engine's completion callback was still unwinding";
+        // Do not actually unload on the broken baseline: the sampler still
+        // borrows the real vocabulary. The preceding assertion exposes the gap.
+    }
+    resume.set_value();
+    engineTurn.join();
+    SchedulingTestAccess::completeHanded(*queue);
+    EXPECT_TRUE(remaining.expired());
 }
 
 TEST(ModelSchedulingTest, MixedDemandTransfersCoherentlyAndModelsStayIndependent)
