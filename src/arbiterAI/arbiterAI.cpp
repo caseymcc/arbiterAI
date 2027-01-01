@@ -54,6 +54,7 @@
 #include "arbiterAI/providers/onnxGenai.h"
 #endif
 
+#include <mutex>
 #include <memory>
 
 namespace arbiterAI
@@ -267,7 +268,10 @@ std::shared_ptr<BaseProvider> getProvider(ArbiterAI &arbiter, const std::string 
         }
     }
 
-    // Check if we already have a Provider instance for this provider
+    // Check if we already have a Provider instance for this provider. Startup
+    // loads ask for providers while requests do.
+    static std::mutex providersMutex;
+    std::lock_guard<std::mutex> lock(providersMutex);
     auto it=arbiter.providers.find(providerName);
 
     if(it==arbiter.providers.end())
@@ -1031,8 +1035,8 @@ ErrorCode ArbiterAI::getAvailableModels(std::vector<std::string>& models)
 ErrorCode ArbiterAI::loadModel(const std::string &model, const std::string &variant, int contextSize,
     const RuntimeOptions *optionsOverride, const std::vector<int> &targetDevices)
 {
-#ifdef ARBITERAI_ENABLE_LOOM
     const std::optional<ModelInfo> info=ModelManager::instance().getModelInfo(model);
+#ifdef ARBITERAI_ENABLE_LOOM
     if(info && info->provider == "loom")
     {
         if(!info->loomOptions || optionsOverride || !targetDevices.empty() ||
@@ -1042,6 +1046,14 @@ ErrorCode ArbiterAI::loadModel(const std::string &model, const std::string &vari
         return detail::LoomController::instance().load(*info).code;
     }
 #endif
+    // The speech engines hold their own models; variant, context and devices
+    // are llama.cpp settings.
+    if(info && (info->provider=="qwen-tts" || info->provider=="parakeet"))
+    {
+        const std::shared_ptr<BaseProvider> provider=getProvider(*this, info->provider, model);
+
+        return provider ? provider->loadModel(*info) : ErrorCode::UnsupportedProvider;
+    }
 #ifdef ARBITERAI_ENABLE_LLAMA
     RuntimeOptions opts;
     if(optionsOverride)

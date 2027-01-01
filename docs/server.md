@@ -144,7 +144,7 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 | `models_dir` | `string` | `"/models"` | Directory for downloaded model files |
 | `default_model` | `string` | `""` | Model to load on startup |
 | `default_variant` | `string` | `""` | Default quantization variant (e.g., `Q4_K_M`) |
-| `startup_models` | `object[]` | — | Models loaded at startup: `model`, optional `variant`, `context_size`, `runtime_options`, `devices` (GPU indices from `/api/hardware`), `locked` (lock the model once loaded; see `POST /api/models/:name/lock`). They load in the background after the server starts, showing state `Loading` until ready; an empty list loads nothing. Takes precedence over `startup_defaults`. |
+| `startup_models` | `object[]` | — | Models loaded at startup: `model`, optional `variant`, `context_size`, `runtime_options`, `devices` (GPU indices from `/api/hardware`), `locked` (lock the model once loaded; see `POST /api/models/:name/lock`). They load in the background after the server starts, showing state `Loading` until ready; an empty list loads nothing. `qwen-tts` and `parakeet` models can be listed too and take only `model`; otherwise they load on their first request. Takes precedence over `startup_defaults`. |
 | `startup_defaults` | `object` | `{}` | Per-accelerator startup defaults used on restart. Keys: `cpu`, `cuda`, `vulkan`, each with `model` and optional `variant`. If unset, the server falls back to `default_model` / `default_variant`. |
 | `override_path` | `string` | `""` | Path to write runtime model config overrides |
 | `ram_budget_mb` | `int` | `0` | Ready-model RAM budget in MB (`0` = auto 50%) |
@@ -1932,7 +1932,7 @@ allocation reporting does not change estimates or placement.
 
 #### `POST /api/models/:name/load`
 
-Load a model into VRAM for inference.
+Load a model into VRAM for inference. `qwen-tts` and `parakeet` models load too, and ignore every parameter below.
 
 **Query parameters:**
 

@@ -188,6 +188,12 @@ public:
     virtual ErrorCode getAvailableModels(std::vector<std::string>& models);
 
     /**
+     * @brief Load a model before its first request
+     * @return NotImplemented when the provider only loads models on first use
+     */
+    virtual ErrorCode loadModel(const ModelInfo &model);
+
+    /**
      * @brief Get the provider name
      * @return Provider identifier string
      */

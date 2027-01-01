@@ -126,6 +126,11 @@ TEST_F(VoiceHttpTest, ListsAndDeletesSavedVoices)
     EXPECT_EQ(nlohmann::json::parse(response->body), (nlohmann::json{{"object", "list"},
         {"data", {{{"name", "casey"}, {"cloned", true}, {"transcript", "hello"}}}}}));
 
+    // the provider looks for the model's codec, which llama.cpp would not
+    EXPECT_EQ(ArbiterAI::instance().loadModel("voice-qwen"), ErrorCode::ModelNotFound);
+    std::ofstream(directory/"qwen-tokenizer.gguf")<<"x";
+    EXPECT_EQ(ArbiterAI::instance().loadModel("voice-qwen"), ErrorCode::ModelLoadError);
+
     response=create("voice-qwen", "casey", "not a wav");
     ASSERT_TRUE(response);
     EXPECT_EQ(response->status, 400);

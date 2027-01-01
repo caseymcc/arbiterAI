@@ -106,6 +106,33 @@ std::vector<size_t> Parakeet::findParts(const std::vector<float> &samples)
     return ends;
 }
 
+std::string Parakeet::findModel(const ModelInfo &model)
+{
+    const std::string path=resolveDownloadableModelFile(model);
+    std::error_code error;
+
+    if(path.empty() || !std::filesystem::exists(path, error))
+    {
+        spdlog::warn("parakeet provider: no model file for '{}' ('{}')", model.model, path);
+        return {};
+    }
+    return path;
+}
+
+ErrorCode Parakeet::loadModel(const ModelInfo &model)
+{
+    const std::string path=findModel(model);
+
+    if(path.empty())
+    {
+        return ErrorCode::ModelNotFound;
+    }
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    return load(model, path);
+}
+
 void Parakeet::unload()
 {
     if(m_context)
@@ -207,12 +234,10 @@ ErrorCode Parakeet::transcribe(const AudioTranscriptionRequest &request,
     const ModelInfo &model,
     AudioTranscriptionResponse &response)
 {
-    const std::string path=resolveDownloadableModelFile(model);
-    std::error_code error;
+    const std::string path=findModel(model);
 
-    if(path.empty() || !std::filesystem::exists(path, error))
+    if(path.empty())
     {
-        spdlog::warn("parakeet provider: no model file for '{}' ('{}')", model.model, path);
         return ErrorCode::ModelNotFound;
     }
 

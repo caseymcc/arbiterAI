@@ -148,6 +148,11 @@ ErrorCode BaseProvider::getAvailableModels(std::vector<std::string>& models)
     return ErrorCode::NotImplemented;
 }
 
+ErrorCode BaseProvider::loadModel(const ModelInfo &model)
+{
+    return ErrorCode::NotImplemented;
+}
+
 ErrorCode BaseProvider::transcribe(const AudioTranscriptionRequest &request,
     const ModelInfo &model,
     AudioTranscriptionResponse &response)

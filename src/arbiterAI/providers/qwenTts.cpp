@@ -341,6 +341,20 @@ ErrorCode QwenTts::loadVoice(const std::filesystem::path &directory, const std::
     return ErrorCode::Success;
 }
 
+ErrorCode QwenTts::loadModel(const ModelInfo &model)
+{
+    const std::string talkerPath=findTalker(model);
+
+    if(talkerPath.empty())
+    {
+        return ErrorCode::ModelNotFound;
+    }
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    return load(model, talkerPath);
+}
+
 ErrorCode QwenTts::synthesizeSpeech(const SpeechRequest &request,
     const ModelInfo &model,
     SpeechResponse &response)

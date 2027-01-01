@@ -70,7 +70,9 @@ TEST_F(ParakeetProviderTest, ReportsWhatIsWrong)
     EXPECT_EQ(provider.transcribe(request, model, response), ErrorCode::InvalidRequest);
     request.audio=silence(1.0);
     EXPECT_EQ(provider.transcribe(request, model, response), ErrorCode::ModelLoadError);
+    EXPECT_EQ(provider.loadModel(model), ErrorCode::ModelLoadError);
     model.filePath="/nonexistent/model.gguf";
+    EXPECT_EQ(provider.loadModel(model), ErrorCode::ModelNotFound);
     EXPECT_EQ(provider.transcribe(request, model, response), ErrorCode::ModelNotFound);
 }
 
@@ -118,6 +120,7 @@ TEST_F(ParakeetProviderTest, TranscribesShortLongAndSilentAudio)
     model.filePath=path;
     request.audio.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
     request.wordTimestamps=true;
+    EXPECT_EQ(provider.loadModel(model), ErrorCode::Success);
     for(int i=0; i<3; ++i)
     {
         response={};

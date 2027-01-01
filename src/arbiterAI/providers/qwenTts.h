@@ -44,6 +44,8 @@ public:
     ErrorCode getEmbeddings(const EmbeddingRequest &request,
         EmbeddingResponse &response) override;
 
+    ErrorCode loadModel(const ModelInfo &model) override;
+
     ErrorCode synthesizeSpeech(const SpeechRequest &request,
         const ModelInfo &model,
         SpeechResponse &response) override;

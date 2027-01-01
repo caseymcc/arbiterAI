@@ -40,6 +40,8 @@ public:
     ErrorCode getEmbeddings(const EmbeddingRequest &request,
         EmbeddingResponse &response) override;
 
+    ErrorCode loadModel(const ModelInfo &model) override;
+
     ErrorCode transcribe(const AudioTranscriptionRequest &request,
         const ModelInfo &model,
         AudioTranscriptionResponse &response) override;
@@ -48,6 +50,7 @@ public:
     static std::vector<size_t> findParts(const std::vector<float> &samples);
 
 private:
+    std::string findModel(const ModelInfo &model);
     ErrorCode load(const ModelInfo &model, const std::string &path);
     void unload();
     ErrorCode transcribePart(const float *samples, size_t count, double offset,
