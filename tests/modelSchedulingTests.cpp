@@ -11,6 +11,7 @@
 #include "routes.h"
 #include "chatCompletionResponse.h"
 #include "arbiterAI/telemetryCollector.h"
+#include "arbiterAI/storageManager.h"
 
 #include <gtest/gtest.h>
 #include <gguf.h>
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <future>
+#include <fstream>
 #include <limits>
 #include <thread>
 
@@ -238,6 +240,34 @@ struct SchedulingTestAccess {
         entry.variant="Q4_K_M";
         entry.contextSize=128;
         entry.requestedContextSize=128;
+    }
+
+    static void backingFile(const std::string &model, const std::string &path)
+    {
+        ModelRuntime &runtime=ModelRuntime::instance();
+        std::lock_guard<std::mutex> lock(runtime.m_mutex);
+        runtime.m_models.at(model).backingFiles={path};
+    }
+
+    static void beforeTemplateRelease(const std::string &model, std::function<void()> pause)
+    {
+        ModelRuntime &runtime=ModelRuntime::instance();
+        std::lock_guard<std::mutex> lock(runtime.m_mutex);
+        auto &format=runtime.m_models.at(model).chatFormat;
+        ChatFormat *borrowed=format.get();
+        format=std::shared_ptr<ChatFormat>(borrowed, [owner=std::move(format), pause](ChatFormat *) mutable
+        {
+            pause();
+            owner.reset();
+        });
+    }
+
+    static bool removalLocksHeld()
+    {
+        ModelRuntime &runtime=ModelRuntime::instance();
+        std::unique_lock<std::mutex> load(runtime.m_loadMutex, std::try_to_lock);
+        std::unique_lock<std::mutex> entries(runtime.m_mutex, std::try_to_lock);
+        return !load.owns_lock()&&!entries.owns_lock();
     }
 
     static AcceleratorQueue &acceleratorWithoutWorker()
@@ -485,6 +515,151 @@ protected:
     llama_model *modelIdentity=nullptr; // compare only; never dereference after a failing unload
     std::weak_ptr<ChatFormat> formatIdentity;
 };
+
+TEST_F(RequestLifetimeRegressionTest, ConfigRemovalFreesPinnedReadyVocabularyAndTemplate)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    ASSERT_EQ(runtime.pinModel(name), ErrorCode::Success);
+    ASSERT_EQ(runtime.unloadModel(name), ErrorCode::Success);
+    EXPECT_EQ(runtime.getModelState(name)->state, ModelState::Ready);
+    EXPECT_EQ(runtime.getModelState(name)->llamaModel, modelIdentity);
+    EXPECT_FALSE(formatIdentity.expired());
+    ASSERT_EQ(runtime.removeModelConfig(name), ErrorCode::Success);
+    EXPECT_EQ(runtime.getModelState(name)->state, ModelState::Unloaded);
+    EXPECT_EQ(runtime.getModelState(name)->llamaModel, nullptr);
+    EXPECT_TRUE(formatIdentity.expired());
+    EXPECT_FALSE(ModelManager::instance().getModelInfo(name));
+}
+
+TEST_F(RequestLifetimeRegressionTest, FileRemovalRefusesPreparedParserAndFreesPinnedLoadOnRetry)
+{
+    StorageManager::reset();
+    const std::filesystem::path directory=test::configPath("removal");
+    StorageManager::instance().initialize(directory);
+    struct ResetStorage { ~ResetStorage() { StorageManager::reset(); } } resetStorage;
+    const std::filesystem::path file=std::filesystem::absolute(directory/"weights.gguf");
+    std::ofstream(file)<<"backing vocabulary";
+    StorageManager::instance().registerDownload(name, "Q4_K_M", "weights.gguf", 18);
+    SchedulingTestAccess::backingFile(name, file.string());
+    auto job=prepare();
+    ASSERT_TRUE(job);
+    std::weak_ptr<ChatSession> parser=job->chatSession;
+    ASSERT_EQ(ModelRuntime::instance().pinModel(name), ErrorCode::Success);
+    int64_t freed=-1;
+    // Exercise the public storage entry point as well as the runtime operation.
+    EXPECT_FALSE(StorageManager::instance().deleteModelFile(name, "Q4_K_M", freed));
+    EXPECT_EQ(freed, 0);
+    EXPECT_EQ(ModelRuntime::instance().deleteModelFiles(name, "Q4_K_M", freed), ErrorCode::ServerOverloaded);
+    expectSameLoad();
+    EXPECT_FALSE(parser.expired());
+    EXPECT_TRUE(std::filesystem::exists(file));
+    SchedulingTestAccess::finishScheduler(job, ErrorCode::Cancelled);
+    EXPECT_TRUE(parser.expired());
+    EXPECT_TRUE(job->complete.load()); // HTTP retains this job through retry.
+    expectSameLoad();
+    EXPECT_EQ(ModelRuntime::instance().deleteModelFiles(name, "Q4_K_M", freed), ErrorCode::Success);
+    EXPECT_GT(freed, 0);
+    EXPECT_FALSE(std::filesystem::exists(file));
+    EXPECT_TRUE(formatIdentity.expired());
+    EXPECT_EQ(ModelRuntime::instance().getLlamaModel(name), nullptr);
+    EXPECT_TRUE(SchedulingTestAccess::stopped(*engine));
+    EXPECT_EQ(ModelRuntime::instance().getModelState(name)->state, ModelState::Unloaded);
+}
+
+TEST_F(RequestLifetimeRegressionTest, RemovalExcludesAcquisitionAndLoadThroughResourceDestruction)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    std::promise<void> destroying;
+    std::promise<void> continueDestruction;
+    auto resume=continueDestruction.get_future().share();
+    SchedulingTestAccess::beforeTemplateRelease(name, [&]()
+    {
+        destroying.set_value();
+        resume.wait();
+    });
+    auto removal=std::async(std::launch::async, [&]() { return runtime.removeModelConfig(name); });
+    destroying.get_future().wait();
+    EXPECT_TRUE(SchedulingTestAccess::removalLocksHeld());
+    EXPECT_FALSE(formatIdentity.expired()); // Real model-bound template still exists.
+    std::promise<void> acquiring;
+    std::promise<void> loading;
+    auto acquisition=std::async(std::launch::async, [&]()
+    {
+        acquiring.set_value();
+        ModelRuntime::ModelLease lease;
+        return runtime.acquireModel(name, lease);
+    });
+    auto load=std::async(std::launch::async, [&]()
+    {
+        loading.set_value();
+        return runtime.loadModel(name);
+    });
+    acquiring.get_future().wait();
+    loading.get_future().wait();
+    EXPECT_EQ(acquisition.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    EXPECT_EQ(load.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    continueDestruction.set_value();
+    EXPECT_EQ(removal.get(), ErrorCode::Success);
+    EXPECT_EQ(acquisition.get(), ErrorCode::ModelNotLoaded);
+    EXPECT_EQ(load.get(), ErrorCode::ModelNotFound);
+    EXPECT_TRUE(formatIdentity.expired());
+    EXPECT_EQ(runtime.getLlamaModel(name), nullptr);
+}
+
+TEST_F(RequestLifetimeRegressionTest, FileRemovalExcludesAcquisitionAndLoadThroughResourceDestruction)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    StorageManager::reset();
+    const std::filesystem::path directory=test::configPath("removal-boundary");
+    StorageManager::instance().initialize(directory);
+    struct ResetStorage { ~ResetStorage() { StorageManager::reset(); } } resetStorage;
+    const auto file=std::filesystem::absolute(directory/"weights.gguf");
+    std::ofstream(file)<<"backing vocabulary";
+    StorageManager::instance().registerDownload(name, "Q4_K_M", "weights.gguf", 18);
+    SchedulingTestAccess::backingFile(name, file.string());
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(
+        {{"model", "removal-contender"}, {"provider", "mock"}}, error))<<error;
+    std::promise<void> destroying;
+    std::promise<void> continueDestruction;
+    auto resume=continueDestruction.get_future().share();
+    SchedulingTestAccess::beforeTemplateRelease(name, [&]()
+    {
+        destroying.set_value();
+        resume.wait();
+    });
+    int64_t freed=0;
+    auto removal=std::async(std::launch::async, [&]() { return runtime.deleteModelFiles(name, "Q4_K_M", freed); });
+    destroying.get_future().wait();
+    EXPECT_TRUE(SchedulingTestAccess::removalLocksHeld());
+    EXPECT_FALSE(formatIdentity.expired());
+    EXPECT_TRUE(std::filesystem::exists(file)); // Backing bytes outlive the real template.
+    std::promise<void> acquiring;
+    std::promise<void> loading;
+    auto acquisition=std::async(std::launch::async, [&]()
+    {
+        acquiring.set_value();
+        ModelRuntime::ModelLease lease;
+        return runtime.acquireModel(name, lease);
+    });
+    auto load=std::async(std::launch::async, [&]()
+    {
+        loading.set_value();
+        // An unrelated model avoids requiring a backend/model asset after removal.
+        return runtime.loadModel("removal-contender");
+    });
+    acquiring.get_future().wait();
+    loading.get_future().wait();
+    EXPECT_EQ(acquisition.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    EXPECT_EQ(load.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    continueDestruction.set_value();
+    EXPECT_EQ(removal.get(), ErrorCode::Success);
+    EXPECT_EQ(acquisition.get(), ErrorCode::ModelNotLoaded);
+    EXPECT_EQ(load.get(), ErrorCode::Success);
+    EXPECT_TRUE(formatIdentity.expired());
+    EXPECT_FALSE(std::filesystem::exists(file));
+    EXPECT_EQ(runtime.getLlamaModel(name), nullptr);
+}
 
 TEST_F(RequestLifetimeRegressionTest, DirectModesPinPreparationQueueAndCallbackRetirement)
 {

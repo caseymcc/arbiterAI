@@ -2189,6 +2189,13 @@ priority arbitration or embedding/audio/image priority guarantee.
 
 Unload a model from VRAM. Pinned models move to `Ready` state instead. The saved load request survives both unload and eviction; the next inference reloads it with current config defaults merged with its saved overrides.
 
+**Response (409):** `code: server_overloaded` means the model is in use or loading;
+retry after requests finish. Requests retain the same loaded resources through
+preparation, accelerator/slot queues and final dependent cleanup. A refusal
+preserves the loaded resources, pin, allocations and accepted load settings.
+It schedules no later unload; retry explicitly. A locked model returns 409
+with `code: model_locked` until unlocked.
+
 **Response (200):** `{"status": "unloaded", "model": "qwen2.5-7b-instruct"}`
 
 **Response (409):** the model is locked (`code: model_locked`); unlock it first.
@@ -2466,7 +2473,13 @@ Retrieve the full configuration for a model.
 
 #### `DELETE /api/models/config/:name` — Remove Model Config
 
-Remove a model configuration. If the model is currently loaded, it is unloaded first.
+Remove a model configuration. Idle retained resources are fully released first,
+including pinned `Ready` weights. A leased, loading or downloading affected load
+returns 409 (`code: server_overloaded`); retry after requests finish. A locked
+load returns 409 (`code: model_locked`). Refusal preserves configuration,
+persisted overrides and saved load replay, and never schedules later removal.
+Removal excludes new acquisition/loading through configuration persistence.
+Draft users are checked before removing their draft configuration.
 
 **Response (200):** `{"status": "removed", "model": "gpt-4o-mini"}`
 
@@ -2971,6 +2984,20 @@ Delete downloaded files for a model. Specify `variant` query parameter to delete
 
 Files still listed by another registered variant remain on disk. `freed_bytes` counts only bytes in files successfully removed, using their actual sizes. Removing an entry can succeed with `freed_bytes: 0` when all its files are shared or already missing.
 
+Deletion checks every affected load, including other models using the same files
+or speculative draft files. Busy/loading/downloading users return 409 with
+`code: server_overloaded` and a message to retry after requests finish. Locked
+loads and guarded variants return 409 with `code: model_locked`. Refusal leaves
+files, inventory, configuration, allocations and saved replay intact; it never
+queues deletion. Retry explicitly after requests finish or guards are cleared.
+An unrelated resident variant may continue running if its backing files remain.
+
+The runtime coordinates validation, full release of idle affected resources
+(including pinned/Ready weights), file removal, inventory persistence and replay
+invalidation. New loads/acquisitions cannot cross this transaction. Partial
+filesystem failures retain unsuccessful inventory entries for retry; saved
+replay is invalidated only when one of its selected files actually disappears.
+
 **Query parameters:**
 
 | Parameter | Description |
@@ -2992,13 +3019,11 @@ Files still listed by another registered variant remain on disk. `freed_bytes` c
 ```json
 {
   "error": {
-    "message": "Cannot delete: variant is guarded (hot_ready or protected). Clear flags first.",
+    "message": "Model 'qwen2.5-7b-instruct' is locked or its files are guarded; unlock it before removal",
     "type": "invalid_request_error",
-    "param": null,
-    "code": null
-  },
-  "hot_ready": true,
-  "protected": false
+    "param": "model",
+    "code": "model_locked"
+  }
 }
 ```
 

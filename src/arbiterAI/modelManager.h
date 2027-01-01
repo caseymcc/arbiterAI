@@ -246,6 +246,9 @@ public:
     // Runtime model config injection
     bool addModelFromJson(const nlohmann::json &modelJson, std::string &error);
     bool updateModelFromJson(const nlohmann::json &modelJson, std::string &error);
+    /// With local-model support, coordinates ownership through ModelRuntime.
+    /// False on a busy/locked load, absence or injected-file removal failure.
+    /// Use ModelRuntime::removeModelConfig for the specific error code.
     bool removeModel(const std::string &modelName);
     static nlohmann::json modelInfoToJson(const ModelInfo &info);
 
@@ -282,6 +285,8 @@ public:
     static int compareVersions(const std::string &v1, const std::string &v2);
 
 private:
+    friend class ModelRuntime;
+    bool removeModelMetadata(const std::string &modelName);
     ModelManager();
     bool loadModelFile(const std::filesystem::path &filePath);
     bool parseModelInfo(const nlohmann::json &jsonData, ModelInfo &info) const;

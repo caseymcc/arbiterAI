@@ -107,6 +107,9 @@ struct LoadedModel {
     size_t leaseCount=0;
     std::string modelName;
     std::string variant;
+    /// Exact normalized backing paths captured when this load was prepared.
+    /// Includes projector, adapters and speculative draft files.
+    std::vector<std::string> backingFiles;
     ModelState state=ModelState::Unloaded;
     /// Provider that owns this model ("llama", "sherpa-onnx", "whisper", …).
     std::string provider;
@@ -296,6 +299,18 @@ public:
     /// Borrowers return ServerOverloaded: retry after requests finish. Refusal
     /// preserves the load and settings; it never schedules a future unload.
     ErrorCode unloadModel(const std::string &model);
+
+    /// Destructive management transactions. Lock order: load -> runtime ->
+    /// storage (files only) -> ModelManager. No storage-to-runtime callbacks.
+    /// Refuse Loading/downloading, leased or locked affected loads before any
+    /// mutation. Idle pinned/Ready loads are fully freed, never just demoted.
+    /// Concurrent acquisitions/loads cannot cross removal or replay invalidation.
+    ErrorCode removeModelConfig(const std::string &model, const std::string &overridePath="");
+    ErrorCode deleteModelFiles(const std::string &model, const std::string &variant,
+        int64_t &freedBytes);
+    /// Automated storage cleanup holds runtime exclusion through removal and
+    /// skips every retained load's backing files, including aliases/drafts.
+    int64_t cleanupStorage();
 
     /// Pin a model to keep it in RAM for quick reload after VRAM eviction.
     ErrorCode pinModel(const std::string &model);
@@ -514,6 +529,9 @@ private:
     void releaseModelLease(const std::string &model, uint64_t loadId);
     /// Caller holds m_mutex. Includes legacy execution protection until migration.
     bool modelBusyLocked(const LoadedModel &entry) const;
+    ErrorCode removalConflictLocked(const LoadedModel &entry) const;
+    void releaseForRemovalLocked(LoadedModel &entry);
+    int64_t cleanupStorageLocked();
     bool anyModelBusyLocked() const;
     bool anyModelLeasedLocked() const;
     void swapWorkerLoop();

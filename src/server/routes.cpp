@@ -3811,6 +3811,23 @@ void handleSetLora(const httplib::Request &req, httplib::Response &res)
     res.set_content(loraAdaptersJson(modelName, info.value(), ModelRuntime::instance().getLoraAdapters(modelName)).dump(), "application/json");
 }
 
+// Management conflicts are retryable only after the current users quiesce.
+static bool managementRemovalError(httplib::Response &res, ErrorCode error, const std::string &model)
+{
+    if(error==ErrorCode::Success)
+        return false;
+    res.status=(error==ErrorCode::ServerOverloaded||error==ErrorCode::ModelLocked)?409
+        :(error==ErrorCode::ModelNotFound?404:400);
+    std::string message=error==ErrorCode::ServerOverloaded
+        ?"Model '"+model+"' is in use or loading; retry after requests finish"
+        :(error==ErrorCode::ModelLocked
+            ?"Model '"+model+"' is locked or its files are guarded; unlock it before removal"
+            :"Failed to remove model '"+model+"': "+errorCodeToString(error));
+    res.set_content(errorJson(message, error==ErrorCode::ModelNotFound?"not_found_error":"invalid_request_error",
+        "model", errorCodeToString(error)).dump(), "application/json");
+    return true;
+}
+
 void handleUnloadModel(const httplib::Request &req, httplib::Response &res)
 {
     std::string modelName=req.matches[1];
@@ -3820,6 +3837,10 @@ void handleUnloadModel(const httplib::Request &req, httplib::Response &res)
     if(err==ErrorCode::Success)
     {
         res.set_content(nlohmann::json{{"status", "unloaded"}, {"model", modelName}}.dump(), "application/json");
+    }
+    else if(err==ErrorCode::ServerOverloaded)
+    {
+        managementRemovalError(res, err, modelName);
     }
     else if(err==ErrorCode::ModelLocked)
     {
@@ -4391,34 +4412,9 @@ void handleDeleteModelConfig(const httplib::Request &req, httplib::Response &res
 {
     std::string modelName=req.matches[1];
 
-    // Unload from ModelRuntime if loaded
-    std::optional<LoadedModel> state=ModelRuntime::instance().getModelState(modelName);
-    if(state.has_value()&&state->locked)
-    {
-        res.status=409;
-        res.set_content(errorJson("Model '"+modelName+"' is locked; unlock it to remove its config", "invalid_request_error",
-            "model", "model_locked").dump(), "application/json");
+    ErrorCode error=ModelRuntime::instance().removeModelConfig(modelName, g_overridePath);
+    if(managementRemovalError(res, error, modelName))
         return;
-    }
-    if(state.has_value()&&state->state!=ModelState::Unloaded)
-    {
-        ArbiterAI::instance().unloadModel(modelName);
-    }
-
-    ModelManager &mm=ModelManager::instance();
-    if(!mm.removeModel(modelName))
-    {
-        res.status=404;
-        res.set_content(errorJson("Model not found: "+modelName, "not_found_error").dump(), "application/json");
-        return;
-    }
-    ModelRuntime::instance().forgetLoadConfiguration(modelName);
-
-    // Legacy: persist to single override file if configured
-    if(!g_overridePath.empty())
-    {
-        mm.saveOverrides(g_overridePath);
-    }
 
     res.set_content(nlohmann::json{{"status", "removed"}, {"model", modelName}}.dump(), "application/json");
 }
@@ -4804,102 +4800,10 @@ void handleDeleteModelFiles(const httplib::Request &req, httplib::Response &res)
         variant=req.get_param_value("variant");
     }
 
-    // Check if guarded
-    if(!variant.empty()&&StorageManager::instance().isGuarded(modelName, variant))
-    {
-        std::optional<DownloadedModelFile> stats=StorageManager::instance().getVariantStats(modelName, variant);
-        bool hotReady=stats.has_value()?stats->hotReady:false;
-        bool isProtected=stats.has_value()?stats->isProtected:false;
-
-        res.status=409;
-        res.set_content(nlohmann::json{
-            {"error", {
-                {"message", "Cannot delete variant '"+variant+"' of model '"+modelName+"': variant is "+(isProtected?"protected":"hot_ready")},
-                {"type", "invalid_request_error"},
-                {"details", {
-                    {"hot_ready", hotReady},
-                    {"protected", isProtected}
-                }}
-            }}
-        }.dump(), "application/json");
-        return;
-    }
-
-    // Reject deletion of models that are currently downloading
-    std::optional<LoadedModel> state=ModelRuntime::instance().getModelState(modelName);
-    if(state.has_value()&&state->state==ModelState::Downloading)
-    {
-        if(variant.empty()||state->variant==variant)
-        {
-            res.status=409;
-            res.set_content(nlohmann::json{
-                {"error", {
-                    {"message", "Cannot delete model '"+modelName+"': download is in progress"},
-                    {"type", "invalid_request_error"}
-                }}
-            }.dump(), "application/json");
-            return;
-        }
-    }
-
-    // Unload from ModelRuntime if loaded
-    if(state.has_value()&&(state->state==ModelState::Loaded||state->state==ModelState::Ready))
-    {
-        if(variant.empty()||state->variant==variant)
-        {
-            if(state->locked)
-            {
-                res.status=409;
-                res.set_content(errorJson("Model '"+modelName+"' is locked; unlock it to delete its files",
-                    "invalid_request_error", "model", "model_locked").dump(), "application/json");
-                return;
-            }
-            ArbiterAI::instance().unloadModel(modelName);
-        }
-    }
-
-    // Storage deletion can partly succeed (including before returning false).
-    // Only files that actually disappear invalidate the saved load request.
-    std::vector<std::string> existingFiles;
-    for(const DownloadedModelFile &file:StorageManager::instance().getModelStats(modelName))
-    {
-        if(!variant.empty()&&file.variant!=variant)
-            continue;
-        std::vector<std::string> filenames=file.additionalFiles;
-        filenames.push_back(file.filename);
-        for(const std::string &filename:filenames)
-        {
-            std::error_code ec;
-            if(std::filesystem::exists(StorageManager::instance().getModelsDir()/filename, ec)&&!ec)
-                existingFiles.push_back(filename);
-        }
-    }
-
     int64_t freedBytes=0;
-    bool deleted=StorageManager::instance().deleteModelFile(modelName, variant, freedBytes);
-    std::vector<std::string> deletedFiles;
-    for(const std::string &filename:existingFiles)
-    {
-        std::error_code ec;
-        if(!std::filesystem::exists(StorageManager::instance().getModelsDir()/filename, ec)&&!ec)
-            deletedFiles.push_back(filename);
-    }
-    ModelRuntime::instance().forgetLoadConfigurationForFiles(modelName, deletedFiles);
-
-    if(!deleted)
-    {
-        if(freedBytes==0)
-        {
-            res.status=404;
-            res.set_content(errorJson("Model files not found: "+modelName, "not_found_error").dump(), "application/json");
-        }
-        else
-        {
-            res.status=409;
-            res.set_content(errorJson("Cannot delete: variant is hot_ready or protected", "invalid_request_error").dump(), "application/json");
-        }
+    ErrorCode error=ModelRuntime::instance().deleteModelFiles(modelName, variant, freedBytes);
+    if(managementRemovalError(res, error, modelName))
         return;
-    }
 
     nlohmann::json response={
         {"status", "deleted"},

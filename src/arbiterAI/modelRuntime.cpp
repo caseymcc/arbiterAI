@@ -1102,7 +1102,7 @@ ErrorCode ModelRuntime::loadModelLocked(
                         // m_mutex is held here, so pass the busy set directly:
                         // the argument-less runCleanup() would call back into
                         // ModelRuntime and re-enter this same mutex.
-                        StorageManager::instance().runCleanup(snapshotRuntimeStateLocked());
+                        cleanupStorageLocked();
                         if(!StorageManager::instance().canDownload(totalDownloadBytes))
                         {
                             spdlog::error("Insufficient storage to download '{}' variant '{}' ({} MB)",
@@ -1138,6 +1138,16 @@ ErrorCode ModelRuntime::loadModelLocked(
             entry.requestedOptions=optionsOverride;
             entry.activeOptions=modelInfo->runtimeOptions;
             entry.activeOptions.mergeFrom(optionsOverride);
+            entry.backingFiles.clear();
+            auto rememberFiles=[&](const ModelInfo &info, const ModelVariant &selected)
+            {
+                for(const VariantDownload &file:info.downloadFiles(selected))
+                    entry.backingFiles.push_back(std::filesystem::absolute(
+                        m_modelsDir+file.filename).lexically_normal().string());
+            };
+            rememberFiles(*modelInfo, *selectedVar);
+            if(draft)
+                rememberFiles(draft->info, draft->variant);
             entry.contextSize=useNativeContext?0:std::min(resolvedContext, fit.maxContextSize);
             entry.estimatedVramUsageMb=fit.estimatedVramUsageMb;
             entry.gpuIndices=fit.gpuIndices;
@@ -1359,7 +1369,7 @@ ErrorCode ModelRuntime::downloadModelLocked(
     if(!StorageManager::instance().canDownload(totalDownloadBytes))
     {
         // m_mutex is held here — see the note in loadModel().
-        StorageManager::instance().runCleanup(snapshotRuntimeStateLocked());
+        cleanupStorageLocked();
         if(!StorageManager::instance().canDownload(totalDownloadBytes))
         {
             spdlog::error("Insufficient storage to download '{}' variant '{}' ({} MB)",
@@ -1694,6 +1704,202 @@ ErrorCode ModelRuntime::unloadModel(const std::string &model)
     }
 
     return ErrorCode::Success;
+}
+
+ErrorCode ModelRuntime::removalConflictLocked(const LoadedModel &entry) const
+{
+    if(entry.locked)
+        return ErrorCode::ModelLocked;
+    if(entry.state==ModelState::Loading||entry.state==ModelState::Downloading
+        ||m_activeVariantDownloads.count(entry.modelName)||m_queuedDownloads.count(entry.modelName)
+        ||modelBusyLocked(entry))
+        return ErrorCode::ServerOverloaded;
+    if(entry.providerManaged)
+        return ErrorCode::NotImplemented;
+    return ErrorCode::Success;
+}
+
+void ModelRuntime::releaseForRemovalLocked(LoadedModel &entry)
+{
+    freeLlamaModel(entry);
+    entry.state=ModelState::Unloaded;
+    entry.vramUsageMb=0;
+    entry.ramUsageMb=0;
+    entry.perGpuVramMb.clear();
+    entry.deviceAllocations.clear();
+    entry.cpuMappedBufferMb=0;
+    entry.graphSplits=0;
+    entry.slots.clear();
+    entry.scheduling.reset();
+}
+
+ErrorCode ModelRuntime::removeModelConfig(const std::string &model, const std::string &overridePath)
+{
+    // Loading releases m_mutex, but owns m_loadMutex. Refuse rather than wait
+    // for an in-progress load to finish and unexpectedly remove its result.
+    std::unique_lock<std::mutex> loadLock(m_loadMutex, std::try_to_lock);
+    if(!loadLock.owns_lock())
+        return ErrorCode::ServerOverloaded;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if(m_shuttingDown)
+        return ErrorCode::ServerOverloaded;
+    ModelManager &manager=ModelManager::instance();
+    if(!manager.getModelInfo(model))
+        return ErrorCode::ModelNotFound;
+    std::vector<LoadedModel *> affected;
+    for(auto &[name, entry]:m_models)
+    {
+        if(name!=model&&!(speculationUsesDraftModel(entry.activeOptions)
+            &&entry.activeOptions.specDraftModel.value_or("")==model))
+            continue;
+        ErrorCode conflict=removalConflictLocked(entry);
+        if(conflict!=ErrorCode::Success)
+            return conflict;
+        affected.push_back(&entry);
+    }
+    for(LoadedModel *entry:affected)
+        releaseForRemovalLocked(*entry);
+    if(!manager.removeModelMetadata(model))
+        return ErrorCode::InvalidRequest;
+    m_loadRequests.erase(model);
+    if(!overridePath.empty()&&!manager.saveOverrides(overridePath))
+        return ErrorCode::InvalidRequest;
+    return ErrorCode::Success;
+}
+
+ErrorCode ModelRuntime::deleteModelFiles(const std::string &model, const std::string &variant,
+    int64_t &freedBytes)
+{
+    freedBytes=0;
+    std::unique_lock<std::mutex> loadLock(m_loadMutex, std::try_to_lock);
+    if(!loadLock.owns_lock())
+        return ErrorCode::ServerOverloaded;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if(m_shuttingDown)
+        return ErrorCode::ServerOverloaded;
+    StorageManager &storage=StorageManager::instance();
+    std::lock_guard<std::mutex> storageLock(storage.m_mutex);
+    auto active=m_activeVariantDownloads.find(model);
+    if(active!=m_activeVariantDownloads.end()&&(variant.empty()||active->second==variant))
+        return ErrorCode::ServerOverloaded;
+    auto queued=m_queuedDownloads.find(model);
+    if(queued!=m_queuedDownloads.end()&&(variant.empty()
+        ||std::find(queued->second.begin(), queued->second.end(), variant)!=queued->second.end()))
+        return ErrorCode::ServerOverloaded;
+    std::vector<std::string> candidates;
+    bool found=false;
+    for(const auto &file:storage.m_entries)
+    {
+        if(file.modelName!=model||(!variant.empty()&&file.variant!=variant))
+            continue;
+        found=true;
+        if(file.hotReady||file.isProtected)
+            return ErrorCode::ModelLocked;
+        for(const std::filesystem::path &path:storage.entryFilePaths(file))
+        {
+            // Files retained by an untargeted inventory entry cannot disappear.
+            bool retained=false;
+            for(const auto &other:storage.m_entries)
+            {
+                if(other.modelName==model&&(variant.empty()||other.variant==variant))
+                    continue;
+                const auto paths=storage.entryFilePaths(other);
+                if(std::find(paths.begin(), paths.end(), path)!=paths.end())
+                    retained=true;
+            }
+            if(!retained)
+                candidates.push_back(std::filesystem::absolute(path).lexically_normal().string());
+        }
+    }
+    // Even a download not yet present in inventory must refuse deletion.
+    auto target=m_models.find(model);
+    if(target!=m_models.end()&&(variant.empty()||target->second.variant==variant))
+    {
+        ErrorCode conflict=removalConflictLocked(target->second);
+        if(conflict!=ErrorCode::Success)
+            return conflict;
+    }
+    if(!found)
+        return ErrorCode::ModelNotFound;
+    std::vector<LoadedModel *> affected;
+    for(auto &[name, entry]:m_models)
+    {
+        bool usesFiles=name==model&&(variant.empty()||entry.variant==variant);
+        // Downloads can depend on draft files before they have a loaded-path
+        // snapshot. Refuse those transfers before touching their backing files.
+        if(entry.state==ModelState::Downloading&&speculationUsesDraftModel(entry.activeOptions)
+            &&entry.activeOptions.specDraftModel.value_or("")==model
+            &&(variant.empty()||!entry.activeOptions.specDraftVariant
+                ||entry.activeOptions.specDraftVariant.value()==variant))
+            usesFiles=true;
+        for(const std::string &path:entry.backingFiles)
+            usesFiles=usesFiles||std::find(candidates.begin(), candidates.end(), path)!=candidates.end();
+        if(!usesFiles)
+            continue;
+        ErrorCode conflict=removalConflictLocked(entry);
+        if(conflict!=ErrorCode::Success)
+            return conflict;
+        affected.push_back(&entry);
+    }
+    for(LoadedModel *entry:affected)
+        releaseForRemovalLocked(*entry);
+    std::vector<std::string> existed;
+    for(const std::string &path:candidates)
+    {
+        std::error_code ec;
+        if(std::filesystem::exists(path, ec)&&!ec)
+            existed.push_back(path);
+    }
+    bool deleted=storage.deleteModelFileLocked(model, variant, freedBytes);
+    for(const std::string &path:existed)
+    {
+        std::error_code ec;
+        if(std::filesystem::exists(path, ec)||ec)
+            continue;
+        for(auto saved=m_loadRequests.begin(); saved!=m_loadRequests.end();)
+        {
+            bool invalid=false;
+            for(const std::string &file:saved->second.selectedFiles)
+                invalid=invalid||std::filesystem::absolute(m_modelsDir+file)
+                    .lexically_normal().string()==path;
+            if(invalid)
+                saved=m_loadRequests.erase(saved);
+            else
+                ++saved;
+        }
+    }
+    return deleted?ErrorCode::Success:ErrorCode::InvalidRequest;
+}
+
+int64_t ModelRuntime::cleanupStorage()
+{
+    std::unique_lock<std::mutex> loadLock(m_loadMutex, std::try_to_lock);
+    if(!loadLock.owns_lock())
+        return 0;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_shuttingDown?0:cleanupStorageLocked();
+}
+
+int64_t ModelRuntime::cleanupStorageLocked()
+{
+    StorageManager &storage=StorageManager::instance();
+    std::lock_guard<std::mutex> storageLock(storage.m_mutex);
+    RuntimeStateMap states=snapshotRuntimeStateLocked();
+    for(const auto &file:storage.m_entries)
+    {
+        for(const auto &[name, entry]:m_models)
+        {
+            if(!states[name].busy)
+                continue;
+            for(const std::filesystem::path &path:storage.entryFilePaths(file))
+            {
+                const std::string absolute=std::filesystem::absolute(path).lexically_normal().string();
+                if(std::find(entry.backingFiles.begin(), entry.backingFiles.end(), absolute)!=entry.backingFiles.end())
+                    states[file.modelName].busy=true;
+            }
+        }
+    }
+    return storage.runCleanupLocked(states);
 }
 
 ErrorCode ModelRuntime::pinModel(const std::string &model)
@@ -3383,6 +3589,7 @@ void ModelRuntime::freeLlamaModel(LoadedModel &entry)
 {
     assert(entry.leaseCount==0);
     entry.loadId=0;
+    entry.backingFiles.clear();
     const bool onGpu=entry.llamaModel&&!entry.gpuIndices.empty();
     // first the engine, whose step may be evaluating an image with the
     // projector; a request may still hold it, but its context is freed here

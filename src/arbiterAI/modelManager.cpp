@@ -1,5 +1,8 @@
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/version.h"
+#ifdef ARBITERAI_ENABLE_LLAMA
+#include "arbiterAI/modelRuntime.h"
+#endif
 #include <nlohmann/json.hpp>
 #include <nlohmann/json-schema.hpp>
 #include <fstream>
@@ -1191,11 +1194,23 @@ bool ModelManager::updateModelFromJson(const nlohmann::json &modelJson, std::str
 
 bool ModelManager::removeModel(const std::string &modelName)
 {
+#ifdef ARBITERAI_ENABLE_LLAMA
+    return ModelRuntime::instance().removeModelConfig(modelName)==ErrorCode::Success;
+#else
+    return removeModelMetadata(modelName);
+#endif
+}
+
+bool ModelManager::removeModelMetadata(const std::string &modelName)
+{
     std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
     auto it=std::find_if(m_models.begin(), m_models.end(),
         [&modelName](const ModelInfo &info) { return info.model==modelName; });
 
     if(it==m_models.end())
+        return false;
+
+    if(m_runtimeModels.count(modelName)&&!removeInjectedConfig(modelName))
         return false;
 
     ++s_modelsRevision;
@@ -1205,7 +1220,6 @@ bool ModelManager::removeModel(const std::string &modelName)
     if(m_runtimeModels.count(modelName))
     {
         m_runtimeModels.erase(modelName);
-        removeInjectedConfig(modelName);
     }
 
     return true;

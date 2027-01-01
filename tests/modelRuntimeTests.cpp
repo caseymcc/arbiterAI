@@ -26,6 +26,7 @@
 #include <limits>
 #include <spdlog/fmt/fmt.h>
 #include <thread>
+#include <regex>
 
 namespace arbiterAI
 {
@@ -173,6 +174,23 @@ protected:
         entry.estimatedVramUsageMb=mb;
         entry.vramUsageMb=mb;
         entry.perGpuVramMb={{0, mb}};
+    }
+
+    bool hasReplay(const std::string &model)
+    {
+        ModelRuntime &runtime=ModelRuntime::instance();
+        std::lock_guard<std::mutex> lock(runtime.m_mutex);
+        return runtime.m_loadRequests.count(model)>0;
+    }
+
+    void draftDependency(const std::string &model, const std::string &draft, const std::string &path)
+    {
+        ModelRuntime &runtime=ModelRuntime::instance();
+        std::lock_guard<std::mutex> lock(runtime.m_mutex);
+        LoadedModel &entry=runtime.m_models.at(model);
+        entry.activeOptions.specTypes=std::vector<std::string>{"draft"};
+        entry.activeOptions.specDraftModel=draft;
+        entry.backingFiles.push_back(path);
     }
 
     SystemInfo reclaimableHardware()
@@ -588,6 +606,294 @@ static nlohmann::json replayVariantConfig()
             {{"quantization", "Q4_K_M"}, {"file_size_mb", 1}, {"recommended_vram_mb", 1},
                 {"download", {{"filename", "chosen.gguf"}, {"url", ""}}}}
         }}};
+}
+
+struct RemovalStorage {
+    RemovalStorage()
+    {
+        StorageManager::reset();
+        const std::filesystem::path dir=test::configPath("rt_config/replay");
+        std::filesystem::create_directories(dir);
+        StorageManager::instance().initialize(dir);
+        server::setOverridePath("");
+    }
+    ~RemovalStorage()
+    {
+        server::setOverridePath("");
+        StorageManager::reset();
+    }
+};
+
+static httplib::Response removalRoute(const std::string &model,
+    void (*handler)(const httplib::Request &, httplib::Response &), const std::string &variant="")
+{
+    httplib::Request request;
+    request.path="/"+model;
+    const std::regex expression("/(.*)");
+    std::regex_match(request.path, request.matches, expression);
+    if(!variant.empty())
+        request.params.emplace("variant", variant);
+    httplib::Response response;
+    response.status=200;
+    handler(request, response);
+    return response;
+}
+
+TEST_F(ModelRuntimeTest, BusyManagementRoutesPreserveFilesConfigReplayAndExplicitRetry)
+{
+    ReplayModelsDirRestore restoreDir;
+    RemovalStorage storage;
+    ModelRuntime &runtime=ModelRuntime::instance();
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(replayVariantConfig(), error))<<error;
+    StorageManager::instance().registerDownload("replay-variants", "Q4_K_M", "chosen.gguf", 12);
+    RuntimeOptions options;
+    options.reasoningBudget=37;
+    ASSERT_EQ(runtime.loadModel("replay-variants", "Q4_K_M", 1024, options), ErrorCode::Success);
+    ASSERT_EQ(runtime.pinModel("replay-variants"), ErrorCode::Success);
+    setAllocation("replay-variants", 73);
+    ModelRuntime::ModelLease lease;
+    ASSERT_EQ(runtime.acquireModel("replay-variants", lease), ErrorCode::Success);
+    const LoadedModel before=*runtime.getModelState("replay-variants");
+    const auto config=ModelManager::modelInfoToJson(*ModelManager::instance().getModelInfo("replay-variants"));
+    const std::filesystem::path overridePath=test::configPath("rt_config/override.json");
+    std::ofstream(overridePath)<<"unchanged override";
+    server::setOverridePath(overridePath.string());
+    for(auto handler:{server::handleUnloadModel, server::handleDeleteModelConfig, server::handleDeleteModelFiles})
+    {
+        const httplib::Response response=removalRoute("replay-variants", handler, "Q4_K_M");
+        EXPECT_EQ(response.status, 409)<<response.body;
+        const auto json=nlohmann::json::parse(response.body);
+        EXPECT_EQ(json["error"]["code"], "server_overloaded");
+        EXPECT_NE(json["error"]["message"].get<std::string>().find("retry after requests finish"), std::string::npos);
+        EXPECT_EQ(ModelManager::modelInfoToJson(*ModelManager::instance().getModelInfo("replay-variants")), config);
+        EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(runtime.getModelsDir())/"chosen.gguf"));
+        ASSERT_EQ(StorageManager::instance().getModelStats("replay-variants").size(), 1u);
+        EXPECT_TRUE(hasReplay("replay-variants"));
+        const LoadedModel after=*runtime.getModelState("replay-variants");
+        EXPECT_EQ(after.loadId, before.loadId);
+        EXPECT_EQ(after.state, ModelState::Loaded);
+        EXPECT_EQ(after.pinned, before.pinned);
+        EXPECT_EQ(after.perGpuVramMb, before.perGpuVramMb);
+        EXPECT_EQ(runtimeOptionsToJson(after.activeOptions), runtimeOptionsToJson(before.activeOptions));
+        std::ifstream file(overridePath);
+        EXPECT_EQ(std::string(std::istreambuf_iterator<char>(file), {}), "unchanged override");
+    }
+    lease.reset();
+    EXPECT_EQ(runtime.getModelState("replay-variants")->state, ModelState::Loaded);
+    EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(runtime.getModelsDir())/"chosen.gguf"));
+    ASSERT_EQ(removalRoute("replay-variants", server::handleDeleteModelFiles, "Q4_K_M").status, 200);
+    EXPECT_EQ(runtime.getModelState("replay-variants")->state, ModelState::Unloaded);
+    EXPECT_FALSE(hasReplay("replay-variants"));
+    EXPECT_TRUE(ModelManager::instance().getModelInfo("replay-variants"));
+    EXPECT_EQ(removalRoute("replay-variants", server::handleDeleteModelConfig).status, 200);
+    EXPECT_FALSE(ModelManager::instance().getModelInfo("replay-variants"));
+}
+
+TEST_F(ModelRuntimeTest, PublicConfigRemovalRefusesLeaseAndPreservesReplay)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    ASSERT_EQ(runtime.loadModel("mock-model", "", 1024), ErrorCode::Success);
+    ModelRuntime::ModelLease lease;
+    ASSERT_EQ(runtime.acquireModel("mock-model", lease), ErrorCode::Success);
+    EXPECT_FALSE(ModelManager::instance().removeModel("mock-model"));
+    EXPECT_TRUE(ModelManager::instance().getModelInfo("mock-model"));
+    EXPECT_TRUE(hasReplay("mock-model"));
+    EXPECT_EQ(runtime.getModelState("mock-model")->loadId, lease.resources().loadId);
+    lease.reset();
+    EXPECT_TRUE(ModelManager::instance().getModelInfo("mock-model"));
+    EXPECT_TRUE(ModelManager::instance().removeModel("mock-model"));
+    EXPECT_EQ(runtime.getModelState("mock-model")->state, ModelState::Unloaded);
+    EXPECT_FALSE(hasReplay("mock-model"));
+    EXPECT_FALSE(ModelManager::instance().getModelInfo("mock-model"));
+}
+
+TEST_F(ModelRuntimeTest, FileRemovalPreservesUnrelatedLeasedVariantAndSharedFiles)
+{
+    ReplayModelsDirRestore restoreDir;
+    RemovalStorage storage;
+    ModelRuntime &runtime=ModelRuntime::instance();
+    std::string error;
+    auto config=replayVariantConfig();
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(config, error))<<error;
+    StorageManager &inventory=StorageManager::instance();
+    std::ofstream(std::filesystem::path(runtime.getModelsDir())/"shared.gguf")<<"shared projector";
+    inventory.registerDownload("replay-variants", "Q4_K_M", "chosen.gguf", 12, {"shared.gguf"});
+    inventory.registerDownload("replay-variants", "Q8_0", "auto.gguf", 12, {"shared.gguf"});
+    ASSERT_EQ(runtime.loadModel("replay-variants", "Q4_K_M", 1024), ErrorCode::Success);
+    ModelRuntime::ModelLease lease;
+    ASSERT_EQ(runtime.acquireModel("replay-variants", lease), ErrorCode::Success);
+    EXPECT_EQ(removalRoute("replay-variants", server::handleDeleteModelFiles, "Q8_0").status, 200);
+    EXPECT_EQ(runtime.getModelState("replay-variants")->loadId, lease.resources().loadId);
+    EXPECT_TRUE(hasReplay("replay-variants"));
+    EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(runtime.getModelsDir())/"shared.gguf"));
+    EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(runtime.getModelsDir())/"auto.gguf"));
+    EXPECT_EQ(removalRoute("replay-variants", server::handleDeleteModelFiles, "Q4_K_M").status, 409);
+    lease.reset();
+    EXPECT_EQ(removalRoute("replay-variants", server::handleDeleteModelFiles, "Q4_K_M").status, 200);
+    EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(runtime.getModelsDir())/"shared.gguf"));
+    EXPECT_FALSE(hasReplay("replay-variants"));
+}
+
+TEST_F(ModelRuntimeTest, FileRemovalChecksOtherLoadsExactBackingPaths)
+{
+    ReplayModelsDirRestore restoreDir;
+    RemovalStorage storage;
+    ModelRuntime &runtime=ModelRuntime::instance();
+    std::string error;
+    auto config=replayVariantConfig();
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(config, error))<<error;
+    config["model"]="file-alias";
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(config, error))<<error;
+    StorageManager::instance().registerDownload("replay-variants", "Q4_K_M", "chosen.gguf", 12);
+    ASSERT_EQ(runtime.loadModel("file-alias", "Q4_K_M"), ErrorCode::Success);
+    ModelRuntime::ModelLease lease;
+    ASSERT_EQ(runtime.acquireModel("file-alias", lease), ErrorCode::Success);
+    const auto paths=lease.resources().backingFiles;
+    ASSERT_EQ(paths.size(), 1u);
+    // A later config edit cannot change which files this already loaded model uses.
+    config["variants"][1]["download"]["filename"]="renamed.gguf";
+    ASSERT_TRUE(ModelManager::instance().updateModelFromJson(config, error))<<error;
+    EXPECT_EQ(removalRoute("replay-variants", server::handleDeleteModelFiles, "Q4_K_M").status, 409);
+    EXPECT_EQ(runtime.getModelState("file-alias")->backingFiles, paths);
+    EXPECT_TRUE(std::filesystem::exists(paths.front()));
+    lease.reset();
+    EXPECT_EQ(removalRoute("replay-variants", server::handleDeleteModelFiles, "Q4_K_M").status, 200);
+    EXPECT_EQ(runtime.getModelState("file-alias")->state, ModelState::Unloaded);
+    EXPECT_FALSE(std::filesystem::exists(paths.front()));
+    EXPECT_FALSE(hasReplay("file-alias"));
+}
+
+TEST_F(ModelRuntimeTest, AutomaticCleanupSkipsExactBackingFilesOfOtherLoadedNames)
+{
+    ReplayModelsDirRestore restoreDir;
+    RemovalStorage storage;
+    ModelRuntime &runtime=ModelRuntime::instance();
+    std::string error;
+    auto config=replayVariantConfig();
+    config["model"]="cleanup-alias";
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(config, error))<<error;
+    StorageManager::instance().registerDownload("replay-variants", "Q4_K_M", "chosen.gguf", 12);
+    CleanupPolicy policy;
+    policy.maxAge=std::chrono::hours{0};
+    StorageManager::instance().setCleanupPolicy(policy);
+    ASSERT_EQ(runtime.loadModel("cleanup-alias", "Q4_K_M"), ErrorCode::Success);
+    ModelRuntime::ModelLease lease;
+    ASSERT_EQ(runtime.acquireModel("cleanup-alias", lease), ErrorCode::Success);
+    EXPECT_EQ(StorageManager::instance().runCleanup(), 0);
+    EXPECT_TRUE(std::filesystem::exists(lease.resources().backingFiles.front()));
+    EXPECT_TRUE(StorageManager::instance().getVariantStats("replay-variants", "Q4_K_M"));
+    lease.reset();
+    EXPECT_EQ(StorageManager::instance().runCleanup(), 0); // Retained weights are still in use.
+    ASSERT_EQ(runtime.unloadModel("cleanup-alias"), ErrorCode::Success);
+    EXPECT_GT(StorageManager::instance().runCleanup(), 0);
+    EXPECT_FALSE(StorageManager::instance().getVariantStats("replay-variants", "Q4_K_M"));
+}
+
+TEST_F(ModelRuntimeTest, DraftConfigAndFileRemovalRefuseBorrowersAndReleaseIdleDependents)
+{
+    ReplayModelsDirRestore restoreDir;
+    RemovalStorage storage;
+    ModelRuntime &runtime=ModelRuntime::instance();
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(replayVariantConfig(), error))<<error;
+    ASSERT_EQ(runtime.loadModel("mock-model"), ErrorCode::Success);
+    const std::string draftPath=std::filesystem::absolute(
+        std::filesystem::path(runtime.getModelsDir())/"chosen.gguf").lexically_normal().string();
+    draftDependency("mock-model", "replay-variants", draftPath);
+    StorageManager::instance().registerDownload("replay-variants", "Q4_K_M", "chosen.gguf", 12);
+    ModelRuntime::ModelLease lease;
+    ASSERT_EQ(runtime.acquireModel("mock-model", lease), ErrorCode::Success);
+    EXPECT_EQ(removalRoute("replay-variants", server::handleDeleteModelConfig).status, 409);
+    EXPECT_EQ(removalRoute("replay-variants", server::handleDeleteModelFiles, "Q4_K_M").status, 409);
+    EXPECT_TRUE(std::filesystem::exists(draftPath));
+    EXPECT_TRUE(ModelManager::instance().getModelInfo("replay-variants"));
+    lease.reset();
+    EXPECT_EQ(removalRoute("replay-variants", server::handleDeleteModelFiles, "Q4_K_M").status, 200);
+    EXPECT_EQ(runtime.getModelState("mock-model")->state, ModelState::Unloaded);
+    EXPECT_EQ(removalRoute("replay-variants", server::handleDeleteModelConfig).status, 200);
+}
+
+TEST_F(ModelRuntimeTest, RemovalConflictsPreserveLockedLoadingAndGuardedResources)
+{
+    ReplayModelsDirRestore restoreDir;
+    RemovalStorage storage;
+    ModelRuntime &runtime=ModelRuntime::instance();
+    std::string error;
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(replayVariantConfig(), error))<<error;
+    StorageManager::instance().registerDownload("replay-variants", "Q4_K_M", "chosen.gguf", 12);
+    ASSERT_EQ(runtime.loadModel("replay-variants", "Q4_K_M"), ErrorCode::Success);
+    for(ModelState state:{ModelState::Loading, ModelState::Downloading, ModelState::Loaded})
+    {
+        setEntryState("replay-variants", state);
+        if(state==ModelState::Loaded)
+            ASSERT_EQ(runtime.lockModel("replay-variants"), ErrorCode::Success);
+        for(auto handler:{server::handleDeleteModelFiles, server::handleDeleteModelConfig})
+        {
+            auto response=removalRoute("replay-variants", handler, "Q4_K_M");
+            EXPECT_EQ(response.status, 409);
+            EXPECT_EQ(nlohmann::json::parse(response.body)["error"]["code"],
+                state==ModelState::Loaded?"model_locked":"server_overloaded");
+            EXPECT_EQ(runtime.getModelState("replay-variants")->state, state);
+            EXPECT_TRUE(hasReplay("replay-variants"));
+            EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(runtime.getModelsDir())/"chosen.gguf"));
+        }
+    }
+    ASSERT_EQ(runtime.unlockModel("replay-variants"), ErrorCode::Success);
+    ASSERT_TRUE(StorageManager::instance().setProtected("replay-variants", "Q4_K_M", true));
+    EXPECT_EQ(removalRoute("replay-variants", server::handleDeleteModelFiles, "Q4_K_M").status, 409);
+    EXPECT_EQ(runtime.getModelState("replay-variants")->state, ModelState::Loaded);
+    EXPECT_TRUE(hasReplay("replay-variants"));
+}
+
+TEST_F(ModelRuntimeTest, PartialFileRemovalInvalidatesOnlyActuallyDisappearedReplayFiles)
+{
+    ReplayModelsDirRestore restoreDir;
+    RemovalStorage storage;
+    ModelRuntime &runtime=ModelRuntime::instance();
+    std::string error;
+    auto config=replayVariantConfig();
+    ASSERT_TRUE(ModelManager::instance().addModelFromJson(config, error))<<error;
+    ASSERT_EQ(runtime.loadModel("replay-variants", "Q4_K_M"), ErrorCode::Success);
+    StorageManager::instance().registerDownload("replay-variants", "Q4_K_M", "chosen.gguf", 12, {"blocked.gguf"});
+    const auto blocked=std::filesystem::path(runtime.getModelsDir())/"blocked.gguf";
+    std::filesystem::create_directories(blocked);
+    std::ofstream(blocked/"child")<<"prevent directory removal";
+    EXPECT_EQ(removalRoute("replay-variants", server::handleDeleteModelFiles, "Q4_K_M").status, 400);
+    EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(runtime.getModelsDir())/"chosen.gguf"));
+    EXPECT_TRUE(std::filesystem::exists(blocked));
+    EXPECT_FALSE(hasReplay("replay-variants"));
+    EXPECT_TRUE(StorageManager::instance().getVariantStats("replay-variants", "Q4_K_M"));
+    EXPECT_EQ(runtime.getModelState("replay-variants")->state, ModelState::Unloaded);
+    // The next attempt has no further disappearance to invalidate a saved request.
+    ASSERT_EQ(runtime.loadModel("replay-variants", "Q8_0"), ErrorCode::Success);
+    EXPECT_EQ(removalRoute("replay-variants", server::handleDeleteModelFiles, "Q4_K_M").status, 400);
+    EXPECT_TRUE(hasReplay("replay-variants"));
+    EXPECT_EQ(runtime.getModelState("replay-variants")->state, ModelState::Loaded);
+}
+
+TEST_F(ModelRuntimeTest, ConfigRemovalPropagatesPersistenceFailureWithoutInvalidatingReplay)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    ModelManager &manager=ModelManager::instance();
+    const std::filesystem::path directory=test::configPath("rt_config/injected");
+    manager.setInjectedConfigDir(directory);
+    std::string error;
+    ASSERT_TRUE(manager.addModelFromJson({{"model", "persisted"}, {"provider", "mock"}}, error))<<error;
+    ASSERT_EQ(runtime.loadModel("persisted", "", 1024), ErrorCode::Success);
+    const auto blocked=directory/"persisted.json";
+    ASSERT_TRUE(std::filesystem::remove(blocked));
+    std::filesystem::create_directories(blocked);
+    std::ofstream(blocked/"child")<<"prevent config removal";
+    const auto response=removalRoute("persisted", server::handleDeleteModelConfig);
+    EXPECT_EQ(response.status, 400)<<response.body;
+    EXPECT_TRUE(manager.getModelInfo("persisted"));
+    EXPECT_TRUE(hasReplay("persisted"));
+    EXPECT_TRUE(std::filesystem::exists(blocked/"child"));
+    std::filesystem::remove_all(blocked);
+    EXPECT_EQ(removalRoute("persisted", server::handleDeleteModelConfig).status, 200);
+    EXPECT_FALSE(hasReplay("persisted"));
+    EXPECT_FALSE(manager.getModelInfo("persisted"));
 }
 
 TEST_F(ModelRuntimeTest, ReplayMergesOverrideWithCurrentConfig)

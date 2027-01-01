@@ -62,9 +62,8 @@ struct CleanupCandidate {
 /// One model's state as seen by ModelRuntime.
 ///
 /// StorageManager must never call into ModelRuntime while holding its own
-/// mutex, and vice versa — the two took each other's locks in opposite orders,
-/// which deadlocked the server. Runtime state is therefore captured into a
-/// plain snapshot up front and passed down into the locked region.
+/// mutex. Runtime may take storage's mutex after its own; storage snapshots
+/// therefore capture runtime state before taking the storage mutex.
 struct RuntimeModelState {
     std::string variant;
     std::string state;   // "Loaded" / "Ready" / "Downloading" / "Unloading" / "Unloaded"
@@ -117,6 +116,9 @@ public:
 
     /// Delete a downloaded model file from disk.
     /// Fails if the variant is hot ready or protected (must clear flags first).
+    /// With local-model support, coordinates removal with ModelRuntime; busy
+    /// loads refuse without mutation. Use ModelRuntime::deleteModelFiles for
+    /// the retryable error code. Idle retained resources are fully released.
     /// @param modelName Model name.
     /// @param variant Specific variant to delete. If empty, deletes all variants of the model.
     /// @param freedBytes [out] Total bytes freed.
@@ -162,8 +164,7 @@ public:
 
     /// Run cleanup: remove stale, unguarded, unloaded variants.
     ///
-    /// Snapshots ModelRuntime's busy models *before* taking m_mutex, so this
-    /// never holds StorageManager's lock while calling into ModelRuntime.
+    /// With local-model support, holds runtime exclusion through deletion.
     /// @return Total bytes freed.
     int64_t runCleanup();
 
@@ -183,6 +184,12 @@ public:
     static RuntimeStateMap snapshotRuntimeState();
 
 private:
+    friend class ModelRuntime;
+    // Runtime removal holds load -> runtime -> storage locks. These helpers
+    // never call runtime; ordinary storage callers still use the public wrapper.
+    bool deleteModelFileLocked(const std::string &modelName, const std::string &variant,
+        int64_t &freedBytes);
+    int64_t runCleanupLocked(const RuntimeStateMap &runtimeStates);
     StorageManager()=default;
     ~StorageManager();
 

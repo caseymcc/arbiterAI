@@ -996,6 +996,24 @@ all waiting queues and final reply cleanup hold leases while counting as zero.
   wait for an engine or drain a swap; execution accounting takes only its separate accounting mutex.
   Stopping invalidates every
   record and checkpoint before ending running jobs; a retained engine reference exposes no detached record.
+- **Destructive management.** Use `ModelRuntime::removeModelConfig` or
+  `deleteModelFiles`; `ModelManager::removeModel` and
+  `StorageManager::deleteModelFile` delegate to them when local-model support
+  is enabled. These transactions take load → runtime →
+  storage (file deletion) → ModelManager locks. Storage never calls runtime
+  while holding its lock. Loading conflicts immediately rather than waiting
+  to delete a just-loaded model. Acquisition and load remain excluded through
+  teardown, filesystem/config persistence and replay invalidation.
+  Every affected lease, lock and download is checked before any mutation.
+  The per-load `backingFiles` snapshot includes projector, adapters and draft
+  files, so later config edits cannot hide dependencies. Shared files retained
+  by other inventory entries survive; unrelated variants can keep executing.
+  Idle pinned/Ready resources are fully released before their files disappear.
+  HTTP busy refusals are 409, `server_overloaded`, and require an explicit retry;
+  they neither invalidate replay nor defer removal. Filesystem failures retain
+  failed inventory entries and invalidate replay only for files actually gone.
+  Automated cleanup also holds runtime exclusion through removal and skips
+  retained resources by exact backing paths, including aliases.
 - **Embeddings** run as an exclusive task once no slot is busy (`embed`), without adapters, and invalidate
   every slot's records and checkpoints before overwriting cells. Unload/reload, backend reset and an
   ArbiterAI restart cannot preserve this reuse. A master-mind client/worker restart can benefit only while

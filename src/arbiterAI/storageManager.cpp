@@ -291,8 +291,17 @@ void StorageManager::recordUsage(const std::string &modelName, const std::string
 bool StorageManager::deleteModelFile(const std::string &modelName, const std::string &variant,
     int64_t &freedBytes)
 {
+#ifdef ARBITERAI_ENABLE_LLAMA
+    return ModelRuntime::instance().deleteModelFiles(modelName, variant, freedBytes)==ErrorCode::Success;
+#else
     std::lock_guard<std::mutex> lock(m_mutex);
+    return deleteModelFileLocked(modelName, variant, freedBytes);
+#endif
+}
 
+bool StorageManager::deleteModelFileLocked(const std::string &modelName, const std::string &variant,
+    int64_t &freedBytes)
+{
     freedBytes=0;
 
     // Check every targeted variant before removing any files.
@@ -579,14 +588,21 @@ std::vector<CleanupCandidate> StorageManager::previewCleanup() const
 
 int64_t StorageManager::runCleanup()
 {
-    // Snapshot before locking — never hold m_mutex across a ModelRuntime call.
+#ifdef ARBITERAI_ENABLE_LLAMA
+    return ModelRuntime::instance().cleanupStorage();
+#else
     return runCleanup(snapshotRuntimeState());
+#endif
 }
 
 int64_t StorageManager::runCleanup(const RuntimeStateMap &runtimeStates)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    return runCleanupLocked(runtimeStates);
+}
 
+int64_t StorageManager::runCleanupLocked(const RuntimeStateMap &runtimeStates)
+{
     if(!m_cleanupPolicy.enabled)
     {
         return 0;

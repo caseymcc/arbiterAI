@@ -692,3 +692,203 @@ mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLifetim
 `git diff --check` passed. The management removal transaction, remaining
 shutdown/recovery overlap coverage, additional telemetry/swap cases and final full
 suite checks remain in steps 5–7; this step does not claim those are finished.
+
+## Step 5: conflict-and-retry management transactions
+
+Management unload maps `ServerOverloaded` to HTTP 409 with stable
+`server_overloaded` and a retry-after-requests message. Config and file removal
+use runtime transactions, as do the public `ModelManager::removeModel` and
+`StorageManager::deleteModelFile` entry points. Lock order is load -> runtime ->
+storage (files) -> ModelManager; storage never calls runtime with its lock held.
+The transaction refuses leases, locks and in-progress loads/downloads before
+mutating resources, files, inventory, config persistence or saved replay.
+Acquisition/loading stays excluded through dependent teardown and persistence.
+An idle pinned/Ready load is fully freed. Refusal never schedules removal.
+
+Each actual load captures normalized backing paths for model shards, projector,
+adapters and its resolved speculative draft. File deletion checks all overlapping
+loads, including aliases whose config changed after load. Files retained by an
+untargeted inventory owner survive. Unrelated variants can continue executing.
+Partial filesystem failures retain failed entries and invalidate replay only for
+selected files actually gone. Injected-config removal failures now propagate and
+retain registry metadata/replay. Existing empty-override persistence behavior is
+unchanged; its independent last-injected-model bug is recorded as issue #1155.
+Automatic cleanup also holds runtime exclusion through deletion and skips exact
+backing-file aliases; the existing storage removal algorithm remains unchanged.
+
+Nine new runtime tests exercise route bodies directly (no persistent server),
+public API delegation, pinned busy refusal and explicit retry, config/override/
+inventory/replay preservation, variants/shared files, changed-config aliases,
+draft dependencies, locked/Loading/downloading conflicts, cleanup aliases and
+partial/persistence failures. Four new scheduling-file tests own a real generated
+vocabulary and its model-bound template/parser. They prove idle pinned/Ready
+resource destruction, busy prepared-parser refusal and retry despite a retained
+HTTP job, and concurrent acquire/load exclusion at both config and file removal
+boundaries. The latter pause the real template's final deleter using promises,
+check both ownership locks and the surviving template/file, and release competing
+API callers only through the production transaction. No sleeps establish these
+interleavings, and no external GGUF, tensor/context allocation or GPU execution
+is required.
+
+The first new-test run had 12 passes and one fixture assertion using the
+Loaded-only model getter for Ready. It was corrected to inspect the retained
+state handle; that accessor mistake is not claimed as falsification evidence.
+The corrected focused selection passed all 497 tests (45 optional-model skips)
+with zero failures before mutation checks. It includes the previous step's
+runtime/scheduler/provider/engine/telemetry/cache/template/HTTP selection plus
+storage, ModelManager and config-handler/schema suites.
+
+### Step 5 falsification
+
+All thirteen new tests failed alone at their named assertions under narrow
+mutations; the prepared-parser/file test was checked independently for the public
+storage bypass and omitted idle-resource teardown (fourteen mutation groups).
+Each mutation was then run with its containing suite: `ModelRuntimeTest.*`
+(99 tests), or the full scheduling-file selection (68 tests):
+
+```sh
+mm run -- ./build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='RequestLifetimeRegressionTest.*:ModelScheduling*:*LiveInferenceProgressTest*:*JobsProgressHttpTest*'
+```
+
+Each mutation was built first with `mm run -- cmake --build
+build/linux_x64_debug --target arbiterai_tests -j 6`. Every solo and containing
+run below exited 1 with assertion failures; build,
+import, fixture and collection failures were not accepted. Commands omit only
+the XML-output flag and external deadlock watchdog; the complete commands, XML,
+logs, original source copies and byte-restoration hashes are saved under
+`$MM_TASK_DIR/lifetime-step5` on this host. Source was restored byte-for-byte
+after each group. No mutations are committed. No new test is non-falsifiable.
+
+```text
+test:        ModelRuntimeTest.BusyManagementRoutesPreserveFilesConfigReplayAndExplicitRetry
+break:       src/arbiterAI/modelRuntime.cpp:1819 insert `m_loadRequests.erase(model);` before the target preflight's `return conflict;`
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.BusyManagementRoutesPreserveFilesConfigReplayAndExplicitRetry
+failed with: /app/tests/modelRuntimeTests.cpp:672; Value of: hasReplay("replay-variants");   Actual: false; Expected: true;
+also failed: ModelRuntimeTest.RemovalConflictsPreserveLockedLoadingAndGuardedResources
+```
+
+```text
+test:        ModelRuntimeTest.PublicConfigRemovalRefusesLeaseAndPreservesReplay
+break:       src/arbiterAI/modelManager.cpp:1198 `return ModelRuntime::instance().removeModelConfig(modelName)==ErrorCode::Success;` -> `return removeModelMetadata(modelName);`
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.PublicConfigRemovalRefusesLeaseAndPreservesReplay
+failed with: /app/tests/modelRuntimeTests.cpp:699; Value of: ModelManager::instance().removeModel("mock-model");   Actual: true; Expected: false; ; /app/tests/modelRuntimeTests.cpp:700; Value of: ModelManager::instance().getModelInfo("mock-model");   Actual: false; Expected: true;
+also failed: none
+```
+
+```text
+test:        ModelRuntimeTest.FileRemovalPreservesUnrelatedLeasedVariantAndSharedFiles
+break:       src/arbiterAI/storageManager.cpp:720 `if(owner)` -> `if(false&&owner)`
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.FileRemovalPreservesUnrelatedLeasedVariantAndSharedFiles
+failed with: /app/tests/modelRuntimeTests.cpp:729; Value of: std::filesystem::exists(std::filesystem::path(runtime.getModelsDir())/"shared.gguf");   Actual: false; Expected: true;
+also failed: none
+```
+
+```text
+test:        ModelRuntimeTest.FileRemovalChecksOtherLoadsExactBackingPaths
+break:       src/arbiterAI/modelRuntime.cpp:1836 `usesFiles=usesFiles||std::find(candidates.begin(), candidates.end(), path)!=candidates.end();` -> `usesFiles=usesFiles;`
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.FileRemovalChecksOtherLoadsExactBackingPaths
+failed with: /app/tests/modelRuntimeTests.cpp:757; Expected equality of these values:;   removalRoute("replay-variants", server::handleDeleteModelFiles, "Q4_K_M").status;     Which is: 200;   409; ; /app/tests/modelRuntimeTests.cpp:759; Value of: std::filesystem::exists(paths.front());   Actual: false; Expected: true;
+also failed: ModelRuntimeTest.DraftConfigAndFileRemovalRefuseBorrowersAndReleaseIdleDependents
+```
+
+```text
+test:        ModelRuntimeTest.AutomaticCleanupSkipsExactBackingFilesOfOtherLoadedNames
+break:       src/arbiterAI/modelRuntime.cpp:1898 `states[file.modelName].busy=true;` -> `states[file.modelName].busy=false;`
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.AutomaticCleanupSkipsExactBackingFilesOfOtherLoadedNames
+failed with: /app/tests/modelRuntimeTests.cpp:783; Expected equality of these values:;   StorageManager::instance().runCleanup();     Which is: 12;   0; ; /app/tests/modelRuntimeTests.cpp:784; Value of: std::filesystem::exists(lease.resources().backingFiles.front());   Actual: false; Expected: true;
+also failed: none
+```
+
+```text
+test:        ModelRuntimeTest.DraftConfigAndFileRemovalRefuseBorrowersAndReleaseIdleDependents
+break:       src/arbiterAI/modelRuntime.cpp:1752 replace the two-line `if(name!=model&&!(speculationUsesDraftModel(entry.activeOptions)&&entry.activeOptions.specDraftModel.value_or("")==model))` predicate with `if(name!=model)`
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.DraftConfigAndFileRemovalRefuseBorrowersAndReleaseIdleDependents
+failed with: /app/tests/modelRuntimeTests.cpp:807; Expected equality of these values:;   removalRoute("replay-variants", server::handleDeleteModelConfig).status;     Which is: 200;   409; ; /app/tests/modelRuntimeTests.cpp:810; Value of: ModelManager::instance().getModelInfo("replay-variants");   Actual: false; Expected: true;
+also failed: none
+```
+
+```text
+test:        ModelRuntimeTest.RemovalConflictsPreserveLockedLoadingAndGuardedResources
+break:       src/arbiterAI/modelRuntime.cpp:1711 `if(entry.locked)` -> `if(false&&entry.locked)`
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.RemovalConflictsPreserveLockedLoadingAndGuardedResources
+failed with: /app/tests/modelRuntimeTests.cpp:834; Expected equality of these values:;   response.status;     Which is: 200;   409; ; /app/tests/modelRuntimeTests.cpp:835; Expected equality of these values:;   nlohmann::json::parse(response.body)["error"]["code"];     Which is: null;   state==ModelState::Loaded?"model_locked":"server_overloaded";     Which is: 0x6516963269c8;
+also failed: none
+```
+
+```text
+test:        ModelRuntimeTest.PartialFileRemovalInvalidatesOnlyActuallyDisappearedReplayFiles
+break:       src/arbiterAI/modelRuntime.cpp:1865 `if(invalid)` -> `if(false&&invalid)`
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.PartialFileRemovalInvalidatesOnlyActuallyDisappearedReplayFiles
+failed with: /app/tests/modelRuntimeTests.cpp:865; Value of: hasReplay("replay-variants");   Actual: true; Expected: false;
+also failed: ModelRuntimeTest.BusyManagementRoutesPreserveFilesConfigReplayAndExplicitRetry, ModelRuntimeTest.FileRemovalPreservesUnrelatedLeasedVariantAndSharedFiles, ModelRuntimeTest.FileRemovalChecksOtherLoadsExactBackingPaths
+```
+
+```text
+test:        ModelRuntimeTest.ConfigRemovalPropagatesPersistenceFailureWithoutInvalidatingReplay
+break:       src/arbiterAI/modelManager.cpp:1213 `if(m_runtimeModels.count(modelName)&&!removeInjectedConfig(modelName))` -> `if(false&&m_runtimeModels.count(modelName)&&!removeInjectedConfig(modelName))`
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.ConfigRemovalPropagatesPersistenceFailureWithoutInvalidatingReplay
+failed with: /app/tests/modelRuntimeTests.cpp:889; Expected equality of these values:;   response.status;     Which is: 200;   400; {"model":"persisted","status":"removed"}; ; /app/tests/modelRuntimeTests.cpp:890; Value of: manager.getModelInfo("persisted");   Actual: false; Expected: true;
+also failed: none
+```
+
+```text
+test:        RequestLifetimeRegressionTest.ConfigRemovalFreesPinnedReadyVocabularyAndTemplate
+break:       src/arbiterAI/modelRuntime.cpp:1724 insert `if(entry.state==ModelState::Ready) return;` immediately before `freeLlamaModel(entry);`
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.ConfigRemovalFreesPinnedReadyVocabularyAndTemplate
+failed with: /app/tests/modelSchedulingTests.cpp:528; Expected equality of these values:;   runtime.getModelState(name)->state;     Which is: 4-byte object <02-00 00-00>;   ModelState::Unloaded;     Which is: 4-byte object <00-00 00-00>; ; /app/tests/modelSchedulingTests.cpp:529; Expected equality of these values:;   runtime.getModelState(name)->llamaModel;     Which is: 0x599990be0f00;   nullptr;     Which is: (nullptr);
+also failed: none
+```
+
+```text
+test:        RequestLifetimeRegressionTest.FileRemovalRefusesPreparedParserAndFreesPinnedLoadOnRetry
+break:       src/arbiterAI/storageManager.cpp:295 replace the runtime delegation with `std::lock_guard<std::mutex> lock(m_mutex); return deleteModelFileLocked(modelName, variant, freedBytes);`
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.FileRemovalRefusesPreparedParserAndFreesPinnedLoadOnRetry
+failed with: /app/tests/modelSchedulingTests.cpp:550; Value of: StorageManager::instance().deleteModelFile(name, "Q4_K_M", freed);   Actual: true; Expected: false; ; /app/tests/modelSchedulingTests.cpp:551; Expected equality of these values:;   freed;     Which is: 18;   0;
+also failed: none
+```
+
+```text
+test:        RequestLifetimeRegressionTest.FileRemovalRefusesPreparedParserAndFreesPinnedLoadOnRetry
+break:       src/arbiterAI/modelRuntime.cpp:1845 insert `if(!entry->pinned)` before the loop's `releaseForRemovalLocked(*entry);`, skipping only pinned idle resource teardown
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.FileRemovalRefusesPreparedParserAndFreesPinnedLoadOnRetry
+failed with: /app/tests/modelSchedulingTests.cpp:563; Value of: formatIdentity.expired();   Actual: false; Expected: true; ; /app/tests/modelSchedulingTests.cpp:564; Expected equality of these values:;   ModelRuntime::instance().getLlamaModel(name);     Which is: 0x61d381e580d0;   nullptr;     Which is: (nullptr);
+also failed: none
+```
+
+```text
+test:        RequestLifetimeRegressionTest.RemovalExcludesAcquisitionAndLoadThroughResourceDestruction
+break:       src/arbiterAI/modelRuntime.cpp:1743 insert `loadLock.unlock();` immediately before `std::lock_guard<std::mutex> lock(m_mutex);`
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.RemovalExcludesAcquisitionAndLoadThroughResourceDestruction
+failed with: /app/tests/modelSchedulingTests.cpp:582; Value of: SchedulingTestAccess::removalLocksHeld();   Actual: false; Expected: true;
+also failed: none
+```
+
+```text
+test:        RequestLifetimeRegressionTest.FileRemovalExcludesAcquisitionAndLoadThroughResourceDestruction
+break:       src/arbiterAI/modelRuntime.cpp:1777 insert `loadLock.unlock();` immediately before `std::lock_guard<std::mutex> lock(m_mutex);`
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.FileRemovalExcludesAcquisitionAndLoadThroughResourceDestruction
+failed with: /app/tests/modelSchedulingTests.cpp:634; Value of: SchedulingTestAccess::removalLocksHeld();   Actual: false; Expected: true;
+also failed: none
+```
+
+
+The initial all-file-resources teardown mutation also skipped the unpinned
+file-boundary fixture's destructor callback and left that fixture waiting. It
+was terminated deliberately (exit 143), discarded, and narrowed to skipping
+release only for pinned entries. The replacement solo and 68-test suite both
+failed at the intended prepared-parser/file assertions, with no other failing
+tests. The interrupted containing run is not accepted as falsification.
+
+### Step 5 restored validation
+
+`mm run -- ./build.sh` passed after restoring every mutation. The final focused
+selection ran 497 tests: 452 passed, 45 optional-model skips, zero failures.
+All 99 `ModelRuntimeTest` cases and the complete 68-test scheduling-file
+selection passed. The selection also covers provider, engine, telemetry, cache,
+session-cache, template, HTTP, StorageManager, ModelManager and config suites.
+`git diff --check` passed; all three mutated production sources match their
+original byte hashes. No external model asset or GPU inference was used.
+
+The full unfiltered binary and remaining shutdown/recovery/telemetry overlap
+work stay with steps 6–7; this run completes only step 5.
