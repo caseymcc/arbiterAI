@@ -1599,6 +1599,26 @@ Generate embeddings for input text.
 
 ---
 
+#### `POST /v1/audio/transcriptions`
+
+Transcribe speech with a model of mode `transcription`. Multipart form fields:
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `model` | yes | A model of mode `transcription` |
+| `file` | yes | The recording; local engines take a 16-bit PCM WAV of any sample rate |
+| `response_format` | no | `json` (default), `text`, `verbose_json` (segments and word times), `srt` or `vtt` |
+| `language` | no | Language hint; `parakeet` ignores it |
+
+```bash
+curl http://localhost:8080/v1/audio/transcriptions -F model=parakeet-tdt-0.6b-v2 -F file=@recording.wav
+```
+
+`parakeet` runs on the first GPU, or on the CPU when the server's environment has `PARAKEET_DEVICE=cpu`. It
+transcribes audio longer than a minute in parts, which it cuts at quiet moments.
+
+---
+
 #### `POST /v1/audio/speech`
 
 Synthesize speech with a model of mode `speech`. The reply is the audio itself.

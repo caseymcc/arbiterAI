@@ -39,6 +39,9 @@
 #ifdef ARBITERAI_ENABLE_QWEN_TTS
 #include "arbiterAI/providers/qwenTts.h"
 #endif
+#ifdef ARBITERAI_ENABLE_PARAKEET
+#include "arbiterAI/providers/parakeet.h"
+#endif
 
 #ifdef ARBITERAI_ENABLE_ORPHEUS
 #include "arbiterAI/providers/orpheus.h"
@@ -200,6 +203,12 @@ std::unique_ptr<BaseProvider> createProvider(const std::string &provider)
         return std::make_unique<QwenTts>();
     }
 #endif
+#ifdef ARBITERAI_ENABLE_PARAKEET
+    else if(provider=="parakeet")
+    {
+        return std::make_unique<Parakeet>();
+    }
+#endif
 #ifdef ARBITERAI_ENABLE_ORPHEUS
     else if(provider=="orpheus")
     {
@@ -282,7 +291,7 @@ std::shared_ptr<BaseProvider> getProvider(ArbiterAI &arbiter, const std::string 
 // ComputeGate is closed. Cloud providers are never held.
 bool isLocalProvider(const std::string &provider)
 {
-    return provider=="llama"||provider=="whisper"||provider=="stable-diffusion"||provider=="vibevoice"||provider=="qwen-tts"
+    return provider=="llama"||provider=="whisper"||provider=="stable-diffusion"||provider=="vibevoice"||provider=="qwen-tts"||provider=="parakeet"
         ||provider=="orpheus"||provider=="sherpa-onnx"||provider=="onnx-genai"||provider=="loom";
 }
 

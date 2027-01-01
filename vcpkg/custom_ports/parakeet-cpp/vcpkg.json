@@ -1,0 +1,14 @@
+{
+    "name": "parakeet-cpp",
+    "version-date": "2026-11-25",
+    "description": "NVIDIA Parakeet speech-to-text in C/C++ (ggml)",
+    "homepage": "https://github.com/mudler/parakeet.cpp",
+    "license": "MIT",
+    "dependencies": [
+      {
+        "name": "vcpkg-cmake",
+        "host": true
+      },
+      "llama-cpp"
+    ]
+  }

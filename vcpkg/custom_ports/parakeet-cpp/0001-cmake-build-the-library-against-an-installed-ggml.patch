@@ -1,0 +1,59 @@
+Subject: [PATCH] cmake: build the library against an installed ggml
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index fbce557..26dfa44 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -19,6 +19,7 @@ option(PARAKEET_GGML_VULKAN "Forward GGML_VULKAN" OFF)
+ option(PARAKEET_GGML_HIP "Forward GGML_HIP (ROCm)" OFF)
+ option(PARAKEET_WITH_CED "Sound-event detection through ced.cpp" ON)
+ option(PARAKEET_WITH_VOICEDETECT "Speaker identification through voice-detect.cpp" ON)
++option(PARAKEET_USE_SYSTEM_GGML "Link an installed ggml instead of third_party/ggml" OFF)
+ 
+ set(GGML_CUDA    ${PARAKEET_GGML_CUDA}   CACHE BOOL "" FORCE)
+ set(GGML_METAL   ${PARAKEET_GGML_METAL}  CACHE BOOL "" FORCE)
+@@ -47,7 +48,7 @@ endif()
+ # submodule so the patched source is compiled in. Idempotent: already-applied
+ # patches are silently skipped.
+ find_program(BASH_EXECUTABLE bash)
+-if(BASH_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/scripts/apply_ggml_patches.sh")
++if(NOT PARAKEET_USE_SYSTEM_GGML AND BASH_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/scripts/apply_ggml_patches.sh")
+   execute_process(
+     COMMAND "${BASH_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/apply_ggml_patches.sh"
+     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+@@ -63,7 +64,13 @@ if(BASH_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/scripts/apply_ggml_patches.sh
+   endif()
+ endif()
+ 
+-add_subdirectory(third_party/ggml)
++if(PARAKEET_USE_SYSTEM_GGML)
++  find_package(ggml CONFIG REQUIRED)
++  set(PARAKEET_GGML_TARGET ggml::ggml)
++else()
++  add_subdirectory(third_party/ggml)
++  set(PARAKEET_GGML_TARGET ggml)
++endif()
+ 
+ # Single dr_wav implementation for the whole build. src/audio_io.cpp only
+ # declares dr_wav's functions (#include "dr_wav.h", no DR_WAV_IMPLEMENTATION);
+@@ -186,7 +193,7 @@ endif()
+ target_include_directories(parakeet PUBLIC include PRIVATE src ${CMAKE_SOURCE_DIR}/third_party)
+ target_compile_definitions(parakeet PUBLIC $<$<CXX_COMPILER_ID:MSVC>:_USE_MATH_DEFINES>)
+ target_compile_definitions(parakeet PRIVATE PARAKEET_VERSION="${PARAKEET_VERSION}")
+-target_link_libraries(parakeet PUBLIC ggml)
++target_link_libraries(parakeet PUBLIC ${PARAKEET_GGML_TARGET})
+ target_link_libraries(parakeet PRIVATE dr_wav_impl)
+ 
+ if(PARAKEET_WITH_CED)
+@@ -209,3 +216,11 @@ if(PARAKEET_BUILD_TESTS)
+   enable_testing()
+   add_subdirectory(tests)
+ endif()
++
++if(PARAKEET_USE_SYSTEM_GGML)
++  include(GNUInstallDirs)
++  # whisper.cpp installs a libparakeet of its own
++  set_target_properties(parakeet PROPERTIES OUTPUT_NAME parakeet-cpp)
++  install(TARGETS parakeet ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
++  install(FILES include/parakeet_capi.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
++endif()

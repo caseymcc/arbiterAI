@@ -40,6 +40,12 @@
                 "qwentts-cpp"
             ]
         },
+        "parakeet": {
+            "description": "Local speech-to-text via parakeet.cpp",
+            "dependencies": [
+                "parakeet-cpp"
+            ]
+        },
         "orpheus": {
             "description": "Local Orpheus TTS engine (chatllm.cpp), dlopen'd at runtime",
             "dependencies": [

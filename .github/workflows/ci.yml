@@ -226,9 +226,10 @@ jobs:
           --output "$RUNNER_TEMP/loom-qualification"
     - name: Build Loom ON with llama OFF and run deterministic regressions
       run: |
-        # The static ggml closure of VibeVoice and Qwen3-TTS currently relies on llama.
+        # The static ggml closure of the speech engines currently relies on llama.
         mm run --lock gpu -- cmake -S . -B build/linux_x64_debug \
-          -DARBITERAI_ENABLE_VIBEVOICE=OFF -DARBITERAI_ENABLE_QWEN_TTS=OFF
+          -DARBITERAI_ENABLE_VIBEVOICE=OFF -DARBITERAI_ENABLE_QWEN_TTS=OFF \
+          -DARBITERAI_ENABLE_PARAKEET=OFF
         mm run --lock gpu -- ./scripts/checkLoomBuild.sh no-llama "$RUNNER_TEMP/loom-native"
     - name: Install and check C++17 exported consumption without llama
       run: |

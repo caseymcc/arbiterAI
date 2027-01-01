@@ -14,7 +14,7 @@ mm run --lock gpu -- ./scripts/checkLoomBuild.sh enabled /absolute/native-prefix
 mm run --lock gpu -- ./scripts/checkLoomInstalled.sh \
   /absolute/native-prefix "$MM_TASK_DIR/installed-on"
 mm run --lock gpu -- cmake -S . -B build/linux_x64_debug \
-  -DARBITERAI_ENABLE_VIBEVOICE=OFF -DARBITERAI_ENABLE_QWEN_TTS=OFF
+  -DARBITERAI_ENABLE_VIBEVOICE=OFF -DARBITERAI_ENABLE_QWEN_TTS=OFF -DARBITERAI_ENABLE_PARAKEET=OFF
 mm run --lock gpu -- ./scripts/checkLoomBuild.sh no-llama /absolute/native-prefix
 mm run --lock gpu -- ./scripts/checkLoomInstalled.sh \
   /absolute/native-prefix "$MM_TASK_DIR/installed-off"

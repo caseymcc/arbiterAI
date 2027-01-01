@@ -13,6 +13,7 @@ option(ARBITERAI_ENABLE_WHISPER "Enable local whisper.cpp speech-to-text support
 option(ARBITERAI_ENABLE_STABLE_DIFFUSION "Enable local stable-diffusion.cpp image generation support" OFF)
 option(ARBITERAI_ENABLE_VIBEVOICE "Enable local vibevoice.cpp text-to-speech support" ON)
 option(ARBITERAI_ENABLE_QWEN_TTS "Enable local Qwen3-TTS with voice cloning via qwentts.cpp" ON)
+option(ARBITERAI_ENABLE_PARAKEET "Enable local Parakeet speech-to-text via parakeet.cpp" ON)
 option(ARBITERAI_ENABLE_ORPHEUS "Enable local Orpheus TTS via a dlopen'd chatllm.cpp engine library" OFF)
 option(ARBITERAI_ENABLE_SHERPA "Enable local audio (STT / speaker embedding / audio tagging) via sherpa-onnx" ON)
 option(ARBITERAI_ENABLE_ONNX_GENAI "Enable local inference via ONNX Runtime GenAI (CPU/GPU now, Ryzen AI NPU when its execution provider is available)" OFF)
@@ -30,7 +31,8 @@ endif()
 # Loom uses a separately compiled private prefix; see native/loom/README.md.
 foreach(_pair "WHISPER:whisper" "STABLE_DIFFUSION:stable-diffusion"
               "VIBEVOICE:vibevoice" "ORPHEUS:orpheus" "SHERPA:sherpa-onnx"
-              "ONNX_GENAI:onnx-genai" "QWEN_TTS:qwen-tts")
+              "ONNX_GENAI:onnx-genai" "QWEN_TTS:qwen-tts"
+              "PARAKEET:parakeet")
     string(REPLACE ":" ";" _pair "${_pair}")
     list(GET _pair 0 _opt)
     list(GET _pair 1 _feature)
@@ -136,6 +138,12 @@ if(ARBITERAI_ENABLE_QWEN_TTS)
     # Our qwentts-cpp port installs a lib + header but no package config.
     find_path(QWENTTS_INCLUDE_DIR NAMES qwentts/qwen.h REQUIRED)
     find_library(QWENTTS_LIBRARY NAMES qwentts REQUIRED)
+endif()
+if(ARBITERAI_ENABLE_PARAKEET)
+    find_package(ggml CONFIG REQUIRED)
+    # Our parakeet-cpp port installs a lib + header but no package config. libparakeet is whisper.cpp's.
+    find_path(PARAKEET_INCLUDE_DIR NAMES parakeet_capi.h REQUIRED)
+    find_library(PARAKEET_LIBRARY NAMES parakeet-cpp REQUIRED)
 endif()
 if(ARBITERAI_ENABLE_SHERPA)
     # sherpa-onnx installs a header + several static libs but no package config.
@@ -286,6 +294,13 @@ if(ARBITERAI_ENABLE_QWEN_TTS)
     )
 endif()
 
+if(ARBITERAI_ENABLE_PARAKEET)
+    list(APPEND arbiterai_src
+        ./src/arbiterAI/providers/parakeet.h
+        ./src/arbiterAI/providers/parakeet.cpp
+    )
+endif()
+
 if(ARBITERAI_ENABLE_LOOM)
     list(APPEND arbiterai_src
         ./src/arbiterAI/providers/loom.h
@@ -391,6 +406,11 @@ if(ARBITERAI_ENABLE_QWEN_TTS)
     target_compile_definitions(arbiterai PUBLIC ARBITERAI_ENABLE_QWEN_TTS=1)
 endif()
 
+if(ARBITERAI_ENABLE_PARAKEET)
+    target_include_directories(arbiterai PRIVATE ${PARAKEET_INCLUDE_DIR})
+    target_compile_definitions(arbiterai PUBLIC ARBITERAI_ENABLE_PARAKEET=1)
+endif()
+
 if(ARBITERAI_ENABLE_ORPHEUS)
     target_compile_definitions(arbiterai PUBLIC ARBITERAI_ENABLE_ORPHEUS=1)
 endif()
@@ -423,7 +443,8 @@ target_link_libraries(arbiterai
         $<$<BOOL:${ARBITERAI_ENABLE_STABLE_DIFFUSION}>:ZLIB::ZLIB>
         $<$<BOOL:${ARBITERAI_ENABLE_VIBEVOICE}>:${VIBEVOICE_LIBRARY}>
         $<$<BOOL:${ARBITERAI_ENABLE_QWEN_TTS}>:${QWENTTS_LIBRARY}>
-        $<$<OR:$<BOOL:${ARBITERAI_ENABLE_VIBEVOICE}>,$<BOOL:${ARBITERAI_ENABLE_QWEN_TTS}>>:ggml::ggml>
+        $<$<BOOL:${ARBITERAI_ENABLE_PARAKEET}>:${PARAKEET_LIBRARY}>
+        $<$<OR:$<BOOL:${ARBITERAI_ENABLE_VIBEVOICE}>,$<BOOL:${ARBITERAI_ENABLE_QWEN_TTS}>,$<BOOL:${ARBITERAI_ENABLE_PARAKEET}>>:ggml::ggml>
         $<$<BOOL:${ARBITERAI_ENABLE_ONNX_GENAI}>:${ONNX_GENAI_LIBRARY}>
         libgit2::libgit2package
     PRIVATE
@@ -550,6 +571,12 @@ endif()
     if(ARBITERAI_ENABLE_QWEN_TTS)
         target_sources(arbiterai_tests PRIVATE
             tests/qwenTtsProviderTests.cpp
+        )
+    endif()
+
+    if(ARBITERAI_ENABLE_PARAKEET)
+        target_sources(arbiterai_tests PRIVATE
+            tests/parakeetProviderTests.cpp
         )
     endif()
 

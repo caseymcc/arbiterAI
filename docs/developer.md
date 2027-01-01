@@ -764,6 +764,13 @@ clip costs more than any other step before the first audio, so encoded voices st
 Models: [Serveurperso/Qwen3-TTS-GGUF](https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF), a talker plus
 `qwen-tokenizer-12hz-*.gguf`; see `examples/multimodal_models.json`. voice-design models are not supported.
 
+parakeet.cpp ([`vcpkg/custom_ports/parakeet-cpp`](../vcpkg/custom_ports/parakeet-cpp), `ARBITERAI_ENABLE_PARAKEET`, on
+by default) is pinned to a commit and built against this ggml (`PARAKEET_USE_SYSTEM_GGML`, from our patch). The
+`parakeet` provider (`providers/parakeet.cpp`) implements `transcribe()` for NVIDIA's Parakeet models. It runs on the
+first GPU; set the environment variable `PARAKEET_DEVICE=cpu` to keep it on the CPU. The engine's buffers grow with the
+length of the audio and are kept (over 5 GB for 11 minutes), so the provider cuts audio longer than a minute into parts
+at quiet moments. Models: [mudler/parakeet-cpp-gguf](https://huggingface.co/mudler/parakeet-cpp-gguf).
+
 Overlay port edits, including added or removed files and ports, automatically trigger CMake configuration
 and vcpkg installation on the next `./build.sh` in an already configured tree. This covers the main
 overlays and both dashboard sub-builds; `--rebuild-cmake` is unnecessary for port edits. Existing trees
@@ -790,7 +797,8 @@ Real-model tests take their GGUFs from environment variables and skip without th
 `NOTHINK_MODEL_PATH` (Qwen2.5-1.5B-Instruct) and `THINK_MODEL_PATH` (Qwen3-0.6B)
 (`mm ref get qwen-gguf-reasoning-test`), `LFM3_MODEL_PATH` (LFM3-1.7B, an architecture b9204 rejected;
 `mm ref get lfm3-1.7b-gguf`), `VIBEVOICE_MODEL_PATH`, `QWEN_TTS_MODEL_PATH` with
-`QWEN_TTS_CLIP_PATH` and `QWEN_TTS_CLIP_TEXT`, and `WHISPER_MODEL_PATH` with `WHISPER_AUDIO_PATH`
+`QWEN_TTS_CLIP_PATH` and `QWEN_TTS_CLIP_TEXT`, `PARAKEET_MODEL_PATH` with `PARAKEET_AUDIO_PATH` and
+`PARAKEET_AUDIO_TEXT`, and `WHISPER_MODEL_PATH` with `WHISPER_AUDIO_PATH`
 (`mm ref get whisper-base-en-jfk`: `ggml-base.en.bin` and whisper.cpp's `jfk.wav`), and `SD_MODEL_PATH`
 (`mm ref get sd-turbo-q4-gguf`: SD-Turbo `sd_turbo_q4_0.gguf`).
 

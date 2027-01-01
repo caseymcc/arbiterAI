@@ -66,6 +66,23 @@
             "file_path": "/srv/models/whisper/ggml-base.en.bin"
         },
         {
+            "model": "parakeet-tdt-0.6b-v2",
+            "provider": "parakeet",
+            "mode": "transcription",
+            "ranking": 60,
+            "variants": [
+                {
+                    "quantization": "Q8_0",
+                    "file_size_mb": 862,
+                    "download": {
+                        "url": "https://huggingface.co/mudler/parakeet-cpp-gguf/resolve/main/tdt-0.6b-v2-q8_0.gguf",
+                        "sha256": "2027e2e1a4dc60ccdd8558f93b15e7c0db4ef8895b4e82e889f3a6275d8119c6",
+                        "filename": "tdt-0.6b-v2-q8_0.gguf"
+                    }
+                }
+            ]
+        },
+        {
             "model": "sd-v1-5",
             "provider": "stable-diffusion",
             "mode": "image",
