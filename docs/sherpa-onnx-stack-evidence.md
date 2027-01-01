@@ -1,16 +1,29 @@
 # Sherpa packaged ONNX Runtime stack metadata (#1153)
 
-## Audit status
+## Final status
 
-Steps 1–4, on baseline `6c4cb62733d53724b0918e70fbbfce18fe3bce60`.
-The regression harness, standalone installed consumer and package-staging repair
-are now present. The custom port is `1.10.39#1`; provider code, public APIs and
-exported linker options are unchanged.
-This is missing stack metadata; this audit asserts no memory-corruption exploit.
-Step 4 adds fresh Debug/Release builds, installed-consumer checks and Linux CI.
-Inference, the normal test suite, Sherpa-OFF and controlled cache restoration
-remain for subsequent task steps. The step-2 consumer was freshly compiled/linked
-against the retained baseline static library.
+All six steps are complete, on baseline
+`6c4cb62733d53724b0918e70fbbfce18fe3bce60`. The custom port is `1.10.39#1`.
+The audited package-staging repair annotates 37 assembly members in each ONNX
+archive, preserving code, data, relocations, symbols and archive membership/index.
+Provider defaults, provider code, public APIs and exported linker options are
+unchanged. This is missing stack metadata; no memory-corruption exploit is asserted.
+
+Fresh default-provider Debug/Release builds, five explicit executables per
+configuration and installed C++17 facade consumers have present `GNU_STACK RW`.
+The Linux CI entry point checks both archives, all five executables and the
+installed consumer's actual Sherpa/ONNX closure. Original artifacts fail the
+regressions; fail-closed inputs and narrow source-mutation falsifications are
+recorded below. Real CPU inference passes. The normal suite reports 1,030 passed,
+324 skipped and zero failures out of 1,354 tests. An independent Sherpa-OFF build
+keeps llama ON and passes its targeted tests without ONNX.
+
+Step 6 proves same-environment cache invalidation, ordinary cache-only restoration
+of all 27 package files and independent Debug/Release consumer relinks using the
+restored package. No scoped validation remains open. Earlier numbered sections
+retain each run's historical qualifications and then-pending work; the final
+step closes those pending items. Large logs/binaries are task evidence references,
+not repository files.
 
 The fetched reference `r57804-task-step15-evidence-onnx-stack.txt` contains
 `GNU_STACK RWE` for #1141's installed-library example, `RW` for its separate
@@ -854,3 +867,141 @@ package and compile/link inventories. Retrieve with
 `mm ref get task1153-step5-provider-behavior` and extract under `$MM_TASK_DIR`.
 Shared caches were read-only; the controlled package invalidation/restoration
 proof remains step 6.
+
+## Step 6: controlled cache invalidation and ordinary restoration
+
+The experiment uses disposable roots under `/mm/task/stack-step6` (`out` below).
+Its initial private cache contains only the two unchanged helper-port ZIPs copied
+from the shared cache. All vcpkg commands use
+`VCPKG_BINARY_SOURCES=clear;files,$out/cache,readwrite`, or `read` for restoration
+and consumers; the shared cache is never an install source or write destination.
+The original overlay contains exactly the two port files from `ee3c006`; the
+corrected overlay is a byte-identical snapshot of the committed custom port.
+Both use the same step-3 minimal manifest and baseline.
+
+Both packages were built with GCC 13.3.0, binutils 2.42, the same vcpkg executable,
+packaging CMake **4.4.5**, triplet/compiler ABI and helper-port ABIs. Application
+CMake remains 3.28.3. Comparing the complete ABI-input files finds only the changed
+portfile/manifest, added repair/member files and their Python-acquisition helpers.
+Thus the identity difference is attributable to this port change.
+
+| Package | vcpkg ABI |
+| --- | --- |
+| Original `1.10.39#0` | `31031ddde5ad149c468322819918338edccc81c499d7ee6e60158add51869b7f` |
+| Corrected `1.10.39#1`, built and restored | `eecdba4ef0f97addd68ddb6236f13a16392db54c2051133c087d0fbfbb208613` |
+
+| Retained cache ZIP | SHA256 |
+| --- | --- |
+| Original | `3eab891eb1d1e56fe1595b32806bd256147e88100851433e7b961d472a923439` |
+| Corrected | `4912ca2263c4e621bfdbffb13187812ba717900ace7e08d9377071981dada33b` |
+
+The original fresh package contains archive hash `897c9265…3798e2d` in both
+locations. The newly built and both normally restored packages contain
+`9414c60f…cb115f0`. Full hashes are recorded above and in `cache-proof.json`.
+ZIP hashes identify these particular builds, not a promise that rebuilds have
+identical ZIP bookkeeping or debug paths.
+
+The evidence's `record.py` stores each exact argument list, environment, exit
+status and separate stdout/stderr. Replay its phases in order from a new
+private root prepared as described in the evidence README:
+
+```sh
+out="$MM_TASK_DIR/stack-step6"
+mm run --lock builder -- python3 "$out/record.py" original
+mm run --lock builder -- python3 "$out/record.py" probe
+mm run --lock builder -- python3 "$out/record.py" corrected
+mm run --lock builder -- python3 "$out/record.py" restore
+python3 "$out/check-restoration.py"
+```
+
+The wrapper checks the expected original/probe failures. Its `restore` phase
+uses three new, empty roots and expands to this ordinary cache-only command:
+
+```sh
+export VCPKG_BINARY_SOURCES="clear;files,$out/cache,read"
+export VCPKG_MAX_CONCURRENCY=8
+mm run --lock builder -- /opt/vcpkg/vcpkg install --triplet=x64-linux \
+  "--overlay-ports=$out/corrected-overlay" "--x-manifest-root=$out/manifest" \
+  "--x-install-root=$out/restored-installed" \
+  "--x-buildtrees-root=$out/restore-buildtrees" \
+  "--x-packages-root=$out/restore-packages" --only-binarycaching
+```
+
+Observed command outcomes:
+
+| Phase | Exit | Assertion/log result |
+| --- | --- | --- |
+| `original-build` | 0 | Builds and submits original ABI to private cache |
+| `original-archive-red` | 1 | Both fresh archives: `37 invalid stack declarations`, all named missing notes |
+| `corrected-old-cache-rejected` | 1 | Cache-only request needs corrected ABI; original ZIP exists, corrected ZIP absent, Sherpa uninstalled |
+| `corrected-old-cache-miss` | 0 | `Restored 0 package(s)`; builds and submits `1.10.39#1` |
+| `corrected-restore` | 0 | `Restored 3 package(s)`; no source build, `--only-binarycaching` |
+| Six archive commands | 0 each | Corrected/restored installations, each checked with `both`, `debug` and `release` |
+
+The inspector again finds 761 non-executable notes and 37 unique audited kernels
+in each archive. `check-restoration.py` verifies ZIP integrity, exact equality of
+the cached/installed file inventories, and byte equality of **all 27** installed
+Sherpa files, including both library variants, headers and package metadata.
+The original ZIP remains present throughout; no cache is cleared to obtain a
+green result. This also demonstrates why CI's existing broad cache restore prefix
+cannot cause the corrected port to reuse the old ABI.
+
+### Restored-package consumer links
+
+To exercise the full normal manifest, `relink.py prepare` independently copies
+the existing full dependency installation, then uses ordinary `vcpkg remove`
+to purge Sherpa from that copy. The retained pre-restore inventory has no ONNX
+files or installed Sherpa package. Normal project Debug configuration with
+`VCPKG_INSTALL_OPTIONS=--only-binarycaching` reports `Restored 1 package(s)`,
+selecting the corrected ABI from the private read-only cache. Every other
+dependency remains installed. All 27 restored Sherpa files again match the ZIP.
+
+With `VCPKG_INSTALLED_DIR=$out/full-installed`, new
+`build/task1153_cache_debug` and `build/task1153_cache_release` trees retain all
+default providers (llama/Sherpa/VibeVoice ON, dashboard OFF). The evidence script
+runs, for each configuration:
+
+```sh
+mm run --lock builder -- python3 "$out/relink.py" Debug
+mm run --lock builder -- python3 "$out/relink.py" Release
+```
+
+Each script records the full normal toolchain/overlay configure command, builds
+`arbiterai`, installs it, configures/builds the unchanged standalone fixture with
+the exported target and normal dependency setup, inspects its ELF and runs it.
+All phases exit **0**. These additional builds target the library; the complete
+five-executable builds and normal suite remain the fresh results from steps 4–5.
+
+Both new consumer inclusion maps prove all five required facade/provider/C API/
+ONNX/AVX2-kernel members. Debug uses
+`$out/full-installed/x64-linux/debug/lib`; Release uses
+`$out/full-installed/x64-linux/lib`. Both compile as strict C++17, link without
+stack overrides or ONNX stack warnings, have a present `GNU_STACK RW` in direct
+`readelf -W -l` output, and pass facade initialization/transcription. This remains
+a link/runtime fixture; actual inference is the step-5 smoke result.
+
+| Cache-restored consumer | SHA256 |
+| --- | --- |
+| Debug | `7507febecdc235b7022d6fad37c75cf58969b9156f828e1cff7254bc049b0bdb` |
+| Release | `82bb356acfe83acc4b6996f4b7075e8ec90c410fffa44ba7bb64f295ae916e48` |
+
+No new production parser/control-flow tests or source mutations were added in
+this step. Cache identity and restoration checks assert external artifacts; their
+negative case is the real original-only cache and cache-only install failure.
+Earlier sections record the original ELF/archive reds, disposable metadata/tool
+failures and narrow source-mutation isolated/suite failures with exact restoration.
+Two evidence-runner setup assumptions were corrected transparently: vcpkg retains
+a purged status record, and this package has 27 installed files rather than an
+initial guessed minimum of 50. The final comparison uses the exact ZIP file set;
+all underlying archive checks passed on both runs. Details are retained in
+`prepare-correction.txt`. Existing pkg-config warnings remain tracked as #1154.
+
+Reference `task1153-step6-cache-restoration` contains `step6.tar.gz`: both cache
+ZIPs, original/corrected overlays and ABI records, manifest, exact commands and
+statuses, package/restoration logs, seven passing archive-check invocations,
+both consumer binaries/maps/compile commands/headers and a checksummed file
+inventory. Retrieve it with `mm ref get task1153-step6-cache-restoration` and
+extract into a new directory. `README.txt` describes replay, including choosing
+new private roots, seeding only helper ZIPs before the original/new build sequence,
+and adapting the recorded absolute paths. Earlier evidence references retain
+the source audit, original consumer, fail-closed tests and CPU smoke fixture.
