@@ -2,11 +2,12 @@
 
 ## Audit status
 
-Steps 1–2, on baseline `6c4cb62733d53724b0918e70fbbfce18fe3bce60`.
-The regression harness and standalone installed consumer are now present.
-No port, provider, public API, exported linker option or production artifact has changed.
+Steps 1–3, on baseline `6c4cb62733d53724b0918e70fbbfce18fe3bce60`.
+The regression harness, standalone installed consumer and package-staging repair
+are now present. The custom port is `1.10.39#1`; provider code, public APIs and
+exported linker options are unchanged.
 This is missing stack metadata; this audit asserts no memory-corruption exploit.
-Fresh library/application builds, corrected-package validation, inference, CI and
+Fresh ArbiterAI library/application builds, inference, CI and
 cache restoration remain for subsequent task steps. The step-2 consumer was
 freshly compiled/linked against the retained baseline static library.
 
@@ -375,3 +376,164 @@ it reconstructs disposable cases from that prototype and the host's `/bin/true`.
 Large binary copies are excluded from the evidence where they are reproducible
 from the existing step-1 reference. Fresh corrected build/test/inference/cache
 results remain for steps 3–6.
+
+## Step 3: package-staging repair and identity
+
+`vcpkg/custom_ports/sherpa-onnx/repairOnnxStack.py` runs after
+`vcpkg_cmake_install()` only for Linux, x64, static linkage. The port discovers
+Python and ELF/binutils tools inside that gate. It selects both installed
+archive locations by default and only the selected location when
+`VCPKG_BUILD_TYPE` is explicitly `release` or `debug`. Missing files fail;
+there is no glob or optional-artifact fallback.
+
+The script reads every member's numeric ELF section flags before accepting
+the original archive SHA256. It refuses explicit executable requirements,
+unsupported declarations and malformed inputs. Only the exact audited input
+and 37-member missing-note inventory are accepted. Each annotated object must
+reproduce its entire original bytes when its new note is removed. The final
+archive must retain all 761 names in order, every unaffected member byte, and
+every expected replacement byte. A complete nonempty `readelf -W -c` index
+must retain all 44,461 symbols and member associations in order; only member
+offsets may change. The script atomically replaces each staged archive only
+after these checks. Failed tool invocations, stderr (including exit-zero
+warnings), missing output and preservation failures abort packaging.
+
+The single member manifest now lives inside the port as
+`sherpaStackMembers.txt`, used by both the repair and the independent
+`scripts/checkSherpaStack.py` regression inspector. This includes the audited
+inventory in vcpkg's port identity. `port-version` increases from 0 to 1.
+There is no stack linker override, warning suppression, provider/source
+algorithm change or additional package-export change.
+
+Direct staging replay (the original inputs are from step 1):
+
+```sh
+mkdir -p "$MM_TASK_DIR/stack-step3/staging/lib" \
+  "$MM_TASK_DIR/stack-step3/staging/debug/lib"
+cp "$MM_TASK_DIR/audit/original/release-libonnxruntime.a" \
+  "$MM_TASK_DIR/stack-step3/staging/lib/libonnxruntime.a"
+cp "$MM_TASK_DIR/audit/original/debug-libonnxruntime.a" \
+  "$MM_TASK_DIR/stack-step3/staging/debug/lib/libonnxruntime.a"
+python3 vcpkg/custom_ports/sherpa-onnx/repairOnnxStack.py \
+  --archive "$MM_TASK_DIR/stack-step3/staging/lib/libonnxruntime.a" \
+  --archive "$MM_TASK_DIR/stack-step3/staging/debug/lib/libonnxruntime.a"
+python3 scripts/checkSherpaStack.py archives \
+  --package-root "$MM_TASK_DIR/stack-step3/staging"
+```
+
+Both commands exited **0**. Both corrected archives are SHA256
+`9414c60f20c925ac207697498d0fa2dcf573c84da9c645ddfc7f3f4d4cb115f0`,
+identical to the independently audited step-1 prototype:
+
+```text
+37 exact object roundtrips; 724 unchanged objects; 761 members in original order; all notes non-executable; index unchanged
+```
+
+An additional direct section comparison (`compare-sections.py`, exit **0**)
+checks that all existing section contents, types, flags and sizes in each of
+the 37 changed objects are identical, except for `.shstrtab` gaining the note's
+name. Code, data, relocation and symbol section bytes are unchanged; the other
+724 entire objects are byte-identical. `section-preservation.json` records
+each member's result.
+
+Separate single-archive repairs produce identical bytes; both the `release`
+and `debug` inspector selections also exit 0. This is six positive command
+outcomes in `commands.json`, excluding artifact-setup commands.
+
+The evidence-only `validate.py` and `fail-extra.py` runners also verify
+**16 negative command outcomes**, each exiting **1** and leaving its input
+archive byte-identical:
+
+| Disposable input / controlled tool | Required assertion diagnostic |
+| --- | --- |
+| Already annotated archive | `unaudited archive SHA256` |
+| Changed archive header identity | `unaudited archive SHA256` |
+| Missing archive | `No such file` |
+| One kernel with an explicit executable note | `explicit executable .note.GNU-stack; refusing to clear it` |
+| `/bin/false` substituted for objcopy, ar, ranlib or readelf (four cases) | `tool failed`, `exit=1` |
+| `/bin/true` substituted for readelf | `empty tool output` |
+| `/bin/true` substituted for objcopy | `missing repaired note` |
+| `/bin/true` substituted for ar | `unexpected archive member bytes` |
+| Objcopy wrapper additionally sets ELF entry to 1 | `note-removal roundtrip changed original object bytes` |
+| Readelf wrapper emits stderr and then performs real inspection | `tool failed`, `exit=0`, `controlled-inspection-warning` |
+| Nonexistent objcopy | `No such file` |
+| Truncated archive member header | `corrupt archive member header` |
+| Thin archive signature | `unsupported archive signature` |
+
+These are end-to-end artifact/preservation falsifications, not parser or
+control-flow unit tests. The annotation and header assertions concern external
+binary metadata, with the real original-artifact failures recorded in step 2.
+No source branch was mutated and no source unit test was added. The controlled
+objcopy wrapper changes only the ELF entry metadata after real annotation;
+it exercises the exact-roundtrip assertion without breaking compilation,
+collection or a fixture. Exact commands, exits and diagnostics are retained
+in `commands.json`, `extra-commands.json` and their separate stdout/stderr logs.
+
+### Fresh vcpkg package
+
+An isolated manifest uses the repository baseline and only `sherpa-onnx`:
+
+```json
+{"name":"task1153-sherpa-package","version":"0.0.0","builtin-baseline":"f33cc491c85a7d643c5ab6da1667c1458e6d7abf","dependencies":["sherpa-onnx"]}
+```
+
+With that manifest at `$out/manifest/vcpkg.json` and
+`out="$MM_TASK_DIR/stack-step3"`, the exact package command was run through
+`mm run --lock builder -- python3 "$out/package.py"` (the evidence script
+sets the following environment and executes this argument list):
+
+```sh
+VCPKG_BINARY_SOURCES="clear;files,/vcpkg_cache,read;files,$out/cache,write" \
+VCPKG_MAX_CONCURRENCY=8 \
+/opt/vcpkg/vcpkg install --triplet=x64-linux \
+  --overlay-ports=/app/vcpkg/custom_ports \
+  "--x-manifest-root=$out/manifest" "--x-install-root=$out/installed" \
+  "--x-buildtrees-root=$out/buildtrees" "--x-packages-root=$out/packages"
+python3 scripts/checkSherpaStack.py archives \
+  --package-root "$out/installed/x64-linux"
+```
+
+Both exited **0**. Only the two CMake helper packages restored from the shared
+cache; vcpkg **built** Sherpa `1.10.39#1`, installed both variants, ran the
+repair, passed post-build validation and submitted the result to the isolated
+cache. The shared cache was read-only. Both installed ONNX archives have
+SHA256 `9414c60f...cb115f0` and pass the independent all-member inspector;
+separate `--build-type release` and `debug` checks also exit **0**.
+These checks exercise the installed package, beyond direct staging copies.
+
+| Package identity | ABI |
+| --- | --- |
+| Retained original `1.10.39#0` | `31031ddde5ad149c468322819918338edccc81c499d7ee6e60158add51869b7f` |
+| Fresh corrected `1.10.39#1` | `eecdba4ef0f97addd68ddb6236f13a16392db54c2051133c087d0fbfbb208613` |
+
+The ABI input record explicitly includes the repair script and member manifest.
+The fresh build used GCC 13.3.0, GNU binutils 2.42 and vcpkg's acquired CMake
+4.4.5. The old/new ABI comparison here includes environment/tool differences;
+the controlled invalidation/restoration proof remains step 6.
+The new cache ZIP is retained, but it has **not yet been restored and checked**.
+
+The fresh Sherpa clone resolves to the same audited commit
+`cbe07ac1b6a933910bd6d5c44282116027199135`; both ONNX selection CMake files
+are byte-identical to the audit. Independently hashing both newly downloaded
+ZIPs gives `b646beeb...cb2068`, and both extracted input archives give
+`897c9265...3798e2d`, exactly matching the original pins above.
+`upstream-reverification.json` and `fresh-download-identities.json` retain
+full paths and hashes. The package logs include the two full preservation
+success messages. Unrelated pkg-config location/absolute-path warnings were
+recorded as issue **#1154**, without expanding this repair.
+
+Evidence reference `task1153-step3-package-repair` contains the replay scripts,
+exact command/status records, separate logs, numeric preservation results,
+package control/ABI records and the corrected binary-cache ZIP. Retrieve it:
+
+```sh
+mm ref get task1153-step3-package-repair
+tar -xzf /refs/task1153-step3-package-repair/step3.tar.gz \
+  -C "$MM_TASK_DIR"
+```
+
+The evidence scripts use `/mm/task/stack-step3` paths; change their root when
+replaying elsewhere and use fresh staging/install directories. The retained
+cache is disposable task state. Fresh default ArbiterAI builds/installation,
+final application/consumer ELF checks, CI, tests/inference, Sherpa-OFF and
+controlled cache restoration remain steps 4–6.

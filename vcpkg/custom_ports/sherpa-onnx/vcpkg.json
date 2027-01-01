@@ -1,7 +1,7 @@
 {
     "name": "sherpa-onnx",
     "version": "1.10.39",
-    "port-version": 0,
+    "port-version": 1,
     "description": "Speech-to-text (Whisper/Paraformer/SenseVoice/Moonshine/Zipformer/NeMo), TTS, VAD and speaker diarization with next-gen Kaldi + onnxruntime",
     "homepage": "https://github.com/k2-fsa/sherpa-onnx",
     "license": "Apache-2.0",

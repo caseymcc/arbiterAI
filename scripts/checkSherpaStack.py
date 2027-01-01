@@ -50,8 +50,8 @@ def check_header(text, types):
 def check_archive(path, readelf, ar):
     require_file(path)
     names = inspect(ar, "t", path).splitlines()
-    audited = (Path(__file__).resolve().parent
-               / "sherpaStackMembers.txt").read_text().splitlines()
+    audited = (Path(__file__).resolve().parent.parent
+               / "vcpkg/custom_ports/sherpa-onnx/sherpaStackMembers.txt").read_text().splitlines()
     if len(audited) != 37 or len(set(audited)) != 37 or any(not name for name in audited):
         raise InspectionError("invalid audited kernel manifest; expected 37 distinct names")
     counts = collections.Counter(names)
