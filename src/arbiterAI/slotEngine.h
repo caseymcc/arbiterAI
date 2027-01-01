@@ -230,10 +230,12 @@ public:
     /// GenerationError.
     ErrorCode submit(std::shared_ptr<SlotJob> job);
 
-    /// Submits \p job and waits for it to end; its onStart and onFinish are
-    /// the wait's.  While it waits for a slot, \p waitCallback is called
+    /// Submits \p job and waits for it to end. While it waits for a slot,
+    /// \p waitCallback is called
     /// every 500 ms; a job that has no slot after \p startTimeout (0: no
     /// limit) leaves the queue with ServerOverloaded.
+    /// Preserves caller callbacks and waits for all engine job references to
+    /// retire, including callback frames, before borrowed inputs may be freed.
     ErrorCode run(SlotJob &job, const std::function<void()> &waitCallback=nullptr,
         std::chrono::milliseconds startTimeout=std::chrono::milliseconds(0));
 
@@ -248,8 +250,11 @@ public:
     std::vector<int32_t> kvRecord(int slot) const;
 
     /// The embedding of \p tokens, decoded on sequence 0 after every slot's
-    /// KV cells are cleared, once no slot is busy.
-    ErrorCode embed(const std::vector<int32_t> &tokens, std::vector<float> &embedding, std::string &errorDetail);
+    /// KV cells are cleared, once no slot is busy. Execution callbacks run only
+    /// during the exclusive work, with the same no-runtime-lock/no-wait contract
+    /// as SlotJob callbacks. Returns after captured task dependencies retire.
+    ErrorCode embed(const std::vector<int32_t> &tokens, std::vector<float> &embedding, std::string &errorDetail,
+        const std::function<void()> &onStart=nullptr, const std::function<void()> &onFinish=nullptr);
 
     /// Each slot's state as of the engine's last step.
     std::vector<SlotStatus> slotStatus() const;
@@ -278,7 +283,7 @@ private:
     // Backend-free constructor for deterministic lifecycle tests; starts no worker.
     SlotEngine(int capacity, std::timed_mutex &gpuLock, std::shared_ptr<ModelDemand> demand);
 
-    enum class BackendCall { Target, Draft, Image };
+    enum class BackendCall { Target, Draft, Image, Embedding };
     // Tests can return an error, optionally after doing partial backend work.
     std::function<int32_t(BackendCall)> m_backendFailureForTest;
     // Runs on the worker under the GPU lock, before assignment changes any sequence.
@@ -414,7 +419,8 @@ private:
     bool withdraw(const SlotJob *job);
 
     /// Runs \p task on the engine's thread under the GPU lock, once no slot
-    /// is busy, and waits for it; false when the engine stopped.
+    /// is busy, and waits through destruction of its captured task; false when
+    /// the engine stopped. Caller protects the engine and all borrowed inputs.
     bool runExclusive(const std::function<void()> &task);
 
     /// How many cells of \p slot's record \p job keeps with cache_prompt

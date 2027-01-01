@@ -908,6 +908,28 @@ with the context (`LoadedModel::engine`; `getSlotEngine(model)`), and it owns th
 `llama_n_seq_max` sequences (`n_parallel`, `buildContextParams` makes `n_ctx` the per-request context times
 that) are its slots.
 
+`ModelRuntime::loadAndAcquireModel` returns a move-only `ModelLease` for one exact
+load. Acquisition validates `Loaded`, captures model/projector/template/adapters,
+variant and live request defaults, and increments ownership under the runtime
+mutex. `lease.engine()` borrows that load's engine; the lease pins it without a
+shared back-reference from a queued generation. Raw backend getters, shared engine
+pointers and `LoadedModel` metadata snapshots grant no lifetime protection.
+Destroy every dependent sampler, parser/session and multimodal chunk before
+releasing ownership. A lease permits no concurrent context access on its own;
+slot/exclusive execution still provides serialization.
+
+Scheduled jobs retain ownership through tokenization, accelerator and slot waits,
+reply completion and explicit finalization, even if HTTP code retains the finished
+job. Engine-local generation references carry ownership past completion callbacks.
+Direct completion, both streaming forms and embeddings acquire before their first
+backend read. Direct `run()` preserves caller callbacks and waits for all engine
+job aliases to retire before returning; exclusive calls likewise wait for the
+captured task's destruction. Their stack-owned inputs can then be destroyed under
+the lease. Live defaults are captured at acquisition, before preparation; later
+updates affect subsequent requests. Request telemetry uses the captured variant.
+`getActiveInferenceCount()` counts executing slots/exclusive embeddings; preparation,
+all waiting queues and final reply cleanup hold leases while counting as zero.
+
 - **Jobs.** A `SlotJob` carries the prompt (tokens, or a `MultimodalPrompt`), effective `priority`, `cache_prompt`, optional `promptCacheKey`, its `LoraSet`, `max_tokens`, the
   sampler, `onToken` (each sampled token, before it is decoded; true ends the reply), `shouldAbort`, `onStart`
   and `onFinish`. `Llama::prepareGeneration` builds a `LlamaGeneration`, the `SlotJob` that owns one request's
@@ -966,11 +988,13 @@ that) are its slots.
   `getModelState(s)` copy into `LoadedModel::slots` for `GET /api/models/loaded` and `/api/stats`. The copies
   never carry the engine, so they never keep a context alive. Idle status eventually shows retained cells;
   completion can precede that status snapshot (the separate #1068 race).
-- **Stopping.** `stop()` ends every job (`ModelNotLoaded`), joins the thread and frees the context, so a request
-  that still holds the engine never frees a context after its model. An unload, a move to Ready, an
-  eviction and Vulkan device-lost recovery (`reinitLlamaBackend`, which frees every loaded model first) stop the
-  engine before the projector and the model are freed, even while a request still holds it. `onFinish` must not take the runtime's
-  locks: the scheduler's only queues the job id for its accelerator thread. Stopping invalidates every
+- **Stopping.** `stop()` ends every job (`ModelNotLoaded`), joins the thread and frees the context.
+  Runtime unload, Ready demotion, reload, eviction and backend recovery must first exclude leases.
+  Busy unload returns `ServerOverloaded` without changing the load or scheduling future unloading;
+  an explicit retry after requests finish follows normal unload semantics.
+  The engine stops before the projector and model are freed. Callbacks must not take runtime locks,
+  wait for an engine or drain a swap; execution accounting takes only its separate accounting mutex.
+  Stopping invalidates every
   record and checkpoint before ending running jobs; a retained engine reference exposes no detached record.
 - **Embeddings** run as an exclusive task once no slot is busy (`embed`), without adapters, and invalidate
   every slot's records and checkpoints before overwriting cells. Unload/reload, backend reset and an

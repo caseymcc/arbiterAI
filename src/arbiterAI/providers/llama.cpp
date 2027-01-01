@@ -7,6 +7,7 @@
 #include "arbiterAI/thinkTags.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/telemetryCollector.h"
+#include "arbiterAI/storageManager.h"
 
 #include <llama.h>
 #include <mtmd.h>
@@ -304,14 +305,14 @@ ErrorCode Llama::completion(const CompletionRequest &request,
 
     ModelRuntime &runtime=ModelRuntime::instance();
 
-    // Ensure model is loaded
-    ErrorCode loadResult=runtime.loadModel(request.model);
+    ModelRuntime::ModelLease lease;
+    ErrorCode loadResult=runtime.loadAndAcquireModel(request.model, lease);
     if(loadResult!=ErrorCode::Success)
     {
         return loadResult;
     }
 
-    std::shared_ptr<SlotEngine> engine=runtime.getSlotEngine(request.model);
+    SlotEngine *engine=lease.engine();
     if(!engine)
     {
         spdlog::error("Llama model handles not available for: {}", request.model);
@@ -319,7 +320,6 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     }
 
     spdlog::info("[llama] starting inference for model '{}'", request.model);
-    runtime.beginInference(request.model);
 
     std::string resultText;
     ChatParseResult reply;
@@ -333,12 +333,12 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     Llama call;
     // a slot that does not come free in 5 minutes returns overloaded, so the
     // HTTP thread is not blocked indefinitely
-    ErrorCode code=call.runInference(*engine, request, model,
+    ErrorCode code=call.runInference(*engine, lease.resources(), request, model,
         resultText, reply, promptTokens, completionTokens, promptTimeMs, generationTimeMs, nullptr,
         nullptr, std::chrono::minutes(5));
     double totalTimeMs=promptTimeMs+generationTimeMs;
 
-    runtime.endInference(request.model);
+    StorageManager::instance().recordUsage(request.model, lease.resources().variant);
 
     if(code!=ErrorCode::Success)
     {
@@ -364,11 +364,9 @@ ErrorCode Llama::completion(const CompletionRequest &request,
     response.finishReason=reply.toolCalls.empty()?call.m_lastFinishReason:"tool_calls";
 
     // Record telemetry
-    std::optional<LoadedModel> state=runtime.getModelState(request.model);
-
     InferenceStats stats;
     stats.model=request.model;
-    stats.variant=state?state->variant:"";
+    stats.variant=lease.resources().variant;
     stats.promptTokens=promptTokens;
     stats.cachedPromptTokens=call.m_lastCachedPromptTokens;
     stats.completionTokens=completionTokens;
@@ -401,13 +399,14 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
 
     ModelRuntime &runtime=ModelRuntime::instance();
 
-    ErrorCode loadResult=runtime.loadModel(request.model);
+    ModelRuntime::ModelLease lease;
+    ErrorCode loadResult=runtime.loadAndAcquireModel(request.model, lease);
     if(loadResult!=ErrorCode::Success)
     {
         return loadResult;
     }
 
-    std::shared_ptr<SlotEngine> engine=runtime.getSlotEngine(request.model);
+    SlotEngine *engine=lease.engine();
     if(!engine)
     {
         spdlog::error("Llama model handles not available for: {}", request.model);
@@ -421,7 +420,6 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     }
 
     spdlog::info("[llama] starting streaming inference for model '{}'", request.model);
-    runtime.beginInference(request.model);
 
     std::string resultText;
     ChatParseResult reply;
@@ -431,12 +429,12 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
     double generationTimeMs=0.0;
 
     Llama call;
-    ErrorCode code=call.runInference(*engine, request, *modelInfo,
+    ErrorCode code=call.runInference(*engine, lease.resources(), request, *modelInfo,
         resultText, reply, promptTokens, completionTokens, promptTimeMs, generationTimeMs, contentOf(callback),
         nullptr, std::chrono::minutes(5));
     double totalTimeMs=promptTimeMs+generationTimeMs;
 
-    runtime.endInference(request.model);
+    StorageManager::instance().recordUsage(request.model, lease.resources().variant);
 
     if(code!=ErrorCode::Success)
     {
@@ -450,11 +448,9 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
         promptTokens, promptTimeMs, completionTokens, generationTimeMs, totalTimeMs);
 
     {
-        std::optional<LoadedModel> state=runtime.getModelState(request.model);
-
         InferenceStats stats;
         stats.model=request.model;
-        stats.variant=state?state->variant:"";
+        stats.variant=lease.resources().variant;
         stats.promptTokens=promptTokens;
         stats.cachedPromptTokens=call.m_lastCachedPromptTokens;
         stats.completionTokens=completionTokens;
@@ -478,13 +474,14 @@ ErrorCode Llama::getEmbeddings(const EmbeddingRequest &request,
 {
     ModelRuntime &runtime=ModelRuntime::instance();
 
-    ErrorCode loadResult=runtime.loadModel(request.model);
+    ModelRuntime::ModelLease lease;
+    ErrorCode loadResult=runtime.loadAndAcquireModel(request.model, lease);
     if(loadResult!=ErrorCode::Success)
     {
         return loadResult;
     }
 
-    std::shared_ptr<SlotEngine> engine=runtime.getSlotEngine(request.model);
+    SlotEngine *engine=lease.engine();
     if(!engine)
     {
         return ErrorCode::ModelNotLoaded;
@@ -508,7 +505,7 @@ ErrorCode Llama::getEmbeddings(const EmbeddingRequest &request,
             }
         }, request.input);
 
-    const llama_vocab *vocab=llama_model_get_vocab(engine->model());
+    const llama_vocab *vocab=llama_model_get_vocab(lease.resources().llamaModel);
 
     // Tokenize
     std::vector<llama_token> tokens(inputText.size()+16);
@@ -523,7 +520,10 @@ ErrorCode Llama::getEmbeddings(const EmbeddingRequest &request,
 
     Embedding emb;
     std::string errorDetail;
-    ErrorCode code=engine->embed(tokens, emb.embedding, errorDetail);
+    ErrorCode code=engine->embed(tokens, emb.embedding, errorDetail,
+        [&]() { runtime.executionStarted(request.model); },
+        [&]() { runtime.executionFinished(request.model); });
+    StorageManager::instance().recordUsage(request.model, lease.resources().variant);
     if(code!=ErrorCode::Success)
     {
         spdlog::error("[llama] {}", errorDetail);
@@ -778,7 +778,7 @@ int kvPrefixReuseLength(const std::vector<int32_t> &cachedTokens,
     return detail::textPrefixReuse(cachedTokens, promptTokens);
 }
 
-ErrorCode Llama::runInference(SlotEngine &engine,
+ErrorCode Llama::runInference(SlotEngine &engine, const LoadedModel &resources,
     const CompletionRequest &request, const ModelInfo &modelInfo,
     std::string &result, ChatParseResult &reply, int &promptTokens, int &completionTokens,
     double &promptTimeMs, double &generationTimeMs,
@@ -786,7 +786,7 @@ ErrorCode Llama::runInference(SlotEngine &engine,
     const std::function<void()> &waitCallback, std::chrono::milliseconds startTimeout)
 {
     const std::optional<int> reasoningBudget=completionReasoningBudget(request,
-        ModelRuntime::instance().getActiveOptions(request.model).reasoningBudget);
+        resources.activeOptions.reasoningBudget);
 
     std::string prompt;
     std::vector<llama_token> tokensList;
@@ -794,15 +794,15 @@ ErrorCode Llama::runInference(SlotEngine &engine,
     std::shared_ptr<ChatSession> chatSession;
     PromptCheckpointPlan checkpoints;
     ErrorCode tokenizeResult=hasImageContent(request.messages)
-        ?tokenizeMultimodalPrompt(engine.model(), ModelRuntime::instance().getMtmdContext(request.model), request, modelInfo,
+        ?tokenizeMultimodalPrompt(resources.llamaModel, resources.mtmdCtx, resources.chatFormat, request, modelInfo,
             reasoningBudget, multimodal, prompt, &chatSession)
-        :tokenizePrompt(engine.model(), request, modelInfo, reasoningBudget, tokensList, prompt, &chatSession, &checkpoints);
+        :tokenizePrompt(resources.llamaModel, resources.chatFormat, request, modelInfo, reasoningBudget, tokensList, prompt, &chatSession, &checkpoints);
     if(tokenizeResult!=ErrorCode::Success)
     {
         return tokenizeResult;
     }
 
-    ErrorCode code=runInferenceWithTokens(engine, request, modelInfo,
+    ErrorCode code=runInferenceWithTokens(engine, resources, request, modelInfo,
         multimodal.valid()?multimodal.textTokens():tokensList, reasoningBudget, chatSession.get(),
         result, promptTokens, completionTokens, promptTimeMs, generationTimeMs, deltaCallback,
         nullptr, multimodal.valid()?&multimodal:nullptr, waitCallback, startTimeout, &checkpoints);
@@ -888,22 +888,15 @@ ErrorCode Llama::validateThinkingRequest(const CompletionRequest &request, const
     if(!request.enable_thinking.has_value())
         return ErrorCode::Success;
     ModelRuntime &runtime=ModelRuntime::instance();
-    const ErrorCode loaded=runtime.loadModel(request.model);
+    ModelRuntime::ModelLease lease;
+    const ErrorCode loaded=runtime.loadAndAcquireModel(request.model, lease);
     if(loaded!=ErrorCode::Success)
         return loaded;
     std::string prompt;
     // Probe capability independently of the generation budget. The actual
     // completion snapshots that budget once for its prompt and sampler.
-    return renderPrompt(request, modelInfo, std::nullopt, prompt, nullptr);
-}
-
-ErrorCode Llama::renderPrompt(const CompletionRequest &originalRequest, const ModelInfo &modelInfo,
-    std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session,
-    PromptCheckpointPlan *checkpoints)
-{
-    ModelRuntime &runtime=ModelRuntime::instance();
-    return renderPrompt(runtime.getLlamaModel(originalRequest.model), runtime.getChatFormat(originalRequest.model),
-        originalRequest, modelInfo, reasoningBudget, formattedPrompt, session, checkpoints);
+    return renderPrompt(lease.resources().llamaModel, lease.resources().chatFormat,
+        request, modelInfo, std::nullopt, prompt, nullptr);
 }
 
 ErrorCode Llama::renderPrompt(llama_model *model, const std::shared_ptr<ChatFormat> &format,
@@ -998,7 +991,13 @@ ErrorCode Llama::tokenizePrompt(llama_model *model,
     std::vector<int32_t> &tokens, std::string &formattedPrompt,
     std::shared_ptr<ChatSession> *session, PromptCheckpointPlan *checkpoints)
 {
-    return tokenizePrompt(model, ModelRuntime::instance().getChatFormat(request.model),
+    ModelRuntime::ModelLease lease;
+    ErrorCode acquired=ModelRuntime::instance().acquireModel(request.model, lease);
+    if(acquired!=ErrorCode::Success)
+        return acquired;
+    if(lease.resources().llamaModel!=model)
+        return ErrorCode::ModelNotLoaded;
+    return tokenizePrompt(model, lease.resources().chatFormat,
         request, modelInfo, reasoningBudget, tokens, formattedPrompt, session, checkpoints);
 }
 
@@ -1158,7 +1157,17 @@ ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmd
     MultimodalPrompt &prompt, std::string &formattedPrompt,
     std::shared_ptr<ChatSession> *session)
 {
-    return tokenizeMultimodalPrompt(model, mtmdCtx, ModelRuntime::instance().getChatFormat(request.model),
+    // Invalid image/checkpoint requests need no loaded backend.
+    if(!validateThinkingMode(request, modelInfo)||!validateMessageCheckpoints(request.messages)
+        ||!validateImageParts(request.messages))
+        return ErrorCode::InvalidRequest;
+    ModelRuntime::ModelLease lease;
+    ErrorCode acquired=ModelRuntime::instance().acquireModel(request.model, lease);
+    if(acquired!=ErrorCode::Success)
+        return acquired;
+    if(lease.resources().llamaModel!=model||lease.resources().mtmdCtx!=mtmdCtx)
+        return ErrorCode::ModelNotLoaded;
+    return tokenizeMultimodalPrompt(model, mtmdCtx, lease.resources().chatFormat,
         request, modelInfo, reasoningBudget, prompt, formattedPrompt, session);
 }
 
@@ -1331,11 +1340,18 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     std::function<bool()> shouldAbort, const MultimodalPrompt *multimodal,
     std::shared_ptr<LlamaGeneration> &generation, const PromptCheckpointPlan *checkpoints)
 {
-    LoadedModel resources;
-    resources.loraAdapters=ModelRuntime::instance().getLoraAdapters(request.model).value_or(std::vector<LoadedLora>());
-    resources.activeOptions=ModelRuntime::instance().getActiveOptions(request.model);
-    return prepareGeneration(engine, resources, request, modelInfo, promptTokens, reasoningBudget, session,
-        result, std::move(deltaCallback), std::move(shouldAbort), multimodal, generation, checkpoints);
+    std::shared_ptr<ModelRuntime::ModelLease> lease=std::make_shared<ModelRuntime::ModelLease>();
+    ErrorCode acquired=ModelRuntime::instance().acquireModel(request.model, *lease);
+    if(acquired!=ErrorCode::Success)
+        return acquired;
+    if(lease->engine()!=&engine)
+        return ErrorCode::ModelNotLoaded;
+    ErrorCode prepared=prepareGeneration(engine, lease->resources(), request, modelInfo, promptTokens,
+        reasoningBudget, session, result, std::move(deltaCallback), std::move(shouldAbort), multimodal,
+        generation, checkpoints);
+    if(prepared==ErrorCode::Success)
+        generation->resourceOwner=std::move(lease);
+    return prepared;
 }
 
 ErrorCode Llama::prepareGeneration(SlotEngine &engine, const LoadedModel &resources,
@@ -1473,13 +1489,52 @@ ErrorCode Llama::runInferenceWithTokens(SlotEngine &engine,
     const std::function<void()> &waitCallback,
     std::chrono::milliseconds startTimeout, const PromptCheckpointPlan *checkpoints)
 {
+    ModelRuntime::ModelLease lease;
+    ErrorCode acquired=ModelRuntime::instance().acquireModel(request.model, lease);
+    if(acquired!=ErrorCode::Success)
+        return acquired;
+    if(lease.engine()!=&engine)
+        return ErrorCode::ModelNotLoaded;
+    return runInferenceWithTokens(engine, lease.resources(), request, modelInfo, promptTokens,
+        reasoningBudget, session, result, promptTokenCount, completionTokens, promptTimeMs, generationTimeMs,
+        std::move(deltaCallback), std::move(shouldAbort), multimodal, waitCallback, startTimeout, checkpoints);
+}
+
+ErrorCode Llama::runInferenceWithTokens(SlotEngine &engine, const LoadedModel &resources,
+    const CompletionRequest &request, const ModelInfo &modelInfo,
+    const std::vector<int32_t> &promptTokens, std::optional<int> reasoningBudget, ChatSession *session,
+    std::string &result, int &promptTokenCount, int &completionTokens,
+    double &promptTimeMs, double &generationTimeMs,
+    std::function<void(const ChatDelta &)> deltaCallback,
+    std::function<bool()> shouldAbort,
+    const MultimodalPrompt *multimodal,
+    const std::function<void()> &waitCallback,
+    std::chrono::milliseconds startTimeout, const PromptCheckpointPlan *checkpoints)
+{
     completionTokens=0;
     std::shared_ptr<LlamaGeneration> generation;
-    ErrorCode prepared=prepareGeneration(engine, request, modelInfo, promptTokens, reasoningBudget, session,
+    ErrorCode prepared=prepareGeneration(engine, resources, request, modelInfo, promptTokens, reasoningBudget, session,
         result, std::move(deltaCallback), std::move(shouldAbort), multimodal, generation, checkpoints);
     if(prepared!=ErrorCode::Success)
         return prepared;
 
+    // run preserves these callbacks and returns only after engine-local
+    // references retire. Preparation and both waiting queues count as zero.
+    ModelRuntime &runtime=ModelRuntime::instance();
+    bool executing=false;
+    generation->onStart=[&]()
+    {
+        executing=true;
+        runtime.executionStarted(request.model);
+    };
+    generation->onFinish=[&](ErrorCode)
+    {
+        if(executing)
+        {
+            runtime.executionFinished(request.model);
+            executing=false;
+        }
+    };
     ErrorCode code=engine.run(*generation, waitCallback, startTimeout);
     promptTokenCount=generation->promptCells;
     m_lastCachedPromptTokens=generation->cachedCells;
@@ -1515,13 +1570,14 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
 
     ModelRuntime &runtime=ModelRuntime::instance();
 
-    ErrorCode loadResult=runtime.loadModel(request.model);
+    ModelRuntime::ModelLease lease;
+    ErrorCode loadResult=runtime.loadAndAcquireModel(request.model, lease);
     if(loadResult!=ErrorCode::Success)
     {
         return loadResult;
     }
 
-    std::shared_ptr<SlotEngine> engine=runtime.getSlotEngine(request.model);
+    SlotEngine *engine=lease.engine();
     if(!engine)
     {
         spdlog::error("Llama model handles not available for: {}", request.model);
@@ -1534,44 +1590,20 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
         return ErrorCode::ModelNotFound;
     }
 
-    // Tokenize the prompt BEFORE the request waits for a slot.
-    // applyTemplate/formatHarmonyPrompt and llama_tokenize only need
-    // llama_model/llama_vocab (read-only), not llama_context.
-    spdlog::info("[llama] streaming: pre-tokenizing prompt for model '{}'", request.model);
-    std::vector<int32_t> tokensList;
-    MultimodalPrompt multimodal;
-    std::string formattedPrompt;
-    std::shared_ptr<ChatSession> session;
-    PromptCheckpointPlan checkpoints;
-    const std::optional<int> reasoningBudget=completionReasoningBudget(request,
-        runtime.getActiveOptions(request.model).reasoningBudget);
-    Llama call;
-    ErrorCode tokenizeResult=hasImageContent(request.messages)
-        ?call.tokenizeMultimodalPrompt(engine->model(), runtime.getMtmdContext(request.model), request, *modelInfo,
-            reasoningBudget, multimodal, formattedPrompt, &session)
-        :call.tokenizePrompt(engine->model(), request, *modelInfo, reasoningBudget, tokensList, formattedPrompt, &session, &checkpoints);
-    if(tokenizeResult!=ErrorCode::Success)
-    {
-        setLastErrorDetail(call.lastErrorDetail());
-        return tokenizeResult;
-    }
-    const std::vector<int32_t> &tokens=multimodal.valid()?multimodal.textTokens():tokensList;
-    spdlog::info("[llama] starting streaming inference for model '{}' ({} prompt tokens pre-tokenized)", request.model, tokens.size());
-    runtime.beginInference(request.model);
-
     std::string resultText;
     int promptTokens=0;
     int completionTokens=0;
     double promptTimeMs=0.0;
     double generationTimeMs=0.0;
 
-    ErrorCode code=call.runInferenceWithTokens(*engine, request, *modelInfo,
-        tokens, reasoningBudget, session.get(), resultText, promptTokens, completionTokens, promptTimeMs, generationTimeMs,
-        contentOf(callback), nullptr, multimodal.valid()?&multimodal:nullptr, waitCallback,
-        std::chrono::milliseconds(0), &checkpoints);
+    ChatParseResult reply;
+    Llama call;
+    ErrorCode code=call.runInference(*engine, lease.resources(), request, *modelInfo,
+        resultText, reply, promptTokens, completionTokens, promptTimeMs, generationTimeMs,
+        contentOf(callback), waitCallback, std::chrono::milliseconds(0));
     double totalTimeMs=promptTimeMs+generationTimeMs;
 
-    runtime.endInference(request.model);
+    StorageManager::instance().recordUsage(request.model, lease.resources().variant);
 
     if(code!=ErrorCode::Success)
     {
@@ -1585,11 +1617,9 @@ ErrorCode Llama::streamingCompletion(const CompletionRequest &request,
         promptTokens, promptTimeMs, completionTokens, generationTimeMs, totalTimeMs);
 
     {
-        std::optional<LoadedModel> state=runtime.getModelState(request.model);
-
         InferenceStats stats;
         stats.model=request.model;
-        stats.variant=state?state->variant:"";
+        stats.variant=lease.resources().variant;
         stats.promptTokens=promptTokens;
         stats.cachedPromptTokens=call.m_lastCachedPromptTokens;
         stats.completionTokens=completionTokens;

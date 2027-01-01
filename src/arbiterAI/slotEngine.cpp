@@ -171,46 +171,63 @@ ErrorCode SlotEngine::submit(std::shared_ptr<SlotJob> job)
 
 ErrorCode SlotEngine::run(SlotJob &job, const std::function<void()> &waitCallback, std::chrono::milliseconds startTimeout)
 {
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool started=false;
-    bool done=false;
-    ErrorCode result=ErrorCode::Success;
-    job.onStart=[&]()
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        started=true;
+    struct Wait {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool started=false;
+        bool done=false;
+        bool retired=false;
+        ErrorCode result=ErrorCode::Success;
     };
-    job.onFinish=[&](ErrorCode code)
+    std::shared_ptr<Wait> wait=std::make_shared<Wait>();
+    std::function<void()> onStart=std::move(job.onStart);
+    std::function<void(ErrorCode)> onFinish=std::move(job.onFinish);
+    job.onStart=[wait, onStart]()
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        result=code;
-        done=true;
-        cv.notify_all();
+        if(onStart)
+            onStart();
+        std::lock_guard<std::mutex> lock(wait->mutex);
+        wait->started=true;
+    };
+    job.onFinish=[wait, onFinish](ErrorCode code)
+    {
+        if(onFinish)
+            onFinish(code);
+        std::lock_guard<std::mutex> lock(wait->mutex);
+        wait->result=code;
+        wait->done=true;
+        wait->cv.notify_all();
     };
 
-    // the callbacks point into this frame
     struct Detach {
         SlotJob &job;
+        std::function<void()> &onStart;
+        std::function<void(ErrorCode)> &onFinish;
         ~Detach()
         {
-            job.onStart=nullptr;
-            job.onFinish=nullptr;
+            job.onStart=std::move(onStart);
+            job.onFinish=std::move(onFinish);
         }
-    } detach{job};
+    } detach{job, onStart, onFinish};
 
-    // the job lives on the caller's stack: run returns only once it ended
-    ErrorCode submitted=submit(std::shared_ptr<SlotJob>(&job, [](SlotJob *) {}));
+    // All engine-local aliases must retire, including finish/queue callback
+    // frames, before the caller destroys a stack job or its borrowed inputs.
+    ErrorCode submitted=submit(std::shared_ptr<SlotJob>(&job, [wait](SlotJob *)
+    {
+        std::lock_guard<std::mutex> lock(wait->mutex);
+        wait->retired=true;
+        wait->cv.notify_all();
+    }));
     if(submitted!=ErrorCode::Success)
         return submitted;
 
     const std::chrono::steady_clock::time_point waitStart=std::chrono::steady_clock::now();
-    std::unique_lock<std::mutex> lock(mutex);
-    while(!done)
+    std::unique_lock<std::mutex> lock(wait->mutex);
+    while(!wait->done||!wait->retired)
     {
-        if(cv.wait_for(lock, std::chrono::milliseconds(500), [&]() { return done; }))
+        if(wait->cv.wait_for(lock, std::chrono::milliseconds(500), [&]() { return wait->done&&wait->retired; }))
             break;
-        if(started)
+        if(wait->started||wait->done)
             continue;
         if(startTimeout.count()>0&&std::chrono::steady_clock::now()-waitStart>=startTimeout)
         {
@@ -219,6 +236,7 @@ ErrorCode SlotEngine::run(SlotJob &job, const std::function<void()> &waitCallbac
             lock.lock();
             if(withdrawn)
             {
+                wait->cv.wait(lock, [&]() { return wait->retired; });
                 job.errorDetail="no slot of the model came free in "+std::to_string(startTimeout.count()/1000)+" s";
                 return ErrorCode::ServerOverloaded;
             }
@@ -231,7 +249,7 @@ ErrorCode SlotEngine::run(SlotJob &job, const std::function<void()> &waitCallbac
             lock.lock();
         }
     }
-    return result;
+    return wait->result;
 }
 
 bool SlotEngine::withdraw(const SlotJob *job)
@@ -280,27 +298,43 @@ bool SlotEngine::busy() const
 
 bool SlotEngine::runExclusive(const std::function<void()> &task)
 {
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool done=false;
+    struct Completion {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool done=false;
+    };
+    struct Call {
+        std::shared_ptr<Completion> completion;
+        std::function<void()> task;
+        ~Call()
+        {
+            // Destroy captured dependencies before waking their owner. The
+            // engine's local task function can outlive its invocation.
+            task=nullptr;
+            std::lock_guard<std::mutex> lock(completion->mutex);
+            completion->done=true;
+            completion->cv.notify_all();
+        }
+    };
+    std::shared_ptr<Completion> completion=std::make_shared<Completion>();
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if(m_stopping)
             return false;
+        std::shared_ptr<Call> call=std::make_shared<Call>();
+        call->completion=completion;
+        call->task=task;
         m_demand->beginExclusive();
-        m_tasks.push_back([&]()
+        m_tasks.push_back([this, call=std::move(call)]()
         {
-            task();
+            call->task();
             m_demand->endExclusive();
-            std::lock_guard<std::mutex> doneLock(mutex);
-            done=true;
-            cv.notify_all();
         });
     }
     m_cv.notify_all();
 
-    std::unique_lock<std::mutex> lock(mutex);
-    cv.wait(lock, [&]() { return done; });
+    std::unique_lock<std::mutex> lock(completion->mutex);
+    completion->cv.wait(lock, [&]() { return completion->done; });
     return true;
 }
 
@@ -2134,7 +2168,8 @@ void SlotEngine::Slot::clearWork()
     service.clear();
 }
 
-ErrorCode SlotEngine::embed(const std::vector<int32_t> &tokens, std::vector<float> &embedding, std::string &errorDetail)
+ErrorCode SlotEngine::embed(const std::vector<int32_t> &tokens, std::vector<float> &embedding, std::string &errorDetail,
+    const std::function<void()> &onStart, const std::function<void()> &onFinish)
 {
     ErrorCode code=ErrorCode::ModelNotLoaded;
     errorDetail="the model was unloaded";
@@ -2142,8 +2177,12 @@ ErrorCode SlotEngine::embed(const std::vector<int32_t> &tokens, std::vector<floa
     {
         if(m_stopping)
             return;
+        if(onStart)
+            onStart();
         errorDetail.clear();
         code=embedNow(tokens, embedding, errorDetail);
+        if(onFinish)
+            onFinish();
     });
     return code;
 }
@@ -2167,6 +2206,12 @@ void SlotEngine::invalidateRecords()
 
 ErrorCode SlotEngine::embedNow(const std::vector<int32_t> &tokens, std::vector<float> &embedding, std::string &errorDetail)
 {
+    const int32_t injected=m_backendFailureForTest?m_backendFailureForTest(BackendCall::Embedding):0;
+    if(injected!=0)
+    {
+        errorDetail="embedding backend failed (result="+std::to_string(injected)+")";
+        return ErrorCode::GenerationError;
+    }
     if(m_sessionCache&&m_sessionCache->snapshot().capBytes>0)
     {
         for(Slot &slot:m_slots)

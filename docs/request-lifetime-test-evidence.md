@@ -477,3 +477,218 @@ The direct-provider migration, management deletion transactions, remaining
 shutdown/recovery and execution telemetry coverage, projector-dependent
 preprocessing interleavings, swap-at-completion attribution and final full
 checks remain in the following steps. Step 3 does not claim those are complete.
+
+## Step 4: direct provider ownership and synchronous quiescence
+
+Completion, both direct streaming overloads, embeddings and the thinking-template
+probe now load-and-acquire before their first backend read. The three generation
+entry points share captured model/projector/template/options/adapter inputs.
+Request defaults are fixed at acquisition, and storage/telemetry use that lease's
+variant. No production caller in `llama.cpp` refetches raw backend handles or uses
+`beginInference`/`endInference`.
+
+`SlotEngine::run` preserves execution callbacks and uses shared wait state plus
+a retirement notification on the engine's job-alias control block. Its caller
+waits for both completion and the last engine alias to disappear, including
+callback frames; successful timeout withdrawal also waits for alias retirement.
+This keeps direct stack-owned generation/sampler/session/chunk storage under its
+outer lease through final reply completion and destruction. The synchronous
+exclusive path similarly signals only after its captured callable is destroyed.
+Embedding execution accounting brackets the exclusive work, while slot callbacks
+account for generation; preparation, waiting and final reply flushing count zero.
+
+The existing vocabulary/template fixture drives normal direct provider entry
+points, real samplers and reply writers, without tensors, contexts, inference or
+external assets. The existing backend-failure hook gains an `Embedding` call kind
+before backend access, allowing a held exclusive invocation and a controlled
+backend failure without an embedding context. No public observer hook was added.
+Template locks and promises hold preparation/execution/callback windows; retained
+engine aliases/closures hold the retirement windows. The 50 ms negative future
+checks are bounded observations inside those held windows, not standalone sleeps.
+An incomplete UTF-8 byte proves the reply callback runs from `complete()` after
+the engine has retired its alias. The generation helper test transfers its real
+parser to `sessionOwner`, so sampler/parser destruction precedes lease release.
+
+The estimator's exclusive fixture now drops its task closure before waiting for
+return. Its sampler fixture uses the captured-input overload because the fixture
+owns its vocabulary directly, outside the runtime; the runtime-input overload
+now requires a valid runtime lease and exact engine. Public helper comments state
+borrowed-output ownership preconditions. ResidentRead/cache lookup are unchanged.
+
+### Step 4 falsification
+
+Seven new tests and two adapted existing tests were falsified at named assertions.
+The embedding test was additionally checked against a separate early-notification
+mutation. Every accepted block below ran alone, then in its containing 64-test file selection
+with the same mutation. All ten solo runs and all nine containing runs exited 1
+with test assertion failures, without build, import, fixture or collection failures.
+Each mutation group restored its saved production sources byte-for-byte;
+no mutation is committed. Every mutation rebuild used:
+
+```sh
+mm run -- cmake --build build/linux_x64_debug --target arbiterai_tests -j 6
+```
+
+The containing-suite command for each block was:
+
+```sh
+mm run -- timeout 90 ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLifetimeRegressionTest.*:ModelScheduling*:*LiveInferenceProgressTest*:*JobsProgressHttpTest*' --gtest_output=xml:/mm/task/lifetime-step4/<mutation>-suite.xml
+```
+
+An initial experiment omitting all of `endExclusive` contaminated shared exclusive
+accounting and caused cascading estimator failures. That experiment is discarded.
+The accepted replacement omits only the engine-local `--m_exclusive`, keeps shared
+accounting balanced, and is recorded below with its measured containing failures.
+
+The following logs/XML, the executable mutation scripts and source copies are kept
+under `/mm/task/lifetime-step4` on this host. The recipes here are sufficient to
+reapply each narrow mutation to this commit. There are no new non-falsifiable tests.
+
+```text
+test:        RequestLifetimeRegressionTest.DirectModesPinPreparationQueueAndCallbackRetirement
+break:       src/arbiterAI/slotEngine.cpp:226 `while(!wait->done||!wait->retired)` -> `while(!wait->done)`; `return wait->done&&wait->retired;` -> `return wait->done;`
+command:     mm run -- timeout 90 ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.DirectModesPinPreparationQueueAndCallbackRetirement --gtest_output=xml:/mm/task/lifetime-step4/run-retirement-solo-0.xml
+failed with: /app/tests/modelSchedulingTests.cpp:531
+             Expected equality of these values:
+               runtime.getModelLeaseCount(name)
+                 Which is: 0
+               1u
+                 Which is: 1
+             Google Test trace:
+             /app/tests/modelSchedulingTests.cpp:494: 0
+also failed: none
+```
+
+```text
+test:        RequestLifetimeRegressionTest.DirectModesBalanceOwnershipAndExecutionOnPreparationAndSubmitFailure
+break:       src/arbiterAI/providers/llama.cpp:1514 insert `ModelRuntime::instance().executionStarted(request.model);` after `completionTokens=0`, before prepareGeneration
+command:     mm run -- timeout 90 ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.DirectModesBalanceOwnershipAndExecutionOnPreparationAndSubmitFailure --gtest_output=xml:/mm/task/lifetime-step4/early-execution-solo-0.xml
+failed with: /app/tests/modelSchedulingTests.cpp:559
+             Expected equality of these values:
+               runtime.getActiveInferenceCount()
+                 Which is: 1
+               0
+             Google Test trace:
+             /app/tests/modelSchedulingTests.cpp:553: 0
+also failed: RequestLifetimeRegressionTest.DirectModesPinPreparationQueueAndCallbackRetirement, RequestLifetimeRegressionTest.DirectReplyFlushPinsSamplerAndLoadUntilCallbackReturns, RequestLifetimeRegressionTest.TokenRunTimeoutAndStoppedEmbeddingReleaseOwnershipWithoutExecution
+```
+
+```text
+test:        RequestLifetimeRegressionTest.TokenRunTimeoutAndStoppedEmbeddingReleaseOwnershipWithoutExecution
+break:       src/arbiterAI/providers/llama.cpp:1514 insert `ModelRuntime::instance().executionStarted(request.model);` after `completionTokens=0`, before prepareGeneration
+command:     mm run -- timeout 90 ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.TokenRunTimeoutAndStoppedEmbeddingReleaseOwnershipWithoutExecution --gtest_output=xml:/mm/task/lifetime-step4/early-execution-solo-1.xml
+failed with: /app/tests/modelSchedulingTests.cpp:735
+             Expected equality of these values:
+               runtime.getActiveInferenceCount()
+                 Which is: 1
+               0
+also failed: RequestLifetimeRegressionTest.DirectModesPinPreparationQueueAndCallbackRetirement, RequestLifetimeRegressionTest.DirectModesBalanceOwnershipAndExecutionOnPreparationAndSubmitFailure, RequestLifetimeRegressionTest.DirectReplyFlushPinsSamplerAndLoadUntilCallbackReturns
+```
+
+```text
+test:        RequestLifetimeRegressionTest.EmbeddingPinsVocabularyQueueExecutionAndExclusiveRetirement
+break:       src/arbiterAI/providers/llama.cpp:521 insert `lease.reset();` immediately before `Embedding emb;`
+command:     mm run -- timeout 90 ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.EmbeddingPinsVocabularyQueueExecutionAndExclusiveRetirement --gtest_output=xml:/mm/task/lifetime-step4/embedding-lease-solo-0.xml
+failed with: /app/tests/modelSchedulingTests.cpp:592
+             Expected equality of these values:
+               runtime.getModelLeaseCount(name)
+                 Which is: 0
+               1u
+                 Which is: 1
+also failed: none
+```
+
+```text
+test:        RequestLifetimeRegressionTest.EmbeddingPinsVocabularyQueueExecutionAndExclusiveRetirement
+break:       src/arbiterAI/slotEngine.cpp:330 after `m_demand->endExclusive()` insert `std::lock_guard<std::mutex> lock(call->completion->mutex); call->completion->done=true; call->completion->cv.notify_all();`
+command:     mm run -- timeout 90 ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.EmbeddingPinsVocabularyQueueExecutionAndExclusiveRetirement --gtest_output=xml:/mm/task/lifetime-step4/exclusive-retirement-solo-0.xml
+failed with: /app/tests/modelSchedulingTests.cpp:609
+             Expected equality of these values:
+               runtime.getModelLeaseCount(name)
+                 Which is: 0
+               1u
+                 Which is: 1
+also failed: none
+```
+
+```text
+test:        RequestLifetimeRegressionTest.ThinkingValidationPinsTemplateThroughCapabilityProbe
+break:       src/arbiterAI/providers/llama.cpp:892 `runtime.loadAndAcquireModel(request.model, lease)` -> `runtime.loadModel(request.model)`; render with `runtime.getLlamaModel(request.model), runtime.getChatFormat(request.model)` instead of the lease fields
+command:     mm run -- timeout 90 ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.ThinkingValidationPinsTemplateThroughCapabilityProbe --gtest_output=xml:/mm/task/lifetime-step4/thinking-lease-solo-0.xml
+failed with: /app/tests/modelSchedulingTests.cpp:634
+             Expected equality of these values:
+               runtime.getModelLeaseCount(name)
+                 Which is: 0
+               1u
+                 Which is: 1
+also failed: none
+```
+
+```text
+test:        RequestLifetimeRegressionTest.GenerationHelperOwnsCapturedLoadUntilSamplerDestruction
+break:       src/arbiterAI/providers/llama.cpp:1353 `generation->resourceOwner=std::move(lease);` -> `generation->resourceOwner.reset();`
+command:     mm run -- timeout 90 ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.GenerationHelperOwnsCapturedLoadUntilSamplerDestruction --gtest_output=xml:/mm/task/lifetime-step4/generation-owner-solo-0.xml
+failed with: /app/tests/modelSchedulingTests.cpp:664
+             Expected equality of these values:
+               runtime.getModelLeaseCount(name)
+                 Which is: 0
+               1u
+                 Which is: 1
+also failed: none
+```
+
+```text
+test:        RequestLifetimeRegressionTest.DirectReplyFlushPinsSamplerAndLoadUntilCallbackReturns
+break:       src/arbiterAI/providers/llama.cpp:1498 before the forwarding return insert `LoadedModel resources=lease.resources(); lease.reset();`, then pass `resources` instead of `lease.resources()`
+command:     mm run -- timeout 90 ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.DirectReplyFlushPinsSamplerAndLoadUntilCallbackReturns --gtest_output=xml:/mm/task/lifetime-step4/reply-flush-lease-solo-0.xml
+failed with: /app/tests/modelSchedulingTests.cpp:708
+             Expected equality of these values:
+               runtime.getModelLeaseCount(name)
+                 Which is: 0
+               1u
+                 Which is: 1
+also failed: none
+```
+
+```text
+test:        ModelSchedulingEstimatorTest.ActualEngineLifecycleSamplesLibraryAndSchedulerService
+break:       src/arbiterAI/modelScheduling.cpp:165 in EngineDemand::endExclusive omit only `--m_exclusive;`, retaining `--sharedExecution.exclusive;`
+command:     mm run -- timeout 90 ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelSchedulingEstimatorTest.ActualEngineLifecycleSamplesLibraryAndSchedulerService --gtest_output=xml:/mm/task/lifetime-step4/exclusive-local-solo.xml
+failed with: /app/tests/modelSchedulingTests.cpp:2650
+             Expected equality of these values:
+               local->schedulingSnapshot().estimatedWaitMs
+                 Which is: (nullopt)
+               0u
+                 Which is: 0
+also failed: ModelSchedulingEstimatorTest.PauseExclusiveContentionAndStopInvalidateService
+```
+
+```text
+test:        ModelSchedulingEstimatorTest.ProductionSamplerProfilesEnablePositiveServiceEstimate
+break:       src/arbiterAI/llamaSampler.cpp:319 `m_schedulingProfile=profile.dump();` -> `m_schedulingProfile.clear();`
+command:     mm run -- timeout 90 ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelSchedulingEstimatorTest.ProductionSamplerProfilesEnablePositiveServiceEstimate --gtest_output=xml:/mm/task/lifetime-step4/sampler-profile-solo-0.xml
+failed with: /app/tests/modelSchedulingTests.cpp:2898
+             Expected equality of these values:
+               local->schedulingSnapshot().estimatedWaitMs
+                 Which is: (nullopt)
+               80u
+                 Which is: 80
+also failed: RequestLifetimeRegressionTest.WaitingRequestUsesPreparationDefaultsAfterLiveUpdate
+```
+
+### Step 4 restored validation
+
+`mm run -- ./build.sh` passed after byte-for-byte source restoration. The restored
+focused runtime/scheduler/direct-provider/engine/telemetry/cache/template/HTTP
+validation passed: **324 passed, 45 optional-model skips, zero failures
+(369 tests total)**. All 90 runtime tests and all 64 scheduling-file tests passed.
+Optional model-dependent cases skip because their model assets are unavailable;
+no real inference was needed. The exact focused command was:
+
+```sh
+mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLifetimeRegressionTest.*:ModelScheduling*:*LiveInferenceProgressTest*:*JobsProgressHttpTest*:ModelRuntimeTest.*:InferenceJobTest.*:InferenceSchedulerTest.*:InferenceSchedulerShutdownTest.*:TokenChannelTest.*:TelemetryCollectorTest.*:CacheLookup*:*CacheLookupConcurrencyTest.*:LlamaProviderTest.*:LlamaSlotEngineTest.*:LlamaSamplingDefaultsTest.*:LlamaSamplingFieldsTest.*:LlamaImageValidation.*:ImageRecordIds.*:MultimodalReuse.*:StripTokenStrings.*:ChatFormat*:LlamaCheckpointMetadataTest.*:LlamaThinkingControlHttpTest.*:SlotKvProgressTest.*:SlotReuseStatusTest.*:SlotCheckpointStatusTest.*:SessionCacheTest.*:CacheReusePolicyTest.*' --gtest_output=xml:/mm/task/lifetime-step4/final-focused.xml
+```
+
+`git diff --check` passed. The management removal transaction, remaining
+shutdown/recovery overlap coverage, additional telemetry/swap cases and final full
+suite checks remain in steps 5–7; this step does not claim those are finished.

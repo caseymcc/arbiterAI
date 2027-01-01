@@ -3,6 +3,7 @@
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/modelRuntime.h"
 #include "arbiterAI/computeGate.h"
+#include "arbiterAI/chatBoundaryTemplates.h"
 #include "arbiterAI/modelScheduling.h"
 #include "arbiterAI/slotEngine.h"
 #include "arbiterAI/llamaSampler.h"
@@ -149,6 +150,14 @@ struct SchedulingTestAccess {
     static bool exclusive(SlotEngine &engine, const std::function<void()> &task)
     {
         return engine.runExclusive(task);
+    }
+
+    static void failEmbedding(SlotEngine &engine, std::function<int32_t()> failure)
+    {
+        engine.m_backendFailureForTest=[failure=std::move(failure)](SlotEngine::BackendCall call)
+        {
+            return call==SlotEngine::BackendCall::Embedding?failure():0;
+        };
     }
 
     static std::function<void()> takeExclusive(SlotEngine &engine)
@@ -447,6 +456,28 @@ protected:
         EXPECT_EQ(runtime.getModelState(name)->state, pinned?ModelState::Ready:ModelState::Unloaded);
     }
 
+    CompletionRequest directRequest() const
+    {
+        CompletionRequest request;
+        request.model=name;
+        request.messages={{"user", "a"}};
+        request.max_tokens=8;
+        request.cache_prompt=false;
+        return request;
+    }
+
+    ErrorCode direct(Llama &provider, const CompletionRequest &request, int mode)
+    {
+        if(mode==0)
+        {
+            CompletionResponse response;
+            return provider.completion(request, *ModelManager::instance().getModelInfo(name), response);
+        }
+        if(mode==1)
+            return provider.streamingCompletion(request, [](const std::string &) {});
+        return provider.streamingCompletion(request, [](const std::string &) {}, []() {});
+    }
+
     const std::string name="request-lifetime";
     std::timed_mutex gpu;
     std::shared_ptr<SlotEngine> engine;
@@ -454,6 +485,263 @@ protected:
     llama_model *modelIdentity=nullptr; // compare only; never dereference after a failing unload
     std::weak_ptr<ChatFormat> formatIdentity;
 };
+
+TEST_F(RequestLifetimeRegressionTest, DirectModesPinPreparationQueueAndCallbackRetirement)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    for(int mode=0; mode<3; ++mode)
+    {
+        SCOPED_TRACE(mode);
+        Llama provider;
+        CompletionRequest request=directRequest();
+        auto hold=SchedulingTestAccess::holdTemplate(*formatIdentity.lock());
+        auto result=std::async(std::launch::async, [&]() { return direct(provider, request, mode); });
+        EXPECT_TRUE(rendezvous([&]() { return runtime.getModelLeaseCount(name)==1; }));
+        EXPECT_EQ(runtime.getActiveInferenceCount(), 0);
+        if(runtime.getModelLeaseCount(name)>0)
+            EXPECT_EQ(runtime.unloadModel(name), ErrorCode::ServerOverloaded);
+        expectSameLoad();
+        hold.unlock();
+        ASSERT_TRUE(rendezvous([&]() { return !SchedulingTestAccess::queueEmpty(*engine); }));
+        EXPECT_EQ(runtime.getModelLeaseCount(name), 1u);
+        EXPECT_EQ(runtime.getActiveInferenceCount(), 0);
+        auto submitted=SchedulingTestAccess::dequeue(*engine);
+        ASSERT_NE(submitted->sampler, nullptr); // a real vocabulary-dependent sampler
+        SchedulingTestAccess::occupy(*engine, submitted);
+        submitted->onStart();
+        EXPECT_EQ(runtime.getActiveInferenceCount(), 1);
+        std::promise<void> signalled, resume;
+        auto signal=signalled.get_future();
+        auto resumed=resume.get_future();
+        auto notify=std::move(submitted->onFinish);
+        submitted->onFinish=[&, notify=std::move(notify)](ErrorCode code)
+        {
+            notify(code);
+            signalled.set_value();
+            resumed.wait();
+        };
+        auto ending=std::async(std::launch::async, [&]()
+        {
+            SchedulingTestAccess::release(*engine, ErrorCode::Success);
+        });
+        signal.get();
+        EXPECT_EQ(runtime.getActiveInferenceCount(), 0);
+        EXPECT_EQ(result.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout)
+            <<"completion notification must not release stack dependencies during its callback";
+        EXPECT_EQ(runtime.getModelLeaseCount(name), 1u);
+        if(runtime.getModelLeaseCount(name)>0)
+            EXPECT_EQ(runtime.unloadModel(name), ErrorCode::ServerOverloaded);
+        expectSameLoad();
+        resume.set_value();
+        ending.get();
+        EXPECT_EQ(result.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout)
+            <<"the remaining engine-local job alias must retire before direct cleanup";
+        submitted.reset();
+        EXPECT_EQ(result.get(), ErrorCode::Success);
+        EXPECT_EQ(runtime.getModelLeaseCount(name), 0u);
+        EXPECT_EQ(runtime.getActiveInferenceCount(), 0);
+    }
+    EXPECT_EQ(runtime.unloadModel(name), ErrorCode::Success);
+    EXPECT_TRUE(formatIdentity.expired());
+}
+
+TEST_F(RequestLifetimeRegressionTest, DirectModesBalanceOwnershipAndExecutionOnPreparationAndSubmitFailure)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    for(int mode=0; mode<3; ++mode)
+    {
+        SCOPED_TRACE(mode);
+        Llama provider;
+        CompletionRequest request=directRequest();
+        request.min_p=2.0;
+        EXPECT_EQ(direct(provider, request, mode), ErrorCode::InvalidRequest);
+        EXPECT_EQ(runtime.getModelLeaseCount(name), 0u);
+        EXPECT_EQ(runtime.getActiveInferenceCount(), 0);
+        EXPECT_TRUE(SchedulingTestAccess::queueEmpty(*engine));
+    }
+    SchedulingTestAccess::stopWorker(*engine);
+    for(int mode=0; mode<3; ++mode)
+    {
+        SCOPED_TRACE(mode);
+        Llama provider;
+        EXPECT_EQ(direct(provider, directRequest(), mode), ErrorCode::ModelNotLoaded);
+        EXPECT_EQ(runtime.getModelLeaseCount(name), 0u);
+        EXPECT_EQ(runtime.getActiveInferenceCount(), 0);
+    }
+}
+
+TEST_F(RequestLifetimeRegressionTest, EmbeddingPinsVocabularyQueueExecutionAndExclusiveRetirement)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    std::promise<void> entered, resume;
+    auto entry=entered.get_future();
+    auto resumed=resume.get_future();
+    SchedulingTestAccess::failEmbedding(*engine, [&]()
+    {
+        entered.set_value();
+        resumed.wait();
+        return -1;
+    });
+    Llama provider;
+    EmbeddingRequest request;
+    request.model=name;
+    request.input=std::string("a");
+    EmbeddingResponse response;
+    auto result=std::async(std::launch::async, [&]() { return provider.getEmbeddings(request, response); });
+    std::function<void()> task=SchedulingTestAccess::takeExclusive(*engine);
+    EXPECT_EQ(runtime.getModelLeaseCount(name), 1u);
+    EXPECT_EQ(runtime.getActiveInferenceCount(), 0);
+    if(runtime.getModelLeaseCount(name)>0)
+        EXPECT_EQ(runtime.unloadModel(name), ErrorCode::ServerOverloaded);
+    expectSameLoad();
+    auto running=std::async(std::launch::async, [&]() { task(); });
+    entry.get();
+    EXPECT_EQ(runtime.getModelLeaseCount(name), 1u);
+    EXPECT_EQ(runtime.getActiveInferenceCount(), 1);
+    if(runtime.getModelLeaseCount(name)>0)
+        EXPECT_EQ(runtime.unloadModel(name), ErrorCode::ServerOverloaded);
+    expectSameLoad();
+    resume.set_value();
+    running.get();
+    EXPECT_EQ(runtime.getActiveInferenceCount(), 0);
+    EXPECT_EQ(result.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout)
+        <<"the engine-local exclusive closure must retire before releasing its captured inputs";
+    EXPECT_EQ(runtime.getModelLeaseCount(name), 1u);
+    task=nullptr;
+    EXPECT_EQ(result.get(), ErrorCode::GenerationError);
+    EXPECT_EQ(runtime.getModelLeaseCount(name), 0u);
+    EXPECT_TRUE(response.data.empty());
+    EXPECT_EQ(runtime.unloadModel(name), ErrorCode::Success);
+}
+
+TEST_F(RequestLifetimeRegressionTest, ThinkingValidationPinsTemplateThroughCapabilityProbe)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    std::string error;
+    std::shared_ptr<ChatFormat> reasoning=ChatFormat::create(modelIdentity, boundaryTemplates::Qwen3, error);
+    ASSERT_TRUE(reasoning)<<error;
+    formatIdentity=reasoning;
+    SchedulingTestAccess::ownResources(name, modelIdentity, std::move(reasoning));
+    Llama provider;
+    CompletionRequest request=directRequest();
+    request.enable_thinking=false;
+    auto hold=SchedulingTestAccess::holdTemplate(*formatIdentity.lock());
+    auto result=std::async(std::launch::async, [&]()
+    {
+        return provider.validateThinkingRequest(request, *ModelManager::instance().getModelInfo(name));
+    });
+    EXPECT_TRUE(rendezvous([&]() { return runtime.getModelLeaseCount(name)==1; }));
+    EXPECT_EQ(runtime.getModelLeaseCount(name), 1u);
+    EXPECT_EQ(runtime.getActiveInferenceCount(), 0);
+    if(runtime.getModelLeaseCount(name)>0)
+        EXPECT_EQ(runtime.unloadModel(name), ErrorCode::ServerOverloaded);
+    expectSameLoad();
+    hold.unlock();
+    EXPECT_EQ(result.get(), ErrorCode::Success);
+    EXPECT_EQ(runtime.getModelLeaseCount(name), 0u);
+}
+
+TEST_F(RequestLifetimeRegressionTest, GenerationHelperOwnsCapturedLoadUntilSamplerDestruction)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    ModelRuntime::ModelLease preparing;
+    ASSERT_EQ(runtime.acquireModel(name, preparing), ErrorCode::Success);
+    CompletionRequest request=directRequest();
+    const ModelInfo info=*ModelManager::instance().getModelInfo(name);
+    Llama provider;
+    std::vector<int32_t> tokens;
+    std::string prompt, result;
+    std::shared_ptr<ChatSession> session;
+    ASSERT_EQ(provider.tokenizePrompt(modelIdentity, request, info, std::nullopt, tokens, prompt, &session),
+        ErrorCode::Success);
+    std::shared_ptr<LlamaGeneration> generation;
+    ASSERT_EQ(provider.prepareGeneration(*engine, request, info, tokens, std::nullopt, session.get(),
+        result, nullptr, nullptr, nullptr, generation), ErrorCode::Success);
+    ASSERT_NE(generation->sampler, nullptr);
+    generation->sessionOwner=std::move(session);
+    EXPECT_EQ(runtime.getModelLeaseCount(name), 2u);
+    preparing.reset();
+    EXPECT_EQ(runtime.getModelLeaseCount(name), 1u);
+    if(runtime.getModelLeaseCount(name)>0)
+        EXPECT_EQ(runtime.unloadModel(name), ErrorCode::ServerOverloaded);
+    expectSameLoad();
+    // Session and sampler destruction precede the generation's lease release.
+    generation.reset();
+    EXPECT_EQ(runtime.getModelLeaseCount(name), 0u);
+    EXPECT_EQ(runtime.getActiveInferenceCount(), 0);
+    EXPECT_EQ(runtime.unloadModel(name), ErrorCode::Success);
+}
+
+TEST_F(RequestLifetimeRegressionTest, DirectReplyFlushPinsSamplerAndLoadUntilCallbackReturns)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    CompletionRequest request=directRequest();
+    ModelInfo info=*ModelManager::instance().getModelInfo(name);
+    const std::vector<int32_t> tokens{3};
+    Llama provider;
+    std::promise<void> flushing, resume;
+    auto flush=flushing.get_future();
+    auto resumed=resume.get_future();
+    std::string result;
+    int prompt=0, generated=0;
+    double promptMs=0, generatedMs=0;
+    auto response=std::async(std::launch::async, [&]()
+    {
+        return provider.runInferenceWithTokens(*engine, request, info, tokens, std::nullopt, nullptr,
+            result, prompt, generated, promptMs, generatedMs, [&](const ChatDelta &delta)
+            {
+                EXPECT_EQ(delta.content, std::string(1, '\xE2'));
+                flushing.set_value();
+                resumed.wait();
+            });
+    });
+    ASSERT_TRUE(rendezvous([&]() { return !SchedulingTestAccess::queueEmpty(*engine); }));
+    auto submitted=SchedulingTestAccess::dequeue(*engine);
+    SchedulingTestAccess::occupy(*engine, submitted);
+    submitted->onStart();
+    // One incomplete UTF-8 byte: ReplyWriter must defer it until complete().
+    ASSERT_FALSE(submitted->onToken(7+0xE2));
+    EXPECT_EQ(flush.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    SchedulingTestAccess::release(*engine, ErrorCode::Success);
+    submitted.reset();
+    flush.get();
+    EXPECT_EQ(runtime.getModelLeaseCount(name), 1u);
+    EXPECT_EQ(runtime.getActiveInferenceCount(), 0);
+    if(runtime.getModelLeaseCount(name)>0)
+        EXPECT_EQ(runtime.unloadModel(name), ErrorCode::ServerOverloaded);
+    expectSameLoad();
+    resume.set_value();
+    EXPECT_EQ(response.get(), ErrorCode::Success);
+    EXPECT_EQ(generated, 1);
+    EXPECT_EQ(runtime.getModelLeaseCount(name), 0u);
+    EXPECT_EQ(runtime.unloadModel(name), ErrorCode::Success);
+}
+
+TEST_F(RequestLifetimeRegressionTest, TokenRunTimeoutAndStoppedEmbeddingReleaseOwnershipWithoutExecution)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    CompletionRequest request=directRequest();
+    const ModelInfo info=*ModelManager::instance().getModelInfo(name);
+    Llama provider;
+    const std::vector<int32_t> tokens{3};
+    std::string result;
+    int prompt=0, generated=0;
+    double promptMs=0, generatedMs=0;
+    EXPECT_EQ(provider.runInferenceWithTokens(*engine, request, info, tokens, std::nullopt, nullptr,
+        result, prompt, generated, promptMs, generatedMs, nullptr, nullptr, nullptr, nullptr,
+        std::chrono::milliseconds(1)), ErrorCode::ServerOverloaded);
+    EXPECT_TRUE(SchedulingTestAccess::queueEmpty(*engine));
+    EXPECT_EQ(runtime.getModelLeaseCount(name), 0u);
+    EXPECT_EQ(runtime.getActiveInferenceCount(), 0);
+    SchedulingTestAccess::stopWorker(*engine);
+    EmbeddingRequest embedding;
+    embedding.model=name;
+    embedding.input=std::string("a");
+    EmbeddingResponse response;
+    EXPECT_EQ(provider.getEmbeddings(embedding, response), ErrorCode::ModelNotLoaded);
+    EXPECT_EQ(runtime.getModelLeaseCount(name), 0u);
+    EXPECT_EQ(runtime.getActiveInferenceCount(), 0);
+}
 
 TEST_F(RequestLifetimeRegressionTest, UnpinnedUnloadRefusesTwoBorrowersUntilExplicitRetry)
 {
@@ -2357,6 +2645,7 @@ TEST_F(ModelSchedulingEstimatorTest, ActualEngineLifecycleSamplesLibraryAndSched
     std::function<void()> task=SchedulingTestAccess::takeExclusive(*local);
     EXPECT_FALSE(local->schedulingSnapshot().estimatedWaitMs.has_value());
     task();
+    task=nullptr; // runExclusive waits for its engine-local closure to retire.
     EXPECT_TRUE(exclusive.get());
     EXPECT_EQ(local->schedulingSnapshot().estimatedWaitMs, 0u);
     local->stop();
@@ -2578,10 +2867,12 @@ TEST_F(ModelSchedulingEstimatorTest, ProductionSamplerProfilesEnablePositiveServ
     std::vector<int32_t> prompt{3};
     std::string output;
     Llama provider;
+    LoadedModel resources; // This fixture owns its vocabulary directly, outside the runtime.
+    resources.llamaModel=vocabulary.get();
     auto prepare=[&]()
     {
         std::shared_ptr<LlamaGeneration> generation;
-        EXPECT_EQ(provider.prepareGeneration(*local, request, info, prompt, std::nullopt, nullptr,
+        EXPECT_EQ(provider.prepareGeneration(*local, resources, request, info, prompt, std::nullopt, nullptr,
             output, nullptr, nullptr, nullptr, generation), ErrorCode::Success)<<provider.lastErrorDetail();
         return generation;
     };

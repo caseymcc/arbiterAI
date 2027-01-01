@@ -164,6 +164,9 @@ public:
     /// token or a stop sequence).
     const std::string &lastFinishReason() const { return m_lastFinishReason; }
 
+    /// Borrowed-input helpers require the caller to protect the exact load
+    /// through output session/chunk destruction. Convenience overloads validate
+    /// supplied handles against an atomic lease; metadata alone grants no ownership.
     /// Tokenize the prompt before the request waits for a slot.
     /// Only reads llama_model/vocab (thread-safe without context lock).
     /// The prompt is rendered by the model's chat template, which starts the
@@ -212,6 +215,9 @@ public:
     /// outlive it.  See runInferenceWithTokens for the rest.
     /// \p checkpoints must belong to this exact tokenization; the generation
     /// owns a copy. Text-only cache_prompt requests carry it to the slot.
+    /// The runtime-input overload also owns a lease on the generation. Borrowed
+    /// request/session/prompt/result storage must still outlive the generation;
+    /// sessionOwner/requestOwner may carry that storage through engine callbacks.
     ErrorCode prepareGeneration(SlotEngine &engine,
         const CompletionRequest &request, const ModelInfo &modelInfo,
         const std::vector<int32_t> &promptTokens, std::optional<int> reasoningBudget, ChatSession *session,
@@ -234,8 +240,23 @@ public:
     /// generated text.  \p reasoningBudget (runtime_options.reasoning_budget,
     /// read when the request started) caps the session's reasoning block.
     /// With \p multimodal the prompt is prefilled from its chunks, and
-    /// \p promptTokens are its text tokens.
+    /// \p promptTokens are its text tokens. The runtime-input overload acquires
+    /// an exact-engine lease through generation/sampler cleanup. Caller protects
+    /// earlier tokenization and any session/chunks surviving this call.
     ErrorCode runInferenceWithTokens(SlotEngine &engine,
+        const CompletionRequest &request, const ModelInfo &modelInfo,
+        const std::vector<int32_t> &promptTokens, std::optional<int> reasoningBudget, ChatSession *session,
+        std::string &result, int &promptTokenCount, int &completionTokens,
+        double &promptTimeMs, double &generationTimeMs,
+        std::function<void(const ChatDelta &)> deltaCallback,
+        std::function<bool()> shouldAbort=nullptr,
+        const MultimodalPrompt *multimodal=nullptr,
+        const std::function<void()> &waitCallback=nullptr,
+        std::chrono::milliseconds startTimeout=std::chrono::milliseconds(0),
+        const PromptCheckpointPlan *checkpoints=nullptr);
+
+    /// Captured inputs; caller holds the load through this call and cleanup.
+    ErrorCode runInferenceWithTokens(SlotEngine &engine, const LoadedModel &resources,
         const CompletionRequest &request, const ModelInfo &modelInfo,
         const std::vector<int32_t> &promptTokens, std::optional<int> reasoningBudget, ChatSession *session,
         std::string &result, int &promptTokenCount, int &completionTokens,
@@ -255,9 +276,6 @@ private:
 
     /// Render the request's prompt: the chat template's (starting \p session),
     /// or our harmony prompt.
-    ErrorCode renderPrompt(const CompletionRequest &request, const ModelInfo &modelInfo,
-        std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session,
-        PromptCheckpointPlan *checkpoints=nullptr);
     ErrorCode renderPrompt(llama_model *model, const std::shared_ptr<ChatFormat> &format,
         const CompletionRequest &request, const ModelInfo &modelInfo,
         std::optional<int> reasoningBudget, std::string &formattedPrompt, std::shared_ptr<ChatSession> *session,
@@ -269,7 +287,7 @@ private:
 
     /// Run the inference loop (shared by completion and streaming); \p reply
     /// is the parsed reply, or \p result as its content with api_format harmony.
-    ErrorCode runInference(SlotEngine &engine,
+    ErrorCode runInference(SlotEngine &engine, const LoadedModel &resources,
         const CompletionRequest &request, const ModelInfo &modelInfo,
         std::string &result, ChatParseResult &reply, int &promptTokens, int &completionTokens,
         double &promptTimeMs, double &generationTimeMs,

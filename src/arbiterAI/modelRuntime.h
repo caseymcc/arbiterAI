@@ -398,8 +398,9 @@ public:
     /// When gpuIndex >= 0, only considers models on that specific GPU.
     void evictIfNeeded(int requiredVramMb, int gpuIndex=-1);
 
-    /// Legacy split accounting; callers must migrate to acquireModel before
-    /// reading any handles. Retains compatibility protection during migration.
+    /// Legacy split accounting. Never grants permission to borrow backend
+    /// handles: use acquireModel before reading them. Production llama requests
+    /// use executionStarted/Finished only at slot/exclusive execution boundaries.
     void beginInference(const std::string &model);
 
     /// Mark inference as completed; notify the asynchronous swap worker.
