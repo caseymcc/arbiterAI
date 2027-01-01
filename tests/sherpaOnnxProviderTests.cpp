@@ -2,17 +2,22 @@
  * @file sherpaOnnxProviderTests.cpp
  * @brief Unit tests for the sherpa-onnx speech-to-text provider.
  *
- * Only compiled when ARBITERAI_ENABLE_SHERPA is on. The end-to-end test skips
- * unless SHERPA_MODEL_DIR points at a directory holding a real sherpa model +
- * tokens (via a sherpa_options config), so the suite stays green without models.
+ * Only compiled when ARBITERAI_ENABLE_SHERPA is on. RealCpuInference requires
+ * SHERPA_MODEL_DIR to name the identified NeMo CTC small fixture documented in
+ * docs/sherpa-onnx-stack-evidence.md; deterministic tests need no model.
  */
 
 #include "arbiterAI/providers/sherpaOnnx.h"
 #include "arbiterAI/modelManager.h"
 
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
 
 namespace arbiterAI
 {
@@ -75,6 +80,46 @@ TEST_F(SherpaOnnxProviderTest, RejectsNonWav)
 
     AudioTranscriptionResponse resp;
     EXPECT_EQ(provider.transcribe(req, model, resp), ErrorCode::InvalidRequest);
+}
+
+TEST_F(SherpaOnnxProviderTest, RealCpuInference)
+{
+    const char *modelDir=std::getenv("SHERPA_MODEL_DIR");
+    if(!modelDir || !*modelDir)
+        GTEST_SKIP() << "Set SHERPA_MODEL_DIR to the documented NeMo CTC small fixture";
+
+    const std::filesystem::path root=std::filesystem::absolute(modelDir);
+    ASSERT_TRUE(std::filesystem::is_regular_file(root/"model.int8.onnx"));
+    ASSERT_TRUE(std::filesystem::is_regular_file(root/"tokens.txt"));
+    std::ifstream audio(root/"test_wavs"/"0.wav", std::ios::binary);
+    ASSERT_TRUE(audio.is_open());
+    AudioTranscriptionRequest req;
+    req.model=model.model;
+    req.audio=std::vector<uint8_t>(std::istreambuf_iterator<char>(audio),
+        std::istreambuf_iterator<char>());
+    ASSERT_FALSE(req.audio.empty());
+    model.sherpaOptions={
+        {"model_type", "nemo_ctc"},
+        {"tokens", (root/"tokens.txt").string()},
+        {"num_threads", 2},
+        {"nemo_ctc", {{"model", (root/"model.int8.onnx").string()}}}
+    };
+
+    AudioTranscriptionResponse resp;
+    ASSERT_EQ(provider.transcribe(req, model, resp), ErrorCode::Success);
+    std::string text=resp.text;
+    std::transform(text.begin(), text.end(), text.begin(),
+        [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    EXPECT_NE(text.find("THE YELLOW LAMPS WOULD LIGHT UP HERE AND THERE"), std::string::npos)
+        << "Actual transcription: " << resp.text;
+    EXPECT_NE(text.find("THE SQUALID QUARTER OF THE"), std::string::npos)
+        << "Actual transcription: " << resp.text;
+    EXPECT_EQ(resp.provider, "sherpa-onnx");
+    EXPECT_EQ(resp.model, model.model);
+    EXPECT_GT(resp.duration, 1.0);
+    ASSERT_EQ(resp.segments.size(), 1u);
+    EXPECT_EQ(resp.segments.front().text, resp.text);
+    std::cout << "CPU Sherpa transcription (" << resp.duration << "s): " << resp.text << "\n";
 }
 
 } // namespace arbiterAI

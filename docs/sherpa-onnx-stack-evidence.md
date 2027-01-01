@@ -692,3 +692,165 @@ the real fixture was restored byte-for-byte with no Git diff. The isolated
 guard passes the genuine Debug consumer map. These are real linker-artifact
 assertions, not a mutation of ArbiterAI provider behavior. No mutation is
 committed.
+
+## Step 5: provider behavior and CPU inference
+
+`SherpaOnnxProviderTest.RealCpuInference` is an opt-in execution test using the
+existing provider's `sherpaOptions`. With no `SHERPA_MODEL_DIR` it skips; setting
+the variable requires the fixture files and successful meaningful inference.
+The three existing deterministic tests still cover only text-method errors,
+missing model configuration and invalid WAV input.
+
+The identified upstream fixture is release asset
+`k2-fsa/sherpa-onnx`, tag `asr-models`,
+`sherpa-onnx-nemo-ctc-en-conformer-small.tar.bz2`. Its README identifies NVIDIA
+NeMo `stt_en_conformer_ctc_small` and Apache-2.0. Download and verify **before**
+extracting:
+
+```sh
+curl -fL --retry 3 -o model.tar.bz2 \
+  https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-ctc-en-conformer-small.tar.bz2
+echo '83dcb462aece5bef4e8072c267419389f0b8d1f91152d8851765f284ff664caa  model.tar.bz2' | sha256sum -c -
+tar -xjf model.tar.bz2
+```
+
+| Selected file within the fixture | SHA256 |
+| --- | --- |
+| `model.int8.onnx` (46,419,854 bytes) | `66cfde4ce0b6da9e1a4352e58f0c968f87da23070cf229c81ae0d520cddad2a2` |
+| `tokens.txt` | `1adce7866285e6a4aac6208b120d5b8e4302b7cae5f2ae541c343097773fd988` |
+| `test_wavs/0.wav` | `6bc58a4efdf20daac252b6b1502632601a71efe0308f6757dc1eda34891a7e4f` |
+
+The input is 106,000 mono PCM16 samples at 16 kHz (6.625 seconds). Configuration
+selects `model_type=nemo_ctc`, absolute tokens/model paths, two threads, default
+80-dimensional features and greedy search. The existing provider fixes the
+execution provider to `cpu`; no GPU model inference or provider code change is
+needed. Build and inspect the actual executable **before** running it:
+
+```sh
+mm run --lock builder -- cmake --build build/linux_x64_debug --target arbiterai_tests -j 8
+python3 scripts/checkSherpaStack.py elf --file build/linux_x64_debug/arbiterai_tests
+readelf -W -l build/linux_x64_debug/arbiterai_tests
+SHERPA_MODEL_DIR="$PWD/sherpa-onnx-nemo-ctc-en-conformer-small" \
+  build/linux_x64_debug/arbiterai_tests \
+  --gtest_filter='SherpaOnnxProviderTest.*'
+```
+
+The assertion requires `Success`, two known phrases from the input transcript,
+the expected provider/model, a positive duration and a matching segment.
+The actual int8 transcription is:
+
+```text
+ after early nightfall the yellow lamps would light up here and there the squalid quarter of the brothles
+```
+
+An initial assertion on `BROTHELS` failed because this model spells that word
+`brothles`. This was a real inference result, not the falsification below.
+The retained test checks the long correct phrases `THE YELLOW LAMPS WOULD LIGHT
+UP HERE AND THERE` and `THE SQUALID QUARTER OF THE` (case-insensitive); it does
+not require perfect ASR accuracy on the last word.
+
+### Inference test falsification
+
+```text
+test:        SherpaOnnxProviderTest.RealCpuInference
+break:       src/arbiterAI/providers/sherpaOnnx.cpp:293
+             response.text=r->text ? r->text : ""; -> response.text="";
+command:     SHERPA_MODEL_DIR=/mm/task/stack-step5/sherpa-onnx-nemo-ctc-en-conformer-small
+               /app/build/linux_x64_debug/arbiterai_tests
+               --gtest_filter=SherpaOnnxProviderTest.RealCpuInference
+failed with: both known-phrase assertions: expected find(...) != npos,
+             got 18446744073709551615 == npos; Actual transcription: [empty]
+suite:       same environment/binary, --gtest_filter='SherpaOnnxProviderTest.*'
+also failed: none; the containing suite ran all four tests, three passed
+exit status: 1 for both isolated and containing-suite runs
+restoration: exact saved source bytes, SHA256
+             276d889ec974ee1df80f9ae62902f89780841078cb4e434b8c2b5c4cb3625949;
+             git diff on the provider is empty
+```
+
+Both mutation runs built and executed normally and reached the transcript
+assertions; model loading, waveform decoding and ONNX execution still ran.
+The mutated executable also passed the stack check before execution. No
+mutation is committed.
+
+### Independent Sherpa-disabled build
+
+Configured a new `/app/build/task1153_sherpa_off` tree with its own normally
+installed vcpkg manifest, rather than sharing the Sherpa-enabled install or
+passing unsupported flags through `build.sh`:
+
+```sh
+mm run --lock builder -- env \
+  'VCPKG_BINARY_SOURCES=clear;files,/vcpkg_cache,read;files,/mm/task/stack-step3/cache,read;files,/mm/task/stack-step5/cache,readwrite' \
+  VCPKG_MAX_CONCURRENCY=8 CMAKE_BUILD_PARALLEL_LEVEL=8 \
+  cmake -S /app -B /app/build/task1153_sherpa_off -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_TOOLCHAIN_FILE=/opt/vcpkg/scripts/buildsystems/vcpkg.cmake \
+  -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=/app/cmake/toolchains/linux-x64.cmake \
+  -DVCPKG_OVERLAY_PORTS=/app/vcpkg/custom_ports \
+  -DARBITERAI_ENABLE_SHERPA=OFF -DARBITERAI_ENABLE_LLAMA=ON \
+  -DARBITERAI_WEB_DASHBOARD=OFF
+mm run --lock builder -- cmake --build /app/build/task1153_sherpa_off -j 8
+python3 scripts/checkSherpaStack.py elf --build-dir build/task1153_sherpa_off
+cmake -DBUILD_DIR=/app/build/task1153_sherpa_off \
+  -DOUTPUT_DIR=/mm/task/stack-step5/off-gate \
+  -P cmake/checkSherpaStack.cmake
+```
+
+All commands exit **0**. Llama and VibeVoice remain **ON**; the dashboard is
+OFF. The independent manifest status contains no Sherpa package, the installed
+tree contains no ONNX files, and the compile/link commands contain llama and
+VibeVoice but no Sherpa provider source, Sherpa libraries or ONNX libraries.
+The test inventory contains llama tests and no `SherpaOnnxProviderTest`.
+The CI driver reports `skipped (Sherpa OFF)` without requiring ONNX artifacts.
+All five required OFF executables also have present `GNU_STACK RW`.
+
+From an owned separate working directory, the OFF binary passes **54/54**
+tests selected with
+`--gtest_filter='ArbiterAITest.*:ArbiterAIMultimodalTest.*:MockProviderTest.*:ModelManagerTest.*'`
+(exit **0**). These cover facade initialization/dispatch and mock/model
+configuration behavior; no ONNX execution is claimed for this variant.
+The configuration/compile/link/package inventories are artifact checks, with
+no new production parser/control-flow branches requiring source mutation.
+
+### Final step-5 results and retained evidence
+
+After exact provider restoration, the complete default Debug build (dashboard
+ON, llama/Sherpa/VibeVoice ON) succeeds. Both archive variants again pass the
+761-note/37-kernel inspection with unchanged corrected hash `9414c60f…`.
+All five default executables and all five OFF executables pass the explicit
+final-ELF check. The restored link commands contain the Sherpa/ONNX closure
+and no stack override; the missing-stack-note warning is absent.
+
+The restored Sherpa suite passes **4/4**, including genuine CPU inference.
+Without the environment variable it exits **0**, with the original three
+tests passing and only the new opt-in test skipped. Final full-suite command:
+
+```sh
+mm run --lock gpu -- env \
+  SHERPA_MODEL_DIR=/mm/task/stack-step5/sherpa-onnx-nemo-ctc-en-conformer-small \
+  /app/build/linux_x64_debug/arbiterai_tests \
+  --gtest_output=xml:/mm/task/stack-step5/normal-suite-final.xml
+```
+
+Exit **0**: **1,354 tests / 197 suites, 1,030 passed, 324 skipped, zero
+failures/errors**. XML explicitly records `RealCpuInference` as run/completed,
+with no skip/failure. The earlier unchanged 1,353-test suite also exits **0**
+(1,029 passed, 324 skipped); it preceded the new test and is not its smoke
+evidence.
+
+The exact final inference executable has SHA256
+`09348fbe48a575ea320c6c2fb8591a3ba5124490a7dfd6855b496759a422f4b7`.
+It passed `readelf`/the ELF assertion **before** both restored inference runs;
+the retained binary and full-suite executable match this identity. The OFF
+test binary hash is
+`620f8037016a884a29428493cafda83bfaf673fca7ab662cbd13a6e35a286af1`.
+
+Evidence reference `task1153-step5-provider-behavior` contains `step5.tar.gz`:
+exact commands, statuses, stdout/stderr, XML, original fixture archive and
+identities, verified inference executable, raw ELF headers, all ten artifact
+hashes, mutation/restoration snapshots, and independent OFF configuration,
+package and compile/link inventories. Retrieve with
+`mm ref get task1153-step5-provider-behavior` and extract under `$MM_TASK_DIR`.
+Shared caches were read-only; the controlled package invalidation/restoration
+proof remains step 6.
