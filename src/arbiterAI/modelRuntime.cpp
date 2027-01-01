@@ -21,6 +21,8 @@
 #include <limits>
 #include <thread>
 #include <regex>
+#include <cassert>
+#include <utility>
 
 namespace arbiterAI
 {
@@ -79,6 +81,109 @@ ModelRuntime &ModelRuntime::instance()
     return runtime;
 }
 
+ModelRuntime::ModelLease::~ModelLease()
+{
+    reset();
+}
+
+ModelRuntime::ModelLease::ModelLease(ModelLease &&other) noexcept
+    :m_runtime(std::exchange(other.m_runtime, nullptr)), m_resources(std::move(other.m_resources))
+{
+}
+
+ModelRuntime::ModelLease &ModelRuntime::ModelLease::operator=(ModelLease &&other) noexcept
+{
+    if(this!=&other)
+    {
+        reset();
+        m_resources=std::move(other.m_resources);
+        m_runtime=std::exchange(other.m_runtime, nullptr);
+    }
+    return *this;
+}
+
+void ModelRuntime::ModelLease::reset()
+{
+    if(!m_runtime)
+        return;
+    ModelRuntime *runtime=std::exchange(m_runtime, nullptr);
+    const std::string model=std::move(m_resources.modelName);
+    const uint64_t loadId=m_resources.loadId;
+    // Shared engine/template references must disappear while the load is pinned.
+    m_resources=LoadedModel{};
+    runtime->releaseModelLease(model, loadId);
+}
+
+ErrorCode ModelRuntime::acquireModel(const std::string &model, ModelLease &lease)
+{
+    if(lease)
+        return ErrorCode::InvalidRequest;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it=m_models.find(model);
+    if(m_shuttingDown||it==m_models.end()||it->second.state!=ModelState::Loaded||it->second.providerManaged)
+        return ErrorCode::ModelNotLoaded;
+    LoadedModel &entry=it->second;
+    if(entry.loadId==0)
+        entry.loadId=m_nextLoadId++;
+    lease.m_resources=entry;
+    lease.m_runtime=this;
+    ++entry.leaseCount;
+    entry.lastUsed=std::chrono::steady_clock::now();
+    return ErrorCode::Success;
+}
+
+ErrorCode ModelRuntime::loadAndAcquireModel(const std::string &model, ModelLease &lease)
+{
+    if(lease)
+        return ErrorCode::InvalidRequest;
+    for(int attempt=0; attempt<3; ++attempt)
+    {
+        ErrorCode result=loadModel(model);
+        if(result!=ErrorCode::Success)
+            return result;
+        result=acquireModel(model, lease);
+        if(result!=ErrorCode::ModelNotLoaded)
+            return result;
+    }
+    return ErrorCode::ModelNotLoaded;
+}
+
+size_t ModelRuntime::getModelLeaseCount(const std::string &model) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it=m_models.find(model);
+    return it==m_models.end()?0:it->second.leaseCount;
+}
+
+void ModelRuntime::releaseModelLease(const std::string &model, uint64_t loadId)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it=m_models.find(model);
+    assert(it!=m_models.end()&&it->second.loadId==loadId&&it->second.leaseCount>0);
+    --it->second.leaseCount;
+    m_lifetimeCv.notify_all();
+}
+
+bool ModelRuntime::modelBusyLocked(const LoadedModel &entry) const
+{
+    return entry.leaseCount>0||isInferenceActive(entry.modelName);
+}
+
+bool ModelRuntime::anyModelBusyLocked() const
+{
+    return anyModelLeasedLocked()||isInferenceActive();
+}
+
+bool ModelRuntime::anyModelLeasedLocked() const
+{
+    for(const auto &pair:m_models)
+    {
+        if(pair.second.leaseCount>0)
+            return true;
+    }
+    return false;
+}
+
 void ModelRuntime::reset()
 {
     ModelRuntime &rt=instance();
@@ -96,14 +201,16 @@ void ModelRuntime::shutdown()
     stopDownloadThreads();
 
     std::lock_guard<std::mutex> loadLock(m_loadMutex);
-    std::lock_guard<std::mutex> lock(m_mutex);
+    std::unique_lock<std::mutex> lock(m_mutex);
+    // Release needs m_mutex. Never wait while retaining it; m_loadMutex blocks
+    // new loads, and m_shuttingDown blocks acquisition during this interval.
+    m_lifetimeCv.wait(lock, [this]() { return !anyModelLeasedLocked(); });
 
     m_downloadThreads.clear();
     m_queuedDownloads.clear();
     m_activeVariantDownloads.clear();
     m_activeDownloadCount=0;
     m_maxConcurrentDownloads=2;
-    m_shuttingDown=false;
 
     // Free all llama.cpp resources
     for(auto &pair:m_models)
@@ -122,6 +229,8 @@ void ModelRuntime::shutdown()
     {
         m_pendingSwaps.pop();
     }
+    m_shuttingDown=false;
+    m_lifetimeCv.notify_all();
 }
 
 ModelRuntime::ModelRuntime()
@@ -129,10 +238,17 @@ ModelRuntime::ModelRuntime()
     // Default ready RAM budget: 50% of total system RAM
     SystemInfo hw=HardwareDetector::instance().getSystemInfo();
     m_readyRamBudgetMb=hw.totalRamMb/2;
+    m_swapWorker=std::thread(&ModelRuntime::swapWorkerLoop, this);
 }
 
 ModelRuntime::~ModelRuntime()
 {
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_stopSwapWorker=true;
+        m_lifetimeCv.notify_all();
+    }
+    m_swapWorker.join();
     // Stop engines and invalidate snapshots while contexts, adapters and the
     // inference mutex still exist, rather than relying on member destruction order.
     shutdown();
@@ -145,6 +261,7 @@ void ModelRuntime::stopDownloadThreads()
         std::lock_guard<std::mutex> lock(m_mutex);
         m_shuttingDown=true;
         m_downloadCv.notify_all();
+        m_lifetimeCv.notify_all();
     }
 
     for(std::thread &t:m_downloadThreads)
@@ -520,7 +637,15 @@ ErrorCode ModelRuntime::loadModel(
 {
     std::lock_guard<std::mutex> loadLock(m_loadMutex);
     std::unique_lock<std::mutex> lock(m_mutex);
+    return loadModelRequestLocked(lock, model, variant, contextSize, optionsOverride, targetDevices, applyToLoaded);
+}
 
+ErrorCode ModelRuntime::loadModelRequestLocked(std::unique_lock<std::mutex> &lock,
+    const std::string &model, const std::string &variant, int contextSize,
+    const RuntimeOptions &optionsOverride, const std::vector<int> &targetDevices, bool applyToLoaded)
+{
+    if(m_shuttingDown)
+        return ErrorCode::ServerOverloaded;
     LoadRequest request;
     auto saved=m_loadRequests.find(model);
     if(saved!=m_loadRequests.end())
@@ -586,16 +711,12 @@ ErrorCode ModelRuntime::loadModel(
         return result;
     }
 
+    if(modelBusyLocked(it->second))
     {
-        std::lock_guard<std::mutex> activeLock(m_activeInferenceMutex);
-        if(m_activeInference.count(model))
-        {
-            m_lastLoadError=LoadErrorDetail{};
-            m_lastLoadError.summary="Model '"+model+"' is running inference; it can be reloaded once the request finishes";
-            m_lastLoadError.recoverable=true;
-            spdlog::warn("Not reloading '{}' with new settings: inference in progress", model);
-            return ErrorCode::ServerOverloaded;
-        }
+        m_lastLoadError=LoadErrorDetail{};
+        m_lastLoadError.summary="Model '"+model+"' is in use; retry after requests finish";
+        m_lastLoadError.recoverable=true;
+        return ErrorCode::ServerOverloaded;
     }
 
     if(it->second.locked)
@@ -1534,6 +1655,12 @@ ErrorCode ModelRuntime::unloadModel(const std::string &model)
         return ErrorCode::ModelLocked;
     }
 
+    if(modelBusyLocked(entry))
+    {
+        spdlog::warn("Model '{}' is in use; retry after requests finish", model);
+        return ErrorCode::ServerOverloaded;
+    }
+
     if(entry.pinned)
     {
         // Move pinned model to Ready (keep in RAM)
@@ -1541,6 +1668,7 @@ ErrorCode ModelRuntime::unloadModel(const std::string &model)
         if(entry.engine)
             entry.engine->stop();
         entry.engine.reset();
+        entry.loadId=0;
         entry.state=ModelState::Ready;
         entry.ramUsageMb=entry.estimatedVramUsageMb; // approximate
         entry.vramUsageMb=0;
@@ -1663,38 +1791,39 @@ ErrorCode ModelRuntime::swapModel(
     int contextSize,
     const RuntimeOptions &optionsOverride)
 {
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        std::vector<std::string> locks=lockedModelsLocked(newModel);
-        if(!locks.empty())
-        {
-            spdlog::warn("Not swapping to '{}': '{}' is locked", newModel, locks.front());
-            return ErrorCode::ModelLocked;
-        }
-    }
+    std::lock_guard<std::mutex> loadLock(m_loadMutex);
+    std::unique_lock<std::mutex> lock(m_mutex);
+    return swapModelLocked(lock, {newModel, variant, contextSize, optionsOverride});
+}
 
-    if(!m_activeInference.empty())
+ErrorCode ModelRuntime::swapModelLocked(std::unique_lock<std::mutex> &lock, const SwapRequest &request)
+{
+    const std::string &newModel=request.model;
+    if(m_shuttingDown)
+        return ErrorCode::ServerOverloaded;
+    std::vector<std::string> locks=lockedModelsLocked(newModel);
+    if(!locks.empty())
+        return ErrorCode::ModelLocked;
+    if(anyModelBusyLocked())
     {
-        // Queue the swap for when inference completes
-        std::lock_guard<std::mutex> lock(m_mutex);
-        SwapRequest req;
-        req.model=newModel;
-        req.variant=variant;
-        req.contextSize=contextSize;
-        req.optionsOverride=optionsOverride;
-        m_pendingSwaps.push(req);
-        spdlog::info("Swap to '{}' queued (inference active)", newModel);
-        return ErrorCode::ModelDownloading; // "queued" status
+        // Latest pending only, under the same mutex that protects acquisition.
+        while(!m_pendingSwaps.empty())
+            m_pendingSwaps.pop();
+        m_pendingSwaps.push(request);
+        m_lifetimeCv.notify_all();
+        return ErrorCode::ModelDownloading;
     }
+    while(!m_pendingSwaps.empty())
+        m_pendingSwaps.pop();
 
     std::chrono::steady_clock::time_point swapStart=std::chrono::steady_clock::now();
 
     // Identify current loaded model for telemetry
     std::string fromModel;
 
-    // Unload all currently Loaded models
+    // Unload all currently Loaded models. Acquisition remains excluded through
+    // the transition and target selection; backend loading marks Loading first.
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
         for(auto &pair:m_models)
         {
             if(pair.second.state==ModelState::Loaded)
@@ -1706,12 +1835,14 @@ ErrorCode ModelRuntime::swapModel(
 
                 if(pair.second.pinned)
                 {
+                    pair.second.loadId=0;
                     pair.second.state=ModelState::Ready;
                     pair.second.ramUsageMb=pair.second.estimatedVramUsageMb;
                     pair.second.vramUsageMb=0;
                 }
                 else
                 {
+                    pair.second.loadId=0;
                     pair.second.state=ModelState::Unloaded;
                     pair.second.vramUsageMb=0;
                     pair.second.ramUsageMb=0;
@@ -1721,12 +1852,16 @@ ErrorCode ModelRuntime::swapModel(
         }
     }
 
-    ErrorCode result=loadModel(newModel, variant, contextSize, optionsOverride);
+    ErrorCode result=loadModelRequestLocked(lock, newModel, request.variant, request.contextSize,
+        request.optionsOverride, {}, false);
 
     // Record swap telemetry
     std::chrono::steady_clock::time_point swapEnd=std::chrono::steady_clock::now();
     double swapTimeMs=std::chrono::duration<double, std::milli>(swapEnd-swapStart).count();
+    // Collector snapshots take collector -> runtime. Do not invert that order.
+    lock.unlock();
     TelemetryCollector::instance().recordModelSwap(fromModel, newModel, swapTimeMs);
+    lock.lock();
 
     return result;
 }
@@ -2063,7 +2198,7 @@ void ModelRuntime::evictIfNeededLocked(int requiredVramMb, int gpuIndex)
         {
             if(pair.second.state==ModelState::Loaded&&
                 !pair.second.pinned&&!pair.second.locked&&
-                !isInferenceActive(pair.first))
+                !modelBusyLocked(pair.second))
             {
                 auto gpuIt=pair.second.perGpuVramMb.find(gpuIndex);
                 if(gpuIt!=pair.second.perGpuVramMb.end()&&gpuIt->second>0)
@@ -2134,7 +2269,7 @@ void ModelRuntime::evictIfNeededLocked(int requiredVramMb, int gpuIndex)
     {
         if(pair.second.state==ModelState::Loaded&&
             !pair.second.pinned&&!pair.second.locked&&
-            !isInferenceActive(pair.first))
+            !modelBusyLocked(pair.second))
         {
             candidates.push_back({pair.first, pair.second.estimatedVramUsageMb, pair.second.lastUsed});
         }
@@ -2197,19 +2332,15 @@ void ModelRuntime::endInference(const std::string &model)
         }
     }
 
-    bool shouldDrain=false;
     {
         std::lock_guard<std::mutex> lock(m_activeInferenceMutex);
         std::map<std::string, int>::iterator it=m_activeInference.find(model);
         if(it!=m_activeInference.end()&&--it->second<=0)
             m_activeInference.erase(it);
-        shouldDrain=m_activeInference.empty();
     }
-
-    if(shouldDrain)
-    {
-        drainPendingSwaps();
-    }
+    // A callback may run on an engine thread. Never stop/join an engine here.
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_lifetimeCv.notify_all();
 }
 
 bool ModelRuntime::isInferenceActive() const
@@ -2227,7 +2358,10 @@ bool ModelRuntime::isInferenceActive(const std::string &model) const
 int ModelRuntime::getActiveInferenceCount() const
 {
     std::lock_guard<std::mutex> lock(m_activeInferenceMutex);
-    return static_cast<int>(m_activeInference.size());
+    int count=0;
+    for(const auto &pair:m_activeInference)
+        count+=pair.second;
+    return count;
 }
 
 int ModelRuntime::getCommittedVramMb(int gpuIndex) const
@@ -2269,12 +2403,16 @@ int ModelRuntime::getEstimatedFreeVramMb(int gpuIndex) const
 SystemInfo ModelRuntime::hardwareWithReclaimableVramLocked() const
 {
     SystemInfo hw=HardwareDetector::instance().getSystemInfo();
+    addReclaimableVramLocked(hw);
+    return hw;
+}
 
-    std::lock_guard<std::mutex> activeLock(m_activeInferenceMutex);
+void ModelRuntime::addReclaimableVramLocked(SystemInfo &hw) const
+{
     for(const auto &pair:m_models)
     {
         const LoadedModel &entry=pair.second;
-        if(entry.state!=ModelState::Loaded||entry.pinned||entry.locked||m_activeInference.count(pair.first))
+        if(entry.state!=ModelState::Loaded||entry.pinned||entry.locked||modelBusyLocked(entry))
             continue;
 
         for(const auto &[gpuIndex, vramMb]:entry.perGpuVramMb)
@@ -2288,7 +2426,6 @@ SystemInfo ModelRuntime::hardwareWithReclaimableVramLocked() const
                 gpu.gpuAccessibleRamFreeMb=std::min(gpu.gpuAccessibleRamMb, gpu.gpuAccessibleRamFreeMb+vramMb);
         }
     }
-    return hw;
 }
 
 std::string ModelRuntime::selectBestVariant(const ModelInfo &model) const
@@ -2339,26 +2476,36 @@ std::string ModelRuntime::selectBestVariant(const ModelInfo &model) const
     return bestVariant;
 }
 
+void ModelRuntime::swapWorkerLoop()
+{
+    std::unique_lock<std::mutex> lock(m_mutex);
+    while(true)
+    {
+        m_lifetimeCv.wait(lock, [this]()
+        {
+            return m_stopSwapWorker||(!m_shuttingDown&&!m_pendingSwaps.empty()&&!anyModelBusyLocked());
+        });
+        if(m_stopSwapWorker)
+            return;
+        m_swapDraining=true;
+        lock.unlock();
+        drainPendingSwaps();
+        lock.lock();
+        m_swapDraining=false;
+        m_lifetimeCv.notify_all();
+    }
+}
+
 void ModelRuntime::drainPendingSwaps()
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
-
-    if(m_pendingSwaps.empty())
-    {
+    std::lock_guard<std::mutex> loadLock(m_loadMutex);
+    std::unique_lock<std::mutex> lock(m_mutex);
+    if(m_shuttingDown||m_pendingSwaps.empty()||anyModelBusyLocked())
         return;
-    }
-
-    // Only execute the most recent swap, discard stale ones
     SwapRequest latest=m_pendingSwaps.back();
     while(!m_pendingSwaps.empty())
-    {
         m_pendingSwaps.pop();
-    }
-
-    // Release lock before calling swapModel (it acquires its own lock)
-    m_mutex.unlock();
-    swapModel(latest.model, latest.variant, latest.contextSize, latest.optionsOverride);
-    m_mutex.lock();
+    swapModelLocked(lock, latest);
 }
 
 int ModelRuntime::calculateReadyRamUsage() const
@@ -2392,7 +2539,7 @@ void ModelRuntime::evictReadyModels()
     std::vector<ReadyCandidate> candidates;
     for(const auto &pair:m_models)
     {
-        if(pair.second.state==ModelState::Ready&&!pair.second.pinned)
+        if(pair.second.state==ModelState::Ready&&!pair.second.pinned&&!modelBusyLocked(pair.second))
         {
             candidates.push_back({pair.first, pair.second.ramUsageMb, pair.second.lastUsed});
         }
@@ -2433,11 +2580,16 @@ void ModelRuntime::initLlamaBackend()
     }
 }
 
-void ModelRuntime::reinitLlamaBackend()
+bool ModelRuntime::reinitLlamaBackend()
 {
     // loadLlamaModel releases m_mutex while loading. Recovery must exclude
     // resident readers before it stops other engines and frees their models.
     std::lock_guard<std::mutex> lock(m_mutex);
+    if(anyModelBusyLocked())
+    {
+        spdlog::warn("Cannot reset llama.cpp backend while requests own model resources");
+        return false;
+    }
     spdlog::warn("Reinitializing llama.cpp backend (Vulkan device recovery)");
 
     // every engine ends its jobs first; the loaded models' buffers were on
@@ -2468,6 +2620,7 @@ void ModelRuntime::reinitLlamaBackend()
     m_llamaInitialized=true;
 
     spdlog::info("llama.cpp backend reinitialized successfully");
+    return true;
 }
 
 ErrorCode ModelRuntime::loadLlamaModel(
@@ -2905,7 +3058,8 @@ ErrorCode ModelRuntime::loadLlamaModel(
             {
                 spdlog::warn("Vulkan device lost detected during model load — "
                     "reinitializing backend and retrying");
-                reinitLlamaBackend();
+                if(!reinitLlamaBackend())
+                    return ErrorCode::ModelLoadError;
                 continue;
             }
 
@@ -2959,7 +3113,8 @@ ErrorCode ModelRuntime::loadLlamaModel(
                 spdlog::warn("Vulkan device lost detected during context creation — "
                     "reinitializing backend and retrying");
                 llama_model_free(llamaModel);
-                reinitLlamaBackend();
+                if(!reinitLlamaBackend())
+                    return ErrorCode::ModelLoadError;
                 continue;
             }
 
@@ -3213,6 +3368,8 @@ void ModelRuntime::expectVramReturn()
 
 void ModelRuntime::freeLlamaModel(LoadedModel &entry)
 {
+    assert(entry.leaseCount==0);
+    entry.loadId=0;
     const bool onGpu=entry.llamaModel&&!entry.gpuIndices.empty();
     // first the engine, whose step may be evaluating an image with the
     // projector; a request may still hold it, but its context is freed here

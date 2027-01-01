@@ -147,7 +147,200 @@ protected:
         if(staleSlots)
             entry.slots={{99, "idle", 0, 99}};
     }
+
+    bool waitForSwaps()
+    {
+        ModelRuntime &runtime=ModelRuntime::instance();
+        std::unique_lock<std::mutex> lock(runtime.m_mutex);
+        return runtime.m_lifetimeCv.wait_for(lock, std::chrono::seconds(5), [&]()
+        {
+            return runtime.m_pendingSwaps.empty()&&!runtime.m_swapDraining;
+        });
+    }
+
+    void setEntryState(const std::string &model, ModelState state)
+    {
+        ModelRuntime &runtime=ModelRuntime::instance();
+        std::lock_guard<std::mutex> lock(runtime.m_mutex);
+        runtime.m_models.at(model).state=state;
+    }
+
+    void setAllocation(const std::string &model, int mb)
+    {
+        ModelRuntime &runtime=ModelRuntime::instance();
+        std::lock_guard<std::mutex> lock(runtime.m_mutex);
+        LoadedModel &entry=runtime.m_models.at(model);
+        entry.estimatedVramUsageMb=mb;
+        entry.vramUsageMb=mb;
+        entry.perGpuVramMb={{0, mb}};
+    }
+
+    SystemInfo reclaimableHardware()
+    {
+        SystemInfo hardware;
+        GpuInfo gpu;
+        gpu.index=0;
+        gpu.vramTotalMb=1024;
+        gpu.vramFreeMb=0;
+        hardware.gpus.push_back(gpu);
+        ModelRuntime &runtime=ModelRuntime::instance();
+        std::lock_guard<std::mutex> lock(runtime.m_mutex);
+        runtime.addReclaimableVramLocked(hardware);
+        return hardware;
+    }
+
+    void checkLeaseEviction(int gpuIndex)
+    {
+        ModelRuntime &runtime=ModelRuntime::instance();
+        std::shared_ptr<SlotEngine> engine=SlotEngineTestAccess::telemetryEngine(runtime.getInferenceMutex());
+        installTelemetryEngine(engine);
+        ModelRuntime::ModelLease lease;
+        ASSERT_EQ(runtime.acquireModel("test-local-7b", lease), ErrorCode::Success);
+        ASSERT_EQ(runtime.loadModel("mock-model"), ErrorCode::Success);
+        setAllocation("test-local-7b", 128);
+        setAllocation("mock-model", 32);
+        const uint64_t identity=lease.resources().loadId;
+        runtime.evictIfNeeded(1<<28, gpuIndex);
+        EXPECT_EQ(runtime.getModelState("test-local-7b")->state, ModelState::Loaded);
+        EXPECT_EQ(runtime.getModelState("test-local-7b")->loadId, identity);
+        EXPECT_EQ(runtime.getSlotEngine("test-local-7b"), engine);
+        EXPECT_EQ(runtime.getModelState("mock-model")->state, ModelState::Unloaded);
+        lease.reset();
+        runtime.evictIfNeeded(1<<28, gpuIndex);
+        EXPECT_EQ(runtime.getModelState("test-local-7b")->state, ModelState::Unloaded);
+    }
 };
+
+TEST_F(ModelRuntimeTest, LeaseGlobalEvictionKeepsBorrowersAndReclaimsIdleResources)
+{
+    checkLeaseEviction(-1);
+}
+
+TEST_F(ModelRuntimeTest, LeasePerGpuEvictionKeepsBorrowersAndReclaimsIdleResources)
+{
+    checkLeaseEviction(0);
+}
+
+TEST_F(ModelRuntimeTest, LeaseAcquisitionAndMovesReleaseExactlyOnce)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    ModelRuntime::ModelLease first;
+    ModelRuntime::ModelLease second;
+    ASSERT_EQ(runtime.loadAndAcquireModel("mock-model", first), ErrorCode::Success);
+    ASSERT_EQ(runtime.acquireModel("mock-model", second), ErrorCode::Success);
+    EXPECT_EQ(runtime.getModelLeaseCount("mock-model"), 2u);
+    EXPECT_EQ(first.resources().loadId, second.resources().loadId);
+    EXPECT_NE(first.resources().loadId, 0u);
+    EXPECT_EQ(runtime.getActiveInferenceCount(), 0);
+    const uint64_t loadId=first.resources().loadId;
+    ModelRuntime::ModelLease moved(std::move(first));
+    EXPECT_FALSE(first);
+    second=std::move(moved);
+    EXPECT_FALSE(moved);
+    EXPECT_EQ(runtime.getModelLeaseCount("mock-model"), 1u);
+    first.reset();
+    moved.reset();
+    EXPECT_EQ(runtime.getModelLeaseCount("mock-model"), 1u);
+    second.reset();
+    second.reset();
+    EXPECT_EQ(runtime.getModelLeaseCount("mock-model"), 0u);
+    ASSERT_EQ(runtime.unloadModel("mock-model"), ErrorCode::Success);
+    ASSERT_EQ(runtime.loadAndAcquireModel("mock-model", first), ErrorCode::Success);
+    EXPECT_NE(first.resources().loadId, loadId);
+}
+
+TEST_F(ModelRuntimeTest, LeaseAcquisitionRejectsEveryUnavailableState)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    ModelRuntime::ModelLease lease;
+    EXPECT_EQ(runtime.acquireModel("missing", lease), ErrorCode::ModelNotLoaded);
+    ASSERT_EQ(runtime.loadModel("mock-model"), ErrorCode::Success);
+    for(ModelState state:{ModelState::Unloaded, ModelState::Ready, ModelState::Loading,
+        ModelState::Downloading, ModelState::Unloading})
+    {
+        setEntryState("mock-model", state);
+        EXPECT_EQ(runtime.acquireModel("mock-model", lease), ErrorCode::ModelNotLoaded);
+        EXPECT_FALSE(lease);
+        lease.reset();
+        EXPECT_EQ(runtime.getModelLeaseCount("mock-model"), 0u);
+    }
+}
+
+TEST_F(ModelRuntimeTest, LeaseSnapshotsLiveDefaultsAndRefusesLoadTimeChanges)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    ModelRuntime::ModelLease before;
+    ASSERT_EQ(runtime.loadAndAcquireModel("mock-think", before), ErrorCode::Success);
+    const uint64_t identity=before.resources().loadId;
+    ASSERT_EQ(before.resources().activeOptions.reasoningBudget.value(), 512);
+    RuntimeOptions options;
+    options.reasoningBudget=64;
+    EXPECT_EQ(runtime.loadModel("mock-think", "", 0, options, {}, true), ErrorCode::Success);
+    ModelRuntime::ModelLease after;
+    ASSERT_EQ(runtime.acquireModel("mock-think", after), ErrorCode::Success);
+    EXPECT_EQ(after.resources().loadId, identity);
+    EXPECT_EQ(before.resources().activeOptions.reasoningBudget.value(), 512);
+    EXPECT_EQ(after.resources().activeOptions.reasoningBudget.value(), 64);
+    EXPECT_EQ(runtime.loadModel("mock-think", "", 2048), ErrorCode::ServerOverloaded);
+    EXPECT_EQ(runtime.getModelState("mock-think")->contextSize, before.resources().contextSize);
+    before.reset();
+    after.reset();
+    EXPECT_EQ(runtime.loadModel("mock-think", "", 2048), ErrorCode::Success);
+}
+
+TEST_F(ModelRuntimeTest, LeaseExcludesBytesFromReclaimableMemory)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    ModelRuntime::ModelLease lease;
+    ASSERT_EQ(runtime.loadAndAcquireModel("mock-model", lease), ErrorCode::Success);
+    setAllocation("mock-model", 128);
+    EXPECT_EQ(reclaimableHardware().gpus[0].vramFreeMb, 0);
+    lease.reset();
+    EXPECT_EQ(reclaimableHardware().gpus[0].vramFreeMb, 128);
+}
+
+TEST_F(ModelRuntimeTest, LeaseQueuesLatestSwapUntilBothOwnersRelease)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    ModelRuntime::ModelLease first;
+    ModelRuntime::ModelLease second;
+    ASSERT_EQ(runtime.loadAndAcquireModel("mock-model", first), ErrorCode::Success);
+    ASSERT_EQ(runtime.acquireModel("mock-model", second), ErrorCode::Success);
+    const uint64_t identity=first.resources().loadId;
+    EXPECT_EQ(runtime.swapModel("mock-model-2"), ErrorCode::ModelDownloading);
+    EXPECT_EQ(runtime.swapModel("mock-model", "", 2048), ErrorCode::ModelDownloading);
+    first.reset();
+    EXPECT_EQ(runtime.unloadModel("mock-model"), ErrorCode::ServerOverloaded);
+    EXPECT_EQ(runtime.getModelState("mock-model")->loadId, identity);
+    EXPECT_FALSE(runtime.getModelState("mock-model-2"));
+    // Simulate final release on an engine callback: holding the GPU lock must
+    // not make release wait for the maintenance worker or stop/join an engine.
+    {
+        std::lock_guard<std::timed_mutex> gpu(runtime.getInferenceMutex());
+        second.reset();
+    }
+    ASSERT_TRUE(waitForSwaps());
+    EXPECT_FALSE(runtime.getModelState("mock-model-2"));
+    EXPECT_EQ(runtime.getModelState("mock-model")->state, ModelState::Loaded);
+    EXPECT_EQ(runtime.getModelState("mock-model")->contextSize, 2048);
+}
+
+TEST_F(ModelRuntimeTest, ExecutionCountsRequestsSeparatelyFromLeases)
+{
+    ModelRuntime &runtime=ModelRuntime::instance();
+    ModelRuntime::ModelLease lease;
+    ASSERT_EQ(runtime.loadAndAcquireModel("mock-model", lease), ErrorCode::Success);
+    EXPECT_EQ(runtime.getActiveInferenceCount(), 0);
+    runtime.beginInference("mock-model");
+    runtime.beginInference("mock-model");
+    EXPECT_EQ(runtime.getActiveInferenceCount(), 2);
+    runtime.endInference("mock-model");
+    EXPECT_EQ(runtime.getActiveInferenceCount(), 1);
+    runtime.endInference("mock-model");
+    EXPECT_EQ(runtime.getActiveInferenceCount(), 0);
+    EXPECT_EQ(runtime.getModelLeaseCount("mock-model"), 1u);
+    EXPECT_EQ(runtime.unloadModel("mock-model"), ErrorCode::ServerOverloaded);
+}
 
 TEST_F(ModelRuntimeTest, SlotTelemetrySnapshotsFollowLiveEngineAndDropPreviousIncarnations)
 {
@@ -1321,6 +1514,7 @@ TEST_F(ModelRuntimeTest, EndInferenceDrainsSwapQueue)
 
     // End inference — should drain the queue and execute swap
     rt.endInference("mock-model");
+    ASSERT_TRUE(waitForSwaps());
 
     EXPECT_FALSE(rt.isInferenceActive());
 
@@ -1344,14 +1538,16 @@ TEST_F(ModelRuntimeTest, MultipleQueuedSwapsOnlyExecutesLatest)
 
     // Queue multiple swaps — only the last should execute
     rt.swapModel("mock-model-2");
-    rt.swapModel("mock-model"); // swap back to mock-model
+    rt.swapModel("mock-model", "", 2048); // swap back with the latest settings
 
     rt.endInference("mock-model");
+    ASSERT_TRUE(waitForSwaps());
 
     // mock-model should be loaded (the latest swap target)
     auto state=rt.getModelState("mock-model");
     ASSERT_TRUE(state.has_value());
     EXPECT_EQ(state->state, ModelState::Loaded);
+    EXPECT_EQ(state->contextSize, 2048);
 }
 
 // --- Inference state ---

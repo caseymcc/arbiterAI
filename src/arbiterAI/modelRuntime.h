@@ -102,6 +102,9 @@ bool requestLoraScales(const std::vector<LoadedLora> &loras, const CompletionReq
 LoraSet loraSet(const std::vector<LoadedLora> &loras, const std::vector<float> &scales);
 
 struct LoadedModel {
+    /// Runtime-owned lifetime accounting. Snapshot copies do not grant ownership.
+    uint64_t loadId=0;
+    size_t leaseCount=0;
     std::string modelName;
     std::string variant;
     ModelState state=ModelState::Unloaded;
@@ -147,6 +150,35 @@ struct LoadedModel {
 
 class ModelRuntime {
 public:
+    /// Owns one exact load until reset/destruction. Destroy all objects borrowing
+    /// its vocabulary, projector, adapters or context BEFORE releasing the lease.
+    /// Acquisition snapshots live request defaults; later updates affect later leases.
+    /// Does not serialize context work or count as executing inference.
+    class ModelLease {
+    public:
+        ModelLease()=default;
+        ~ModelLease();
+        ModelLease(ModelLease &&other) noexcept;
+        ModelLease &operator=(ModelLease &&other) noexcept;
+        ModelLease(const ModelLease &)=delete;
+        ModelLease &operator=(const ModelLease &)=delete;
+        explicit operator bool() const { return m_runtime!=nullptr; }
+        const LoadedModel &resources() const { return m_resources; }
+        void reset();
+    private:
+        friend class ModelRuntime;
+        ModelRuntime *m_runtime=nullptr;
+        LoadedModel m_resources;
+    };
+
+    /// Atomically validate Loaded, capture resources and increment ownership.
+    /// The output must be empty. Unavailable entries return ModelNotLoaded.
+    ErrorCode acquireModel(const std::string &model, ModelLease &lease);
+    /// Ensure loaded then acquire, retrying an intervening unload at most twice.
+    /// No raw handle is used between the ensure and acquisition.
+    ErrorCode loadAndAcquireModel(const std::string &model, ModelLease &lease);
+    size_t getModelLeaseCount(const std::string &model) const;
+
     /// Pins model/vocab/template/adapter lifetime without inference accounting.
     /// Lock order: runtime -> engine publication (release) -> host metadata.
     /// Never call runtime getters or wait for engine work while holding this view.
@@ -252,6 +284,8 @@ public:
     int getMaxConcurrentDownloads() const;
 
     /// Unload a model. Pinned models move to Ready; others to Unloaded.
+    /// Borrowers return ServerOverloaded: retry after requests finish. Refusal
+    /// preserves the load and settings; it never schedules a future unload.
     ErrorCode unloadModel(const std::string &model);
 
     /// Pin a model to keep it in RAM for quick reload after VRAM eviction.
@@ -285,7 +319,7 @@ public:
     static bool lockBlocksLoad(const ModelFit &fit, bool hasGpus, bool forcedOntoDevices, const RuntimeOptions &options);
 
     /// Swap the active model: unload current, load new.
-    /// If inference is active, the swap is queued.
+    /// If requests own resources, the latest swap is queued until they release.
     /// @return ErrorCode::Success (immediate) or ModelDownloading (queued).
     ErrorCode swapModel(
         const std::string &newModel,
@@ -355,10 +389,11 @@ public:
     /// When gpuIndex >= 0, only considers models on that specific GPU.
     void evictIfNeeded(int requiredVramMb, int gpuIndex=-1);
 
-    /// Mark inference as started on a model (blocks eviction of that model).
+    /// Legacy split accounting; callers must migrate to acquireModel before
+    /// reading any handles. Retains compatibility protection during migration.
     void beginInference(const std::string &model);
 
-    /// Mark inference as completed on a model and drain pending swaps.
+    /// Mark inference as completed; notify the asynchronous swap worker.
     void endInference(const std::string &model);
 
     /// The GPU lock: each model's SlotEngine holds it for a step, so different
@@ -371,9 +406,13 @@ public:
     /// Check if inference is active on a specific model.
     bool isInferenceActive(const std::string &model) const;
 
-    /// Get the number of models currently running inference.
+    /// Get the number of requests currently running inference.
     int getActiveInferenceCount() const;
 
+    /// Borrowed backend getters below require a ModelLease for this exact load.
+    /// Advisory work uses ResidentRead's fields, without calling locking getters.
+    /// Copies/shared_ptrs alone do not protect backend lifetime. Metadata snapshots
+    /// grant no backend access.
     /// Get the llama_model handle for a loaded local model.
     /// Returns nullptr if not loaded or not a local model.
     llama_model *getLlamaModel(const std::string &model) const;
@@ -441,6 +480,7 @@ public:
 private:
     friend class ModelRuntimeTest;
     friend struct SchedulingTestAccess;
+    struct SwapRequest;
     struct LoadRequest {
         std::string variant; // empty retains automatic variant selection
         int contextSize=0; // requested, before fitting; 0 retains config/native defaults
@@ -461,6 +501,16 @@ private:
     ModelRuntime(const ModelRuntime &)=delete;
     ModelRuntime &operator=(const ModelRuntime &)=delete;
 
+    void releaseModelLease(const std::string &model, uint64_t loadId);
+    /// Caller holds m_mutex. Includes legacy execution protection until migration.
+    bool modelBusyLocked(const LoadedModel &entry) const;
+    bool anyModelBusyLocked() const;
+    bool anyModelLeasedLocked() const;
+    void swapWorkerLoop();
+    ErrorCode swapModelLocked(std::unique_lock<std::mutex> &lock, const SwapRequest &request);
+    ErrorCode loadModelRequestLocked(std::unique_lock<std::mutex> &lock,
+        const std::string &model, const std::string &variant, int contextSize,
+        const RuntimeOptions &optionsOverride, const std::vector<int> &targetDevices, bool applyToLoaded);
     /// Wake queued downloads and join every download thread.
     void stopDownloadThreads();
 
@@ -471,6 +521,7 @@ private:
     /// idle) counted as free, so a load can plan around models it may evict.
     /// Caller must hold m_mutex.
     SystemInfo hardwareWithReclaimableVramLocked() const;
+    void addReclaimableVramLocked(SystemInfo &hardware) const;
 
     /// The resident locked models other than \p except.  Caller must hold m_mutex.
     std::vector<std::string> lockedModelsLocked(const std::string &except) const;
@@ -512,7 +563,7 @@ private:
 
     /// Tear down and reinitialize the llama.cpp backend.
     /// Used to recover from Vulkan device-lost errors.
-    void reinitLlamaBackend();
+    bool reinitLlamaBackend();
 
     /// Load a GGUF file into llama.cpp.
     /// @param contextSize      Requested context (0 = use model's native training context).
@@ -576,6 +627,11 @@ private:
     std::map<std::string, LoadRequest> m_loadRequests; // independent of allocations; protected by m_mutex
     mutable std::mutex m_mutex;
     std::mutex m_loadMutex; // one load at a time; taken before m_mutex
+    uint64_t m_nextLoadId=1;
+    std::condition_variable m_lifetimeCv;
+    std::thread m_swapWorker;
+    bool m_stopSwapWorker=false;
+    bool m_swapDraining=false;
     mutable std::timed_mutex m_inferenceMutex; // the GPU lock, held for each engine step
     mutable std::mutex m_activeInferenceMutex; // protects m_activeInference
     std::string m_modelsDir="/models/";

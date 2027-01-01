@@ -408,16 +408,18 @@ protected:
         ModelRuntime &runtime=ModelRuntime::instance();
         if(pinned)
             ASSERT_EQ(runtime.pinModel(name), ErrorCode::Success);
-        runtime.beginInference(name);
-        runtime.beginInference(name);
+        ModelRuntime::ModelLease first;
+        ModelRuntime::ModelLease second;
+        ASSERT_EQ(runtime.acquireModel(name, first), ErrorCode::Success);
+        ASSERT_EQ(runtime.acquireModel(name, second), ErrorCode::Success);
         EXPECT_EQ(runtime.unloadModel(name), ErrorCode::ServerOverloaded);
         expectSameLoad();
         EXPECT_EQ(runtime.getModelState(name)->state, ModelState::Loaded);
         EXPECT_EQ(runtime.getModelState(name)->pinned, pinned);
-        runtime.endInference(name);
+        first.reset();
         EXPECT_EQ(runtime.unloadModel(name), ErrorCode::ServerOverloaded);
         expectSameLoad();
-        runtime.endInference(name);
+        second.reset();
         // Ending a request must not perform the refused unload automatically.
         expectSameLoad();
         EXPECT_EQ(runtime.unloadModel(name), ErrorCode::Success);

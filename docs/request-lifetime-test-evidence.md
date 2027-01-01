@@ -141,3 +141,184 @@ at preparation failure before handoff. The final five solo XML reports and the
 containing-file report all contain assertion failures, with no exceptions or
 fixture failures. Run logs and XML are retained under
 `$MM_TASK_DIR/lifetime-step1/` for this host.
+
+## Step 2: atomic runtime ownership
+
+`ModelLease` is move-only and captures a load id, model, engine, projector,
+draft model, template, adapters, variant, options and allocation/context metadata
+under the same runtime mutex that increments the entry's ownership count.
+Unavailable states refuse acquisition; ensure-and-acquire retries at most three
+times without using a handle between those operations. Live defaults are
+snapshotted at acquisition and can still change for later acquisitions.
+
+Unload, settings reload, both VRAM eviction branches, Ready cleanup and
+reclaimable-memory fitting now check ownership under that mutex. Busy unload
+returns `ServerOverloaded` and does not schedule unloading. Backend reset fails
+safely while borrowed; shutdown excludes new acquisitions and waits for leases
+with the runtime mutex released. A dedicated runtime worker drains only the
+latest explicit swap, rechecking ownership while holding load -> runtime locks.
+Final release only decrements ownership and notifies; it cannot synchronously
+stop/join an engine. Swap telemetry is recorded outside the runtime mutex,
+preserving the telemetry collector's lock order.
+
+This is an intermediate implementation commit. Legacy begin/end execution
+accounting retains compatibility guards until steps 3/4 migrate its production
+consumers. Running counts now sum requests, rather than model-map keys; real
+slot/exclusive execution-boundary migration remains step 6. The advisory
+`ResidentRead` implementation and its semantics are unchanged. #1146's idle
+allocation/transition repair is not duplicated.
+
+The two real-vocabulary busy-unload regressions now acquire two leases, and
+pass after either pinned or unpinned busy refusal, one release, final release
+and explicit retry. The new runtime tests exercise lease movement, unavailable
+states, immutable live-default snapshots, blocked load-time changes, both
+eviction paths, reclaimable memory, request counting and asynchronous latest
+swap drain. The production reclaimable-memory accumulator accepts the hardware
+snapshot by reference so the existing runtime friend fixture can use a
+deterministic GPU inventory without backend allocation. Other fixture helpers
+use the existing runtime/engine friendship.
+
+### Step 2 falsification
+
+Every added or changed test below was run alone with its specified narrow
+mutation, then with its containing suite while the same mutation remained.
+Each solo run exited 1 with the named assertion failure. The source was restored
+byte-for-byte after each case and after the matrix; no mutation is committed.
+The eviction mutation flips the candidate predicate off, so its failures prove
+the named idle-resource reclamation side of those tests without intentionally
+freeing a borrowed backend. All cases produced assertion failures, not build,
+collection, exception or fixture failures.
+
+The runtime containing suite is `--gtest_filter=ModelRuntimeTest.*` (90 tests).
+The scheduling containing-file selection is the same 50-test filter recorded
+for step 1. Its three outstanding preparation/parser/callback regressions are
+listed in `also failed` and remain intentionally red for step 3.
+
+```text
+test:        ModelRuntimeTest.LeaseAcquisitionAndMovesReleaseExactlyOnce
+break:       src/arbiterAI/modelRuntime.cpp:96 `if(this!=&other)` -> `if(false)` in lease move assignment
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.LeaseAcquisitionAndMovesReleaseExactlyOnce
+failed with: /app/tests/modelRuntimeTests.cpp:239; Value of: moved;   Actual: true; Expected: false
+also failed: none
+```
+
+```text
+test:        ModelRuntimeTest.LeaseAcquisitionRejectsEveryUnavailableState
+break:       src/arbiterAI/modelRuntime.cpp:123 remove `||it->second.state!=ModelState::Loaded` from acquisition validation
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.LeaseAcquisitionRejectsEveryUnavailableState
+failed with: /app/tests/modelRuntimeTests.cpp:262; Expected equality of these values:;   runtime.acquireModel("mock-model", lease);     Which is: 4-byte object <00-00 00-00>;   ErrorCode::ModelNotLoaded;     Which is: 4-byte object <0A-00 00-00>
+also failed: none
+```
+
+```text
+test:        ModelRuntimeTest.LeaseSnapshotsLiveDefaultsAndRefusesLoadTimeChanges
+break:       src/arbiterAI/modelRuntime.cpp:719 busy reload return `ServerOverloaded` -> `Success` (preserving resources)
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.LeaseSnapshotsLiveDefaultsAndRefusesLoadTimeChanges
+failed with: /app/tests/modelRuntimeTests.cpp:284; Expected equality of these values:;   runtime.loadModel("mock-think", "", 2048);     Which is: 4-byte object <00-00 00-00>;   ErrorCode::ServerOverloaded;     Which is: 4-byte object <0F-00 00-00>
+also failed: ModelRuntimeTest.ResidentReloadAndRefusalsPreserveLastAcceptedRequest, ModelRuntimeTest.ReloadRefusedDuringInference
+```
+
+```text
+test:        ModelRuntimeTest.LeaseExcludesBytesFromReclaimableMemory
+break:       src/arbiterAI/modelRuntime.cpp:2415 remove `||modelBusyLocked(entry)` from the reclaimable-memory exclusion
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.LeaseExcludesBytesFromReclaimableMemory
+failed with: /app/tests/modelRuntimeTests.cpp:297; Expected equality of these values:;   reclaimableHardware().gpus[0].vramFreeMb;     Which is: 128;   0
+also failed: none
+```
+
+```text
+test:        ModelRuntimeTest.LeaseQueuesLatestSwapUntilBothOwnersRelease
+break:       src/arbiterAI/modelRuntime.cpp:2508 `swapModelLocked(lock, latest);` -> `static_cast<void>(latest);` (discard the queued operation)
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.LeaseQueuesLatestSwapUntilBothOwnersRelease
+failed with: /app/tests/modelRuntimeTests.cpp:325; Expected equality of these values:;   runtime.getModelState("mock-model")->contextSize;     Which is: 8192;   2048
+also failed: ModelRuntimeTest.EndInferenceDrainsSwapQueue, ModelRuntimeTest.MultipleQueuedSwapsOnlyExecutesLatest
+```
+
+```text
+test:        ModelRuntimeTest.EndInferenceDrainsSwapQueue
+break:       src/arbiterAI/modelRuntime.cpp:2508 `swapModelLocked(lock, latest);` -> `static_cast<void>(latest);` (discard the queued operation)
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.EndInferenceDrainsSwapQueue
+failed with: /app/tests/modelRuntimeTests.cpp:1524; Expected equality of these values:;   oldState->state;     Which is: 4-byte object <03-00 00-00>;   ModelState::Unloaded;     Which is: 4-byte object <00-00 00-00>
+also failed: ModelRuntimeTest.LeaseQueuesLatestSwapUntilBothOwnersRelease, ModelRuntimeTest.MultipleQueuedSwapsOnlyExecutesLatest
+```
+
+```text
+test:        ModelRuntimeTest.MultipleQueuedSwapsOnlyExecutesLatest
+break:       src/arbiterAI/modelRuntime.cpp:2508 `swapModelLocked(lock, latest);` -> `static_cast<void>(latest);` (discard the queued operation)
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.MultipleQueuedSwapsOnlyExecutesLatest
+failed with: /app/tests/modelRuntimeTests.cpp:1550; Expected equality of these values:;   state->contextSize;     Which is: 8192;   2048
+also failed: ModelRuntimeTest.LeaseQueuesLatestSwapUntilBothOwnersRelease, ModelRuntimeTest.EndInferenceDrainsSwapQueue
+```
+
+```text
+test:        ModelRuntimeTest.ExecutionCountsRequestsSeparatelyFromLeases
+break:       src/arbiterAI/modelRuntime.cpp:2363 `count+=pair.second;` -> `++count;`
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.ExecutionCountsRequestsSeparatelyFromLeases
+failed with: /app/tests/modelRuntimeTests.cpp:336; Expected equality of these values:;   runtime.getActiveInferenceCount();     Which is: 1;   2
+also failed: none
+```
+
+```text
+test:        ModelRuntimeTest.LeaseGlobalEvictionKeepsBorrowersAndReclaimsIdleResources
+break:       src/arbiterAI/modelRuntime.cpp:2272 replace `!modelBusyLocked(pair.second)` with `false` in the two VRAM candidate filters; leave Ready cleanup unchanged
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.LeaseGlobalEvictionKeepsBorrowersAndReclaimsIdleResources
+failed with: /app/tests/modelRuntimeTests.cpp:207; Expected equality of these values:;   runtime.getModelState("mock-model")->state;     Which is: 4-byte object <03-00 00-00>;   ModelState::Unloaded;     Which is: 4-byte object <00-00 00-00>
+also failed: ModelRuntimeTest.LeasePerGpuEvictionKeepsBorrowersAndReclaimsIdleResources, ModelRuntimeTest.VariantPreloadInheritsSavedContextDevicesAndOptionsAfterEviction
+```
+
+```text
+test:        ModelRuntimeTest.LeasePerGpuEvictionKeepsBorrowersAndReclaimsIdleResources
+break:       src/arbiterAI/modelRuntime.cpp:2201 replace `!modelBusyLocked(pair.second)` with `false` in the two VRAM candidate filters; leave Ready cleanup unchanged
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=ModelRuntimeTest.LeasePerGpuEvictionKeepsBorrowersAndReclaimsIdleResources
+failed with: /app/tests/modelRuntimeTests.cpp:207; Expected equality of these values:;   runtime.getModelState("mock-model")->state;     Which is: 4-byte object <03-00 00-00>;   ModelState::Unloaded;     Which is: 4-byte object <00-00 00-00>
+also failed: ModelRuntimeTest.LeaseGlobalEvictionKeepsBorrowersAndReclaimsIdleResources, ModelRuntimeTest.VariantPreloadInheritsSavedContextDevicesAndOptionsAfterEviction
+```
+
+```text
+test:        RequestLifetimeRegressionTest.UnpinnedUnloadRefusesTwoBorrowersUntilExplicitRetry
+break:       src/arbiterAI/modelRuntime.cpp:1661 busy unload return `ServerOverloaded` -> `Success` (preserving resources)
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.UnpinnedUnloadRefusesTwoBorrowersUntilExplicitRetry
+failed with: /app/tests/modelSchedulingTests.cpp:415; Expected equality of these values:;   runtime.unloadModel(name);     Which is: 4-byte object <00-00 00-00>;   ErrorCode::ServerOverloaded;     Which is: 4-byte object <0F-00 00-00>
+also failed: RequestLifetimeRegressionTest.PinnedUnloadRefusesTwoBorrowersUntilExplicitRetry, RequestLifetimeRegressionTest.TokenizedWaitingJobPreservesItsExactLoad, RequestLifetimeRegressionTest.FinalizationDestroysParserDespiteRetainedHttpJob, RequestLifetimeRegressionTest.EngineCompletionSignalDoesNotEndDependentOwnership
+```
+
+```text
+test:        RequestLifetimeRegressionTest.PinnedUnloadRefusesTwoBorrowersUntilExplicitRetry
+break:       src/arbiterAI/modelRuntime.cpp:1661 busy unload return `ServerOverloaded` -> `Success` (preserving resources)
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.PinnedUnloadRefusesTwoBorrowersUntilExplicitRetry
+failed with: /app/tests/modelSchedulingTests.cpp:415; Expected equality of these values:;   runtime.unloadModel(name);     Which is: 4-byte object <00-00 00-00>;   ErrorCode::ServerOverloaded;     Which is: 4-byte object <0F-00 00-00>
+also failed: RequestLifetimeRegressionTest.UnpinnedUnloadRefusesTwoBorrowersUntilExplicitRetry, RequestLifetimeRegressionTest.TokenizedWaitingJobPreservesItsExactLoad, RequestLifetimeRegressionTest.FinalizationDestroysParserDespiteRetainedHttpJob, RequestLifetimeRegressionTest.EngineCompletionSignalDoesNotEndDependentOwnership
+```
+
+Raw build/solo/suite logs, XML and `falsification.json` are retained in
+`$MM_TASK_DIR/lifetime-step2/` on this host. No added/changed step-2 test needed
+a non-falsifiable exception.
+
+### Restored-code verification for step 2
+
+After restoring every mutation, `mm run -- ./build.sh` passed. The unavailable
+state mutation was repeated alone and with the 90-test runtime suite after
+adding the existing `Unloading` enum to the rejected-state inputs: the named
+acquisition test was again the sole suite failure. Production adds no Unloading
+transition. The final source was checked byte-for-byte against the saved final
+implementation after restoration; `git diff --check` passed.
+
+The focused restored-code selection below ran 183 tests: 179 passed, four
+optional real-model cache concurrency tests skipped because `NOTHINK_MODEL_PATH`
+or `MTP_MODEL_PATH` was unavailable, and none failed. This includes all 90
+runtime tests, both real-vocabulary busy-unload regressions, advisory cache
+lookup, scheduler shutdown/job/channel accounting, telemetry, provider-managed
+metadata and the runtime's backend-free load/log/adapter serialization tests.
+
+```sh
+mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='ModelRuntimeTest.*:LlamaLoadFailureClassification.*:LlamaLoadLogParsing.*:LlamaLoadLogSerialization.*:LoadedModelSchedulingSerialization.*:LoraScales.*:ProviderManagedModels.*:CacheLookup*:*CacheLookupConcurrencyTest.*:InferenceJobTest.*:InferenceSchedulerTest.*:InferenceSchedulerShutdownTest.*:TelemetryCollectorTest.*:TokenChannelTest.*:RequestLifetimeRegressionTest.UnpinnedUnloadRefusesTwoBorrowersUntilExplicitRetry:RequestLifetimeRegressionTest.PinnedUnloadRefusesTwoBorrowersUntilExplicitRetry'
+```
+
+The restored scheduling-file selection ran 50 tests: 47 passed and exactly
+`RequestLifetimeRegressionTest.TokenizedWaitingJobPreservesItsExactLoad`,
+`RequestLifetimeRegressionTest.FinalizationDestroysParserDespiteRetainedHttpJob`
+and `RequestLifetimeRegressionTest.EngineCompletionSignalDoesNotEndDependentOwnership`
+failed at their original lifecycle assertions. Those are intentionally retained
+for step 3; step 2 does not migrate the scheduler. The two busy-unload regressions
+now pass. Final logs/XML are `build-final.log`, `green-final.{log,xml}` and
+`scheduling-final.{log,xml}` under `$MM_TASK_DIR/lifetime-step2/`.
