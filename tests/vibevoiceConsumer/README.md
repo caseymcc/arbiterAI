@@ -15,7 +15,7 @@ The server flag is supported on the actual baseline, `655516d482e1076166bd98709a
 repo=/app
 deps="$repo/build/linux_x64_debug/vcpkg_installed"
 tree="$MM_TASK_DIR/vibevoice-consumer-debug"
-cmake -S "$repo/tests/vibevoiceConsumer" -B "$tree" -G Ninja \
+mm run --lock gpu -- cmake -S "$repo/tests/vibevoiceConsumer" -B "$tree" -G Ninja \
   -DCMAKE_BUILD_TYPE=Debug \
   -DCMAKE_TOOLCHAIN_FILE=/opt/vcpkg/scripts/buildsystems/vcpkg.cmake \
   -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$repo/cmake/toolchains/linux-x64.cmake" \
@@ -51,7 +51,52 @@ dependency directory and `-DCMAKE_PREFIX_PATH=<ArbiterAI installation prefix>`,
 then build only `vibevoice_consumer`. It calls `find_package(arbiterAI)` and
 links `arbiterAI::arbiterai`; it never discovers or links ggml itself.
 
+```bash
+prefix="$MM_TASK_DIR/vibevoice-install-debug"
+installed="$MM_TASK_DIR/vibevoice-installed-consumer-debug"
+mm run --lock gpu -- cmake --install "$tree/arbiterai" --prefix "$prefix"
+mm run --lock gpu -- cmake -S "$repo/tests/vibevoiceConsumer" \
+  -B "$installed" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+  -DVIBEVOICE_CONSUMER_INSTALLED=ON -DCMAKE_PREFIX_PATH="$prefix" \
+  -DCMAKE_TOOLCHAIN_FILE=/opt/vcpkg/scripts/buildsystems/vcpkg.cmake \
+  -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$repo/cmake/toolchains/linux-x64.cmake" \
+  -DVCPKG_INSTALLED_DIR="$deps" -DVCPKG_MANIFEST_INSTALL=OFF
+mm run --lock gpu -- cmake --build "$installed" \
+  --target vibevoice_consumer --verbose
+"$installed/vibevoice_consumer"
+```
+
+The export retains the producer's selected raw VibeVoice archive, including its
+configuration; install and consume matching configurations for these checks.
+This task does not change existing package relocation or cross-configuration
+limitations.
+
+For coexistence, repeat the source-consumer configure in a fresh tree with
+`-DARBITERAI_ENABLE_LLAMA=ON`, then build and run the same consumer.
+For both engines OFF, configure the **root project** in a fresh tree with
+`-DARBITERAI_ENABLE_LLAMA=OFF -DARBITERAI_ENABLE_VIBEVOICE=OFF` and build
+`arbiterAI-mock`; the VibeVoice-specific harness intentionally requires VibeVoice.
+
+To check missing-package discovery without touching shared dependencies, add
+the following to a fresh root configure, retaining the flags above:
+
+```bash
+-DCMAKE_IGNORE_PATH="$deps/x64-linux/share/ggml;$deps/x64-linux/debug/share/ggml"
+```
+
+With VibeVoice ON this must fail at `find_package(ggml CONFIG REQUIRED)`,
+identifying `ggmlConfig.cmake` / `ggml-config.cmake` and suggesting
+`CMAKE_PREFIX_PATH` / `ggml_DIR`. With both engines OFF it must configure and
+link without ggml or VibeVoice. Use separate caches for these two checks.
+
 ## Baseline evidence (2027-01-01, task #1152, step 1)
+
+For a fresh red/green replay, use a disposable checkout at `48ff978`
+(harness present, production fix absent) for the failing build, and the current
+checkout for the passing build. Repeat the commands above with each checkout's
+`repo`, separate fresh `tree` directories, and the same installed `deps`
+prefix. The expected red result is a final executable link failure on ggml/GGUF
+symbols, after compilation succeeds.
 
 Production CMake and provider sources were unchanged from `655516d`. An isolated
 root configure used exactly the engine flags above, Debug, Ninja and the
@@ -81,7 +126,7 @@ Full logs are preserved with the task's step-1 evidence; the root build tree is
 This unresolved-symbol failure is the expected falsification of the **link**
 regression: the executable must resolve the provider's actual archive
 dependencies before any runtime check can run. It is not a runtime assertion
-failure. Post-fix runs and narrow runtime-assertion falsification are pending
-the later implementation/verification steps. The named checks cover completion
+failure. Post-fix runs and narrow runtime-assertion falsification are recorded
+in [verification.md](verification.md). The named checks cover completion
 and embeddings returning `NotImplemented`, and a speech request with no model
 path returning `ModelNotFound`. They do not qualify synthesis or inference.
