@@ -125,6 +125,7 @@ if(ARBITERAI_ENABLE_STABLE_DIFFUSION)
     find_package(ZLIB REQUIRED)
 endif()
 if(ARBITERAI_ENABLE_VIBEVOICE)
+    find_package(ggml CONFIG REQUIRED)
     # vibevoice.cpp installs a lib + header but no package config.
     find_path(VIBEVOICE_INCLUDE_DIR NAMES vibevoice_capi.h REQUIRED)
     find_library(VIBEVOICE_LIBRARY NAMES vibevoice REQUIRED)
@@ -400,6 +401,7 @@ target_link_libraries(arbiterai
         $<$<BOOL:${ARBITERAI_ENABLE_STABLE_DIFFUSION}>:stable-diffusion>
         $<$<BOOL:${ARBITERAI_ENABLE_STABLE_DIFFUSION}>:ZLIB::ZLIB>
         $<$<BOOL:${ARBITERAI_ENABLE_VIBEVOICE}>:${VIBEVOICE_LIBRARY}>
+        $<$<BOOL:${ARBITERAI_ENABLE_VIBEVOICE}>:ggml::ggml>
         $<$<BOOL:${ARBITERAI_ENABLE_ONNX_GENAI}>:${ONNX_GENAI_LIBRARY}>
         libgit2::libgit2package
     PRIVATE
