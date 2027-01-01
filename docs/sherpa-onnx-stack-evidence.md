@@ -2,14 +2,15 @@
 
 ## Audit status
 
-Steps 1–3, on baseline `6c4cb62733d53724b0918e70fbbfce18fe3bce60`.
+Steps 1–4, on baseline `6c4cb62733d53724b0918e70fbbfce18fe3bce60`.
 The regression harness, standalone installed consumer and package-staging repair
 are now present. The custom port is `1.10.39#1`; provider code, public APIs and
 exported linker options are unchanged.
 This is missing stack metadata; this audit asserts no memory-corruption exploit.
-Fresh ArbiterAI library/application builds, inference, CI and
-cache restoration remain for subsequent task steps. The step-2 consumer was
-freshly compiled/linked against the retained baseline static library.
+Step 4 adds fresh Debug/Release builds, installed-consumer checks and Linux CI.
+Inference, the normal test suite, Sherpa-OFF and controlled cache restoration
+remain for subsequent task steps. The step-2 consumer was freshly compiled/linked
+against the retained baseline static library.
 
 The fetched reference `r57804-task-step15-evidence-onnx-stack.txt` contains
 `GNU_STACK RWE` for #1141's installed-library example, `RW` for its separate
@@ -537,3 +538,157 @@ replaying elsewhere and use fresh staging/install directories. The retained
 cache is disposable task state. Fresh default ArbiterAI builds/installation,
 final application/consumer ELF checks, CI, tests/inference, Sherpa-OFF and
 controlled cache restoration remain steps 4–6.
+
+## Step 4: fresh builds, installed consumers and Linux CI
+
+`cmake/checkSherpaStack.cmake` is the CI entry point after the default Linux
+build. It checks both ONNX locations and the five explicitly named executables,
+installs ArbiterAI, configures the independent fixture with that build's vcpkg
+toolchain/installed tree, links verbosely, checks the consumer ELF, verifies
+included map members, and runs the facade fixture. Every command has a retained
+argument list, exit status, stdout and stderr. Consumer link warnings about stack
+metadata are fatal. No export adjustment or consumer stack override was needed.
+CI uploads those records, the compile database and the full inclusion map.
+
+The driver skips before discovering Python/ELF tools for Sherpa OFF, other
+triplets/hosts and shared ArbiterAI builds. Its applicable configuration is the
+default Linux `x64-linux` static build with llama, server and tests enabled.
+The underlying inspector still independently rejects missing declarations,
+missing artifacts and inspection failures, as falsified in step 2.
+
+The existing Debug tree had manifest installation disabled and contained the
+original affected package. It was explicitly re-enabled before rebuilding.
+Normal vcpkg installation removed `1.10.39#0` and installed corrected
+`1.10.39#1`, ABI `eecdba4e...208613`, from the task's ordinary binary cache.
+All other dependencies remained installed. The shared `/vcpkg_cache` was
+read-only. This incidental restoration is recorded, but the controlled
+same-environment invalidation/restoration experiment remains step 6.
+
+Replay from `/app`, using fresh output directories:
+
+```sh
+export VCPKG_BINARY_SOURCES="clear;files,/vcpkg_cache,read;files,$MM_TASK_DIR/stack-step3/cache,read;files,$MM_TASK_DIR/stack-step4/cache,readwrite"
+export VCPKG_MAX_CONCURRENCY=8 CMAKE_BUILD_PARALLEL_LEVEL=8
+mm run --lock builder -- cmake -S /app -B /app/build/linux_x64_debug \
+  -DVCPKG_MANIFEST_INSTALL=ON
+mm run --lock builder -- cmake --build /app/build/linux_x64_debug \
+  --clean-first --parallel 8
+mm run --lock builder -- cmake -DBUILD_DIR=/app/build/linux_x64_debug \
+  "-DOUTPUT_DIR=$MM_TASK_DIR/stack-step4/checked-debug" \
+  -P /app/cmake/checkSherpaStack.cmake
+mm run --lock builder -- cmake -S /app -B /app/build/linux_x64_release \
+  -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE=/opt/vcpkg/scripts/buildsystems/vcpkg.cmake \
+  -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=/app/cmake/toolchains/linux-x64.cmake \
+  -DVCPKG_OVERLAY_PORTS=/app/vcpkg/custom_ports \
+  -DVCPKG_INSTALLED_DIR=/app/build/linux_x64_debug/vcpkg_installed \
+  -DARBITERAI_WEB_DASHBOARD=OFF
+mm run --lock builder -- cmake --build /app/build/linux_x64_release --parallel 4
+mm run --lock builder -- cmake -DBUILD_DIR=/app/build/linux_x64_release \
+  "-DOUTPUT_DIR=$MM_TASK_DIR/stack-step4/checked-release" \
+  -P /app/cmake/checkSherpaStack.cmake
+```
+
+Debug was cleaned and freshly compiled/linked, including the normal web
+dashboard configuration. Release uses a new application tree and the normal
+already-installed dependency tree, selecting its release libraries. Only the
+Release dashboard is disabled to avoid another unrelated dashboard build;
+llama, Sherpa and VibeVoice remain ON in both builds. Toolchain: GCC 13.3.0,
+GNU ld/binutils 2.42, application CMake 3.28.3. CPU builds used the same unmanaged
+`builder` wrapper described above; no GPU or performance measurement was used.
+
+Both configure/build commands and both local executions of the exact CI entry
+point exited **0**. Each install/configure/link/run phase exited **0**. The
+archive checks pass for both locations with SHA256 `9414c60f...cb115f0`,
+761 non-executable notes and 37 audited kernels each. All final headers were
+also recorded by separate `readelf -W -l <explicit-path>` commands (exit **0**):
+
+| Fresh configuration | server / cli / mock / proxy / tests | Installed consumer |
+| --- | --- | --- |
+| Debug | all five: present `GNU_STACK RW` | present `GNU_STACK RW`; facade run passes |
+| Release | all five: present `GNU_STACK RW` | present `GNU_STACK RW`; facade run passes |
+
+Both inclusion maps contain the five step-2 closure members at lines 3, 55,
+3261, 3607 and 4721. Debug selects `x64-linux/debug/lib` for Sherpa/ONNX;
+Release selects `x64-linux/lib`. Both compile databases require `-std=c++17`.
+Verbose consumer link commands contain no stack override, and both fresh
+application/consumer link logs lack the original ONNX missing-note warning.
+The same GNU ld 2.42 that reproduced the original `RWE` now produces `RW`.
+The facade fixture remains a link/runtime check, **not real inference**.
+
+| Fresh installed consumer | SHA256 |
+| --- | --- |
+| Debug | `046613fc22b71e1db97f12960179d96a3ce7ff6db2a113c60499ae61e7ef883d` |
+| Release | `dde1bbbb4b974f173c2775a1d09315133ea4fde6efcb20256ed5ab47e9129fce` |
+
+All library/application/consumer/map identities, full headers, selected-library
+paths, link commands and exit statuses are in `artifact-identities.json`,
+`*-closure.json`, and the phase logs in evidence reference
+`task1153-step4-fresh-stack-ci`. The reference includes both genuine consumer
+binaries/maps, the version-only counterexample and source restoration snapshots.
+Retrieve with `mm ref get task1153-step4-fresh-stack-ci`, then extract its
+`step4.tar.gz` under `$MM_TASK_DIR`. Evidence scripts use the recorded
+`/mm/task/stack-step4` paths; adjust them for replay and select new output
+directories. The normal test suite, real CPU inference, independent Sherpa-OFF
+build and controlled cache experiment remain steps 5–6.
+
+### Step 4 falsification
+
+The complete driver was also pointed at a disposable cache describing the
+preserved **original** release/debug archives. It exited **1** at `archives`,
+reporting all 37 missing notes in each archive. This uses a synthetic build-cache
+fixture only to select original package inputs; it is not another original
+application build. The genuine original final-consumer `RWE` and warning
+reproduction remain the fresh step-2 results.
+
+Configuration probes (`gates.py` in the evidence) invoke the complete CMake CLI,
+rather than adding parser unit tests. Ten cases check Sherpa OFF, another
+triplet, shared linkage, missing server/tests/llama, unsupported build type,
+wrong project, stale output and missing cache. The three skip probes supply
+nonexistent dependency paths and `PATH=/nonexistent-tools`; all skip without
+requiring Python, binutils or ONNX. The seven negative probes fail with the
+specific expected configuration diagnostic.
+
+An additional narrow source mutation proves the Sherpa-OFF probe observes its
+guard:
+
+```text
+test:        python3 /mm/task/stack-step4/gates.py sherpa-off
+break:       cmake/checkSherpaStack.cmake:23
+             if(NOT BUILD_ARBITERAI_ENABLE_SHERPA) -> if(FALSE)
+failed with: expected exit=0, got 1; missing "skipped (Sherpa OFF)"
+also failed: none; the all-ten-case gates.py run measured nine other passes
+restoration: exact saved bytes; all ten probes pass again
+```
+
+The closure check was falsified independently of stack flags. In a disposable
+fixture mutation, the facade construction/initialization/transcription block
+was wrapped in `if(false)`, with `arbiterAI::getVersion().toString()` added
+outside it. The version-only consumer compiled/linked and passed `GNU_STACK RW`.
+The isolated closure block (copied verbatim to evidence `closure-only.cmake`)
+and the complete CI driver both exited **1**:
+
+```text
+test:        installed consumer inclusion-map closure
+break:       tests/installedSherpaStack/main.cpp:28
+             wrap facade block (through original line 41) in if(false);
+             add std::cout << arbiterAI::getVersion().toString() << "\n"; afterward
+command:     cmake -DOUTPUT_DIR=/mm/task/stack-step4/version-only
+               -P /mm/task/stack-step4/closure-only.cmake
+failed with: Consumer did not include required closure member:
+             libarbiterai.a(arbiterAI.cpp.o)
+suite:       cmake -DBUILD_DIR=/app/build/linux_x64_debug
+               -DOUTPUT_DIR=/mm/task/stack-step4/version-only
+               -P /app/cmake/checkSherpaStack.cmake
+also failed: same closure assertion only; earlier phases passed, runtime not reached
+restoration: exact saved fixture bytes; genuine map passes isolated guard
+```
+
+In the containing driver, archives, five executable checks, installation,
+configuration, compilation/link and consumer-ELF checks all passed; runtime
+was not reached. Thus the closure assertion rejects a superficially green
+version-only link. The two fixture snapshots and exact commands are retained;
+the real fixture was restored byte-for-byte with no Git diff. The isolated
+guard passes the genuine Debug consumer map. These are real linker-artifact
+assertions, not a mutation of ArbiterAI provider behavior. No mutation is
+committed.

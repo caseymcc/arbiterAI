@@ -130,6 +130,24 @@ jobs:
         ./runDocker.sh --ci cmake -S . -B build/linux_x64_debug -DARBITERAI_BUILD_SERVER=ON
         ./runDocker.sh --ci ./build.sh
 
+    - name: Check Sherpa archives, executable stacks and installed C++17 consumer
+      run: |
+        ./runDocker.sh --ci cmake -DBUILD_DIR=build/linux_x64_debug \
+          -DOUTPUT_DIR=build/sherpa-stack -P cmake/checkSherpaStack.cmake
+
+    - name: Upload Sherpa stack inspection and consumer link records
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: sherpa-stack
+        path: |
+          build/sherpa-stack/*.txt
+          build/sherpa-stack/*.stdout
+          build/sherpa-stack/*.stderr
+          build/sherpa-stack/consumer/consumer.map
+          build/sherpa-stack/consumer/compile_commands.json
+        if-no-files-found: warn
+
     - name: Test strict Loom qualification result checks (no weights or devices)
       run: ./runDocker.sh --ci python3 scripts/loomQualificationTests.py -v
 
