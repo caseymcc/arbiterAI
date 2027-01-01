@@ -1,4 +1,5 @@
 #include "configTestSupport.h"
+#include "modelPartialUpdateSupport.h"
 #include "arbiterAI/modelManager.h"
 #include "arbiterAI/version.h"
 #include <gtest/gtest.h>
@@ -214,6 +215,29 @@ TEST_F(ModelManagerCompatibilityTest, AcceptedOverridesPreserveCompatibilityMerg
         EXPECT_EQ(serialized["runtime_options"], original["runtime_options"]);
         EXPECT_EQ(serialized["backend_priority"], original["backend_priority"]);
     }
+}
+
+TEST_F(ModelManagerCompatibilityTest, LaterFilesMergeRuntimeSiblingsAndPreserveOmittedRanking)
+{
+    nlohmann::json original=test::partialUpdateModel("layered");
+    write("partial-base", nlohmann::json::array({original}));
+    nlohmann::json overlay={{"model", "layered"}, {"provider", "mock"},
+        {"runtime_options", {{"n_batch", 256}, {"sampling", {{"temperature", 0.2}}},
+            {"speculative", {{"n_min", 0}}}}}};
+    write("partial-overlay", nlohmann::json::array({overlay}));
+    ModelManager &manager=ModelManager::instance();
+    ASSERT_TRUE(manager.initialize({test::configPath("partial-base"), test::configPath("partial-overlay")}));
+    const std::optional<ModelInfo> info=manager.getModelInfo("layered");
+    ASSERT_TRUE(info);
+    EXPECT_EQ(info->ranking, 92);
+    nlohmann::json expected=original["runtime_options"];
+    expected["n_batch"]=256;
+    expected["sampling"]["temperature"]=0.2;
+    expected["speculative"]["n_min"]=0;
+    EXPECT_EQ(ModelManager::modelInfoToJson(*info)["runtime_options"], expected);
+    EXPECT_EQ(info->runtimeOptions.nThreads, std::optional<int>(7));
+    EXPECT_EQ(info->runtimeOptions.specNMax, std::optional<int>(6));
+    EXPECT_EQ(manager.getProvider("layered"), std::optional<std::string>("mock"));
 }
 
 TEST_F(ModelManagerCompatibilityTest, MalformedBoundsDoNotStopLaterFileEntries)
@@ -741,6 +765,57 @@ TEST_F(ModelManagerConfigInjectionTest, AddModelFromJson_ValidModel)
     auto provider=ModelManager::instance().getProvider("new-model");
     ASSERT_TRUE(provider.has_value());
     EXPECT_EQ(provider.value(), "mock");
+}
+
+TEST_F(ModelManagerConfigInjectionTest, ExistingFormatUpdateDoesNotRequireProvider)
+{
+    ModelManager &manager=ModelManager::instance();
+    std::string error;
+    ASSERT_TRUE(manager.addModelFromJson(test::partialUpdateModel("partial"), error))<<error;
+    const ModelInfo before=*manager.getModelInfo("partial");
+    const uint64_t revision=manager.modelRevision();
+    ASSERT_TRUE(manager.updateModelFromJson({{"model", "partial"}, {"api_format", "harmony"}}, error))<<error;
+    const ModelInfo after=*manager.getModelInfo("partial");
+    EXPECT_EQ(after.apiFormat, "harmony");
+    EXPECT_EQ(after.provider, before.provider);
+    EXPECT_EQ(manager.getProvider("partial"), std::optional<std::string>("mock"));
+    EXPECT_EQ(after.ranking, 92);
+    nlohmann::json expected=ModelManager::modelInfoToJson(before);
+    expected["api_format"]="harmony";
+    EXPECT_EQ(ModelManager::modelInfoToJson(after), expected);
+    EXPECT_GT(manager.modelRevision(), revision);
+}
+
+TEST_F(ModelManagerConfigInjectionTest, ProviderBearingUpdatePreservesOmittedRankingAndCatalogFields)
+{
+    ModelManager &manager=ModelManager::instance();
+    std::string error;
+    ASSERT_TRUE(manager.addModelFromJson(test::partialUpdateModel("partial"), error))<<error;
+    nlohmann::json expected=ModelManager::modelInfoToJson(*manager.getModelInfo("partial"));
+    ASSERT_TRUE(manager.updateModelFromJson({{"model", "partial"}, {"provider", "mock"}, {"api_format", "harmony"}}, error))<<error;
+    expected["api_format"]="harmony";
+    EXPECT_EQ(manager.getModelInfo("partial")->ranking, 92);
+    EXPECT_EQ(ModelManager::modelInfoToJson(*manager.getModelInfo("partial")), expected);
+    EXPECT_EQ(manager.getProvider("partial"), std::optional<std::string>("mock"));
+}
+
+TEST_F(ModelManagerConfigInjectionTest, PartialRuntimeUpdateMergesTopLevelSamplingAndSpeculativeSiblings)
+{
+    ModelManager &manager=ModelManager::instance();
+    std::string error;
+    const nlohmann::json original=test::partialUpdateModel("partial");
+    ASSERT_TRUE(manager.addModelFromJson(original, error))<<error;
+    ASSERT_TRUE(manager.updateModelFromJson({{"model", "partial"}, {"provider", "mock"}, {"ranking", 92},
+        {"runtime_options", {{"n_batch", 256}, {"sampling", {{"temperature", 0.2}}},
+            {"speculative", {{"n_min", 0}}}}}}, error))<<error;
+    nlohmann::json expected=original["runtime_options"];
+    expected["n_batch"]=256;
+    expected["sampling"]["temperature"]=0.2;
+    expected["speculative"]["n_min"]=0;
+    const ModelInfo info=*manager.getModelInfo("partial");
+    EXPECT_EQ(info.runtimeOptions.nThreads, std::optional<int>(7));
+    EXPECT_EQ(info.runtimeOptions.specNMax, std::optional<int>(6));
+    EXPECT_EQ(ModelManager::modelInfoToJson(info)["runtime_options"], expected);
 }
 
 TEST_F(ModelManagerConfigInjectionTest, OutOfRangeLoraDefaultsAreRejectedWithoutChangingExistingModels)

@@ -1,9 +1,12 @@
 #include "configTestSupport.h"
+#include "modelPartialUpdateSupport.h"
 #include "arbiterAI/modelManager.h"
 #include "routes.h"
 #include <gtest/gtest.h>
 #include <fstream>
 #include <regex>
+#include <cstdlib>
+#include <iostream>
 
 namespace arbiterAI
 {
@@ -53,6 +56,15 @@ protected:
         return nlohmann::json::parse(file);
     }
 
+    void expectInvalidUpdate(const nlohmann::json &body)
+    {
+        httplib::Response response;
+        ASSERT_NO_THROW(response=call(handleUpdateModelConfig, body));
+        EXPECT_EQ(response.status, 400);
+        EXPECT_EQ(nlohmann::json::parse(response.body)["error"]["type"], "invalid_request_error");
+        EXPECT_TRUE(std::filesystem::is_empty(m_dir));
+    }
+
     std::filesystem::path m_dir;
 };
 
@@ -87,6 +99,65 @@ TEST_F(ModelConfigHandlerTest, SinglePostAndPutRefuseInvalidRanges)
                 EXPECT_TRUE(std::filesystem::is_empty(m_dir));
             }
         }
+    }
+}
+
+TEST_F(ModelConfigHandlerTest, SingleAndBatchFormatOnlyPutPreserveExistingCatalog)
+{
+    for(bool batch:{false, true})
+    {
+        SCOPED_TRACE(batch);
+        const std::string name=batch?"batch-partial":"single-partial";
+        ASSERT_EQ(call(handleAddModelConfig, test::partialUpdateModel(name)).status, 201);
+        nlohmann::json expected=persisted(name);
+        const nlohmann::json patch={{"model", name}, {"api_format", "harmony"}};
+        const httplib::Response response=call(handleUpdateModelConfig,
+            batch?nlohmann::json{{"models", nlohmann::json::array({patch})}}:patch);
+        EXPECT_EQ(response.status, 200)<<response.body;
+        EXPECT_EQ(nlohmann::json::parse(response.body),
+            nlohmann::json({{"updated", {name}}, {"added", nlohmann::json::array()}}));
+        expected["api_format"]="harmony";
+        const ModelInfo info=*ModelManager::instance().getModelInfo(name);
+        EXPECT_EQ(info.apiFormat, "harmony");
+        EXPECT_EQ(info.ranking, 92);
+        EXPECT_EQ(info.provider, "mock");
+        EXPECT_EQ(ModelManager::instance().getProvider(name), std::optional<std::string>("mock"));
+        EXPECT_EQ(ModelManager::modelInfoToJson(info), expected);
+        EXPECT_EQ(persisted(name), expected);
+    }
+}
+
+// A malformed item currently asserts inside const JSON subscripting. Keep it in
+// a child so an abort is reported as a failed normal-exit assertion by the runner.
+TEST_F(ModelConfigHandlerTest, MissingBatchModelReturnsStructured400WithoutAborting)
+{
+    EXPECT_EXIT({
+        const httplib::Response response=call(handleUpdateModelConfig,
+            {{"models", nlohmann::json::array({nlohmann::json{{"api_format", "harmony"}}})}});
+        const nlohmann::json body=nlohmann::json::parse(response.body);
+        const bool valid=response.status==400&&body["error"]["type"]=="invalid_request_error";
+        std::cerr<<"expected structured 400, got "<<response.status<<" "<<response.body;
+        std::_Exit(valid?0:1);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(ModelConfigHandlerTest, NonStringModelReturnsStructured400WithoutThrowing)
+{
+    for(bool batch:{false, true})
+    {
+        SCOPED_TRACE(batch);
+        const nlohmann::json item={{"model", 17}, {"provider", "mock"}};
+        expectInvalidUpdate(batch?nlohmann::json{{"models", nlohmann::json::array({item})}}:item);
+    }
+}
+
+TEST_F(ModelConfigHandlerTest, NonObjectBatchItemsReturnStructured400WithoutThrowing)
+{
+    for(const nlohmann::json &item:{nlohmann::json(nullptr), nlohmann::json(17),
+        nlohmann::json("invalid"), nlohmann::json::array()})
+    {
+        SCOPED_TRACE(item.dump());
+        expectInvalidUpdate({{"models", nlohmann::json::array({item})}});
     }
 }
 

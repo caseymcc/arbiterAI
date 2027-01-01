@@ -568,6 +568,26 @@ TEST_F(ConfigTest, SaveAndLoadSavesTheConfigThenLoadsTheModel)
     shot("config-saved");
 }
 
+TEST_F(ConfigTest, CatalogFailureShowsServerErrorAndStopsSaveAndLoad)
+{
+    m_data.setFailure("/api/models/config", 400, "catalog update rejected: provider is required", "PUT");
+    ok("/api/server/config", "PUT", loadFixture("serverConfig.json"));
+    ok("/api/models/gpt-oss-120b/load", "POST", {{"status", "loaded"}});
+    start("/dashboard/config");
+    const nlohmann::json draft=config().models()[0].runtimeOptions;
+    reveal(config().entries()[0].save);
+    click(config().entries()[0].save);
+    frames(4);
+    shot("catalog-put-failure");
+
+    EXPECT_EQ(config().entries()[0].status->getText(), "catalog update rejected: provider is required");
+    EXPECT_TRUE(config().entries()[0].status->getTextColor()==palette::bad);
+    EXPECT_FALSE(config().entries()[0].save->isDisabled());
+    EXPECT_EQ(writes(), std::vector<std::string>({"PUT /api/models/config"}));
+    EXPECT_EQ(m_data.count("/api/models/config/gpt-oss-120b"), 0u);
+    EXPECT_EQ(config().models()[0].runtimeOptions, draft);
+}
+
 // the lock is saved with the startup entry, and given to the load call, which
 // may reload a locked model
 TEST_F(ConfigTest, TheLockIsSavedAndLoadedWithTheEntry)
