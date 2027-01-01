@@ -1,5 +1,6 @@
 #include "configTestSupport.h"
 #include "modelPartialUpdateSupport.h"
+#include "completionTestProvider.h"
 #include "arbiterAI/modelManager.h"
 #include "routes.h"
 #include <gtest/gtest.h>
@@ -131,6 +132,60 @@ TEST_F(ModelConfigHandlerTest, SingleAndBatchFormatOnlyPutPreserveExistingCatalo
         EXPECT_EQ(ModelManager::modelInfoToJson(info), expected);
         EXPECT_EQ(persisted(name), expected);
     }
+}
+
+TEST_F(ModelConfigHandlerTest, FormatPutSplitsNextChatHarmonyWithoutReinitializingProvider)
+{
+    const std::string raw=
+        "[im_start]assistant[meta_sep]analysis[im_sep]Let me reason.[im_end]"
+        "[im_start]assistant[meta_sep]final[im_sep]The answer is 4.[im_end]";
+    class HarmonyProvider : public test::CompletionTestProvider {
+    public:
+        std::string raw;
+        ErrorCode completion(const CompletionRequest &request, const ModelInfo &model,
+            CompletionResponse &response) override
+        {
+            const ErrorCode result=CompletionTestProvider::completion(request, model, response);
+            response.text=raw;
+            return result;
+        }
+    };
+    ArbiterAI &ai=ArbiterAI::instance();
+    struct Restore {
+        ArbiterAI &ai;
+        bool initialized;
+        std::map<std::string, std::unique_ptr<BaseProvider>> providers;
+        ~Restore()
+        {
+            ai.providers=std::move(providers);
+            ai.initialized=initialized;
+        }
+    } restore{ai, ai.initialized, std::move(ai.providers)};
+    ai.providers.clear();
+    ai.initialized=true;
+    auto owned=std::make_unique<HarmonyProvider>();
+    HarmonyProvider *provider=owned.get();
+    provider->raw=raw;
+    ai.providers["mock"]=std::move(owned);
+    ASSERT_EQ(call(handleAddModelConfig, model("live-format")).status, 201);
+    const nlohmann::json chat={{"model", "live-format"},
+        {"messages", {{{"role", "user"}, {"content", "What is 2+2?"}}}}};
+    const httplib::Response before=call(handleChatCompletions, chat);
+    ASSERT_EQ(before.status, 200)<<before.body;
+    EXPECT_EQ(nlohmann::json::parse(before.body)["choices"][0]["message"]["content"], raw);
+
+    const httplib::Response updated=call(handleUpdateModelConfig,
+        {{"model", "live-format"}, {"api_format", "harmony"}});
+    ASSERT_EQ(updated.status, 200)<<updated.body;
+    const httplib::Response after=call(handleChatCompletions, chat);
+    ASSERT_EQ(after.status, 200)<<after.body;
+    const nlohmann::json message=nlohmann::json::parse(after.body)["choices"][0]["message"];
+    EXPECT_EQ(message.value("reasoning_content", ""), "Let me reason.");
+    EXPECT_EQ(message["content"], "The answer is 4.");
+    EXPECT_EQ(message["content"].get<std::string>().find("[meta_sep]"), std::string::npos);
+    EXPECT_EQ(message["content"].get<std::string>().find("[im_"), std::string::npos);
+    EXPECT_EQ(provider->completionCalls, 2);
+    EXPECT_EQ(ai.providers.at("mock").get(), provider);
 }
 
 // A malformed item currently asserts inside const JSON subscripting. Keep it in

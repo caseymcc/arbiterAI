@@ -144,7 +144,15 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 | `models_dir` | `string` | `"/models"` | Directory for downloaded model files |
 | `default_model` | `string` | `""` | Model to load on startup |
 | `default_variant` | `string` | `""` | Default quantization variant (e.g., `Q4_K_M`) |
-| `startup_models` | `object[]` | — | Models loaded at startup: `model`, optional `variant`, `context_size`, `runtime_options`, `devices` (GPU indices from `/api/hardware`), `locked` (lock the model once loaded; see `POST /api/models/:name/lock`). They load in the background after the server starts, showing state `Loading` until ready; an empty list loads nothing. Takes precedence over `startup_defaults`. |
+| `startup_models` | `object[]` | — | Models loaded at startup: `model`, optional `variant`, `context_size`, `runtime_options`, `api_format`, `devices` (GPU indices from `/api/hardware`), `locked` (lock the model once loaded; see `POST /api/models/:name/lock`). They load in the background after the server starts, showing state `Loading` until ready; an empty list loads nothing. Takes precedence over `startup_defaults`. |
+
+A non-empty `startup_models[].api_format` (`"harmony"` or `"think_tags"`) overrides that
+model's catalog format after catalog and injected-config restoration, synchronously before
+HTTP listening or background loads, including when compute is held. Empty or absent startup
+`api_format` leaves the catalog unchanged. This application does not write an injected config
+or change injected-versus-repository precedence. Unknown models and invalid formats are logged
+as startup application errors. An empty **catalog** `api_format` instead means the model/chat
+template decides; there is no forced Standard/OpenAI override.
 | `startup_defaults` | `object` | `{}` | Per-accelerator startup defaults used on restart. Keys: `cpu`, `cuda`, `vulkan`, each with `model` and optional `variant`. If unset, the server falls back to `default_model` / `default_variant`. |
 | `override_path` | `string` | `""` | Path to write runtime model config overrides |
 | `ram_budget_mb` | `int` | `0` | Ready-model RAM budget in MB (`0` = auto 50%) |
@@ -2401,7 +2409,7 @@ Add one or more new model configurations. Fails if any model already exists (ato
 | Field | Required | Description |
 |-------|----------|-------------|
 | `model` | Yes | Unique model identifier |
-| `provider` | Yes | Provider type (`openai`, `anthropic`, `deepseek`, `openrouter`, `llama`, `mock`) |
+| `provider` | For creation | Provider type (`openai`, `anthropic`, `deepseek`, `openrouter`, `llama`, `mock`). Required for POST, PUT creation and full config files; optional for PUT updates to existing models. |
 | `ranking` | No | Preference order 0–100 (default: 50) |
 | `mode` | No | Operation mode (default: `"chat"`) |
 | `api_base` | No | Custom API endpoint URL |
@@ -2429,6 +2437,33 @@ Add one or more new model configurations. Fails if any model already exists (ato
 #### `PUT /api/models/config` — Add or Update Model(s)
 
 Create new models or merge updated fields into existing models. Same request format as POST.
+
+For an existing model, only `model` is required. For example,
+`{"model":"gpt-oss-20b","api_format":"harmony"}` changes the format immediately, including
+the next chat completion, without reloading the model. Omitted top-level fields preserve their
+current values, including provider, ranking, backend arrays, compatibility, variants and LoRA
+settings. Explicit provider and ranking values replace the existing ones. Creating an unknown
+model still requires `provider`; POST and full config-file requirements are unchanged.
+
+`runtime_options` merges individual registered options, including siblings inside `sampling`
+and `speculative`. Updating `n_batch` and `sampling.temperature` preserves `n_threads`,
+`sampling.top_p` and `speculative.n_max`. An empty `runtime_options: {}`, `sampling: {}` or
+`speculative: {}` preserves existing options. Explicit false, zero, supported -1, empty strings
+and valid empty lists remain supplied values. Later config-file overlays use the same runtime
+option merge.
+
+Supplied arrays replace their complete ordered value, including valid empty arrays; this
+applies to `backend_priority`, `disabled_backends` and runtime array options. Other supplied
+composites replace their existing value rather than recursively merging: for example,
+`compatibility: {}` clears its version range, while omitting `compatibility` preserves it.
+Empty-object preservation is specific to runtime options/groups. There is no null/deletion
+protocol.
+
+Missing or non-string `model`, non-object batch items, missing creation providers, schema errors
+and incompatible version ranges return **400** with an `error` object of type
+`invalid_request_error` and a descriptive `message`. Rejected items leave catalog state and
+persisted bytes unchanged. Batch PUTs retain successful earlier items if a later item fails.
+Successful PUTs continue to persist the resulting injected configuration.
 
 **Response (200):**
 
@@ -3472,9 +3507,14 @@ Installing it (see [`POST /api/update/apply`](#post-apiupdateapply)):
   Escape cancels a numeric gesture. **Remove override** deletes the exact key, allowing
   inheritance to resume when saved. Unknown saved properties remain visible as unsupported
   JSON and can be removed without catalog metadata),
-  **Save & Load** (saves `/api/server/config`, then loads the model; the outcome is shown on the
+  **Save & Load** (updates the catalog API format, saves edited LoRA settings, saves
+  `/api/server/config`, then loads the model; the outcome is shown on the
   entry) and **Remove**, and the VRAM overrides. Property add/edit/remove operations change
   only the in-memory draft; **Save & Load** persists and applies the explicit overrides.
+  The API Format choice **Model default** uses the catalog/model fallback; the other choices
+  are Harmony and think_tags. The selected format is saved in `startup_models[].api_format`
+  for restart. If the first catalog PUT fails, its server error appears on that entry in the
+  error color, Save is re-enabled, and no LoRA read/write, startup-config save or load follows.
   Opening the tab and receiving metadata do not add defaults or overwrite these drafts.
   Missing or malformed runtime metadata and an empty catalog have explicit status messages;
   adding is disabled until usable metadata arrives. Failed auxiliary requests retry without
