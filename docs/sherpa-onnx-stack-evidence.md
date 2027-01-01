@@ -2,11 +2,13 @@
 
 ## Audit status
 
-Step 1 only, on baseline `6c4cb62733d53724b0918e70fbbfce18fe3bce60`.
-No port, provider, public API, linker option or production artifact has changed.
+Steps 1–2, on baseline `6c4cb62733d53724b0918e70fbbfce18fe3bce60`.
+The regression harness and standalone installed consumer are now present.
+No port, provider, public API, exported linker option or production artifact has changed.
 This is missing stack metadata; this audit asserts no memory-corruption exploit.
-Fresh builds, regression checks, installed consumer, inference, CI and cache
-restoration remain for subsequent task steps.
+Fresh library/application builds, corrected-package validation, inference, CI and
+cache restoration remain for subsequent task steps. The step-2 consumer was
+freshly compiled/linked against the retained baseline static library.
 
 The fetched reference `r57804-task-step15-evidence-onnx-stack.txt` contains
 `GNU_STACK RWE` for #1141's installed-library example, `RW` for its separate
@@ -206,3 +208,170 @@ measurement was used.
 These are audit experiments, not newly committed regression tests. Production
 regression assertions and their original-artifact/fail-closed falsification
 belong to step 2; no source-branch unit test was added in step 1.
+
+## Step 2: executable regression harness and original consumer failure
+
+`scripts/checkSherpaStack.py` is an explicit Linux x86_64 inspection command;
+it introduces no CMake/platform dependency until invoked. `archives` checks both
+package locations by default, with `--build-type release` / `debug` for vcpkg's
+single-variant selections. It cross-checks `ar t` and `readelf -W -h -S` by member
+occurrence/order, checks a readable nonempty archive index with `readelf -W -c`,
+requires the known 761/704 inventory and all 37 audited names
+exactly once, and requires empty, zero-flag stack notes on **all** objects.
+Thus it rejects the original archive independently of linker defaults.
+`elf --build-dir` enumerates the five required artifacts explicitly; `--consumer`
+adds the installed executable, and `--file` supports individual inspections.
+It requires ELF64 little-endian x86-64 EXEC/DYN and exactly one `GNU_STACK RW`.
+Missing artifacts/headers, unsupported output, failed tools, empty output and
+even exit-zero inspection warnings fail closed. Nothing rewrites an input.
+
+The independent fixture at `tests/installedSherpaStack` uses C++17 and
+`arbiterAI::arbiterai`, the vcpkg toolchain, explicit dependency discovery and a
+GNU linker map. It requires Sherpa and llama enabled. It initializes the facade
+with an owned empty model configuration and disabled remote sync, then checks
+`UnknownModel` from facade transcription. **This is a link/runtime fixture, not
+an ONNX inference smoke test.** It needs no model, network, GPU or stack override.
+The initial attempt to initialize a directory without a model JSON returned
+`InvalidRequest`; the fixture now writes `{"models":[]}`, matching the existing
+owned empty-config support.
+
+Replay from `/app`, using a **new output directory** (`$out` here is the
+recorded path; choose another for a new run):
+
+```sh
+out="$MM_TASK_DIR/stack-step2"
+mm run --lock builder -- cmake --install build/linux_x64_debug \
+  --prefix "$out/original-install"
+mm run --lock builder -- cmake -S tests/installedSherpaStack \
+  -B "$out/original-consumer" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_TOOLCHAIN_FILE=/opt/vcpkg/scripts/buildsystems/vcpkg.cmake \
+  -DVCPKG_MANIFEST_MODE=OFF \
+  -DVCPKG_INSTALLED_DIR=/app/build/linux_x64_debug/vcpkg_installed \
+  -DVCPKG_TARGET_TRIPLET=x64-linux \
+  "-DCMAKE_PREFIX_PATH=$out/original-install" \
+  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+mm run --lock builder -- cmake --build "$out/original-consumer" --verbose -j 2
+mkdir "$out/run-config"
+"$out/original-consumer/installed_sherpa_stack_consumer" "$out/run-config"
+python3 scripts/checkSherpaStack.py archives \
+  --package-root build/linux_x64_debug/vcpkg_installed/x64-linux
+python3 scripts/checkSherpaStack.py elf --build-dir build/linux_x64_debug
+python3 scripts/checkSherpaStack.py elf \
+  --consumer "$out/original-consumer/installed_sherpa_stack_consumer"
+readelf -W -l "$out/original-consumer/installed_sherpa_stack_consumer"
+```
+
+Install/configure/build/run all exited **0**. The three regression invocations
+each exited **1**, respectively with all 37 missing declarations in **each**
+archive, all five executable-stack artifacts, and:
+
+```text
+FAIL /mm/task/stack-step2/original-consumer/installed_sherpa_stack_consumer: executable GNU_STACK (flags=RWE)
+```
+
+The direct `readelf` invocation exited 0 and found:
+
+```text
+GNU_STACK 0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RWE 0x10
+```
+
+GCC 13.3.0 / GNU ld 2.42 freshly reproduced the original warning:
+
+```text
+/usr/bin/ld: warning: QgemmU8S8KernelAvx2.S.o: missing .note.GNU-stack section implies executable stack
+/usr/bin/ld: NOTE: This behaviour is deprecated and will be removed in a future version of the linker
+```
+
+The map's **included-to-satisfy-reference** section (not merely `LOAD` lines)
+proves the closure:
+
+| Map line | Included member | Referencing object/symbol |
+| --- | --- | --- |
+| 3 | `libarbiterai.a(arbiterAI.cpp.o)` | consumer / facade constructor |
+| 55 | `libarbiterai.a(sherpaOnnx.cpp.o)` | facade / `SherpaOnnx::SherpaOnnx()` |
+| 3261 | `libsherpa-onnx-c-api.a(c-api.cc.o)` | provider / `SherpaOnnxDestroyOnlineStream` |
+| 3607 | `libonnxruntime.a(onnxruntime_c_api.cc.o)` | Sherpa C API / `OrtGetApiBase` |
+| 4721 | `libonnxruntime.a(QgemmU8S8KernelAvx2.S.o)` | ONNX AVX2 dispatch / `MlasGemmU8S8CopyPackAAvx2` |
+
+The compile database records `-std=c++17`. The full verbose link command includes
+the Sherpa/ONNX archive group and no stack override. The library being installed
+is the unchanged retained input, **not a fresh rebuild of this branch**:
+
+| Artifact | SHA256 |
+| --- | --- |
+| Original build, installed and step-1 retained `libarbiterai.a` (all identical) | `e681a4798db6a610c0e85764a30a10fb13d0135a683b800da541a40d4ebc852d` |
+| Fresh step-2 consumer | `3fdc2829f90ddf183175530d57219db2ebe7c6e72a4f82cbc16c5d0fc2d1a707` |
+| Complete consumer map | `d80d0feaf54e3d87480e8e29e00ab10aba7ea47b1eec6aa71034f6527daac350` |
+
+Both original ONNX archives retain the step-1 SHA256 `897c9265...3798e2d`.
+The five application artifacts remain qualified as pre-existing baseline
+executables. Only the standalone consumer was freshly compiled/linked here.
+No export adjustment was needed.
+
+## Step 2 falsification and fail-closed evidence
+
+These are external archive/ELF metadata assertions. There is no ArbiterAI source
+branch producing the packaged assembly notes or ELF stack headers to mutate.
+The falsification is artifact-based: first the actual original archives and
+fresh consumer above, then narrowly altered disposable copies. No new parser
+or control-flow **unit tests** were added; the evidence runner exercises the
+inspection CLI with real artifacts and controlled tool failures. No source
+mutation was made or committed.
+
+The step-1 reversible repair prototype, SHA256 `9414c60f...cb115f0`, was copied
+to disposable release/debug package paths. The `archives` check exited **0** for
+both together and each single-variant selection, reporting 761 non-executable
+notes and 37 unique audited kernels. This validates the harness's positive case;
+it is **not** a corrected installed port/package or a final consumer pass.
+`elf --file /bin/true` also exited 0 with a present `GNU_STACK RW`.
+
+Each negative case below exited **1** with the named assertion diagnostic. Names
+select corresponding commands/logs in `fail-closed-commands.json`.
+
+| Test | Narrow disposable change / command input | Failure diagnostic |
+| --- | --- | --- |
+| `missing-note` | `objcopy --remove-section .note.GNU-stack` on the prototype's `QgemmU8S8KernelAvx2.S.o`, then `ar rDs` | that member: `missing .note.GNU-stack` |
+| `executable-note` | set only that member's note flags to `code,readonly`, then `ar rDs` | `explicit executable .note.GNU-stack (flags=X)` |
+| `missing-kernel` | rename only that member's long-name-table entry from `Qgemm...` to `Xgemm...` | required member: `expected exactly once, got 0` |
+| `missing-index` | replace just that kernel with `ar rDS`, omitting the archive index | readelf exit-zero error: `unable to dump the index as none was found` |
+| `duplicate-kernel` | `ar qD` appends that member | `762 members/704 unique; expected 761/704` |
+| `corrupt-archive` | archive signature plus truncated header | tool `file format not recognized` |
+| `missing-debug` | omit debug archive in a default both-variant inspection | `missing required artifact` for `debug/lib/libonnxruntime.a` |
+| `missing-artifact` | nonexistent `--file` | `missing required artifact` |
+| `missing-five` | nonexistent `--build-dir` | **five** individual required-artifact failures |
+| `missing-stack` | change only `/bin/true`'s PT_GNU_STACK type to PT_NULL | `expected one present GNU_STACK, got 0` |
+| `executable-stack` | set only that header's flags to 7 | `executable GNU_STACK (flags=RWE)` |
+| `unsupported-elf` | change only ELF `e_machine` to AArch64 | `unsupported/missing ELF header` |
+| `corrupt-elf` | truncate ELF header to 40 bytes | readelf `Failed to read file header` |
+| `missing-tool` | nonexistent `--readelf` | `cannot run` |
+| `failed-tool` / `failed-ar` | `/bin/false` as inspector | `inspection failed`, `exit=1` |
+| `empty-tool` | `/bin/true` as inspector | `empty inspection output` |
+| `warning-tool` | wrapper emits stderr then executes the real readelf | `inspection failed`, `exit=0; stderr=controlled-inspection-warning` |
+
+The complete artifact-falsification runner exited **0**, after checking every
+expected nonzero exit and diagnostic. Originals and production archives were
+not edited. An initial duplicate-case setup used `ar qDs`, which replaced
+rather than appended on this toolchain; the final recorded case uses `ar qD`
+and verifies the actual 762-member assertion. During harness development,
+`readelf -h -S` was observed to print `Number of section headers:` instead of
+`There are ...`; the final completeness check uses that header and passes the
+real prototype.
+
+Evidence reference `task1153-step2-stack-regression` retains the full commands,
+separate stdout/stderr and exit statuses, replay scripts, compile database,
+consumer binary/map, artifact identities and mutation recipes. To inspect:
+
+```sh
+mm ref get task1153-step2-stack-regression
+tar -xzf /refs/task1153-step2-stack-regression/step2.tar.gz \
+  -C "$MM_TASK_DIR"
+```
+
+The evidence-only `record.py` and `fail-closed.py` use the recorded absolute
+`/mm/task/stack-step2` paths; adjust their `root` when replaying elsewhere.
+`record.py` needs a new `run-config` directory and a relink to reproduce the
+warning. `fail-closed.py` needs the step-1 prototype under `/mm/task/audit`;
+it reconstructs disposable cases from that prototype and the host's `/bin/true`.
+Large binary copies are excluded from the evidence where they are reproducible
+from the existing step-1 reference. Fresh corrected build/test/inference/cache
+results remain for steps 3–6.
