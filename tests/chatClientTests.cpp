@@ -213,6 +213,74 @@ TEST_F(ChatClientTest, CompletionRequestWithTools)
     EXPECT_EQ(request.tools->at(0).name, "get_weather");
 }
 
+TEST(ChatConfigJson, CachePromptDecodesExplicitBooleans)
+{
+    for(bool value:{false, true})
+    {
+        SCOPED_TRACE(value);
+        const ChatConfig config=nlohmann::json{{"model", "local"}, {"cache_prompt", value}}.get<ChatConfig>();
+        EXPECT_TRUE(config.cachePrompt.has_value());
+        if(config.cachePrompt.has_value())
+            EXPECT_EQ(config.cachePrompt.value(), value);
+    }
+}
+
+TEST(ChatConfigJson, CachePromptRoundTripsAllStates)
+{
+    for(const std::optional<bool> &value:std::vector<std::optional<bool>>{std::nullopt, false, true})
+    {
+        SCOPED_TRACE(::testing::PrintToString(value));
+        ChatConfig config;
+        config.model="local";
+        config.cachePrompt=value;
+        const nlohmann::json encoded=config;
+        EXPECT_EQ(encoded.contains("cache_prompt"), value.has_value());
+        if(value.has_value() && encoded.contains("cache_prompt"))
+            EXPECT_EQ(encoded.at("cache_prompt"), nlohmann::json(value.value()));
+        const ChatConfig decoded=encoded.get<ChatConfig>();
+        EXPECT_EQ(decoded.cachePrompt.has_value(), value.has_value());
+        if(value.has_value() && decoded.cachePrompt.has_value())
+            EXPECT_EQ(decoded.cachePrompt.value(), value.value());
+    }
+}
+
+TEST(ChatConfigJson, CachePromptReplacesExistingBooleans)
+{
+    for(bool value:{false, true})
+    {
+        SCOPED_TRACE(value);
+        ChatConfig config;
+        config.cachePrompt=!value;
+        nlohmann::json{{"model", "local"}, {"cache_prompt", value}}.get_to(config);
+        ASSERT_TRUE(config.cachePrompt.has_value());
+        EXPECT_EQ(config.cachePrompt.value(), value);
+    }
+}
+
+TEST(ChatConfigJson, CachePromptOmissionRetainsExistingBooleans)
+{
+    for(bool value:{false, true})
+    {
+        SCOPED_TRACE(value);
+        ChatConfig config;
+        config.cachePrompt=value;
+        nlohmann::json{{"model", "local"}}.get_to(config);
+        ASSERT_TRUE(config.cachePrompt.has_value());
+        EXPECT_EQ(config.cachePrompt.value(), value);
+    }
+}
+
+TEST(ChatConfigJson, CachePromptRejectsNonBooleans)
+{
+    for(const nlohmann::json &value:std::vector<nlohmann::json>{nullptr, "false", 0, 1, 1.5,
+        nlohmann::json::array(), nlohmann::json::object()})
+    {
+        SCOPED_TRACE(value.dump());
+        const nlohmann::json input={{"model", "local"}, {"cache_prompt", value}};
+        EXPECT_THROW(input.get<ChatConfig>(), nlohmann::json::type_error);
+    }
+}
+
 TEST(ChatConfigJson, PromptCacheKeyRetainsAbsentEmptyAndOpaqueValues)
 {
     const nlohmann::json base={{"model", "local"}, {"enable_cache", false}, {"cache_ttl", 3600}};
@@ -310,6 +378,64 @@ TEST(ChatClientAffinityTest, ResponseCacheHitIgnoresKeyWithoutProviderDispatch)
         EXPECT_EQ(provider->streamCalls, 0);
     }
     EXPECT_EQ(client.getCachedResponseCount(), 4);
+}
+
+class ChatClientCachePromptTest : public ::testing::Test
+{
+protected:
+    void checkDispatch(bool streaming)
+    {
+        const std::vector<std::optional<bool>> states={std::nullopt, false, true};
+        for(const std::optional<bool> &configured:states)
+        {
+            SCOPED_TRACE("configured="+::testing::PrintToString(configured));
+            for(const std::optional<bool> &override:states)
+            {
+                SCOPED_TRACE("request="+::testing::PrintToString(override));
+                nlohmann::json input={{"model", "owned-cache-prompt"}, {"enable_cache", false}};
+                if(configured.has_value())
+                    input["cache_prompt"]=configured.value();
+                const ChatConfig config=input.get<ChatConfig>();
+                ModelInfo model;
+                model.model=config.model;
+                model.provider="llama";
+                std::shared_ptr<test::CompletionTestProvider> provider=
+                    std::make_shared<test::CompletionTestProvider>();
+                ChatClient client(config, provider, model);
+                CompletionRequest request;
+                request.messages={{"user", "continue"}};
+                request.cache_prompt=override;
+                const std::optional<bool> expected=override.has_value()?override:configured;
+                if(streaming)
+                {
+                    ASSERT_EQ(client.streamingCompletion(request, [](const std::string &, bool) {}),
+                        ErrorCode::Success);
+                    ASSERT_EQ(provider->streamCalls, 1);
+                    EXPECT_EQ(provider->completionCalls, 0);
+                }
+                else
+                {
+                    CompletionResponse response{};
+                    ASSERT_EQ(client.completion(request, response), ErrorCode::Success);
+                    ASSERT_EQ(provider->completionCalls, 1);
+                    EXPECT_EQ(provider->streamCalls, 0);
+                }
+                EXPECT_EQ(provider->lastRequest.cache_prompt.has_value(), expected.has_value());
+                if(expected.has_value() && provider->lastRequest.cache_prompt.has_value())
+                    EXPECT_EQ(provider->lastRequest.cache_prompt.value(), expected.value());
+            }
+        }
+    }
+};
+
+TEST_F(ChatClientCachePromptTest, CompletionUsesConfiguredDefaultAndRequestOverride)
+{
+    checkDispatch(false);
+}
+
+TEST_F(ChatClientCachePromptTest, StreamingUsesConfiguredDefaultAndRequestOverride)
+{
+    checkDispatch(true);
 }
 
 TEST(ChatClientThinkingTest, PreservesOverrideInCompletionAndStreamingRequests)

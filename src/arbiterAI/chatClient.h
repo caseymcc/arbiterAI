@@ -81,6 +81,7 @@ inline void from_json(const nlohmann::json &j, ChatConfig &c)
     if (j.contains("top_p")) c.topP = j.at("top_p").get<double>();
     if (j.contains("presence_penalty")) c.presencePenalty = j.at("presence_penalty").get<double>();
     if (j.contains("frequency_penalty")) c.frequencyPenalty = j.at("frequency_penalty").get<double>();
+    if (j.contains("cache_prompt")) c.cachePrompt = j.at("cache_prompt").get<bool>();
     c.promptCacheKey=j.contains("prompt_cache_key")
         ?std::optional<std::string>(j.at("prompt_cache_key").get<std::string>()):std::nullopt;
 }

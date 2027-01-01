@@ -300,10 +300,17 @@ and image-capable model metadata passes that check without a header probe.
 | `apiKey` | `std::optional<std::string>` | API key override |
 | `enableCache` | `bool` | Enable session-level caching (default: `false`) |
 | `cacheTTL` | `std::chrono::seconds` | Cache time-to-live (default: 3600) |
+| `cachePrompt` | `std::optional<bool>` | Prompt-prefix KV reuse; JSON `cache_prompt`. A supplied request `cache_prompt` overrides this default, including explicit `false` |
 | `promptCacheKey` | `std::optional<std::string>` | Default named prompt-cache affinity; JSON `prompt_cache_key`. A supplied request key overrides it, including `""` to disable affinity |
 | `topP` | `std::optional<double>` | Top-p sampling parameter |
 | `presencePenalty` | `std::optional<double>` | Presence penalty |
 | `frequencyPenalty` | `std::optional<double>` | Frequency penalty |
+
+Local prompt-prefix KV reuse is enabled unless `cachePrompt` (or its request override) is explicitly
+`false`. The extension is forwarded to an OpenAI-compatible server only when set. This differs from
+completed-response caching, which is controlled by `enableCache` / JSON `enable_cache`.
+Decoding an omitted `cache_prompt` retains the existing optional value (unset for a fresh config);
+a present value must be a boolean, including when loading older configuration files.
 
 ### `CompletionRequest`
 
