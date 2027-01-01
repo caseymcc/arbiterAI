@@ -56,6 +56,12 @@ protected:
         return nlohmann::json::parse(file);
     }
 
+    std::string persistedBytes(const std::string &name) const
+    {
+        std::ifstream file(m_dir/(name+".json"));
+        return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    }
+
     void expectInvalidUpdate(const nlohmann::json &body)
     {
         httplib::Response response;
@@ -158,6 +164,73 @@ TEST_F(ModelConfigHandlerTest, NonObjectBatchItemsReturnStructured400WithoutThro
     {
         SCOPED_TRACE(item.dump());
         expectInvalidUpdate({{"models", nlohmann::json::array({item})}});
+    }
+}
+
+TEST_F(ModelConfigHandlerTest, PutCreationRequiresProvider)
+{
+    ModelManager &manager=ModelManager::instance();
+    for(bool batch:{false, true})
+    {
+        SCOPED_TRACE(batch);
+        const std::string name=batch?"batch-created":"single-created";
+        nlohmann::json entry={{"model", name}, {"api_format", "harmony"}};
+        const uint64_t revision=manager.modelRevision();
+        const httplib::Response rejected=call(handleUpdateModelConfig,
+            batch?nlohmann::json{{"models", nlohmann::json::array({entry})}}:entry);
+        EXPECT_EQ(rejected.status, 400)<<rejected.body;
+        EXPECT_EQ(nlohmann::json::parse(rejected.body)["error"]["type"], "invalid_request_error");
+        EXPECT_NE(rejected.body.find("provider"), std::string::npos);
+        EXPECT_FALSE(manager.getModelInfo(name));
+        EXPECT_FALSE(manager.getProvider(name));
+        EXPECT_EQ(manager.modelRevision(), revision);
+        EXPECT_FALSE(std::filesystem::exists(m_dir/(name+".json")));
+
+        entry["provider"]="mock";
+        const httplib::Response created=call(handleUpdateModelConfig,
+            batch?nlohmann::json{{"models", nlohmann::json::array({entry})}}:entry);
+        EXPECT_EQ(created.status, 200)<<created.body;
+        EXPECT_EQ(nlohmann::json::parse(created.body),
+            nlohmann::json({{"updated", nlohmann::json::array()}, {"added", {name}}}));
+        ASSERT_TRUE(manager.getModelInfo(name));
+        EXPECT_EQ(manager.getModelInfo(name)->apiFormat, "harmony");
+        EXPECT_EQ(persisted(name)["provider"], "mock");
+    }
+    const httplib::Response post=call(handleAddModelConfig, {{"model", "post-without-provider"}});
+    EXPECT_EQ(post.status, 400)<<post.body;
+    EXPECT_FALSE(manager.getModelInfo("post-without-provider"));
+    std::string error;
+    EXPECT_FALSE(ModelManager::validateConfig(
+        {{"models", nlohmann::json::array({nlohmann::json{{"model", "file-without-provider"}}})}}, error));
+}
+
+TEST_F(ModelConfigHandlerTest, RejectedPartialUpdatesPreserveCatalogRevisionAndPersistedBytes)
+{
+    ModelManager &manager=ModelManager::instance();
+    ASSERT_EQ(call(handleAddModelConfig, test::partialUpdateModel("unchanged")).status, 201);
+    const nlohmann::json before=ModelManager::modelInfoToJson(*manager.getModelInfo("unchanged"));
+    const std::string bytes=persistedBytes("unchanged");
+    const uint64_t revision=manager.modelRevision();
+    for(const nlohmann::json &invalid:{
+        nlohmann::json{{"api_format", "unsupported"}},
+        nlohmann::json{{"runtime_options", {{"sampling", {{"top_p", 2}}}}}},
+        nlohmann::json{{"compatibility", {{"min_client_version", "0.1.18"}}}}})
+    {
+        SCOPED_TRACE(invalid.dump());
+        nlohmann::json entry=invalid;
+        entry["model"]="unchanged";
+        entry["provider"]="openai";
+        entry["ranking"]=12;
+        const httplib::Response rejected=call(handleUpdateModelConfig, entry);
+        EXPECT_EQ(rejected.status, 400)<<rejected.body;
+        const nlohmann::json body=nlohmann::json::parse(rejected.body);
+        EXPECT_EQ(body["error"]["type"], "invalid_request_error");
+        EXPECT_NE(body["error"]["message"].get<std::string>().find(
+            invalid.contains("compatibility")?"client version":"schema"), std::string::npos);
+        EXPECT_EQ(ModelManager::modelInfoToJson(*manager.getModelInfo("unchanged")), before);
+        EXPECT_EQ(manager.getProvider("unchanged"), std::optional<std::string>("mock"));
+        EXPECT_EQ(manager.modelRevision(), revision);
+        EXPECT_EQ(persistedBytes("unchanged"), bytes);
     }
 }
 

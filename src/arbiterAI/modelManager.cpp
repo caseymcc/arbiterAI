@@ -1010,10 +1010,14 @@ bool ModelManager::validateModelJson(const nlohmann::json &modelJson, std::strin
 
 void ModelManager::mergeModelInfo(ModelInfo &existing, const ModelInfo &source, const nlohmann::json &sourceJson) const
 {
-    if(existing.provider!=source.provider)
-        existing.loomOptions.reset();
-    existing.provider=source.provider;
-    existing.ranking=source.ranking;
+    if(sourceJson.contains("provider"))
+    {
+        if(existing.provider!=source.provider)
+            existing.loomOptions.reset();
+        existing.provider=source.provider;
+    }
+    if(sourceJson.contains("ranking"))
+        existing.ranking=source.ranking;
 
     if(sourceJson.contains("mode"))
         existing.mode=source.mode;
@@ -1062,7 +1066,7 @@ void ModelManager::mergeModelInfo(ModelInfo &existing, const ModelInfo &source, 
     if(sourceJson.contains("onnx_options"))
         existing.onnxOptions=source.onnxOptions;
     if(sourceJson.contains("runtime_options"))
-        existing.runtimeOptions=source.runtimeOptions;
+        existing.runtimeOptions.mergeFrom(source.runtimeOptions);
     if(sourceJson.contains("loom_options"))
         existing.loomOptions=source.loomOptions;
     if(sourceJson.contains("backend_priority"))
@@ -1135,18 +1139,34 @@ bool ModelManager::addModelFromJson(const nlohmann::json &modelJson, std::string
 bool ModelManager::updateModelFromJson(const nlohmann::json &modelJson, std::string &error)
 {
     std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
-    if(!validateModelJson(modelJson, error))
+    if(!modelJson.is_object()||!modelJson.contains("model")||!modelJson["model"].is_string())
+    {
+        error="Model config must be an object with a string 'model' field";
+        return false;
+    }
+
+    const std::string modelName=modelJson["model"].get<std::string>();
+    auto it=std::find_if(m_models.begin(), m_models.end(),
+        [&modelName](const ModelInfo &existing) { return existing.model==modelName; });
+    nlohmann::json parseJson=modelJson;
+    if(!parseJson.contains("provider"))
+    {
+        if(it==m_models.end())
+        {
+            error="Missing required field: 'provider' is required when creating model '"+modelName+"'";
+            return false;
+        }
+        parseJson["provider"]=it->provider;
+    }
+    if(!validateModelJson(parseJson, error))
         return false;
 
     ModelInfo info;
-    if(!parseModelInfo(modelJson, info))
+    if(!parseModelInfo(parseJson, info))
     {
         error="Failed to parse model info";
         return false;
     }
-
-    if(!checkCompatibility(info, error))
-        return false;
 
     // Parse optional fields that parseModelInfo doesn't cover
     if(modelJson.contains("mode"))
@@ -1170,14 +1190,18 @@ bool ModelManager::updateModelFromJson(const nlohmann::json &modelJson, std::str
     if(modelJson.contains("pricing"))
         info.pricing=modelJson["pricing"].get<Pricing>();
 
-    ++s_modelsRevision;
-    auto it=std::find_if(m_models.begin(), m_models.end(),
-        [&info](const ModelInfo &existing) { return existing.model==info.model; });
-
     if(it!=m_models.end())
     {
-        mergeModelInfo(*it, info, modelJson);
+        ModelInfo candidate=*it;
+        mergeModelInfo(candidate, info, modelJson);
+        info=std::move(candidate);
     }
+    if(!checkCompatibility(info, error))
+        return false;
+
+    ++s_modelsRevision;
+    if(it!=m_models.end())
+        *it=info;
     else
     {
         m_models.push_back(info);

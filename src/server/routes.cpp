@@ -4346,6 +4346,13 @@ void handleUpdateModelConfig(const httplib::Request &req, httplib::Response &res
 
     for(const nlohmann::json &modelJson:modelJsons)
     {
+        if(!modelJson.is_object()||!modelJson.contains("model")||!modelJson["model"].is_string())
+        {
+            res.status=400;
+            res.set_content(errorJson("Each model config must be an object with a string 'model' field",
+                "invalid_request_error").dump(), "application/json");
+            return;
+        }
         std::string modelName=modelJson["model"].get<std::string>();
         bool existed=mm.getModelInfo(modelName).has_value();
 

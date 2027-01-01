@@ -818,6 +818,94 @@ TEST_F(ModelManagerConfigInjectionTest, PartialRuntimeUpdateMergesTopLevelSampli
     EXPECT_EQ(ModelManager::modelInfoToJson(info)["runtime_options"], expected);
 }
 
+TEST_F(ModelManagerConfigInjectionTest, RuntimeEmptyObjectsPreserveOptionsAndExplicitValuesReplace)
+{
+    ModelManager &manager=ModelManager::instance();
+    std::string error;
+    const nlohmann::json original=test::partialUpdateModel("partial");
+    ASSERT_TRUE(manager.addModelFromJson(original, error))<<error;
+    nlohmann::json expected=original["runtime_options"];
+    for(const nlohmann::json &options:{nlohmann::json::object(),
+        nlohmann::json{{"sampling", nlohmann::json::object()}, {"speculative", nlohmann::json::object()}}})
+    {
+        ASSERT_TRUE(manager.updateModelFromJson({{"model", "partial"}, {"provider", "mock"},
+            {"ranking", 92}, {"runtime_options", options}}, error))<<error;
+        EXPECT_EQ(ModelManager::modelInfoToJson(*manager.getModelInfo("partial"))["runtime_options"], expected);
+    }
+    const nlohmann::json options={{"flash_attn", false}, {"n_batch", 256}, {"chat_template", ""},
+        {"tensor_split", nlohmann::json::array()}, {"sampling", {{"temperature", 0},
+            {"repeat_last_n", -1}, {"samplers", {"temperature", "top_p"}}}},
+        {"speculative", {{"draft_model", ""}, {"n_min", 0}}}};
+    ASSERT_TRUE(manager.updateModelFromJson({{"model", "partial"}, {"provider", "mock"}, {"ranking", 92},
+        {"runtime_options", options}}, error))<<error;
+    expected["flash_attn"]=false;
+    expected["n_batch"]=256;
+    expected["chat_template"]="";
+    expected["tensor_split"]=nlohmann::json::array();
+    expected["sampling"]["temperature"]=0;
+    expected["sampling"]["repeat_last_n"]=-1;
+    expected["sampling"]["samplers"]={"temperature", "top_p"};
+    expected["speculative"]["draft_model"]="";
+    expected["speculative"]["n_min"]=0;
+    EXPECT_EQ(ModelManager::modelInfoToJson(*manager.getModelInfo("partial"))["runtime_options"], expected);
+    ASSERT_TRUE(manager.updateModelFromJson({{"model", "partial"}, {"provider", "mock"}, {"ranking", 92},
+        {"runtime_options", {{"sampling", {{"samplers", nlohmann::json::array()}}}}}}, error))<<error;
+    expected["sampling"]["samplers"]=nlohmann::json::array();
+    EXPECT_EQ(ModelManager::modelInfoToJson(*manager.getModelInfo("partial"))["runtime_options"], expected);
+}
+
+TEST_F(ModelManagerConfigInjectionTest, PartialUpdatesPreserveUnserializedTypedState)
+{
+    ModelManager &manager=ModelManager::instance();
+    ModelInfo original;
+    original.model="typed";
+    original.provider="mock";
+    original.ranking=92;
+    original.configVersion="1.1.0";
+    original.minSchemaVersion="1.0.7";
+    original.pricing.image_cost=0.25;
+    original.whisperOptions=nlohmann::json::object();
+    manager.addModel(original);
+    std::string error;
+    ASSERT_TRUE(manager.updateModelFromJson({{"model", "typed"}, {"provider", "mock"},
+        {"ranking", 92}, {"api_format", "harmony"}}, error))<<error;
+    const ModelInfo after=*manager.getModelInfo("typed");
+    EXPECT_EQ(after.configVersion, original.configVersion);
+    EXPECT_EQ(after.minSchemaVersion, original.minSchemaVersion);
+    EXPECT_EQ(after.pricing.image_cost, original.pricing.image_cost);
+    EXPECT_EQ(after.whisperOptions, original.whisperOptions);
+    EXPECT_EQ(after.ranking, 92);
+    EXPECT_EQ(after.apiFormat, "harmony");
+}
+
+TEST_F(ModelManagerConfigInjectionTest, ProviderlessUpdatesReplaceSuppliedArraysAndComposites)
+{
+    ModelManager &manager=ModelManager::instance();
+    std::string error;
+    ASSERT_TRUE(manager.addModelFromJson(test::partialUpdateModel("partial"), error))<<error;
+    for(bool empty:{false, true})
+    {
+        SCOPED_TRACE(empty);
+        const nlohmann::json arrays=empty?nlohmann::json::array():nlohmann::json({"cuda", "vulkan"});
+        const nlohmann::json patch={{"model", "partial"}, {"backend_priority", arrays},
+            {"disabled_backends", empty?nlohmann::json::array():nlohmann::json({"cuda", "rocm"})},
+            {"variants", nlohmann::json::array()}, {"lora_adapters", nlohmann::json::array()},
+            {"pricing", {{"prompt_token_cost", 0.003}}}, {"compatibility", nlohmann::json::object()}};
+        ASSERT_TRUE(manager.updateModelFromJson(patch, error))<<error;
+        const ModelInfo after=*manager.getModelInfo("partial");
+        EXPECT_EQ(after.backendPriority, arrays.get<std::vector<std::string>>());
+        EXPECT_EQ(after.disabledBackends, patch["disabled_backends"].get<std::vector<std::string>>());
+        EXPECT_TRUE(after.variants.empty());
+        EXPECT_TRUE(after.loraAdapters.empty());
+        EXPECT_DOUBLE_EQ(after.pricing.prompt_token_cost, 0.003);
+        EXPECT_DOUBLE_EQ(after.pricing.completion_token_cost, 0);
+        EXPECT_FALSE(after.minClientVersion);
+        EXPECT_FALSE(after.maxClientVersion);
+        EXPECT_EQ(after.ranking, 92);
+        EXPECT_EQ(after.runtimeOptions.nThreads, std::optional<int>(7));
+    }
+}
+
 TEST_F(ModelManagerConfigInjectionTest, OutOfRangeLoraDefaultsAreRejectedWithoutChangingExistingModels)
 {
     ModelManager &manager=ModelManager::instance();
@@ -856,7 +944,7 @@ TEST_F(ModelManagerConfigInjectionTest, DefaultContextIsReadWrittenAndMerged)
     ASSERT_TRUE(ModelManager::instance().updateModelFromJson({{"model", "default-context"}, {"provider", "mock"}, {"ranking", 60}}, error))<<error;
     EXPECT_EQ(ModelManager::instance().getModelInfo("default-context")->defaultContext, 8192);
 
-    // the other optional objects an update carries replace the model's
+    // Merge runtime options and replace the supplied backend/compatibility fields.
     nlohmann::json update={{"model", "default-context"}, {"provider", "mock"},
         {"runtime_options", {{"load_mode", "none"}, {"lazy_mode", "off"}, {"speculative", {{"types", {"mtp"}}, {"n_max", 2}}}}},
         {"backend_priority", {"vulkan"}}, {"disabled_backends", {"cuda"}},
