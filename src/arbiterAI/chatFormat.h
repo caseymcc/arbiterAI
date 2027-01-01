@@ -199,6 +199,7 @@ public:
     std::string source() const;
 
 private:
+    friend struct SchedulingTestAccess;
     ChatFormat();
 
     struct TemplatesDeleter {

@@ -26,6 +26,7 @@ class ChatSession;
 class ChatFormat;
 struct ChatDelta;
 struct ChatParseResult;
+struct LoadedModel;
 
 /// How many leading tokens of promptTokens are already present in the KV
 /// cache (per cachedTokens) and can skip prefill.  Always leaves at least
@@ -112,6 +113,12 @@ public:
     /// "stop" or "length", once complete(Success) ran.
     const std::string &finishReason() const;
 
+    /// Keep the exact load and request storage alive through engine-local
+    /// references after onFinish. Declared before State for destructor ordering.
+    std::shared_ptr<void> resourceOwner;
+    std::shared_ptr<void> requestOwner;
+    std::shared_ptr<ChatSession> sessionOwner;
+
 private:
     friend class Llama;
     struct State;
@@ -188,6 +195,13 @@ public:
         MultimodalPrompt &prompt, std::string &formattedPrompt,
         std::shared_ptr<ChatSession> *session=nullptr);
 
+    /// Captured resource overload; caller owns model/projector/template lifetime.
+    ErrorCode tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmdCtx,
+        const std::shared_ptr<ChatFormat> &format,
+        const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
+        MultimodalPrompt &prompt, std::string &formattedPrompt,
+        std::shared_ptr<ChatSession> *session=nullptr);
+
     /// The reply of a request without a ChatSession (an api_format override):
     /// \p result as its content, split on <think> tags with api_format think_tags.
     static ChatParseResult rawReply(const std::string &result, const ModelInfo &modelInfo);
@@ -199,6 +213,14 @@ public:
     /// \p checkpoints must belong to this exact tokenization; the generation
     /// owns a copy. Text-only cache_prompt requests carry it to the slot.
     ErrorCode prepareGeneration(SlotEngine &engine,
+        const CompletionRequest &request, const ModelInfo &modelInfo,
+        const std::vector<int32_t> &promptTokens, std::optional<int> reasoningBudget, ChatSession *session,
+        std::string &result, std::function<void(const ChatDelta &)> deltaCallback,
+        std::function<bool()> shouldAbort, const MultimodalPrompt *multimodal,
+        std::shared_ptr<LlamaGeneration> &generation, const PromptCheckpointPlan *checkpoints=nullptr);
+
+    /// Uses only this load's captured adapters/options, without runtime getters.
+    ErrorCode prepareGeneration(SlotEngine &engine, const LoadedModel &resources,
         const CompletionRequest &request, const ModelInfo &modelInfo,
         const std::vector<int32_t> &promptTokens, std::optional<int> reasoningBudget, ChatSession *session,
         std::string &result, std::function<void(const ChatDelta &)> deltaCallback,

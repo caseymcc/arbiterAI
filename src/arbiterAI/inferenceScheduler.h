@@ -4,6 +4,7 @@
 #include "arbiterAI/arbiterAI.h"
 #include "arbiterAI/chatFormat.h"
 #include "arbiterAI/providers/llama.h"
+#include "arbiterAI/modelRuntime.h"
 
 #include <string>
 #include <vector>
@@ -71,6 +72,10 @@ private:
 
 /// A single inference request flowing through the pipeline.
 struct InferenceJob {
+    /// Acquired before preparation; defaults are fixed at this boundary.
+    /// Explicitly released by finishJob, independently of HTTP ownership.
+    std::shared_ptr<ModelRuntime::ModelLease> modelLease;
+    ModelInfo modelInfo;
     std::shared_ptr<InferenceProgress> progress=std::make_shared<InferenceProgress>();
     std::shared_ptr<SchedulingRequest> scheduling;
     /// Unique job ID for tracking.

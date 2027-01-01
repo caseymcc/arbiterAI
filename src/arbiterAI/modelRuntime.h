@@ -163,11 +163,16 @@ public:
         ModelLease(const ModelLease &)=delete;
         ModelLease &operator=(const ModelLease &)=delete;
         explicit operator bool() const { return m_runtime!=nullptr; }
+        /// Backend inputs from acquisition. engine is omitted: use engine()
+        /// while holding this lease, so queued generations cannot own a shared
+        /// back-reference to the engine that owns them.
         const LoadedModel &resources() const { return m_resources; }
+        SlotEngine *engine() const { return m_engine; }
         void reset();
     private:
         friend class ModelRuntime;
         ModelRuntime *m_runtime=nullptr;
+        SlotEngine *m_engine=nullptr; // pinned by the runtime entry's lease count
         LoadedModel m_resources;
     };
 
@@ -178,6 +183,10 @@ public:
     /// No raw handle is used between the ensure and acquisition.
     ErrorCode loadAndAcquireModel(const std::string &model, ModelLease &lease);
     size_t getModelLeaseCount(const std::string &model) const;
+    /// Execution telemetry only. Callback-safe: takes only the accounting
+    /// mutex, never runtime/storage locks or engine waits. Caller holds a lease.
+    void executionStarted(const std::string &model);
+    void executionFinished(const std::string &model);
 
     /// Pins model/vocab/template/adapter lifetime without inference accounting.
     /// Lock order: runtime -> engine publication (release) -> host metadata.

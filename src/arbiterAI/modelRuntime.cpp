@@ -87,7 +87,8 @@ ModelRuntime::ModelLease::~ModelLease()
 }
 
 ModelRuntime::ModelLease::ModelLease(ModelLease &&other) noexcept
-    :m_runtime(std::exchange(other.m_runtime, nullptr)), m_resources(std::move(other.m_resources))
+    :m_runtime(std::exchange(other.m_runtime, nullptr)),
+     m_engine(std::exchange(other.m_engine, nullptr)), m_resources(std::move(other.m_resources))
 {
 }
 
@@ -97,6 +98,7 @@ ModelRuntime::ModelLease &ModelRuntime::ModelLease::operator=(ModelLease &&other
     {
         reset();
         m_resources=std::move(other.m_resources);
+        m_engine=std::exchange(other.m_engine, nullptr);
         m_runtime=std::exchange(other.m_runtime, nullptr);
     }
     return *this;
@@ -109,7 +111,8 @@ void ModelRuntime::ModelLease::reset()
     ModelRuntime *runtime=std::exchange(m_runtime, nullptr);
     const std::string model=std::move(m_resources.modelName);
     const uint64_t loadId=m_resources.loadId;
-    // Shared engine/template references must disappear while the load is pinned.
+    m_engine=nullptr;
+    // Shared template references must disappear while the load is pinned.
     m_resources=LoadedModel{};
     runtime->releaseModelLease(model, loadId);
 }
@@ -126,6 +129,10 @@ ErrorCode ModelRuntime::acquireModel(const std::string &model, ModelLease &lease
     if(entry.loadId==0)
         entry.loadId=m_nextLoadId++;
     lease.m_resources=entry;
+    lease.m_engine=entry.engine.get();
+    // The lease count pins the runtime's engine. A queued generation may own
+    // this lease without making engine -> generation -> engine a shared cycle.
+    lease.m_resources.engine.reset();
     lease.m_runtime=this;
     ++entry.leaseCount;
     entry.lastUsed=std::chrono::steady_clock::now();
@@ -2306,10 +2313,7 @@ void ModelRuntime::evictIfNeededLocked(int requiredVramMb, int gpuIndex)
 
 void ModelRuntime::beginInference(const std::string &model)
 {
-    {
-        std::lock_guard<std::mutex> lock(m_activeInferenceMutex);
-        ++m_activeInference[model];
-    }
+    executionStarted(model);
 
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it=m_models.find(model);
@@ -2332,15 +2336,24 @@ void ModelRuntime::endInference(const std::string &model)
         }
     }
 
-    {
-        std::lock_guard<std::mutex> lock(m_activeInferenceMutex);
-        std::map<std::string, int>::iterator it=m_activeInference.find(model);
-        if(it!=m_activeInference.end()&&--it->second<=0)
-            m_activeInference.erase(it);
-    }
+    executionFinished(model);
     // A callback may run on an engine thread. Never stop/join an engine here.
     std::lock_guard<std::mutex> lock(m_mutex);
     m_lifetimeCv.notify_all();
+}
+
+void ModelRuntime::executionStarted(const std::string &model)
+{
+    std::lock_guard<std::mutex> lock(m_activeInferenceMutex);
+    ++m_activeInference[model];
+}
+
+void ModelRuntime::executionFinished(const std::string &model)
+{
+    std::lock_guard<std::mutex> lock(m_activeInferenceMutex);
+    auto it=m_activeInference.find(model);
+    if(it!=m_activeInference.end()&&--it->second<=0)
+        m_activeInference.erase(it);
 }
 
 bool ModelRuntime::isInferenceActive() const

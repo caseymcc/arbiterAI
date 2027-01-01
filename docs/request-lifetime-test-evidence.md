@@ -322,3 +322,158 @@ failed at their original lifecycle assertions. Those are intentionally retained
 for step 3; step 2 does not migrate the scheduler. The two busy-unload regressions
 now pass. Final logs/XML are `build-final.log`, `green-final.{log,xml}` and
 `scheduling-final.{log,xml}` under `$MM_TASK_DIR/lifetime-step2/`.
+
+## Step 3: continuous scheduler ownership
+
+The scheduler acquires one lease before reading the vocabulary or preparing a
+template session. Its captured defaults apply to prompt rendering and generation;
+later requests acquire later live defaults. Text and image preparation receive
+the captured model/template/projector, and generation receives the captured
+adapters/options. Handoff uses the captured engine and metadata, with no
+projector-address comparison or name-based backend getter.
+
+`ModelLease::engine()` captures the exact engine under the ownership mutex.
+The runtime's counted entry pins it; the resource snapshot omits the engine
+shared pointer. This avoids an engine -> queued generation -> lease -> engine
+shared-ownership cycle. Generations retain the counted lease, their request
+storage and parser. Their member destruction order destroys sampler/writer,
+parser and request storage before releasing the lease. Consequently an
+engine-local generation reference remains protected after its callback signals
+completion, without making final release synchronously stop its own engine.
+
+`finishJob` explicitly resets the job's parser, multimodal chunks and lease
+before publishing terminal metadata or channel completion. HTTP retaining the
+job does not retain these dependencies. `completeHanded` finishes reply parsing
+under ownership, captures the variant for telemetry/storage usage, and drops
+its generation reference before finalizing the job. Remaining engine references
+carry their own ownership until their destructors run.
+
+Scheduler execution counting now uses slot start/end callbacks. These helpers
+take only the accounting mutex; they do not take runtime/storage locks, wait
+for the engine or drain swaps. Waiting queues count zero. The legacy helpers
+remain for direct callers until steps 4/6 complete that migration.
+
+The template-wait test uses one narrow friendship to lock ChatFormat's existing
+serialization mutex; it adds no production callback. The shutdown test uses
+actual accelerator/engine worker threads, cancels the queued generation before
+the engine starts, and observes cleanup of its real sampler/parser. Neither
+test performs a context decode or uses GPU resources. Existing manual-handoff
+fixtures now acquire the lease/metadata their bypassed tokenizer would prepare.
+
+Two initial sampler-error fixture inputs (`temperature=-1`, `top_p=2`) did not
+exercise LlamaSampler's extended-field validation. Those runs are excluded
+from falsification evidence. The final test uses `min_p=2`, whose preparation
+returns InvalidRequest. Worker-free fixture teardown explicitly drains engine
+jobs so a failed assertion cannot leave a retained lease blocking reset.
+
+Before deliberate mutations, all 57 tests in the scheduling-file selection
+passed, including all five original step-1 lifecycle regressions.
+
+### Step 3 falsification
+Each of the eight added/changed tests below failed alone at its named
+assertion, then failed in its containing 57-test scheduling-file selection
+with the same mutation still applied. All six mutation groups were restored
+byte-for-byte against saved implementation copies. No build, exception,
+fixture or collection failure is counted. The unchanged waiting/parser
+regressions retain their pre-fix red evidence from step 1.
+For every mutation, rebuild with:
+
+```sh
+mm run -- cmake --build build/linux_x64_debug --target arbiterai_tests -j 6
+```
+The containing suite command for every block is:
+
+```sh
+mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLifetimeRegressionTest.*:ModelScheduling*:*LiveInferenceProgressTest*:*JobsProgressHttpTest*'
+```
+
+```text
+test:        RequestLifetimeRegressionTest.QueuedOwnershipHasNoSharedEngineBackReference
+break:       src/arbiterAI/modelRuntime.cpp:135 omit `lease.m_resources.engine.reset()` after capturing the raw engine
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.QueuedOwnershipHasNoSharedEngineBackReference
+failed with: /app/tests/modelSchedulingTests.cpp:602; Expected equality of these values:;   engine.use_count();     Which is: 3;   2
+also failed: none
+```
+
+```text
+test:        RequestLifetimeRegressionTest.EngineCompletionSignalDoesNotEndDependentOwnership
+break:       src/arbiterAI/inferenceScheduler.cpp:705 omit `generation->resourceOwner=job->modelLease`
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.EngineCompletionSignalDoesNotEndDependentOwnership
+failed with: /app/tests/modelSchedulingTests.cpp:525; Expected equality of these values:;   leases;     Which is: 0;   1u;     Which is: 1; protection ended while the engine's completion callback was still unwinding
+also failed: none
+```
+
+```text
+test:        RequestLifetimeRegressionTest.PreparationOwnsLoadWhileWaitingForTemplate
+break:       src/arbiterAI/modelRuntime.cpp:1668 busy unload return `ServerOverloaded` -> `Success`, preserving resources
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.PreparationOwnsLoadWhileWaitingForTemplate
+failed with: /app/tests/modelSchedulingTests.cpp:556; Expected equality of these values:;   ModelRuntime::instance().unloadModel(name);     Which is: 4-byte object <00-00 00-00>;   ErrorCode::ServerOverloaded;     Which is: 4-byte object <0F-00 00-00>
+also failed: RequestLifetimeRegressionTest.UnpinnedUnloadRefusesTwoBorrowersUntilExplicitRetry, RequestLifetimeRegressionTest.PinnedUnloadRefusesTwoBorrowersUntilExplicitRetry, RequestLifetimeRegressionTest.TokenizedWaitingJobPreservesItsExactLoad, RequestLifetimeRegressionTest.EngineCompletionSignalDoesNotEndDependentOwnership, RequestLifetimeRegressionTest.EngineQueuePinsLoadAndCountsOnlySlotExecution
+```
+
+```text
+test:        RequestLifetimeRegressionTest.FailedSubmissionReleasesPreparedDependencies
+break:       src/arbiterAI/inferenceScheduler.cpp:331 omit `job->modelLease.reset()` in finishJob
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.FailedSubmissionReleasesPreparedDependencies
+failed with: /app/tests/modelSchedulingTests.cpp:618; Value of: job->modelLease;   Actual: true; Expected: false
+also failed: RequestLifetimeRegressionTest.EngineCompletionSignalDoesNotEndDependentOwnership, RequestLifetimeRegressionTest.EngineQueuePinsLoadAndCountsOnlySlotExecution, RequestLifetimeRegressionTest.InvalidSamplerFinalizesPreparedOwnership, RequestLifetimeRegressionTest.ShutdownFinalizesEngineQueuedJobDespiteRetainedHttpOwner
+```
+
+```text
+test:        RequestLifetimeRegressionTest.InvalidSamplerFinalizesPreparedOwnership
+break:       src/arbiterAI/inferenceScheduler.cpp:331 omit `job->modelLease.reset()` in finishJob
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.InvalidSamplerFinalizesPreparedOwnership
+failed with: /app/tests/modelSchedulingTests.cpp:633; Value of: job->modelLease;   Actual: true; Expected: false
+also failed: RequestLifetimeRegressionTest.EngineCompletionSignalDoesNotEndDependentOwnership, RequestLifetimeRegressionTest.EngineQueuePinsLoadAndCountsOnlySlotExecution, RequestLifetimeRegressionTest.FailedSubmissionReleasesPreparedDependencies, RequestLifetimeRegressionTest.ShutdownFinalizesEngineQueuedJobDespiteRetainedHttpOwner
+```
+
+```text
+test:        RequestLifetimeRegressionTest.ShutdownFinalizesEngineQueuedJobDespiteRetainedHttpOwner
+break:       src/arbiterAI/inferenceScheduler.cpp:331 omit `job->modelLease.reset()` in finishJob
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.ShutdownFinalizesEngineQueuedJobDespiteRetainedHttpOwner
+failed with: /app/tests/modelSchedulingTests.cpp:686; Value of: job->modelLease;   Actual: true; Expected: false
+also failed: RequestLifetimeRegressionTest.EngineCompletionSignalDoesNotEndDependentOwnership, RequestLifetimeRegressionTest.EngineQueuePinsLoadAndCountsOnlySlotExecution, RequestLifetimeRegressionTest.FailedSubmissionReleasesPreparedDependencies, RequestLifetimeRegressionTest.InvalidSamplerFinalizesPreparedOwnership
+```
+
+```text
+test:        RequestLifetimeRegressionTest.EngineQueuePinsLoadAndCountsOnlySlotExecution
+break:       src/arbiterAI/inferenceScheduler.cpp:716 omit `runtime.executionStarted(model)` in the slot-start callback
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.EngineQueuePinsLoadAndCountsOnlySlotExecution
+failed with: /app/tests/modelSchedulingTests.cpp:581; Expected equality of these values:;   ModelRuntime::instance().getActiveInferenceCount();     Which is: 0;   1
+also failed: none
+```
+
+```text
+test:        RequestLifetimeRegressionTest.WaitingRequestUsesPreparationDefaultsAfterLiveUpdate
+break:       src/arbiterAI/providers/llama.cpp:1384 sampler input `resources.activeOptions` -> `ModelRuntime::instance().getActiveOptions(request.model)`
+command:     mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter=RequestLifetimeRegressionTest.WaitingRequestUsesPreparationDefaultsAfterLiveUpdate
+failed with: /app/tests/modelSchedulingTests.cpp:661; Expected equality of these values:;   profile;     Which is: "{\"temperature\":0.75}";   expected.schedulingProfile();     Which is: "{\"temperature\":0.25}"
+also failed: none
+```
+
+Raw solo/suite XML, stdout/stderr, build logs, saved source copies,
+`falsification.json` and the replay script are under
+`$MM_TASK_DIR/lifetime-step3/` on this host. No added/changed step-3 test
+needs a non-falsifiable exception.
+
+### Restored-code verification for step 3
+
+After restoring all mutations byte-for-byte, `mm run -- ./build.sh` passed.
+`git diff --check` passed. The focused selection below ran 321 tests:
+283 passed, 38 optional real-model tests skipped because `NOTHINK_MODEL_PATH`,
+`THINK_MODEL_PATH` or `MTP_MODEL_PATH` was unavailable, and none failed.
+All 90 runtime tests and all 57 scheduling-file tests passed. This includes
+advisory cache lookup, existing session/engine behavior, saved-request replay,
+resident reload/live defaults, provider metadata/validation, telemetry and
+streaming/parser accounting. No GPU inference was needed.
+
+```sh
+mm run -- ./build/linux_x64_debug/arbiterai_tests --gtest_filter='RequestLifetimeRegressionTest.*:ModelScheduling*:*LiveInferenceProgressTest*:*JobsProgressHttpTest*:ModelRuntimeTest.*:InferenceJobTest.*:InferenceSchedulerTest.*:InferenceSchedulerShutdownTest.*:TokenChannelTest.*:TelemetryCollectorTest.*:CacheLookup*:*CacheLookupConcurrencyTest.*:LlamaProviderTest.*:LlamaSlotEngineTest.*:LlamaSamplingDefaultsTest.*:LlamaSamplingFieldsTest.*:LlamaImageValidation.*:ImageRecordIds.*:MultimodalReuse.*:StripTokenStrings.*:ChatFormat*'
+```
+
+Final logs/XML are `build-final.{log,stderr}`, `focused-final.{log,stderr,xml}`
+and `scheduling-green.{log,stderr,xml}` under `$MM_TASK_DIR/lifetime-step3/`.
+The direct-provider migration, management deletion transactions, remaining
+shutdown/recovery and execution telemetry coverage, projector-dependent
+preprocessing interleavings, swap-at-completion attribution and final full
+checks remain in the following steps. Step 3 does not claim those are complete.

@@ -1158,6 +1158,16 @@ ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmd
     MultimodalPrompt &prompt, std::string &formattedPrompt,
     std::shared_ptr<ChatSession> *session)
 {
+    return tokenizeMultimodalPrompt(model, mtmdCtx, ModelRuntime::instance().getChatFormat(request.model),
+        request, modelInfo, reasoningBudget, prompt, formattedPrompt, session);
+}
+
+ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmdCtx,
+    const std::shared_ptr<ChatFormat> &format,
+    const CompletionRequest &request, const ModelInfo &modelInfo, std::optional<int> reasoningBudget,
+    MultimodalPrompt &prompt, std::string &formattedPrompt,
+    std::shared_ptr<ChatSession> *session)
+{
     if(!validateThinkingMode(request, modelInfo))
         return ErrorCode::InvalidRequest;
     if(!validateMessageCheckpoints(request.messages))
@@ -1165,7 +1175,6 @@ ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmd
     if(!validateImageParts(request.messages))
         return ErrorCode::InvalidRequest;
 
-    (void)model;
     if(!mtmdCtx)
     {
         setLastErrorDetail("model '"+modelInfo.model+"' has no projector (mmproj) loaded, so it cannot read images");
@@ -1211,7 +1220,7 @@ ErrorCode Llama::tokenizeMultimodalPrompt(llama_model *model, mtmd_context *mtmd
         message.parts.clear();
     }
 
-    ErrorCode rendered=renderPrompt(marked, modelInfo, reasoningBudget, formattedPrompt, session);
+    ErrorCode rendered=renderPrompt(model, format, marked, modelInfo, reasoningBudget, formattedPrompt, session);
     if(rendered!=ErrorCode::Success)
     {
         return rendered;
@@ -1322,6 +1331,20 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     std::function<bool()> shouldAbort, const MultimodalPrompt *multimodal,
     std::shared_ptr<LlamaGeneration> &generation, const PromptCheckpointPlan *checkpoints)
 {
+    LoadedModel resources;
+    resources.loraAdapters=ModelRuntime::instance().getLoraAdapters(request.model).value_or(std::vector<LoadedLora>());
+    resources.activeOptions=ModelRuntime::instance().getActiveOptions(request.model);
+    return prepareGeneration(engine, resources, request, modelInfo, promptTokens, reasoningBudget, session,
+        result, std::move(deltaCallback), std::move(shouldAbort), multimodal, generation, checkpoints);
+}
+
+ErrorCode Llama::prepareGeneration(SlotEngine &engine, const LoadedModel &resources,
+    const CompletionRequest &request, const ModelInfo &modelInfo,
+    const std::vector<int32_t> &promptTokens, std::optional<int> reasoningBudget, ChatSession *session,
+    std::string &result, std::function<void(const ChatDelta &)> deltaCallback,
+    std::function<bool()> shouldAbort, const MultimodalPrompt *multimodal,
+    std::shared_ptr<LlamaGeneration> &generation, const PromptCheckpointPlan *checkpoints)
+{
     if(!validateMessageCheckpoints(request.messages))
         return ErrorCode::InvalidRequest;
     if(!validateThinkingMode(request, modelInfo))
@@ -1348,7 +1371,7 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     }
 
     // the request's adapter scales, else the model's current ones
-    std::vector<LoadedLora> loras=ModelRuntime::instance().getLoraAdapters(request.model).value_or(std::vector<LoadedLora>());
+    const std::vector<LoadedLora> &loras=resources.loraAdapters;
     std::vector<float> loraScales;
     std::string detail;
     if(!requestLoraScales(loras, request, loraScales, detail))
@@ -1358,7 +1381,7 @@ ErrorCode Llama::prepareGeneration(SlotEngine &engine,
     }
 
     std::unique_ptr<LlamaSampler> sampler=std::make_unique<LlamaSampler>(engine.model(), request,
-        ModelRuntime::instance().getActiveOptions(request.model), session, reasoningBudget);
+        resources.activeOptions, session, reasoningBudget);
     if(!sampler->valid())
     {
         setLastErrorDetail(sampler->error());

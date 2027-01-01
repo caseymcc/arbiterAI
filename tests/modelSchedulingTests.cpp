@@ -24,6 +24,11 @@ namespace arbiterAI
 {
 
 struct SchedulingTestAccess {
+    static std::unique_lock<std::mutex> holdTemplate(const ChatFormat &format)
+    {
+        return std::unique_lock<std::mutex>(format.m_startMutex);
+    }
+
     static void snapshotClock(std::function<InferenceProgress::Clock::time_point()> now)
     {
         InferenceScheduler::instance().m_snapshotNow=std::move(now);
@@ -52,6 +57,11 @@ struct SchedulingTestAccess {
     static void handOff(AcceleratorQueue &queue, const std::shared_ptr<InferenceJob> &job)
     {
         leaveTokenizer(job);
+        // These fixtures bypass tokenization but must model its ownership
+        // boundary before entering the production handoff.
+        job->modelLease=std::make_shared<ModelRuntime::ModelLease>();
+        if(ModelRuntime::instance().acquireModel(job->request.model, *job->modelLease)==ErrorCode::Success)
+            job->modelInfo=ModelManager::instance().getModelInfo(job->request.model).value_or(ModelInfo{});
         InferenceScheduler::instance().handOff(queue, job);
     }
 
@@ -170,6 +180,13 @@ struct SchedulingTestAccess {
     {
         InferenceScheduler &scheduler=InferenceScheduler::instance();
         scheduler.m_tokenizerThread=std::thread(&InferenceScheduler::tokenizerLoop, &scheduler);
+    }
+
+    static void launchAccelerator(AcceleratorQueue &queue)
+    {
+        queue.running=true;
+        queue.workerThread=std::thread(&InferenceScheduler::acceleratorLoop, &InferenceScheduler::instance(),
+            std::ref(queue));
     }
 
     static void handOffWithoutEngine(const std::shared_ptr<InferenceJob> &job)
@@ -366,10 +383,14 @@ protected:
 
     void TearDown() override
     {
-        // No workers run in this fixture; finish accepted jobs explicitly.
+        // Finish manually driven jobs before releasing accelerator storage.
         if(queue)
+        {
+            SchedulingTestAccess::stopWorker(*engine);
+            SchedulingTestAccess::completeHanded(*queue);
             for(const auto &job:queue->jobs)
                 SchedulingTestAccess::finishScheduler(job, ErrorCode::Cancelled);
+        }
         InferenceScheduler::instance().shutdown();
         ModelRuntime::reset();
         engine.reset();
@@ -500,18 +521,172 @@ TEST_F(RequestLifetimeRegressionTest, EngineCompletionSignalDoesNotEndDependentO
         SchedulingTestAccess::completeHanded(*queue);
         EXPECT_TRUE(queue->handed.empty());
         EXPECT_FALSE(remaining.expired())<<"the engine's finish frame still owns the sampler";
-        // The baseline uses this execution map as its only lifetime guard.
-        // Replace this observation with the lease count when that API lands;
-        // executing-request telemetry should end at the slot boundary.
-        EXPECT_TRUE(ModelRuntime::instance().isInferenceActive(name))
+        const size_t leases=ModelRuntime::instance().getModelLeaseCount(name);
+        EXPECT_EQ(leases, 1u)
             <<"protection ended while the engine's completion callback was still unwinding";
-        // Do not actually unload on the broken baseline: the sampler still
-        // borrows the real vocabulary. The preceding assertion exposes the gap.
+        // Keep a deliberately broken implementation from freeing the real
+        // vocabulary while the sampler still borrows it during falsification.
+        if(leases>0)
+            EXPECT_EQ(ModelRuntime::instance().unloadModel(name), ErrorCode::ServerOverloaded);
+        expectSameLoad();
     }
     resume.set_value();
     engineTurn.join();
     SchedulingTestAccess::completeHanded(*queue);
     EXPECT_TRUE(remaining.expired());
+    EXPECT_EQ(ModelRuntime::instance().getModelLeaseCount(name), 0u);
+}
+
+TEST_F(RequestLifetimeRegressionTest, PreparationOwnsLoadWhileWaitingForTemplate)
+{
+    auto format=formatIdentity.lock();
+    ASSERT_TRUE(format);
+    auto templateLock=SchedulingTestAccess::holdTemplate(*format);
+    CompletionRequest request;
+    request.model=name;
+    request.messages={{"user", "a"}};
+    auto job=InferenceScheduler::instance().submit(request, false);
+    std::promise<bool> prepared;
+    auto result=prepared.get_future();
+    std::thread tokenizer([&]() { prepared.set_value(SchedulingTestAccess::tokenizeNow(job)); });
+    const bool acquired=rendezvous([&]() { return ModelRuntime::instance().getModelLeaseCount(name)==1; });
+    EXPECT_TRUE(acquired);
+    if(acquired)
+    {
+        EXPECT_EQ(ModelRuntime::instance().unloadModel(name), ErrorCode::ServerOverloaded);
+        EXPECT_EQ(ModelRuntime::instance().loadModel(name, "", 64), ErrorCode::ServerOverloaded);
+        EXPECT_EQ(ModelRuntime::instance().getActiveInferenceCount(), 0);
+        expectSameLoad();
+    }
+    templateLock.unlock();
+    tokenizer.join();
+    EXPECT_TRUE(result.get());
+    EXPECT_EQ(job->stage.load(), InferenceStage::WaitingAccelerator);
+    EXPECT_FALSE(job->tokens.empty());
+}
+
+TEST_F(RequestLifetimeRegressionTest, EngineQueuePinsLoadAndCountsOnlySlotExecution)
+{
+    auto job=prepare();
+    ASSERT_TRUE(job);
+    SchedulingTestAccess::handOffPrepared(*queue, job);
+    ASSERT_EQ(queue->handed.size(), 1u)<<job->errorDetail;
+    EXPECT_EQ(ModelRuntime::instance().getActiveInferenceCount(), 0);
+    EXPECT_EQ(ModelRuntime::instance().getModelLeaseCount(name), 1u);
+    EXPECT_EQ(ModelRuntime::instance().unloadModel(name), ErrorCode::ServerOverloaded);
+    expectSameLoad();
+    auto generation=SchedulingTestAccess::dequeue(*engine);
+    SchedulingTestAccess::occupy(*engine, generation);
+    generation->onStart();
+    EXPECT_EQ(ModelRuntime::instance().getActiveInferenceCount(), 1);
+    SchedulingTestAccess::release(*engine, ErrorCode::Cancelled);
+    EXPECT_EQ(ModelRuntime::instance().getActiveInferenceCount(), 0);
+    generation.reset();
+    SchedulingTestAccess::completeHanded(*queue);
+    EXPECT_TRUE(job->complete.load());
+    EXPECT_FALSE(job->modelLease);
+    EXPECT_FALSE(job->chatSession);
+    EXPECT_EQ(ModelRuntime::instance().getModelLeaseCount(name), 0u);
+    EXPECT_EQ(ModelRuntime::instance().unloadModel(name), ErrorCode::Success);
+}
+
+TEST_F(RequestLifetimeRegressionTest, QueuedOwnershipHasNoSharedEngineBackReference)
+{
+    auto job=prepare();
+    ASSERT_TRUE(job);
+    SchedulingTestAccess::handOffPrepared(*queue, job);
+    ASSERT_EQ(queue->handed.size(), 1u)<<job->errorDetail;
+    EXPECT_EQ(job->modelLease->engine(), engine.get());
+    // The fixture and runtime own the engine; its queued generation owns only
+    // the counted lease, never an engine shared_ptr through that lease.
+    EXPECT_EQ(engine.use_count(), 2);
+    EXPECT_EQ(ModelRuntime::instance().getModelLeaseCount(name), 1u);
+}
+
+TEST_F(RequestLifetimeRegressionTest, FailedSubmissionReleasesPreparedDependencies)
+{
+    auto job=prepare(true);
+    ASSERT_TRUE(job);
+    std::weak_ptr<ChatSession> parser=job->chatSession;
+    engine->stop();
+    SchedulingTestAccess::handOffPrepared(*queue, job);
+    EXPECT_TRUE(job->complete.load());
+    EXPECT_TRUE(job->channel->isDone());
+    EXPECT_EQ(job->result, ErrorCode::ModelNotLoaded);
+    EXPECT_TRUE(queue->handed.empty());
+    EXPECT_TRUE(parser.expired());
+    EXPECT_FALSE(job->modelLease);
+    EXPECT_EQ(ModelRuntime::instance().getModelLeaseCount(name), 0u);
+    EXPECT_EQ(ModelRuntime::instance().getActiveInferenceCount(), 0);
+}
+
+TEST_F(RequestLifetimeRegressionTest, InvalidSamplerFinalizesPreparedOwnership)
+{
+    auto job=prepare(true);
+    ASSERT_TRUE(job);
+    std::weak_ptr<ChatSession> parser=job->chatSession;
+    job->request.min_p=2.0;
+    SchedulingTestAccess::handOffPrepared(*queue, job);
+    EXPECT_TRUE(job->complete.load());
+    EXPECT_EQ(job->result, ErrorCode::InvalidRequest);
+    EXPECT_TRUE(parser.expired());
+    EXPECT_FALSE(job->modelLease);
+    EXPECT_EQ(ModelRuntime::instance().getModelLeaseCount(name), 0u);
+    EXPECT_EQ(ModelRuntime::instance().getActiveInferenceCount(), 0);
+}
+
+TEST_F(RequestLifetimeRegressionTest, WaitingRequestUsesPreparationDefaultsAfterLiveUpdate)
+{
+    RuntimeOptions original;
+    original.temperature=0.25f;
+    original.reasoningBudget=16;
+    ASSERT_EQ(ModelRuntime::instance().loadModel(name, "", 0, original, {}, true), ErrorCode::Success);
+    auto job=prepare();
+    ASSERT_TRUE(job);
+    ASSERT_EQ(job->reasoningBudget, 16);
+    RuntimeOptions updated=original;
+    updated.temperature=0.75f;
+    updated.reasoningBudget=32;
+    ASSERT_EQ(ModelRuntime::instance().loadModel(name, "", 0, updated, {}, true), ErrorCode::Success);
+    auto later=prepare();
+    ASSERT_TRUE(later);
+    EXPECT_EQ(later->reasoningBudget, 32);
+    EXPECT_EQ(job->modelLease->resources().activeOptions.temperature, 0.25f);
+    SchedulingTestAccess::handOffPrepared(*queue, job);
+    ASSERT_EQ(queue->handed.size(), 1u)<<job->errorDetail;
+    const std::string profile=queue->handed.front().generation->sampler->schedulingProfile();
+    LlamaSampler expected(modelIdentity, job->request, original, job->chatSession.get(), job->reasoningBudget);
+    ASSERT_TRUE(expected.valid())<<expected.error();
+    ASSERT_FALSE(expected.schedulingProfile().empty());
+    EXPECT_EQ(profile, expected.schedulingProfile());
+    auto generation=SchedulingTestAccess::dequeue(*engine);
+    SchedulingTestAccess::endQueued(generation, ErrorCode::Cancelled);
+    generation.reset();
+    SchedulingTestAccess::completeHanded(*queue);
+}
+
+TEST_F(RequestLifetimeRegressionTest, ShutdownFinalizesEngineQueuedJobDespiteRetainedHttpOwner)
+{
+    auto job=prepare(true);
+    ASSERT_TRUE(job);
+    std::weak_ptr<ChatSession> parser=job->chatSession;
+    SchedulingTestAccess::launchAccelerator(*queue);
+    const bool handed=rendezvous([&]() { return !SchedulingTestAccess::queueEmpty(*engine); });
+    EXPECT_TRUE(handed);
+    std::thread shutdown([]() { InferenceScheduler::instance().shutdown(); });
+    EXPECT_TRUE(rendezvous([&]() { return job->cancelled.load(); }));
+    // Let the actual engine thread consume the cancelled waiting job. No
+    // context or decode is needed; it releases its last sampler owner there.
+    SchedulingTestAccess::launchWorker(*engine);
+    shutdown.join();
+    queue=nullptr; // shutdown destroyed the accelerator storage
+    EXPECT_TRUE(job->complete.load());
+    EXPECT_EQ(job->result, ErrorCode::Cancelled);
+    EXPECT_TRUE(job->channel->isDone());
+    EXPECT_FALSE(job->modelLease);
+    EXPECT_TRUE(rendezvous([&]() { return ModelRuntime::instance().getModelLeaseCount(name)==0; }));
+    EXPECT_TRUE(parser.expired());
+    EXPECT_EQ(ModelRuntime::instance().getActiveInferenceCount(), 0);
 }
 
 TEST(ModelSchedulingTest, MixedDemandTransfersCoherentlyAndModelsStayIndependent)

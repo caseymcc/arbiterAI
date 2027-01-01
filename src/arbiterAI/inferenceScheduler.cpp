@@ -7,6 +7,7 @@
 #include "arbiterAI/providers/llama.h"
 #include "arbiterAI/slotEngine.h"
 #include "arbiterAI/requestScheduling.h"
+#include "arbiterAI/storageManager.h"
 
 #include <llama.h>
 #include <spdlog/spdlog.h>
@@ -322,6 +323,12 @@ void InferenceScheduler::cancel(uint64_t jobId)
 
 void InferenceScheduler::finishJob(const std::shared_ptr<InferenceJob> &job, ErrorCode result)
 {
+    // Release backend-dependent preparation before publishing completion.
+    // A submitted generation separately retains its sampler/parser and lease
+    // until the engine's last reference (including callback frames) disappears.
+    job->chatSession.reset();
+    job->multimodal.reset(nullptr, nullptr);
+    job->modelLease.reset();
     if(job->scheduling)
         job->scheduling->finish();
     job->result=result;
@@ -504,9 +511,9 @@ bool InferenceScheduler::tokenize(const std::shared_ptr<InferenceJob> &job)
     spdlog::debug("[scheduler:tokenizer] tokenizing job {} (model='{}')",
         job->id, job->request.model);
 
-    // Ensure model is loaded
     ModelRuntime &runtime=ModelRuntime::instance();
-    ErrorCode loadResult=runtime.loadModel(job->request.model);
+    job->modelLease=std::make_shared<ModelRuntime::ModelLease>();
+    ErrorCode loadResult=runtime.loadAndAcquireModel(job->request.model, *job->modelLease);
     if(loadResult!=ErrorCode::Success)
     {
         job->errorDetail=runtime.getLastLoadError().summary;
@@ -514,7 +521,8 @@ bool InferenceScheduler::tokenize(const std::shared_ptr<InferenceJob> &job)
         return false;
     }
 
-    llama_model *llamaModel=runtime.getLlamaModel(job->request.model);
+    const LoadedModel &resources=job->modelLease->resources();
+    llama_model *llamaModel=resources.llamaModel;
     if(!llamaModel)
     {
         finishJob(job, ErrorCode::ModelNotLoaded);
@@ -528,16 +536,17 @@ bool InferenceScheduler::tokenize(const std::shared_ptr<InferenceJob> &job)
         finishJob(job, ErrorCode::ModelNotFound);
         return false;
     }
+    job->modelInfo=*modelInfo;
 
     // Tokenize — this only reads llama_model/vocab (thread-safe, no context needed)
     Llama llamaProvider;
     job->reasoningBudget=completionReasoningBudget(job->request,
-        runtime.getActiveOptions(job->request.model).reasoningBudget);
+        resources.activeOptions.reasoningBudget);
     ErrorCode tokenizeResult=ErrorCode::Success;
     if(hasImageContent(job->request.messages))
     {
         tokenizeResult=llamaProvider.tokenizeMultimodalPrompt(
-            llamaModel, runtime.getMtmdContext(job->request.model), job->request, *modelInfo,
+            llamaModel, resources.mtmdCtx, resources.chatFormat, job->request, job->modelInfo,
             job->reasoningBudget, job->multimodal, job->formattedPrompt, &job->chatSession);
         if(tokenizeResult==ErrorCode::Success)
             job->tokens=job->multimodal.textTokens();
@@ -545,7 +554,7 @@ bool InferenceScheduler::tokenize(const std::shared_ptr<InferenceJob> &job)
     else
     {
         tokenizeResult=llamaProvider.tokenizePrompt(
-            llamaModel, job->request, *modelInfo, job->reasoningBudget, job->tokens, job->formattedPrompt,
+            llamaModel, resources.chatFormat, job->request, job->modelInfo, job->reasoningBudget, job->tokens, job->formattedPrompt,
             &job->chatSession, &job->promptCheckpoints);
     }
 
@@ -646,7 +655,13 @@ void InferenceScheduler::handOff(AcceleratorQueue &queue, const std::shared_ptr<
     }
 
     ModelRuntime &runtime=ModelRuntime::instance();
-    std::shared_ptr<SlotEngine> engine=runtime.getSlotEngine(job->request.model);
+    if(!job->modelLease||!*job->modelLease)
+    {
+        finishJob(job, ErrorCode::ModelNotLoaded);
+        return;
+    }
+    const LoadedModel &resources=job->modelLease->resources();
+    SlotEngine *engine=job->modelLease->engine();
     if(!engine)
     {
         spdlog::error("[scheduler:accel:{}] model handles not available for job {}",
@@ -655,22 +670,7 @@ void InferenceScheduler::handOff(AcceleratorQueue &queue, const std::shared_ptr<
         return;
     }
 
-    std::optional<ModelInfo> modelInfo=runtime.getLoadedModelInfo(job->request.model);
-    if(!modelInfo)
-    {
-        finishJob(job, ErrorCode::ModelNotFound);
-        return;
-    }
-
-    if(job->multimodal.valid()&&runtime.getMtmdContext(job->request.model)!=job->multimodal.context())
-    {
-        // the model was reloaded after the images were tokenized
-        job->errorDetail="model '"+job->request.model+"' was reloaded while the request waited; send it again";
-        finishJob(job, ErrorCode::ModelNotLoaded);
-        return;
-    }
-
-    // the job outlives its generation: it stays in queue.handed until it ended
+    // The generation also owns request storage through engine callback unwinding.
     InferenceJob *raw=job.get();
     std::function<void(const ChatDelta &)> deltaCallback=nullptr;
     if(job->streaming&&job->channel)
@@ -690,23 +690,31 @@ void InferenceScheduler::handOff(AcceleratorQueue &queue, const std::shared_ptr<
 
     Llama llamaProvider;
     std::shared_ptr<LlamaGeneration> generation;
-    ErrorCode code=llamaProvider.prepareGeneration(*engine, job->request, *modelInfo,
+    ErrorCode code=llamaProvider.prepareGeneration(*engine, resources, job->request, job->modelInfo,
         job->tokens, job->reasoningBudget, job->chatSession.get(), job->resultText,
         deltaCallback, abortCheck, job->multimodal.valid()?&job->multimodal:nullptr, generation,
         &job->promptCheckpoints);
     if(code!=ErrorCode::Success)
     {
         job->errorDetail=llamaProvider.lastErrorDetail();
+        generation.reset();
         finishJob(job, code);
         return;
     }
 
+    generation->resourceOwner=job->modelLease;
+    generation->requestOwner=job;
+    generation->sessionOwner=job->chatSession;
     generation->jobId=job->id;
     generation->progress=job->progress;
     generation->scheduling=job->scheduling;
     const int gpuIndex=queue.gpuIndex;
-    generation->onStart=[raw, gpuIndex]()
+    const std::string model=job->request.model;
+    const auto executing=std::make_shared<std::atomic<bool>>(false);
+    generation->onStart=[raw, gpuIndex, executing, model, &runtime]()
     {
+        runtime.executionStarted(model);
+        executing->store(true);
         raw->inferenceStartTime=std::chrono::steady_clock::now();
         raw->progress->startSlot(raw->inferenceStartTime);
         if(!raw->cancelled.load())
@@ -717,18 +725,19 @@ void InferenceScheduler::handOff(AcceleratorQueue &queue, const std::shared_ptr<
     };
     const uint64_t jobId=job->id;
     AcceleratorQueue *target=&queue;
-    generation->onFinish=[target, jobId](ErrorCode result)
+    generation->onFinish=[target, jobId, executing, model, &runtime](ErrorCode result)
     {
+        if(executing->exchange(false))
+            runtime.executionFinished(model);
         // under the lock: once it is released, shutdown() may free the queue
         std::lock_guard<std::mutex> lock(target->mutex);
         target->ended.emplace_back(jobId, result);
         target->cv.notify_all();
     };
 
-    runtime.beginInference(job->request.model);
     {
         std::lock_guard<std::mutex> lock(queue.mutex);
-        queue.handed.push_back(HandedJob{job, generation, *modelInfo});
+        queue.handed.push_back(HandedJob{job, generation, job->modelInfo});
         updateQueuePositions(queue);
     }
 
@@ -739,8 +748,8 @@ void InferenceScheduler::handOff(AcceleratorQueue &queue, const std::shared_ptr<
             std::lock_guard<std::mutex> lock(queue.mutex);
             queue.handed.pop_back();
         }
-        runtime.endInference(job->request.model);
         job->errorDetail=generation->errorDetail;
+        generation.reset();
         finishJob(job, code);
     }
 }
@@ -761,8 +770,8 @@ void InferenceScheduler::completeHanded(AcceleratorQueue &queue, uint64_t jobId,
     std::shared_ptr<InferenceJob> job=handed.job;
     LlamaGeneration &generation=*handed.generation;
 
-    ModelRuntime &runtime=ModelRuntime::instance();
-    runtime.endInference(job->request.model);
+    const std::string variant=job->modelLease->resources().variant;
+    StorageManager::instance().recordUsage(job->request.model, variant);
 
     auto endTime=std::chrono::steady_clock::now();
     if(job->inferenceStartTime==std::chrono::steady_clock::time_point())
@@ -795,6 +804,9 @@ void InferenceScheduler::completeHanded(AcceleratorQueue &queue, uint64_t jobId,
     double totalTimeMs=std::chrono::duration<double, std::milli>(
         endTime-job->inferenceStartTime).count();
 
+    // Drop the scheduler's sampler/parser ownership before its job lease.
+    // An engine-local reference, if any, carries its own protecting owner.
+    handed.generation.reset();
     finishJob(job, code);
 
     // Record telemetry
@@ -804,13 +816,11 @@ void InferenceScheduler::completeHanded(AcceleratorQueue &queue, uint64_t jobId,
             queue.gpuIndex, job->id, job->promptTokens, job->cachedPromptTokens, job->promptTimeMs,
             completionTokens, job->generationTimeMs, totalTimeMs);
 
-        std::optional<LoadedModel> state=runtime.getModelState(job->request.model);
-
         InferenceStats stats;
         stats.jobId=job->id;
         stats.cancelled=false;
         stats.model=job->request.model;
-        stats.variant=state?state->variant:"";
+        stats.variant=variant;
         stats.promptTokens=job->promptTokens;
         stats.cachedPromptTokens=job->cachedPromptTokens;
         stats.completionTokens=completionTokens;
@@ -831,13 +841,11 @@ void InferenceScheduler::completeHanded(AcceleratorQueue &queue, uint64_t jobId,
         spdlog::info("[scheduler:accel:{}] job {} cancelled after {} gen tokens ({:.1f}ms)",
             queue.gpuIndex, job->id, completionTokens, totalTimeMs);
 
-        std::optional<LoadedModel> state=runtime.getModelState(job->request.model);
-
         InferenceStats stats;
         stats.jobId=job->id;
         stats.cancelled=true;
         stats.model=job->request.model;
-        stats.variant=state?state->variant:"";
+        stats.variant=variant;
         stats.promptTokens=job->promptTokens;
         stats.cachedPromptTokens=job->cachedPromptTokens;
         stats.completionTokens=completionTokens;
