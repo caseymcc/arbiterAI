@@ -145,6 +145,11 @@ All server settings are defined in a JSON configuration file. See [`examples/ser
 | `default_model` | `string` | `""` | Model to load on startup |
 | `default_variant` | `string` | `""` | Default quantization variant (e.g., `Q4_K_M`) |
 | `startup_models` | `object[]` | — | Models loaded at startup: `model`, optional `variant`, `context_size`, `runtime_options`, `api_format`, `devices` (GPU indices from `/api/hardware`), `locked` (lock the model once loaded; see `POST /api/models/:name/lock`). They load in the background after the server starts, showing state `Loading` until ready; an empty list loads nothing. Takes precedence over `startup_defaults`. |
+| `startup_defaults` | `object` | `{}` | Per-accelerator startup defaults used on restart. Keys: `cpu`, `cuda`, `vulkan`, each with `model` and optional `variant`. If unset, the server falls back to `default_model` / `default_variant`. |
+| `override_path` | `string` | `""` | Path to write runtime model config overrides |
+| `ram_budget_mb` | `int` | `0` | Ready-model RAM budget in MB (`0` = auto 50%) |
+| `session_cache_ram_mb` | `int` | `0` | Shared host-RAM allowance for displaced completed text sessions and portable message-prefix checkpoints, in MiB (1,048,576 bytes). `0` = off. Nonnegative JSON integer; conversion must fit `size_t`. Applies at startup; `PUT /api/server/config` (the dashboard's Config tab, **Server settings** card) saves a new value and applies it at once. Independent of Ready-model weights. |
+| `max_concurrent_downloads` | `int` | `2` | Maximum simultaneous model downloads |
 
 A non-empty `startup_models[].api_format` (`"harmony"` or `"think_tags"`) overrides that
 model's catalog format after catalog and injected-config restoration, synchronously before
@@ -153,11 +158,6 @@ HTTP listening or background loads, including when compute is held. Empty or abs
 or change injected-versus-repository precedence. Unknown models and invalid formats are logged
 as startup application errors. An empty **catalog** `api_format` instead means the model/chat
 template decides; there is no forced Standard/OpenAI override.
-| `startup_defaults` | `object` | `{}` | Per-accelerator startup defaults used on restart. Keys: `cpu`, `cuda`, `vulkan`, each with `model` and optional `variant`. If unset, the server falls back to `default_model` / `default_variant`. |
-| `override_path` | `string` | `""` | Path to write runtime model config overrides |
-| `ram_budget_mb` | `int` | `0` | Ready-model RAM budget in MB (`0` = auto 50%) |
-| `session_cache_ram_mb` | `int` | `0` | Shared host-RAM allowance for displaced completed text sessions and portable message-prefix checkpoints, in MiB (1,048,576 bytes). `0` = off. Nonnegative JSON integer; conversion must fit `size_t`. Applies at startup; `PUT /api/server/config` (the dashboard's Config tab, **Server settings** card) saves a new value and applies it at once. Independent of Ready-model weights. |
-| `max_concurrent_downloads` | `int` | `2` | Maximum simultaneous model downloads |
 
 #### Editing settings on a running server
 
