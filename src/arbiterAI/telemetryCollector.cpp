@@ -109,7 +109,8 @@ SystemSnapshot TelemetryCollector::getSnapshot() const
             // Modality-aware aggregates
             snapshot.requestsByModality[stat.modality]++;
             snapshot.imagesGenerated+=stat.imagesGenerated;
-            snapshot.audioSecondsTranscribed+=stat.audioSeconds;
+            if(stat.modality!="speech")
+                snapshot.audioSecondsTranscribed+=stat.audioSeconds;
             snapshot.charactersSynthesized+=stat.audioCharacters;
         }
     }
@@ -120,7 +121,7 @@ SystemSnapshot TelemetryCollector::getSnapshot() const
     return snapshot;
 }
 
-std::vector<InferenceStats> TelemetryCollector::getHistory(std::chrono::minutes window) const
+std::vector<InferenceStats> TelemetryCollector::getHistory(std::chrono::minutes window, size_t minCount) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
 
@@ -128,12 +129,13 @@ std::vector<InferenceStats> TelemetryCollector::getHistory(std::chrono::minutes 
 
     std::vector<InferenceStats> result;
     std::chrono::system_clock::time_point cutoff=std::chrono::system_clock::now()-window;
+    const size_t total=m_inferenceHistory.size();
 
-    for(const InferenceStats &stat:m_inferenceHistory)
+    for(size_t i=0; i<total; ++i)
     {
-        if(stat.timestamp>=cutoff)
+        if(m_inferenceHistory[i].timestamp>=cutoff||total-i<=minCount)
         {
-            result.push_back(stat);
+            result.push_back(m_inferenceHistory[i]);
         }
     }
 

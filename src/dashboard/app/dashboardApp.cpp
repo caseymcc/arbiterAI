@@ -263,7 +263,7 @@ void DashboardApp::pollOverview()
         if(response.ok)
             m_overview->updateHardware(response.json);
     });
-    m_data.getJson("/api/stats/history?minutes=5", [this](const Response &response)
+    m_data.getJson("/api/stats/history?minutes=5&min_count=10", [this](const Response &response)
     {
         if(response.ok)
             m_overview->updateHistory(response.json);

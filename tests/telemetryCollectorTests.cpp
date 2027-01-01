@@ -357,6 +357,28 @@ TEST_F(TelemetryCollectorTest, SwapModelRecordsTelemetry)
 
 // --- Modality-aware telemetry ---
 
+TEST_F(TelemetryCollectorTest, HistoryKeepsTheLatestInferencesWhenTheWindowIsShort)
+{
+    TelemetryCollector &tc=TelemetryCollector::instance();
+    const std::chrono::system_clock::time_point now=std::chrono::system_clock::now();
+
+    for(int minutesAgo:{40, 30, 20, 1})
+    {
+        InferenceStats stats;
+        stats.model=std::to_string(minutesAgo);
+        stats.timestamp=now-std::chrono::minutes(minutesAgo);
+        tc.recordInference(stats);
+    }
+
+    EXPECT_EQ(tc.getHistory(std::chrono::minutes(5)).size(), 1u);
+    EXPECT_EQ(tc.getHistory(std::chrono::minutes(25), 1).size(), 2u);
+    const std::vector<InferenceStats> history=tc.getHistory(std::chrono::minutes(5), 3);
+    ASSERT_EQ(history.size(), 3u);
+    EXPECT_EQ(history.front().model, "30");
+    EXPECT_EQ(history.back().model, "1");
+    EXPECT_EQ(tc.getHistory(std::chrono::minutes(5), 10).size(), 4u);
+}
+
 TEST_F(TelemetryCollectorTest, ModalityAggregatesInSnapshot)
 {
     TelemetryCollector &tc=TelemetryCollector::instance();
@@ -374,6 +396,7 @@ TEST_F(TelemetryCollectorTest, ModalityAggregatesInSnapshot)
     speech.model="tts-1";
     speech.modality="speech";
     speech.audioCharacters=5;
+    speech.audioSeconds=7.0;
     speech.timestamp=now;
     tc.recordInference(speech);
 

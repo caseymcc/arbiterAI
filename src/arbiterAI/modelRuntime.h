@@ -224,10 +224,12 @@ public:
     /// Ignored when a ModelRuntime-managed entry of the same name is already
     /// loaded, so it can never mask a real llama entry.
     /// @param ramMb  Approximate resident size, 0 when unknown.
+    /// @param vramMb Approximate size on the first GPU, 0 when it is not there.
     void registerProviderModel(const std::string &model,
         const std::string &provider,
         const std::string &mode,
-        int ramMb=0);
+        int ramMb=0,
+        int vramMb=0);
 
     /// Drop a provider-managed entry (its provider has freed the model).
     /// Does nothing when the entry is not provider-managed.

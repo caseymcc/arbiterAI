@@ -2768,6 +2768,7 @@ Inference history within a time window.
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `minutes` | `5` | Time window in minutes (1–60) |
+| `min_count` | `0` | With fewer inferences in the window, add older ones up to this many (0–1000; an hour is kept) |
 
 **Response:**
 
@@ -2795,6 +2796,10 @@ the two add up to the whole request. The dashboard's Recent Inferences shows the
 
 `draft_tokens` and `draft_accepted_tokens` are the tokens a local model's speculative decoding drafted and kept
 (0 without speculation).
+
+Every entry has a `modality`. For `transcription` and `speech`, `audio_seconds` is the length of the audio and
+`realtime_factor` that length over the processing time; speech also has `audio_characters`. Only `qwen-tts` reports the
+length of its speech so far.
 
 #### `GET /api/scheduler/jobs`
 

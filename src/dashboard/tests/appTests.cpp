@@ -414,7 +414,7 @@ class DashboardPollingTest: public DashboardTest, public ::testing::WithParamInt
 TEST_P(DashboardPollingTest, RequestsOnlyTheVisiblePanelsOnLinksEntriesAndPolls)
 {
     const std::vector<std::string> paths={
-        "/api/stats", "/api/hardware", "/api/stats/history?minutes=5", "/api/stats/swaps",
+        "/api/stats", "/api/hardware", "/api/stats/history?minutes=5&min_count=10", "/api/stats/swaps",
         "/api/scheduler/jobs", "/api/downloads", "/api/storage", "/api/storage/models",
         "/api/storage/cleanup/preview", "/api/server/config", "/api/runtime-options",
         "/api/server/startup-options?accelerator=vulkan", "/api/server/startup-options?accelerator=cuda"};

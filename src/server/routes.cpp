@@ -4555,8 +4555,11 @@ void handleGetStatsHistory(const httplib::Request &req, httplib::Response &res)
         if(minutes<=0) minutes=5;
         if(minutes>60) minutes=60;
     }
+    size_t minCount=0;
+    if(req.has_param("min_count"))
+        minCount=static_cast<size_t>(std::clamp(std::stoi(req.get_param_value("min_count")), 0, 1000));
 
-    std::vector<InferenceStats> history=ArbiterAI::instance().getInferenceHistory(std::chrono::minutes(minutes));
+    std::vector<InferenceStats> history=ArbiterAI::instance().getInferenceHistory(std::chrono::minutes(minutes), minCount);
 
     nlohmann::json arr=nlohmann::json::array();
     for(const InferenceStats &s:history)

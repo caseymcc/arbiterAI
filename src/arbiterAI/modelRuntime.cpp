@@ -1697,7 +1697,7 @@ ErrorCode ModelRuntime::swapModel(
         std::lock_guard<std::mutex> lock(m_mutex);
         for(auto &pair:m_models)
         {
-            if(pair.second.state==ModelState::Loaded)
+            if(pair.second.state==ModelState::Loaded&&!pair.second.providerManaged)
             {
                 if(fromModel.empty())
                 {
@@ -2061,7 +2061,7 @@ void ModelRuntime::evictIfNeededLocked(int requiredVramMb, int gpuIndex)
         std::vector<EvictCandidate> candidates;
         for(const auto &pair:m_models)
         {
-            if(pair.second.state==ModelState::Loaded&&
+            if(pair.second.state==ModelState::Loaded&&!pair.second.providerManaged&&
                 !pair.second.pinned&&!pair.second.locked&&
                 !isInferenceActive(pair.first))
             {
@@ -2132,7 +2132,7 @@ void ModelRuntime::evictIfNeededLocked(int requiredVramMb, int gpuIndex)
     std::vector<EvictCandidate> candidates;
     for(const auto &pair:m_models)
     {
-        if(pair.second.state==ModelState::Loaded&&
+        if(pair.second.state==ModelState::Loaded&&!pair.second.providerManaged&&
             !pair.second.pinned&&!pair.second.locked&&
             !isInferenceActive(pair.first))
         {
@@ -2274,7 +2274,8 @@ SystemInfo ModelRuntime::hardwareWithReclaimableVramLocked() const
     for(const auto &pair:m_models)
     {
         const LoadedModel &entry=pair.second;
-        if(entry.state!=ModelState::Loaded||entry.pinned||entry.locked||m_activeInference.count(pair.first))
+        if(entry.state!=ModelState::Loaded||entry.providerManaged||entry.pinned||entry.locked
+            ||m_activeInference.count(pair.first))
             continue;
 
         for(const auto &[gpuIndex, vramMb]:entry.perGpuVramMb)
@@ -3466,7 +3467,8 @@ std::shared_ptr<SlotEngine> ModelRuntime::getSlotEngine(const std::string &model
 void ModelRuntime::registerProviderModel(const std::string &model,
     const std::string &provider,
     const std::string &mode,
-    int ramMb)
+    int ramMb,
+    int vramMb)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
 
@@ -3484,11 +3486,22 @@ void ModelRuntime::registerProviderModel(const std::string &model,
     entry.providerManaged=true;
     entry.state=ModelState::Loaded;
     entry.ramUsageMb=ramMb;
+    entry.vramUsageMb=vramMb;
+    entry.estimatedVramUsageMb=vramMb;
+    entry.gpuIndices.clear();
+    entry.perGpuVramMb.clear();
+    if(vramMb>0)
+    {
+        // the ggml engines take the first GPU
+        entry.gpuIndices.push_back(0);
+        entry.perGpuVramMb[0]=vramMb;
+    }
     entry.lastUsed=std::chrono::steady_clock::now();
 
-    spdlog::info("Provider '{}' loaded model '{}' (mode={}{})",
+    spdlog::info("Provider '{}' loaded model '{}' (mode={}{}{})",
         provider, model, mode.empty()?"unknown":mode,
-        ramMb>0?fmt::format(", ~{}MB RAM", ramMb):"");
+        ramMb>0?fmt::format(", ~{}MB RAM", ramMb):"",
+        vramMb>0?fmt::format(", ~{}MB VRAM", vramMb):"");
 }
 
 void ModelRuntime::unregisterProviderModel(const std::string &model)

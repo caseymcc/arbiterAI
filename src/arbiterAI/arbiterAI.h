@@ -1203,6 +1203,7 @@ struct SpeechResponse
     std::string format;           ///< Container/codec of the returned audio
     std::string model;
     std::string provider;
+    double duration = 0.0;        ///< Length of the audio in seconds, 0 when the provider does not report it
     double cost = 0.0;
 };
 
@@ -1612,7 +1613,7 @@ public:
      * @param window Time window to query (e.g., 5 minutes)
      * @return Vector of InferenceStats entries within the window
      */
-    std::vector<InferenceStats> getInferenceHistory(std::chrono::minutes window) const;
+    std::vector<InferenceStats> getInferenceHistory(std::chrono::minutes window, size_t minCount=0) const;
 
     /**
      * @brief Shutdown the library and clean up resources

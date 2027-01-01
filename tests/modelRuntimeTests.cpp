@@ -1910,6 +1910,27 @@ TEST(ProviderManagedModels, AppearInModelStates)
     ModelRuntime::reset();
 }
 
+TEST(ProviderManagedModels, GpuMemoryIsShownButNeverEvicted)
+{
+    ModelRuntime::reset();
+    ModelRuntime &runtime=ModelRuntime::instance();
+
+    runtime.registerProviderModel("some-tts", "qwen-tts", "speech", 0, 2260);
+    runtime.evictIfNeeded(1<<30, 0);
+    runtime.evictIfNeeded(1<<30);
+
+    const std::optional<LoadedModel> state=runtime.getModelState("some-tts");
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->state, ModelState::Loaded)<<"only its provider can free it";
+    EXPECT_EQ(state->vramUsageMb, 2260);
+    EXPECT_EQ(state->estimatedVramUsageMb, 2260);
+    EXPECT_EQ(state->ramUsageMb, 0);
+    EXPECT_EQ(state->gpuIndices, std::vector<int>{0});
+    EXPECT_EQ(state->perGpuVramMb, (std::map<int, int>{{0, 2260}}));
+
+    ModelRuntime::reset();
+}
+
 TEST(ProviderManagedModels, UnregisterRemovesTheEntry)
 {
     ModelRuntime::reset();

@@ -767,13 +767,27 @@ void OverviewPanel::updateHistory(const nlohmann::json &history)
         const bool cancelled=flag(run, "cancelled");
         // speculative decoding: the share of the drafted tokens the model kept
         const double drafted=number(run, "draft_tokens");
-        rows.push_back({run.contains("job_id")?"#"+run["job_id"].dump():"-",
+        std::string promptSpeed=formatFixed(number(run, "prompt_tokens_per_second"), 1);
+        std::string generationSpeed=formatFixed(number(run, "generation_tokens_per_second"), 1);
+        std::string input=formatFixed(number(run, "prompt_tokens"), 0);
+        std::string output=formatFixed(number(run, "completion_tokens"), 0);
+        const std::string modality=text(run, "modality");
+        if(modality=="speech" || modality=="transcription")
+        {
+            // no tokens: characters, seconds of audio, and the speed as a multiple of real time
+            const std::string seconds=number(run, "audio_seconds")>0?formatFixed(number(run, "audio_seconds"), 1)+" s":"-";
+            promptSpeed="-";
+            generationSpeed=number(run, "realtime_factor")>0?formatFixed(number(run, "realtime_factor"), 1)+"x":"-";
+            input=modality=="speech"?formatFixed(number(run, "audio_characters"), 0)+" ch":seconds;
+            output=modality=="speech"?seconds:"text";
+        }
+        rows.push_back({number(run, "job_id")>0?"#"+run["job_id"].dump():"-",
             cancelled?"Cancelled":"Complete",
             text(run, "model"),
-            formatFixed(number(run, "prompt_tokens_per_second"), 1),
-            formatFixed(number(run, "generation_tokens_per_second"), 1),
-            formatFixed(number(run, "prompt_tokens"), 0),
-            formatFixed(number(run, "completion_tokens"), 0),
+            promptSpeed,
+            generationSpeed,
+            input,
+            output,
             drafted>0?formatFixed(100.0*number(run, "draft_accepted_tokens")/drafted, 0)+"%":"-",
             formatElapsedMs(number(run, "latency_ms")),
             formatElapsedMs(number(run, "total_time_ms")),

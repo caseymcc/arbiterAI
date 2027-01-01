@@ -770,9 +770,12 @@ ErrorCode ArbiterAI::synthesizeSpeech(const SpeechRequest &request, SpeechRespon
         stats.model=request.model;
         stats.modality=modes::Speech;
         stats.audioCharacters=static_cast<int>(request.input.length());
+        stats.audioSeconds=response.duration;
         stats.cost=response.cost;
         stats.totalTimeMs=std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now()-start).count();
+        if(stats.totalTimeMs>0.0)
+            stats.realtimeFactor=response.duration/(stats.totalTimeMs/1000.0);
         stats.timestamp=std::chrono::system_clock::now();
         TelemetryCollector::instance().recordInference(stats);
     }
@@ -1137,9 +1140,9 @@ SystemSnapshot ArbiterAI::getTelemetrySnapshot() const
     return TelemetryCollector::instance().getSnapshot();
 }
 
-std::vector<InferenceStats> ArbiterAI::getInferenceHistory(std::chrono::minutes window) const
+std::vector<InferenceStats> ArbiterAI::getInferenceHistory(std::chrono::minutes window, size_t minCount) const
 {
-    return TelemetryCollector::instance().getHistory(window);
+    return TelemetryCollector::instance().getHistory(window, minCount);
 }
 
 ErrorCode ArbiterAI::shutdown()

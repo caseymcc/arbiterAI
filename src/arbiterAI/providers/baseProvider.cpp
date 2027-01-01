@@ -248,7 +248,7 @@ ErrorCode BaseProvider::streamingCompletion(const CompletionRequest &request,
     return streamingCompletion(request, callback);
 }
 
-void BaseProvider::notifyModelLoaded(const std::string &model, int ramMb) const
+void BaseProvider::notifyModelLoaded(const std::string &model, int ramMb, int vramMb) const
 {
 #ifdef ARBITERAI_ENABLE_LLAMA
     // ModelRuntime holds the loaded-model registry, and it is only built with
@@ -259,10 +259,11 @@ void BaseProvider::notifyModelLoaded(const std::string &model, int ramMb) const
     {
         mode=info->mode;
     }
-    ModelRuntime::instance().registerProviderModel(model, m_provider, mode, ramMb);
+    ModelRuntime::instance().registerProviderModel(model, m_provider, mode, ramMb, vramMb);
 #else
     (void)model;
     (void)ramMb;
+    (void)vramMb;
 #endif
 }
 

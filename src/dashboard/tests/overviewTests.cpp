@@ -688,6 +688,25 @@ TEST_F(OverviewTest, PerformanceAndMemoryCardsFromStatsHistoryAndSwaps)
     EXPECT_NEAR(overview().cpuBar()->getProgress(), 0.0207f, 0.001f);
 }
 
+TEST_F(OverviewTest, RecentInferencesShowAudioInItsOwnUnits)
+{
+    m_data.setJson("/api/stats/history?minutes=5&min_count=10", nlohmann::json::array({
+        {{"job_id", 0}, {"model", "parakeet"}, {"modality", "transcription"}, {"audio_seconds", 11.0}, {"realtime_factor", 142.9}, {"total_time_ms", 77.0}},
+        {{"job_id", 0}, {"model", "qwen3-tts"}, {"modality", "speech"}, {"audio_characters", 102}, {"audio_seconds", 6.08}, {"realtime_factor", 3.9}, {"total_time_ms", 1556.0}}}));
+    start();
+
+    const auto cell=[this](int row, int column) { return overview().inferencesTable()->getRow(row)->getCell(column)->getText(); };
+    EXPECT_EQ(cell(0, 0), "-");
+    EXPECT_EQ(cell(0, 2), "qwen3-tts");
+    EXPECT_EQ(cell(0, 3), "-");
+    EXPECT_EQ(cell(0, 4), "3.9x");
+    EXPECT_EQ(cell(0, 5), "102 ch");
+    EXPECT_EQ(cell(0, 6), "6.1 s");
+    EXPECT_EQ(cell(1, 4), "142.9x");
+    EXPECT_EQ(cell(1, 5), "11.0 s");
+    EXPECT_EQ(cell(1, 6), "text");
+}
+
 TEST_F(OverviewTest, ChartHasAPointPerPollForBothSeries)
 {
     start();
@@ -1015,7 +1034,7 @@ TEST_F(OverviewTest, EmptyListsShowTheirPlaceholders)
     nlohmann::json stats=loadFixture("stats.json");
     stats["models"]=nlohmann::json::array();
     m_data.setJson("/api/stats", stats);
-    m_data.setJson("/api/stats/history?minutes=5", nlohmann::json::array());
+    m_data.setJson("/api/stats/history?minutes=5&min_count=10", nlohmann::json::array());
     m_data.setJson("/api/stats/swaps", nlohmann::json::array());
     m_data.setJson("/api/scheduler/jobs", nlohmann::json::array());
     m_data.setJson("/api/downloads", {{"downloads", nlohmann::json::array()}});

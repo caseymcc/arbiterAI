@@ -41,7 +41,7 @@ public:
     void updateStats(const nlohmann::json &stats);
     /// /api/hardware: the GPUs (/api/stats' are used until it answers)
     void updateHardware(const nlohmann::json &hardware);
-    /// /api/stats/history?minutes=5
+    /// /api/stats/history?minutes=5&min_count=10
     void updateHistory(const nlohmann::json &history);
     /// /api/stats/swaps
     void updateSwaps(const nlohmann::json &swaps);

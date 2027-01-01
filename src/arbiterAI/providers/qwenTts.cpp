@@ -1,5 +1,6 @@
 #include "arbiterAI/providers/qwenTts.h"
 
+#include "arbiterAI/providers/ggmlDevice.h"
 #include "arbiterAI/wavAudio.h"
 
 #include <qwentts/qwen.h>
@@ -275,9 +276,12 @@ ErrorCode QwenTts::load(const ModelInfo &model, const std::string &talkerPath)
     const uintmax_t bytes=std::filesystem::file_size(talkerPath, error)
         +std::filesystem::file_size(codecPath, error);
 
+    const int sizeMb=error ? 0 : static_cast<int>(bytes/(1024*1024));
+    const bool onGpu=hasGgmlGpu();
+
     m_loadedTalker=talkerPath;
     m_loadedModelName=model.model;
-    notifyModelLoaded(model.model, error ? 0 : static_cast<int>(bytes/(1024*1024)));
+    notifyModelLoaded(model.model, onGpu ? 0 : sizeMb, onGpu ? sizeMb : 0);
     return ErrorCode::Success;
 }
 
@@ -438,6 +442,7 @@ ErrorCode QwenTts::synthesizeSpeech(const SpeechRequest &request,
     response.audio=raw ? encodePcm16(audio.samples, count)
         : encodeWav(audio.samples, count, audio.sample_rate);
     response.format=raw ? "pcm" : "wav";
+    response.duration=static_cast<double>(count)/audio.sample_rate;
     response.model=model.model;
     response.provider="qwen-tts";
     qt_audio_free(&audio);

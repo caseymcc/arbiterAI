@@ -48,10 +48,10 @@ struct InferenceStats {
     // Non-token modality counters (0 for chat/embedding).
     int imagesGenerated=0;      // image: number of images produced
     int imageSteps=0;           // image: diffusion steps used (per image)
-    double audioSeconds=0.0;    // transcription: input audio duration (s)
+    double audioSeconds=0.0;    // transcription: input, speech: output audio duration (s)
     int audioCharacters=0;      // speech: input characters synthesized
     // Non-token modality speed metrics (0 when N/A).
-    double realtimeFactor=0.0;  // transcription: audioSeconds / wall-time (x realtime)
+    double realtimeFactor=0.0;  // transcription, speech: audioSeconds / wall-time (x realtime)
     double stepsPerSecond=0.0;  // image: total diffusion steps / wall-time
     double cost=0.0;            // estimated cost for this request
     double latencyMs=0.0;      // from the request until it got a slot: queue, tokenizing, model load
@@ -106,7 +106,8 @@ public:
     SystemSnapshot getSnapshot() const;
 
     /// Get inference history within the given time window
-    std::vector<InferenceStats> getHistory(std::chrono::minutes window) const;
+    /// With fewer than minCount inferences in the window, older ones are added up to it.
+    std::vector<InferenceStats> getHistory(std::chrono::minutes window, size_t minCount=0) const;
 
     /// Get all recorded swap events
     std::vector<SwapEvent> getSwapHistory() const;
