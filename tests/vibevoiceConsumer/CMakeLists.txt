@@ -1,0 +1,20 @@
+cmake_minimum_required(VERSION 3.15)
+project(VibeVoiceConsumer LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+option(VIBEVOICE_CONSUMER_INSTALLED "Consume an installed ArbiterAI package" OFF)
+if(VIBEVOICE_CONSUMER_INSTALLED)
+    find_package(arbiterAI CONFIG REQUIRED)
+    set(_arbiterai_target arbiterAI::arbiterai)
+else()
+    add_subdirectory(../.. arbiterai EXCLUDE_FROM_ALL)
+    if(NOT ARBITERAI_ENABLE_VIBEVOICE)
+        message(FATAL_ERROR "The consumer requires ARBITERAI_ENABLE_VIBEVOICE=ON")
+    endif()
+    set(_arbiterai_target arbiterai)
+endif()
+
+add_executable(vibevoice_consumer main.cpp)
+target_link_libraries(vibevoice_consumer PRIVATE ${_arbiterai_target})
