@@ -55,7 +55,7 @@
           "provider": {
             "type": "string",
             "description": "Model provider/service",
-            "enum": ["anthropic", "llama", "openai", "deepseek", "openrouter", "mock", "whisper", "stable-diffusion", "vibevoice", "orpheus", "sherpa-onnx", "onnx-genai", "loom"]
+            "enum": ["anthropic", "llama", "openai", "deepseek", "openrouter", "mock", "whisper", "stable-diffusion", "vibevoice", "qwen-tts", "orpheus", "sherpa-onnx", "onnx-genai", "loom"]
           },
           "ranking": {
             "type": "integer",

@@ -1,0 +1,38 @@
+Subject: [PATCH] cmake: build the library against an installed ggml
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2b31aae..f35a795 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -38,7 +38,11 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+ 
+ # Audio tokenizer tensor names can exceed default GGML_MAX_NAME of 64
+-add_compile_definitions(GGML_MAX_NAME=128)
++# unless an installed ggml brings its own limit: a different value changes ggml_tensor.
++option(QWEN_USE_SYSTEM_GGML "Build only the library, against an installed ggml" OFF)
++if(NOT QWEN_USE_SYSTEM_GGML)
++    add_compile_definitions(GGML_MAX_NAME=128)
++endif()
+ 
+ # Harden: mark fread/fwrite/etc with warn_unused_result on all platforms
+ # SYCL excluded: _FORTIFY_SOURCE swaps memcpy for __memcpy_chk, unresolved in device code
+@@ -75,6 +79,18 @@ if(NOT DEFINED GGML_CUDA_GRAPHS)
+     set(GGML_CUDA_GRAPHS_DEFAULT ON)
+ endif()
+ set(GGML_SOURCE_DIR "${CMAKE_SOURCE_DIR}/ggml" CACHE PATH "ggml source tree")
++if(QWEN_USE_SYSTEM_GGML)
++    find_package(ggml CONFIG REQUIRED)
++    add_library(qwentts STATIC src/qwen.cpp src/pipeline-tts.cpp src/pipeline-codec.cpp)
++    target_compile_definitions(qwentts PUBLIC QWEN_STATIC)
++    target_include_directories(qwentts PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR})
++    target_link_libraries(qwentts PRIVATE ggml::ggml Threads::Threads)
++    add_dependencies(qwentts version)
++    include(GNUInstallDirs)
++    install(TARGETS qwentts ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
++    install(FILES src/qwen.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qwentts)
++    return()
++endif()
+ add_subdirectory(${GGML_SOURCE_DIR} ggml)
+ 
+ # cpp-httplib (HTTP server library, no SSL, behind reverse proxy in prod).

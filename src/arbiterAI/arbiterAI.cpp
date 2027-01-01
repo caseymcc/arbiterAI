@@ -36,6 +36,9 @@
 #ifdef ARBITERAI_ENABLE_VIBEVOICE
 #include "arbiterAI/providers/vibevoice.h"
 #endif
+#ifdef ARBITERAI_ENABLE_QWEN_TTS
+#include "arbiterAI/providers/qwenTts.h"
+#endif
 
 #ifdef ARBITERAI_ENABLE_ORPHEUS
 #include "arbiterAI/providers/orpheus.h"
@@ -191,6 +194,12 @@ std::unique_ptr<BaseProvider> createProvider(const std::string &provider)
         return std::make_unique<VibeVoice>();
     }
 #endif
+#ifdef ARBITERAI_ENABLE_QWEN_TTS
+    else if(provider=="qwen-tts")
+    {
+        return std::make_unique<QwenTts>();
+    }
+#endif
 #ifdef ARBITERAI_ENABLE_ORPHEUS
     else if(provider=="orpheus")
     {
@@ -273,7 +282,7 @@ std::shared_ptr<BaseProvider> getProvider(ArbiterAI &arbiter, const std::string 
 // ComputeGate is closed. Cloud providers are never held.
 bool isLocalProvider(const std::string &provider)
 {
-    return provider=="llama"||provider=="whisper"||provider=="stable-diffusion"||provider=="vibevoice"
+    return provider=="llama"||provider=="whisper"||provider=="stable-diffusion"||provider=="vibevoice"||provider=="qwen-tts"
         ||provider=="orpheus"||provider=="sherpa-onnx"||provider=="onnx-genai"||provider=="loom";
 }
 
@@ -768,6 +777,71 @@ ErrorCode ArbiterAI::synthesizeSpeech(const SpeechRequest &request, SpeechRespon
         TelemetryCollector::instance().recordInference(stats);
     }
     return result;
+}
+
+ErrorCode ArbiterAI::createVoice(const VoiceRequest &request, VoiceInfo &voice)
+{
+    if(!initialized)
+    {
+        return ErrorCode::InvalidRequest;
+    }
+
+    std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(request.model);
+    if(!modelInfo)
+    {
+        return ErrorCode::UnknownModel;
+    }
+
+    std::shared_ptr<BaseProvider> provider=getProvider(*this, modelInfo->provider, request.model);
+    if(!provider)
+    {
+        return ErrorCode::UnsupportedProvider;
+    }
+
+    waitForCompute(*modelInfo);
+    return provider->createVoice(request, *modelInfo, voice);
+}
+
+ErrorCode ArbiterAI::listVoices(const std::string &model, std::vector<VoiceInfo> &voices)
+{
+    if(!initialized)
+    {
+        return ErrorCode::InvalidRequest;
+    }
+
+    std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(model);
+    if(!modelInfo)
+    {
+        return ErrorCode::UnknownModel;
+    }
+
+    std::shared_ptr<BaseProvider> provider=getProvider(*this, modelInfo->provider, model);
+    if(!provider)
+    {
+        return ErrorCode::UnsupportedProvider;
+    }
+    return provider->listVoices(*modelInfo, voices);
+}
+
+ErrorCode ArbiterAI::deleteVoice(const std::string &model, const std::string &name)
+{
+    if(!initialized)
+    {
+        return ErrorCode::InvalidRequest;
+    }
+
+    std::optional<ModelInfo> modelInfo=ModelManager::instance().getModelInfo(model);
+    if(!modelInfo)
+    {
+        return ErrorCode::UnknownModel;
+    }
+
+    std::shared_ptr<BaseProvider> provider=getProvider(*this, modelInfo->provider, model);
+    if(!provider)
+    {
+        return ErrorCode::UnsupportedProvider;
+    }
+    return provider->deleteVoice(name, *modelInfo);
 }
 
 ErrorCode ArbiterAI::generateImage(const ImageGenerationRequest &request, ImageGenerationResponse &response)

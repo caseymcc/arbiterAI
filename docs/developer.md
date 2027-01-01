@@ -745,13 +745,24 @@ Besides `llama` and `ggml` (Vulkan), the port installs:
 Neither `llama-common` nor `mtmd` is in llama's CMake export set: `CMakeLists.txt` finds them with
 `find_path`/`find_library` (`LLAMA_COMMON_*`, `MTMD_*`). Tools, server, app, UI, OpenSSL and subprocess support are off.
 
-The port carries one patch, `0001-ggml-default-GGML_MAX_NAME-to-160.patch`: ggml's tensor names hold 160 bytes
+The port carries two patches. `0001-ggml-default-GGML_MAX_NAME-to-160.patch`: ggml's tensor names hold 160 bytes
 instead of 64, because stable-diffusion.cpp's tensor names are longer and it asserts `GGML_MAX_NAME >= 160`. It
 changes the default in `ggml.h`, so the library and everything compiled against the installed header agree on the
-layout of `ggml_tensor`.
+layout of `ggml_tensor`. `0002-vulkan-col2im_1d-16x16-workgroups.patch` changes the workgroup shape of the Vulkan
+`COL2IM_1D` shader, which upsamples in the Qwen3-TTS vocoder: 1.7 ms instead of 10.3 ms per call on a Radeon 8060S.
+Check it with `test-backend-ops -o COL2IM_1D` when the build changes.
 
 VibeVoice ([`vcpkg/custom_ports/vibevoice-cpp`](../vcpkg/custom_ports/vibevoice-cpp)) is pinned to a commit and built
 against this ggml (`VIBEVOICE_USE_SYSTEM_GGML`). Our changes for the ggml 1.x API are `.patch` files in the port.
+
+qwentts.cpp ([`vcpkg/custom_ports/qwentts-cpp`](../vcpkg/custom_ports/qwentts-cpp), `ARBITERAI_ENABLE_QWEN_TTS`, on by
+default) is pinned to a commit and built against this ggml (`QWEN_USE_SYSTEM_GGML`, from our patch). Upstream defines
+`GGML_MAX_NAME=128`; the patch drops that, because it must match the installed ggml. It runs on the same backend as
+llama.cpp, so on Vulkan where there is a GPU. The `qwen-tts` provider (`providers/qwenTts.cpp`) implements
+`synthesizeSpeech()` and the voice methods `createVoice()`, `listVoices()` and `deleteVoice()`. Encoding a reference
+clip costs more than any other step before the first audio, so encoded voices stay in memory with the model.
+Models: [Serveurperso/Qwen3-TTS-GGUF](https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF), a talker plus
+`qwen-tokenizer-12hz-*.gguf`; see `examples/multimodal_models.json`. voice-design models are not supported.
 
 Overlay port edits, including added or removed files and ports, automatically trigger CMake configuration
 and vcpkg installation on the next `./build.sh` in an already configured tree. This covers the main
@@ -778,7 +789,8 @@ Load-failure classification (`ModelRuntime::classifyLoadFailure`) and the buffer
 Real-model tests take their GGUFs from environment variables and skip without them:
 `NOTHINK_MODEL_PATH` (Qwen2.5-1.5B-Instruct) and `THINK_MODEL_PATH` (Qwen3-0.6B)
 (`mm ref get qwen-gguf-reasoning-test`), `LFM3_MODEL_PATH` (LFM3-1.7B, an architecture b9204 rejected;
-`mm ref get lfm3-1.7b-gguf`), `VIBEVOICE_MODEL_PATH`, and `WHISPER_MODEL_PATH` with `WHISPER_AUDIO_PATH`
+`mm ref get lfm3-1.7b-gguf`), `VIBEVOICE_MODEL_PATH`, `QWEN_TTS_MODEL_PATH` with
+`QWEN_TTS_CLIP_PATH` and `QWEN_TTS_CLIP_TEXT`, and `WHISPER_MODEL_PATH` with `WHISPER_AUDIO_PATH`
 (`mm ref get whisper-base-en-jfk`: `ggml-base.en.bin` and whisper.cpp's `jfk.wav`), and `SD_MODEL_PATH`
 (`mm ref get sd-turbo-q4-gguf`: SD-Turbo `sd_turbo_q4_0.gguf`).
 

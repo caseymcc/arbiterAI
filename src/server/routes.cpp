@@ -1755,6 +1755,9 @@ void registerRoutes(RequestLimitsServer &server, const OriginPolicy &originPolic
     server.Post("/v1/audio/embeddings", handleAudioEmbeddings);
     server.Post("/v1/audio/classify", handleAudioClassify);
     server.Post("/v1/audio/speech", handleAudioSpeech);
+    server.Post("/v1/audio/voices", handleCreateVoice);
+    server.Get("/v1/audio/voices", handleListVoices);
+    server.Delete(R"(/v1/audio/voices/([^/]+))", handleDeleteVoice);
     server.Post("/v1/images/generations", handleImageGenerations);
 
     // Model management
@@ -2761,6 +2764,14 @@ int multimodalHttpStatus(ErrorCode err)
     }
 }
 
+nlohmann::json voiceToJson(const VoiceInfo &voice)
+{
+    nlohmann::json json={{"name", voice.name}, {"cloned", voice.cloned}};
+    if(voice.cloned)
+        json["transcript"]=voice.transcript;
+    return json;
+}
+
 /// Format seconds as an SRT (HH:MM:SS,mmm) or WebVTT (HH:MM:SS.mmm) timestamp.
 std::string formatTimestamp(double seconds, bool vtt)
 {
@@ -3071,6 +3082,86 @@ void handleAudioSpeech(const httplib::Request &req, httplib::Response &res)
 
     res.set_content(reinterpret_cast<const char *>(response.audio.data()),
         response.audio.size(), audioMimeType(response.format));
+}
+
+void handleCreateVoice(const httplib::Request &req, httplib::Response &res)
+{
+    for(const char *field:{"model", "name", "file"})
+    {
+        if(!req.has_file(field) || req.get_file_value(field).content.empty())
+        {
+            res.status=400;
+            res.set_content(errorJson(std::string("Missing '")+field+"' in multipart form data", "invalid_request_error", field, "missing_field").dump(), "application/json");
+            return;
+        }
+    }
+
+    VoiceRequest request;
+    request.model=req.get_file_value("model").content;
+    request.name=req.get_file_value("name").content;
+    const std::string &audio=req.get_file_value("file").content;
+    request.audio.assign(audio.begin(), audio.end());
+    if(req.has_file("transcript"))
+        request.transcript=req.get_file_value("transcript").content;
+
+    if(!requireModelMode(request.model, modes::Speech, res))
+        return;
+
+    VoiceInfo voice;
+    ErrorCode err=ArbiterAI::instance().createVoice(request, voice);
+    if(err==ErrorCode::InvalidRequest)
+    {
+        res.status=400;
+        res.set_content(errorJson("Creating the voice failed: the name takes 1-64 letters, digits, '-' or '_', "
+            "the file must be a 16-bit PCM WAV of 1 to 60 seconds, and the model must support cloning",
+            "invalid_request_error", "", errorCodeToString(err)).dump(), "application/json");
+        return;
+    }
+    if(err!=ErrorCode::Success)
+    {
+        res.status=multimodalHttpStatus(err);
+        res.set_content(errorJson("Creating the voice failed: "+errorCodeToString(err), "server_error", "", errorCodeToString(err)).dump(), "application/json");
+        return;
+    }
+    res.set_content(safeDump(voiceToJson(voice)), "application/json");
+}
+
+void handleListVoices(const httplib::Request &req, httplib::Response &res)
+{
+    const std::string model=req.get_param_value("model");
+    if(!requireModelMode(model, modes::Speech, res))
+        return;
+
+    std::vector<VoiceInfo> voices;
+    ErrorCode err=ArbiterAI::instance().listVoices(model, voices);
+    if(err!=ErrorCode::Success)
+    {
+        res.status=multimodalHttpStatus(err);
+        res.set_content(errorJson("Listing voices failed: "+errorCodeToString(err), "server_error", "", errorCodeToString(err)).dump(), "application/json");
+        return;
+    }
+
+    nlohmann::json data=nlohmann::json::array();
+    for(const VoiceInfo &voice:voices)
+        data.push_back(voiceToJson(voice));
+    res.set_content(safeDump({{"object", "list"}, {"data", data}}), "application/json");
+}
+
+void handleDeleteVoice(const httplib::Request &req, httplib::Response &res)
+{
+    const std::string model=req.get_param_value("model");
+    const std::string name=req.matches[1];
+    if(!requireModelMode(model, modes::Speech, res))
+        return;
+
+    ErrorCode err=ArbiterAI::instance().deleteVoice(model, name);
+    if(err!=ErrorCode::Success)
+    {
+        res.status=err==ErrorCode::InvalidRequest ? 404 : multimodalHttpStatus(err);
+        res.set_content(errorJson("Deleting voice '"+name+"' failed: "+errorCodeToString(err), "invalid_request_error", "", errorCodeToString(err)).dump(), "application/json");
+        return;
+    }
+    res.set_content(safeDump({{"name", name}, {"deleted", true}}), "application/json");
 }
 
 void handleImageGenerations(const httplib::Request &req, httplib::Response &res)

@@ -1206,6 +1206,29 @@ struct SpeechResponse
     double cost = 0.0;
 };
 
+/**
+ * @struct VoiceRequest
+ * @brief A reference clip from which a speech model learns a voice
+ */
+struct VoiceRequest
+{
+    std::string model;
+    std::string name;             ///< SpeechRequest::voice value that selects it
+    std::vector<uint8_t> audio;   ///< 16-bit PCM WAV of one speaker
+    std::string transcript;       ///< The exact words of the clip; empty copies only the timbre
+};
+
+/**
+ * @struct VoiceInfo
+ * @brief A voice that a speech model can use
+ */
+struct VoiceInfo
+{
+    std::string name;
+    std::string transcript;
+    bool cloned = false;          ///< Created from a clip, not built into the model
+};
+
 // ========== Multimodal: Image generation (diffusion) ==========
 
 /**
@@ -1441,6 +1464,20 @@ public:
      * @return ErrorCode indicating success or failure
      */
     ErrorCode synthesizeSpeech(const SpeechRequest &request, SpeechResponse &response);
+
+    /**
+     * @brief Save a voice cloned from a reference clip, replacing one of the same name
+     * @param request Model, voice name, clip and the clip's transcript
+     * @param[out] voice The saved voice
+     * @return NotImplemented when the model's provider cannot clone voices
+     */
+    ErrorCode createVoice(const VoiceRequest &request, VoiceInfo &voice);
+
+    /// List the voices of a speech model.
+    ErrorCode listVoices(const std::string &model, std::vector<VoiceInfo> &voices);
+
+    /// Delete a cloned voice. InvalidRequest when there is none of that name.
+    ErrorCode deleteVoice(const std::string &model, const std::string &name);
 
     /**
      * @brief Generate image(s) from a text prompt (diffusion)

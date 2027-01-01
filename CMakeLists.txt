@@ -12,6 +12,7 @@ option(ARBITERAI_ENABLE_LLAMA "Enable local llama.cpp model runtime support" ON)
 option(ARBITERAI_ENABLE_WHISPER "Enable local whisper.cpp speech-to-text support" OFF)
 option(ARBITERAI_ENABLE_STABLE_DIFFUSION "Enable local stable-diffusion.cpp image generation support" OFF)
 option(ARBITERAI_ENABLE_VIBEVOICE "Enable local vibevoice.cpp text-to-speech support" ON)
+option(ARBITERAI_ENABLE_QWEN_TTS "Enable local Qwen3-TTS with voice cloning via qwentts.cpp" ON)
 option(ARBITERAI_ENABLE_ORPHEUS "Enable local Orpheus TTS via a dlopen'd chatllm.cpp engine library" OFF)
 option(ARBITERAI_ENABLE_SHERPA "Enable local audio (STT / speaker embedding / audio tagging) via sherpa-onnx" ON)
 option(ARBITERAI_ENABLE_ONNX_GENAI "Enable local inference via ONNX Runtime GenAI (CPU/GPU now, Ryzen AI NPU when its execution provider is available)" OFF)
@@ -29,7 +30,7 @@ endif()
 # Loom uses a separately compiled private prefix; see native/loom/README.md.
 foreach(_pair "WHISPER:whisper" "STABLE_DIFFUSION:stable-diffusion"
               "VIBEVOICE:vibevoice" "ORPHEUS:orpheus" "SHERPA:sherpa-onnx"
-              "ONNX_GENAI:onnx-genai")
+              "ONNX_GENAI:onnx-genai" "QWEN_TTS:qwen-tts")
     string(REPLACE ":" ";" _pair "${_pair}")
     list(GET _pair 0 _opt)
     list(GET _pair 1 _feature)
@@ -130,6 +131,12 @@ if(ARBITERAI_ENABLE_VIBEVOICE)
     find_path(VIBEVOICE_INCLUDE_DIR NAMES vibevoice_capi.h REQUIRED)
     find_library(VIBEVOICE_LIBRARY NAMES vibevoice REQUIRED)
 endif()
+if(ARBITERAI_ENABLE_QWEN_TTS)
+    find_package(ggml CONFIG REQUIRED)
+    # Our qwentts-cpp port installs a lib + header but no package config.
+    find_path(QWENTTS_INCLUDE_DIR NAMES qwentts/qwen.h REQUIRED)
+    find_library(QWENTTS_LIBRARY NAMES qwentts REQUIRED)
+endif()
 if(ARBITERAI_ENABLE_SHERPA)
     # sherpa-onnx installs a header + several static libs but no package config.
     find_path(SHERPA_ONNX_INCLUDE_DIR NAMES sherpa-onnx/c-api/c-api.h REQUIRED)
@@ -170,6 +177,8 @@ set(arbiterai_src
     ./src/arbiterAI/imageParts.cpp
     ./src/arbiterAI/base64.h
     ./src/arbiterAI/base64.cpp
+    ./src/arbiterAI/wavAudio.h
+    ./src/arbiterAI/wavAudio.cpp
     ./src/arbiterAI/chatClient.h
     ./src/arbiterAI/chatClient.cpp
     ./src/arbiterAI/cacheManager.h
@@ -267,6 +276,13 @@ if(ARBITERAI_ENABLE_VIBEVOICE)
     list(APPEND arbiterai_src
         ./src/arbiterAI/providers/vibevoice.h
         ./src/arbiterAI/providers/vibevoice.cpp
+    )
+endif()
+
+if(ARBITERAI_ENABLE_QWEN_TTS)
+    list(APPEND arbiterai_src
+        ./src/arbiterAI/providers/qwenTts.h
+        ./src/arbiterAI/providers/qwenTts.cpp
     )
 endif()
 
@@ -370,6 +386,11 @@ if(ARBITERAI_ENABLE_VIBEVOICE)
     target_compile_definitions(arbiterai PUBLIC ARBITERAI_ENABLE_VIBEVOICE=1)
 endif()
 
+if(ARBITERAI_ENABLE_QWEN_TTS)
+    target_include_directories(arbiterai PRIVATE ${QWENTTS_INCLUDE_DIR})
+    target_compile_definitions(arbiterai PUBLIC ARBITERAI_ENABLE_QWEN_TTS=1)
+endif()
+
 if(ARBITERAI_ENABLE_ORPHEUS)
     target_compile_definitions(arbiterai PUBLIC ARBITERAI_ENABLE_ORPHEUS=1)
 endif()
@@ -401,7 +422,8 @@ target_link_libraries(arbiterai
         $<$<BOOL:${ARBITERAI_ENABLE_STABLE_DIFFUSION}>:stable-diffusion>
         $<$<BOOL:${ARBITERAI_ENABLE_STABLE_DIFFUSION}>:ZLIB::ZLIB>
         $<$<BOOL:${ARBITERAI_ENABLE_VIBEVOICE}>:${VIBEVOICE_LIBRARY}>
-        $<$<BOOL:${ARBITERAI_ENABLE_VIBEVOICE}>:ggml::ggml>
+        $<$<BOOL:${ARBITERAI_ENABLE_QWEN_TTS}>:${QWENTTS_LIBRARY}>
+        $<$<OR:$<BOOL:${ARBITERAI_ENABLE_VIBEVOICE}>,$<BOOL:${ARBITERAI_ENABLE_QWEN_TTS}>>:ggml::ggml>
         $<$<BOOL:${ARBITERAI_ENABLE_ONNX_GENAI}>:${ONNX_GENAI_LIBRARY}>
         libgit2::libgit2package
     PRIVATE
@@ -428,6 +450,7 @@ endif()
         tests/configTestSupport.cpp
         tests/configIsolationTests.cpp
         tests/modelManagerTests.cpp
+        tests/wavAudioTests.cpp
         tests/loomConfigTests.cpp
         tests/modelConfigSchemaTests.cpp
         tests/modelDownloaderTests.cpp
@@ -478,6 +501,7 @@ endif()
         target_sources(arbiterai_tests PRIVATE
             tests/modelConfigHandlerTests.cpp
             tests/cacheLookupHttpTests.cpp
+            tests/voiceHttpTests.cpp
             tests/serverSessionCacheTests.cpp
             tests/chatRequestTests.cpp
             src/server/routes.cpp)
@@ -520,6 +544,12 @@ endif()
     if(ARBITERAI_ENABLE_VIBEVOICE)
         target_sources(arbiterai_tests PRIVATE
             tests/vibevoiceProviderTests.cpp
+        )
+    endif()
+
+    if(ARBITERAI_ENABLE_QWEN_TTS)
+        target_sources(arbiterai_tests PRIVATE
+            tests/qwenTtsProviderTests.cpp
         )
     endif()
 

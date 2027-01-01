@@ -1599,6 +1599,63 @@ Generate embeddings for input text.
 
 ---
 
+#### `POST /v1/audio/speech`
+
+Synthesize speech with a model of mode `speech`. The reply is the audio itself.
+
+```json
+{
+  "model": "qwen3-tts-1.7b",
+  "input": "The build is finished.",
+  "voice": "casey",
+  "response_format": "wav"
+}
+```
+
+Local engines return WAV; `qwen-tts` also returns `pcm` (24 kHz mono, 16-bit little-endian). `speed` is ignored
+by `qwen-tts`. An unknown voice is a 400. When `voice` is absent or `alloy` (the OpenAI default), `qwen-tts`
+uses the saved voice called `default` if there is one; otherwise a base model picks a voice itself and a
+custom-voice model uses its first speaker.
+
+#### `POST /v1/audio/voices`
+
+Clone a voice from a recording, for a `qwen-tts` **base** model. Multipart form fields:
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `model` | yes | The speech model |
+| `name` | yes | 1-64 letters, digits, `-` or `_`. An existing voice of that name is replaced |
+| `file` | yes | 16-bit PCM WAV of one speaker, 1 to 60 seconds, any sample rate |
+| `transcript` | no | The exact words of the clip |
+
+```bash
+curl http://localhost:8080/v1/audio/voices -F model=qwen3-tts-1.7b -F name=casey \
+  -F file=@casey.wav -F "transcript=The words spoken in the recording."
+```
+
+Give the transcript: with it the model continues the recording and copies the way of speaking; without it only the
+timbre is copied. It must match the recording, or speech can run on past the end of the text. Output length is
+bounded by the length of the text, and the server logs a warning when the bound is reached.
+
+Voices are saved as `voices/<name>.wav` and `voices/<name>.txt` beside the model file, so they survive restarts and
+are shared by the models in that directory. Files copied there by hand work too.
+Only clone a voice with its owner's permission.
+
+#### `GET /v1/audio/voices?model=<model>`
+
+```json
+{"object": "list", "data": [{"name": "casey", "cloned": true, "transcript": "The words spoken in the recording."}]}
+```
+
+The speakers of a custom-voice model are listed once the model is loaded.
+
+#### `DELETE /v1/audio/voices/:name?model=<model>`
+
+Delete a cloned voice; 404 when there is none of that name. Providers that cannot clone voices answer the three
+voice endpoints with 501.
+
+---
+
 ### 3.2 Model Management
 
 Manage the runtime lifecycle of models — loading into VRAM, unloading, pinning for quick reload, and downloading.

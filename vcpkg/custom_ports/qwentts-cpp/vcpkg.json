@@ -1,0 +1,14 @@
+{
+    "name": "qwentts-cpp",
+    "version-date": "2026-12-14",
+    "description": "Qwen3-TTS text-to-speech with voice cloning in C/C++ (ggml)",
+    "homepage": "https://github.com/ServeurpersoCom/qwentts.cpp",
+    "license": "MIT",
+    "dependencies": [
+      {
+        "name": "vcpkg-cmake",
+        "host": true
+      },
+      "llama-cpp"
+    ]
+  }

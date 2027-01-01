@@ -34,6 +34,12 @@
                 "vibevoice-cpp"
             ]
         },
+        "qwen-tts": {
+            "description": "Local text-to-speech with voice cloning via qwentts.cpp",
+            "dependencies": [
+                "qwentts-cpp"
+            ]
+        },
         "orpheus": {
             "description": "Local Orpheus TTS engine (chatllm.cpp), dlopen'd at runtime",
             "dependencies": [

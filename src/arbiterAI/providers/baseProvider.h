@@ -133,6 +133,22 @@ public:
         SpeechResponse &response);
 
     /**
+     * @brief Save a voice cloned from a reference clip
+     *
+     * The default implementations of the voice methods return
+     * ErrorCode::NotImplemented. Providers that support cloning override them.
+     */
+    virtual ErrorCode createVoice(const VoiceRequest &request,
+        const ModelInfo &model,
+        VoiceInfo &voice);
+
+    virtual ErrorCode listVoices(const ModelInfo &model,
+        std::vector<VoiceInfo> &voices);
+
+    virtual ErrorCode deleteVoice(const std::string &name,
+        const ModelInfo &model);
+
+    /**
      * @brief Generate image(s) from a text prompt (diffusion)
      *
      * Default implementation returns ErrorCode::NotImplemented. Providers that

@@ -180,6 +180,25 @@ ErrorCode BaseProvider::synthesizeSpeech(const SpeechRequest &request,
     return ErrorCode::NotImplemented;
 }
 
+ErrorCode BaseProvider::createVoice(const VoiceRequest &request,
+    const ModelInfo &model,
+    VoiceInfo &voice)
+{
+    return ErrorCode::NotImplemented;
+}
+
+ErrorCode BaseProvider::listVoices(const ModelInfo &model,
+    std::vector<VoiceInfo> &voices)
+{
+    return ErrorCode::NotImplemented;
+}
+
+ErrorCode BaseProvider::deleteVoice(const std::string &name,
+    const ModelInfo &model)
+{
+    return ErrorCode::NotImplemented;
+}
+
 ErrorCode BaseProvider::generateImage(const ImageGenerationRequest &request,
     const ModelInfo &model,
     ImageGenerationResponse &response)

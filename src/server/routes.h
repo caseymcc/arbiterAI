@@ -50,6 +50,9 @@ void handleAudioTranscriptions(const httplib::Request &req, httplib::Response &r
 void handleAudioEmbeddings(const httplib::Request &req, httplib::Response &res);
 void handleAudioClassify(const httplib::Request &req, httplib::Response &res);
 void handleAudioSpeech(const httplib::Request &req, httplib::Response &res);
+void handleCreateVoice(const httplib::Request &req, httplib::Response &res);
+void handleListVoices(const httplib::Request &req, httplib::Response &res);
+void handleDeleteVoice(const httplib::Request &req, httplib::Response &res);
 void handleImageGenerations(const httplib::Request &req, httplib::Response &res);
 
 // ========== Health ==========

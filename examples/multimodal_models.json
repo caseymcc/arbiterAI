@@ -80,6 +80,28 @@
             "file_path": "/srv/models/vibevoice/vibevoice-realtime-0.5B-q8_0.gguf"
         },
         {
+            "model": "qwen3-tts-1.7b",
+            "provider": "qwen-tts",
+            "mode": "speech",
+            "ranking": 60,
+            "variants": [
+                {
+                    "quantization": "Q8_0",
+                    "file_size_mb": 2261,
+                    "files": [
+                        {
+                            "url": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main/qwen-talker-1.7b-base-Q8_0.gguf",
+                            "filename": "qwen-talker-1.7b-base-Q8_0.gguf"
+                        },
+                        {
+                            "url": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main/qwen-tokenizer-12hz-Q8_0.gguf",
+                            "filename": "qwen-tokenizer-12hz-Q8_0.gguf"
+                        }
+                    ]
+                }
+            ]
+        },
+        {
             "model": "orpheus-3b",
             "provider": "orpheus",
             "mode": "speech",
