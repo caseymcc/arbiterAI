@@ -1136,6 +1136,26 @@ bool ModelManager::addModelFromJson(const nlohmann::json &modelJson, std::string
     return true;
 }
 
+bool ModelManager::setModelApiFormat(const std::string &model, const std::string &apiFormat, std::string &error)
+{
+    std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);
+    const auto existing=std::find_if(m_models.begin(), m_models.end(),
+        [&model](const ModelInfo &info) { return info.model==model; });
+    if(existing==m_models.end())
+    {
+        error="Model '"+model+"' not found";
+        return false;
+    }
+    if(!validateModelJson({{"model", model}, {"provider", existing->provider}, {"api_format", apiFormat}}, error))
+        return false;
+    if(existing->apiFormat!=apiFormat)
+    {
+        existing->apiFormat=apiFormat;
+        ++s_modelsRevision;
+    }
+    return true;
+}
+
 bool ModelManager::updateModelFromJson(const nlohmann::json &modelJson, std::string &error)
 {
     std::lock_guard<std::recursive_mutex> lock(s_modelsMutex);

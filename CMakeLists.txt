@@ -461,6 +461,7 @@ endif()
         tests/processEndTests.cpp
         tests/contentPartsTests.cpp
         tests/sessionCacheTests.cpp
+        tests/startupModelsTests.cpp
         tests/cacheReusePolicyTests.cpp
         tests/cacheObservationTests.cpp
         tests/cacheLookupTests.cpp
@@ -469,6 +470,7 @@ endif()
         src/server/originGuard.cpp
         src/server/requestLimits.cpp
         src/server/sessionCacheConfig.cpp
+        src/server/startupModels.cpp
         src/server/serverSettings.cpp
         src/server/chatRequest.cpp
     )
@@ -644,6 +646,8 @@ add_executable(arbiterAI-server
     src/server/sessionCacheConfig.h
     src/server/serverSettings.h
     src/server/sessionCacheConfig.cpp
+    src/server/startupModels.h
+    src/server/startupModels.cpp
     src/server/serverSettings.cpp
 )
 

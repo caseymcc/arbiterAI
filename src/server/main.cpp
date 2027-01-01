@@ -5,6 +5,7 @@
 #include "requestLimits.h"
 #include "sessionCacheConfig.h"
 #include "serverSettings.h"
+#include "startupModels.h"
 #include "processEnd.h"
 #include "installer.h"
 #include "updateApplier.h"
@@ -55,14 +56,8 @@ struct StartupDefaultSelection {
     arbiterAI::RuntimeOptions runtimeOptions;
 };
 
-struct StartupModelEntry {
-    std::string model;
-    std::string variant;
-    int contextSize=0;
-    arbiterAI::RuntimeOptions runtimeOptions;
-    std::vector<int> devices;
-    bool locked=false;
-};
+using arbiterAI::server::StartupModelEntry;
+using arbiterAI::server::parseStartupRuntimeOptions;
 
 /// Lock a startup model once it is loaded, when its entry asks for it.
 void lockStartupModel(const StartupModelEntry &entry)
@@ -73,18 +68,6 @@ void lockStartupModel(const StartupModelEntry &entry)
         spdlog::info("Startup model '{}' locked", entry.model);
     else
         spdlog::warn("Could not lock startup model '{}'", entry.model);
-}
-
-arbiterAI::RuntimeOptions parseStartupRuntimeOptions(const nlohmann::json &j)
-{
-    arbiterAI::RuntimeOptions opts;
-    std::vector<std::string> errors;
-    if(!arbiterAI::parseRuntimeOptions(j, opts, errors))
-    {
-        for(const std::string &error:errors)
-            spdlog::warn("Server config: ignoring {}", error);
-    }
-    return opts;
 }
 
 int sanitizeContextSize(int contextSize)
@@ -159,51 +142,6 @@ std::map<std::string, StartupDefaultSelection> parseStartupDefaults(const nlohma
     }
 
     return startupDefaults;
-}
-
-std::vector<StartupModelEntry> parseStartupModels(const nlohmann::json &cfg)
-{
-    std::vector<StartupModelEntry> entries;
-
-    if(!cfg.contains("startup_models")||!cfg["startup_models"].is_array())
-    {
-        return entries;
-    }
-
-    for(const nlohmann::json &item:cfg["startup_models"])
-    {
-        if(!item.is_object()||!item.contains("model"))
-            continue;
-
-        StartupModelEntry entry;
-        entry.model=item.value("model", "");
-        entry.variant=item.value("variant", "");
-        entry.contextSize=sanitizeContextSize(item.value("context_size", 0));
-        entry.locked=item.value("locked", nlohmann::json()).is_boolean()&&item["locked"].get<bool>();
-
-        if(item.contains("runtime_options"))
-        {
-            entry.runtimeOptions=parseStartupRuntimeOptions(item["runtime_options"]);
-        }
-
-        if(item.contains("devices")&&item["devices"].is_array())
-        {
-            for(const nlohmann::json &d:item["devices"])
-            {
-                if(d.is_number_integer())
-                {
-                    entry.devices.push_back(d.get<int>());
-                }
-            }
-        }
-
-        if(!entry.model.empty())
-        {
-            entries.push_back(std::move(entry));
-        }
-    }
-
-    return entries;
 }
 
 bool hasAccelerator(const arbiterAI::SystemInfo &hw, const std::string &accelerator)
@@ -1052,8 +990,10 @@ int main(int argc, char *argv[])
         spdlog::info("Max concurrent downloads set to {}", maxDownloads);
     }
 
-    // Parsed before the self-test returns: a malformed entry fails both.
-    std::vector<StartupModelEntry> startupModels=parseStartupModels(cfg);
+    // Apply saved formats before compute holds, loads and listening. Parsing
+    // also precedes the self-test return: a malformed entry fails both.
+    std::vector<StartupModelEntry> startupModels=arbiterAI::server::parseAndApplyStartupModels(
+        cfg, arbiterAI::ModelManager::instance());
 
     if(selfTest)
     {

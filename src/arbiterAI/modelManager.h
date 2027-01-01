@@ -246,6 +246,8 @@ public:
     // Runtime model config injection
     bool addModelFromJson(const nlohmann::json &modelJson, std::string &error);
     bool updateModelFromJson(const nlohmann::json &modelJson, std::string &error);
+    /// Change only the catalog format; does not register or persist an override.
+    bool setModelApiFormat(const std::string &model, const std::string &apiFormat, std::string &error);
     bool removeModel(const std::string &modelName);
     static nlohmann::json modelInfoToJson(const ModelInfo &info);
 
