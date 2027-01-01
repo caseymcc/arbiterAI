@@ -928,7 +928,6 @@ void ConfigPanel::saveAndLoad(size_t index)
         setSaving(id, false);
     };
 
-    // the catalog's api_format first (its outcome is not checked, as before)
     auto saveConfig=[this, entry, id, finish]()
     {
         if(indexOf(id)>=m_models.size())
@@ -965,8 +964,15 @@ void ConfigPanel::saveAndLoad(size_t index)
             });
         });
     };
-    m_data.putJson("/api/models/config", {{"model", entry.model}, {"api_format", entry.apiFormat}}, [this, entry, finish, saveConfig](const Response &)
+    m_data.putJson("/api/models/config", {{"model", entry.model}, {"api_format", entry.apiFormat}}, [this, entry, id, finish, saveConfig](const Response &response)
     {
+        if(indexOf(id)>=m_models.size())
+            return;
+        if(!response.ok)
+        {
+            finish(response.error, palette::bad);
+            return;
+        }
         if(!entry.loraEdited)
         {
             saveConfig();
@@ -1471,7 +1477,7 @@ void ConfigPanel::renderModels()
             if(const nlohmann::json *option=findOption(entry.model, entry.variant))
                 m_models[i].apiFormat=text(*option, "api_format");
         }
-        view.apiFormat=addChoice(view.box, "API Format", {{"Standard (OpenAI)", ""}, {"Harmony (auto-convert to OpenAI)", "harmony"}, {"Think tags (<think> as reasoning)", "think_tags"}}, entry.apiFormat);
+        view.apiFormat=addChoice(view.box, "API Format", {{"Model default", ""}, {"Harmony (auto-convert to OpenAI)", "harmony"}, {"Think tags (<think> as reasoning)", "think_tags"}}, entry.apiFormat);
         view.apiFormat->onSelection.addCallback(view.apiFormat, [this, i](gweni::event::Handler &, gweni::event::Info)
         {
             setApiFormat(i, selectedName(m_entries[i].apiFormat));

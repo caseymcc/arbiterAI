@@ -588,6 +588,113 @@ TEST_F(ConfigTest, CatalogFailureShowsServerErrorAndStopsSaveAndLoad)
     EXPECT_EQ(config().models()[0].runtimeOptions, draft);
 }
 
+TEST_F(ConfigTest, CatalogFailureStopsBeforeSavingEditedLoraAdapters)
+{
+    m_data.setFailure("/api/models/config", 400, "catalog rejected the format", "PUT");
+    ok("/api/models/config/gpt-oss-120b", "GET", {{"model", "gpt-oss-120b"}, {"provider", "llama"}});
+    ok("/api/server/config", "PUT");
+    ok("/api/models/gpt-oss-120b/load", "POST", {{"status", "loaded"}});
+    start("/dashboard/config");
+    config().entries()[0].lora[0].scale->setText("0.25");
+    frames(2);
+    ASSERT_TRUE(config().models()[0].loraEdited);
+    const nlohmann::json adapters=config().models()[0].loraAdapters;
+    reveal(config().entries()[0].save);
+    click(config().entries()[0].save);
+
+    EXPECT_EQ(config().entries()[0].status->getText(), "catalog rejected the format");
+    EXPECT_TRUE(config().entries()[0].status->getTextColor()==palette::bad);
+    EXPECT_FALSE(config().entries()[0].save->isDisabled());
+    EXPECT_EQ(writes(), std::vector<std::string>({"PUT /api/models/config"}));
+    EXPECT_EQ(m_data.count("/api/models/config/gpt-oss-120b"), 0u);
+    EXPECT_EQ(config().models()[0].loraAdapters, adapters);
+    EXPECT_TRUE(config().models()[0].loraEdited);
+}
+
+TEST_F(ConfigTest, HeldCatalogFailureFollowsMovedEntryAndPreservesNewRuntimeDraft)
+{
+    m_data.setFailure("/api/models/config", 400, "held catalog rejection", "PUT");
+    ok("/api/server/config", "PUT");
+    ok("/api/models/qwen3-8b/load", "POST", {{"status", "loaded"}});
+    ok("/api/models/gpt-oss-120b/unload", "POST");
+    start("/dashboard/config");
+    const uint64_t id=config().models()[1].id;
+    m_data.hold(true);
+    reveal(config().entries()[1].save);
+    click(config().entries()[1].save);
+    ASSERT_EQ(m_data.heldCount(), 1u);
+    EXPECT_TRUE(config().entries()[1].save->isDisabled());
+    reveal(config().entries()[1].runtimeRows.at("reasoning_budget").number);
+    numberText(config().entries()[1].runtimeRows.at("reasoning_budget").number, "2048");
+    frames(2);
+    const nlohmann::json draft=config().models()[1].runtimeOptions;
+    ASSERT_EQ(draft["reasoning_budget"], 2048);
+    config().removeModel(0);
+    frames(2);
+    ASSERT_EQ(config().models().size(), 1u);
+    ASSERT_EQ(config().models()[0].id, id);
+    const size_t requests=m_data.requests().size();
+    m_data.answerHeld(0); // the catalog reply, before the unrelated removal reply
+    frames(2);
+
+    EXPECT_EQ(m_data.requests().size(), requests);
+    EXPECT_EQ(m_data.count("/api/models/qwen3-8b/load", "POST"), 0u);
+    EXPECT_EQ(m_data.count("/api/server/config", "PUT"), 0u);
+    EXPECT_EQ(config().entries()[0].status->getText(), "held catalog rejection");
+    EXPECT_TRUE(config().entries()[0].status->getTextColor()==palette::bad);
+    EXPECT_FALSE(config().entries()[0].save->isDisabled());
+    EXPECT_EQ(config().models()[0].runtimeOptions, draft);
+    EXPECT_EQ(config().entries()[0].runtimeRows.at("reasoning_budget").number->getNumber(), 2048);
+}
+
+TEST_F(ConfigTest, HeldCatalogFailureForRemovedEntryDoesNotSaveLoraOrTouchSurvivor)
+{
+    m_data.setFailure("/api/models/config", 400, "removed entry rejection", "PUT");
+    ok("/api/models/config/gpt-oss-120b", "GET", {{"model", "gpt-oss-120b"}, {"provider", "llama"}});
+    ok("/api/models/gpt-oss-120b/unload", "POST");
+    start("/dashboard/config");
+    config().entries()[0].lora[0].scale->setText("0.25");
+    frames(2);
+    ASSERT_TRUE(config().models()[0].loraEdited);
+    const uint64_t survivor=config().models()[1].id;
+    const nlohmann::json draft=config().models()[1].runtimeOptions;
+    m_data.hold(true);
+    reveal(config().entries()[0].save);
+    click(config().entries()[0].save);
+    ASSERT_EQ(m_data.heldCount(), 1u);
+    config().removeModel(0);
+    frames(2);
+    ASSERT_EQ(config().models()[0].id, survivor);
+    const std::string status=config().entries()[0].status->getText();
+    const size_t requests=m_data.requests().size();
+    m_data.answerHeld(0);
+    frames(2);
+
+    EXPECT_EQ(m_data.requests().size(), requests);
+    EXPECT_EQ(m_data.count("/api/models/config/gpt-oss-120b"), 0u);
+    EXPECT_EQ(m_data.count("/api/server/config", "PUT"), 0u);
+    EXPECT_EQ(m_data.count("/api/models/gpt-oss-120b/load", "POST"), 0u);
+    EXPECT_EQ(config().entries()[0].status->getText(), status);
+    EXPECT_FALSE(config().entries()[0].save->isDisabled());
+    EXPECT_EQ(config().models()[0].runtimeOptions, draft);
+}
+
+TEST_F(ConfigTest, EmptyApiFormatOffersOnlyModelDefaultHarmonyAndThinkTags)
+{
+    start("/dashboard/config");
+    gweni::controls::ComboBox *format=config().entries()[1].apiFormat;
+    ASSERT_NE(format->getSelectedItem(), nullptr);
+    EXPECT_EQ(format->getSelectedItem()->getText(), "Model default");
+    EXPECT_EQ(selected(format), "");
+    format->selectItemByName("harmony", true);
+    EXPECT_EQ(config().models()[1].apiFormat, "harmony");
+    format->selectItemByName("think_tags", true);
+    EXPECT_EQ(config().models()[1].apiFormat, "think_tags");
+    format->selectItemByName("", true);
+    EXPECT_EQ(config().models()[1].apiFormat, "");
+    EXPECT_EQ(config().configBody()["startup_models"][1]["api_format"], "");
+}
+
 // the lock is saved with the startup entry, and given to the load call, which
 // may reload a locked model
 TEST_F(ConfigTest, TheLockIsSavedAndLoadedWithTheEntry)
