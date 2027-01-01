@@ -27,6 +27,7 @@ else()
         HEAD_REF master
         PATCHES
             0001-ggml-default-GGML_MAX_NAME-to-160.patch
+            0002-vulkan-col2im_1d-16x16-workgroups.patch
     )
 endif()
 
